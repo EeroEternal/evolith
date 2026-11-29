@@ -151,10 +151,18 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
         complexity_free_lines=120,
         max_changed_lines=240,
         blueprint=(
-            "[Active Campaign T2-2 Blueprint — SM120 Lightweight Kernel Fusion]\n"
+            "[Active Campaign T2-2 Blueprint — SM120 Lightweight Kernel Fusion & Register-Slot Recycling]\n"
             "  - Fuse adjacent lightweight elementwise/reduction/router operations in SM120 helper "
             "kernels without introducing runtime `@triton.autotune` or dynamic `tl.constexpr` shapes "
-            "(strict `0 Triton recompilations` gate)."
+            "(strict `0 Triton recompilations` and `0 bytes local-memory spill` gates).\n"
+            "  - SM120 Register-Wall Priors (`>= 85%` of 65,536 regs/SM on synchronous warp MMA):\n"
+            "    1. `subtile_score_slot_recycling`: maintain full-tile online reduction stats, pack half-tile "
+            "into narrow MMA operands (FP4/FP8/BF16), and immediately overwrite dead FP32 score registers "
+            "with the next tile's GEMM1/QK rather than allocating a second full accumulator buffer.\n"
+            "    2. `reverse_traversal_prologue_mask_peel`: traverse tiles high-to-low so causal/tail masks "
+            "run only in the prologue, keeping the steady-state loop branch-free with a separate drain.\n"
+            "    3. `algebraic_coord_over_identity_tensor`: compute logical `(row, col)` from `(lane, idx)` "
+            "bit-shifts instead of keeping CuTe `identity_tensor` registers live across loops."
         ),
     ),
     CampaignSpec(

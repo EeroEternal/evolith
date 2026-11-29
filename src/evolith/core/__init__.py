@@ -33,6 +33,15 @@ from evolith.core.regime import (
     WorkloadRegime,
     audit_operator_dispatch,
 )
+from evolith.core.register_wall import (
+    REGISTER_RECYCLING_PRIORS_CATALOG,
+    SM120_REGISTER_RECYCLING_PRIORS,
+    KernelRegisterAudit,
+    evaluate_register_spill_gate,
+    format_register_wall_guidance,
+    parse_ptxas_verbose_log,
+    recommend_attention_register_strategy,
+)
 from evolith.core.surface import (
     ActionRung,
     BlastRadiusPlan,
@@ -67,6 +76,7 @@ __all__ = [
     "HardwareTopologySnapshot",
     "IdentityDiff",
     "InterconnectTier",
+    "KernelRegisterAudit",
     "KvPrefixSpecLedger",
     "LossyQualityGateSpec",
     "MultiRegimeLedger",
@@ -77,7 +87,9 @@ __all__ = [
     "PrecisionTrack",
     "ProtocolSuiteReport",
     "ProtocolTrace",
+    "REGISTER_RECYCLING_PRIORS_CATALOG",
     "RegimeOperatorShare",
+    "SM120_REGISTER_RECYCLING_PRIORS",
     "StateResourceDecl",
     "SystemIdentity",
     "TargetSurface",
@@ -90,6 +102,10 @@ __all__ = [
     "compute_system_identity",
     "default_zstep_surface",
     "diff_identities",
+    "evaluate_register_spill_gate",
+    "format_register_wall_guidance",
     "materialize_readonly_snapshot",
+    "parse_ptxas_verbose_log",
+    "recommend_attention_register_strategy",
     "run_protocol_verification_suite",
 ]

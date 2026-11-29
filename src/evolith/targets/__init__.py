@@ -8,11 +8,20 @@ from evolith.targets.registry import (
     load_profile,
     register_target,
 )
-from evolith.targets.zstep import sail as _zstep_sail  # noqa: F401
-from evolith.targets.zstep import sm120 as _zstep_sm120  # noqa: F401
+from evolith.targets.zstep.sail import SAIL_DSV41_TARGET, SailPolicy
+from evolith.targets.zstep.sm120 import (
+    SM120_DSV41_TARGET,
+    SM120_QWEN35_TARGET,
+    Sm120Policy,
+)
 
 __all__ = [
     "EvolutionProfile",
+    "SAIL_DSV41_TARGET",
+    "SM120_DSV41_TARGET",
+    "SM120_QWEN35_TARGET",
+    "SailPolicy",
+    "Sm120Policy",
     "TargetRegistration",
     "get_target",
     "list_targets",

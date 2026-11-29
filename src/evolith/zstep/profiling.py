@@ -4,6 +4,17 @@ import json
 from pathlib import Path
 from typing import Any
 
+from evolith.core.register_wall import (
+    KernelRegisterAudit,
+    format_register_wall_guidance,
+    parse_ptxas_verbose_log,
+    recommend_attention_register_strategy,
+)
+from evolith.core.topology import PrecisionTrack
+from evolith.hardware import resolve_hardware_by_arch
+from evolith.model_families import get_model_family
+from evolith.zstep.hardware import HardwareProfile as ZStepHardwareProfile
+
 
 def _safe_load_json(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
@@ -123,21 +134,60 @@ def _extract_allreduce_budget(candidate_dir: Path) -> str | None:
     return ", ".join(comparisons) if comparisons else None
 
 
-def build_sm120_reflection_card(
+def build_hardware_reflection_card(
     candidate_dir: Path,
     baseline_screen_metrics: Path | None = None,
     blocked_niches: dict[str, list[str]] | None = None,
     candidate_screen_metrics: Path | None = None,
+    *,
+    hardware_profile: ZStepHardwareProfile | None = None,
+    model_type: str = "deepseek_v41",
+    precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
 ) -> str:
     """
-    Extracts real SM120 / RTX 6000D hardware & per-subsystem operator profiling
-    evidence from zstep's archived benchmark audits and cached baseline screen
-    measurements, giving the proposer a quantitative Roofline/Bottleneck reflection
-    card rather than forcing blind source guesses.
+    Extracts hardware & per-subsystem operator profiling evidence from zstep's
+    archived benchmark audits, orthogonal hardware/model registries, and cached
+    baseline screen measurements.
     """
-    lines: list[str] = [
-        "[SM120 Hardware & Bottleneck Reflection Card | 8x NVIDIA RTX 6000D (TP=8)]"
-    ]
+    if hardware_profile is not None:
+        topo_tag = (
+            f"PP={hardware_profile.pp_size}xTP={hardware_profile.tp_size}"
+            if hardware_profile.pp_size > 1
+            else f"TP={hardware_profile.tp_size}"
+        )
+        header = (
+            f"[{hardware_profile.gpu_arch.upper()} Hardware & Bottleneck Reflection Card | "
+            f"{hardware_profile.world_size}x {hardware_profile.gpu_name} ({topo_tag})]"
+        )
+        arch_tag = hardware_profile.gpu_arch
+    else:
+        header = "[SM120 Hardware & Bottleneck Reflection Card | 8x NVIDIA RTX 6000D (TP=8)]"
+        arch_tag = "sm120"
+
+    lines: list[str] = [header]
+
+    try:
+        hw_spec = resolve_hardware_by_arch(arch_tag)
+    except KeyError:
+        hw_spec = None
+    try:
+        mf_spec = get_model_family(model_type)
+    except KeyError:
+        mf_spec = None
+
+    if hw_spec is not None and mf_spec is not None:
+        priors = recommend_attention_register_strategy(
+            hw_spec,
+            mf_spec,
+            precision_track=precision_track,
+            operand_bits=4 if precision_track == PrecisionTrack.CALIBRATED_LOSSY else 8,
+        )
+        lines.append(
+            f"  - Microarch & Attention Strategy ({hw_spec.name} × {mf_spec.name}, "
+            f"track={precision_track.value}, mma={hw_spec.microarch.mma_execution_model}, "
+            f"tmem={hw_spec.microarch.has_tensor_memory}): "
+            + ", ".join(priors)
+        )
 
     op_audit = _safe_load_json(
         candidate_dir / "docs/benchmarks/phase37_6000d_operator_audit.json"
@@ -193,6 +243,37 @@ def build_sm120_reflection_card(
     ar_line = _extract_allreduce_budget(candidate_dir)
     if ar_line:
         lines.append(f"  - 8xGPU 80-Call AllReduce Step Budget: {ar_line}")
+
+    reg_audit_json = _safe_load_json(
+        candidate_dir / "docs/benchmarks/sm120_ptxas_register_audit.json"
+    )
+    reg_audits: list[KernelRegisterAudit] = []
+    if reg_audit_json and isinstance(reg_audit_json.get("kernels"), list):
+        for item in reg_audit_json["kernels"]:
+            if isinstance(item, dict):
+                try:
+                    reg_audits.append(KernelRegisterAudit.model_validate(item))
+                except ValueError:
+                    continue
+    ptxas_log_path = candidate_dir / "docs/benchmarks/sm120_ptxas.log"
+    if ptxas_log_path.is_file():
+        try:
+            reg_audits.extend(
+                parse_ptxas_verbose_log(
+                    ptxas_log_path.read_text(encoding="utf-8", errors="ignore"),
+                    has_sequential_dual_mma=True,
+                )
+            )
+        except OSError:
+            pass
+    if reg_audits:
+        for reg_note in format_register_wall_guidance(
+            reg_audits,
+            hardware=hw_spec,
+            model_family=mf_spec,
+            precision_track=precision_track,
+        ):
+            lines.append(f"  - {reg_note}")
 
     route_audit = _safe_load_json(
         candidate_dir / "docs/benchmarks/phase310_6000d_dsv41_post_route_a_audit.json"
@@ -298,3 +379,18 @@ def build_sm120_reflection_card(
         ]
     )
     return "\n".join(lines)
+
+
+def build_sm120_reflection_card(
+    candidate_dir: Path,
+    baseline_screen_metrics: Path | None = None,
+    blocked_niches: dict[str, list[str]] | None = None,
+    candidate_screen_metrics: Path | None = None,
+) -> str:
+    """Backward-compatible wrapper around `build_hardware_reflection_card`."""
+    return build_hardware_reflection_card(
+        candidate_dir,
+        baseline_screen_metrics,
+        blocked_niches=blocked_niches,
+        candidate_screen_metrics=candidate_screen_metrics,
+    )

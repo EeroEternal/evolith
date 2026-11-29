@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from evolith.lab.zstep_sail import SailPolicy
 from evolith.targets.registry import EvolutionProfile, load_profile
+from evolith.targets.zstep.sm120 import Sm120Policy
+
+_RAW_ENV_KEY_RE = re.compile(r"^(?:ZSTEP|FLASHINFER|PRIMS)_[A-Z0-9_]+$")
 
 
 def export_profile_for_nebula(
@@ -23,6 +27,12 @@ def export_profile_for_nebula(
     """Export an approved Evolith profile to a Nebula-ready deployment bundle."""
     profile: EvolutionProfile = load_profile(profile_path)
     root = repo_root or profile_path.resolve().parent.parent
+    profile_track = str(profile.raw.get("precision_track", "lossless")).strip().lower()
+    if not profile.target.supports_precision_track(profile_track):
+        raise ValueError(
+            f"Profile {profile.name!r} requests unsupported precision_track={profile_track!r} "
+            f"for target {profile.target}"
+        )
 
     env_map: dict[str, str] = {
         "ZSTEP_BACKEND": "sail" if profile.docker_backend == "sail" else "cuda",
@@ -41,10 +51,26 @@ def export_profile_for_nebula(
             policy = SailPolicy.model_validate(raw_policy)
             for key, val in policy.to_worker_policy_dict().items():
                 env_map[f"ZSTEP_SAIL_{key.upper()}"] = str(val)
+        elif profile.docker_backend == "sm120" and raw_policy and all(
+            not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
+        ):
+            sm120_policy = Sm120Policy.model_validate(raw_policy)
+            if (
+                profile_track == "lossless"
+                and sm120_policy.precision_track == "calibrated_lossy"
+            ):
+                raise ValueError(
+                    f"Lossy Sm120Policy ({policy_file}) cannot be exported under "
+                    f"lossless profile {profile.name!r}"
+                )
+            env_map.update(sm120_policy.to_worker_env_dict())
         else:
             for key, val in raw_policy.items():
-                env_key = key if key.startswith("ZSTEP_") else f"ZSTEP_{key.upper()}"
-                env_map[env_key] = str(val)
+                if not _RAW_ENV_KEY_RE.match(key):
+                    raise ValueError(
+                        f"Unknown or malformed policy override key {key!r} in {policy_file}"
+                    )
+                env_map[key] = str(val)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     policy_env_path = output_dir / "policy.env"
@@ -78,6 +104,7 @@ def export_profile_for_nebula(
         "engine_type": profile.nebula_engine_type,
         "hardware": profile.hardware.name,
         "model_family": profile.model_family.name,
+        "precision_track": profile_track,
         "docker_image": image,
         "dockerfile": profile.docker_dockerfile,
         "replicas": replicas,

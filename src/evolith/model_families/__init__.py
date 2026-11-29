@@ -1,6 +1,7 @@
 """Model architecture family specifications and registry for Evolith."""
 
 from evolith.model_families.registry import (
+    AttentionGeometrySpec,
     ModelFamilySpec,
     get_model_family,
     list_model_families,
@@ -8,6 +9,7 @@ from evolith.model_families.registry import (
 )
 
 __all__ = [
+    "AttentionGeometrySpec",
     "ModelFamilySpec",
     "get_model_family",
     "list_model_families",

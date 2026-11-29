@@ -187,6 +187,126 @@ def kernel_fn(pre_rope_k: np.ndarray, centroid_q: np.ndarray, sink_bias: np.ndar
 '''
 
 
+BASELINE_TILED_ATTENTION_SCORE_BUFFER = '''import numpy as np
+
+def kernel_fn(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Sequential N128 tiled causal attention materializing full score & mask tensors per tile."""
+    seq_len, head_dim = q.shape
+    scale = 1.0 / np.sqrt(float(head_dim))
+    out = np.zeros((seq_len, head_dim), dtype=np.float32)
+    row_max = np.full((seq_len, 1), -1e30, dtype=np.float32)
+    row_sum = np.zeros((seq_len, 1), dtype=np.float32)
+    q_idx = np.arange(seq_len)[:, None]
+    for n_start in range(0, seq_len, 128):
+        n_end = min(seq_len, n_start + 128)
+        scores = (q.astype(np.float32) @ k[n_start:n_end].astype(np.float32).T) * scale
+        k_idx = np.arange(n_start, n_end)[None, :]
+        scores = np.where(k_idx <= q_idx, scores, -1e30)
+        new_max = np.maximum(row_max, np.max(scores, axis=-1, keepdims=True))
+        alpha = np.exp(row_max - new_max)
+        probs = np.exp(scores - new_max)
+        out = out * alpha + probs @ v[n_start:n_end].astype(np.float32)
+        row_sum = row_sum * alpha + np.sum(probs, axis=-1, keepdims=True)
+        row_max = new_max
+    return (out / np.maximum(row_sum, 1e-12)).astype(np.float32)
+'''
+
+MUTATION_ATTN_N64_REGISTER_RECYCLING = '''import numpy as np
+
+def kernel_fn(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Q128 x N128 reverse N-traversal + prologue-only causal mask + symmetric N64/N64 score-slot recycling."""
+    seq_len, head_dim = q.shape
+    if seq_len == 0:
+        return np.zeros((0, head_dim), dtype=np.float32)
+    scale = float(1.0 / np.sqrt(float(head_dim)))
+    qf_all = q.astype(np.float32) * scale
+    kf = k.astype(np.float32)
+    vf = v.astype(np.float32)
+    out_all = np.empty((seq_len, head_dim), dtype=np.float32)
+
+    for q_start in range(0, seq_len, 128):
+        q_end = min(seq_len, q_start + 128)
+        q_rows = q_end - q_start
+        qf = qf_all[q_start:q_end]
+        out = np.zeros((q_rows, head_dim), dtype=np.float32)
+        row_max = np.full((q_rows, 1), -1e30, dtype=np.float32)
+        row_sum = np.zeros((q_rows, 1), dtype=np.float32)
+
+        # Prologue: only the diagonal frontier tile (first_t == q_start // 128) needs causal masking;
+        # all tiles > first_t are strictly above the causal diagonal and skipped, and all tiles < first_t
+        # satisfy k_idx < q_start <= q_idx so they run branch-free with N64/N64 score-slot recycling.
+        first_t = (q_end - 1) // 128
+        s0_start = first_t * 128
+        s0_mid = min(seq_len, s0_start + 64)
+        s0_end = min(seq_len, s0_start + 128)
+        slot0 = qf @ kf[s0_start:s0_mid].T
+        slot1 = (
+            qf @ kf[s0_mid:s0_end].T
+            if s0_mid < s0_end
+            else np.empty((q_rows, 0), dtype=np.float32)
+        )
+        q_idx = np.arange(q_start, q_end)[:, None]
+        slot0 = np.where(np.arange(s0_start, s0_mid)[None, :] <= q_idx, slot0, -1e30)
+        if slot1.shape[1] > 0:
+            slot1 = np.where(np.arange(s0_mid, s0_end)[None, :] <= q_idx, slot1, -1e30)
+
+        cur_t = first_t
+        while cur_t > 0:
+            nxt_t = cur_t - 1
+            c_start = cur_t * 128
+            c_mid = min(seq_len, c_start + 64)
+            c_end = min(seq_len, c_start + 128)
+            n_start = nxt_t * 128
+            n_mid = n_start + 64
+            n_end = n_start + 128
+
+            m0 = np.max(slot0, axis=-1, keepdims=True)
+            m1 = np.max(slot1, axis=-1, keepdims=True) if slot1.shape[1] > 0 else m0
+            new_max = np.maximum(row_max, np.maximum(m0, m1))
+            alpha = np.exp(row_max - new_max)
+            out *= alpha
+
+            p0 = np.exp(slot0 - new_max)
+            sum0 = np.sum(p0, axis=-1, keepdims=True)
+            # Recycle dead slot0 immediately for next unmasked tile's first N64 QK half
+            slot0 = qf @ kf[n_start:n_mid].T
+            out += p0 @ vf[c_start:c_mid]
+
+            if slot1.shape[1] > 0:
+                p1 = np.exp(slot1 - new_max)
+                sum1 = np.sum(p1, axis=-1, keepdims=True)
+                slot1 = qf @ kf[n_mid:n_end].T
+                out += p1 @ vf[c_mid:c_end]
+            else:
+                sum1 = 0.0
+                slot1 = qf @ kf[n_mid:n_end].T
+
+            row_sum = row_sum * alpha + (sum0 + sum1)
+            row_max = new_max
+            cur_t = nxt_t
+
+        # Drain final tile (cur_t == 0)
+        m0 = np.max(slot0, axis=-1, keepdims=True)
+        m1 = np.max(slot1, axis=-1, keepdims=True) if slot1.shape[1] > 0 else m0
+        new_max = np.maximum(row_max, np.maximum(m0, m1))
+        alpha = np.exp(row_max - new_max)
+        out *= alpha
+        p0 = np.exp(slot0 - new_max)
+        sum0 = np.sum(p0, axis=-1, keepdims=True)
+        out += p0 @ vf[0 : min(seq_len, 64)]
+        if slot1.shape[1] > 0:
+            p1 = np.exp(slot1 - new_max)
+            sum1 = np.sum(p1, axis=-1, keepdims=True)
+            out += p1 @ vf[64 : min(seq_len, 128)]
+        else:
+            sum1 = 0.0
+        row_sum = row_sum * alpha + (sum0 + sum1)
+        out_all[q_start:q_end] = out / np.maximum(row_sum, 1e-12)
+
+    return out_all
+'''
+
+
 L1_KERNEL_TARGETS: dict[str, KernelTargetSpec] = {
     "fused_add_rmsnorm_fp8_quant": KernelTargetSpec(
         name="fused_add_rmsnorm_fp8_quant",
@@ -229,6 +349,19 @@ L1_KERNEL_TARGETS: dict[str, KernelTargetSpec] = {
                 "Expand ||k-q||^2 = ||k||^2 + ||q||^2 - 2<k,q> via einsum to eliminate 3D intermediate memory allocation",
                 "Algebraic dot-product expansion + einsum norm reduction",
                 MUTATION_TRI_2_ALGEBRAIC_DOT,
+            ),
+        ],
+    ),
+    "sm120_tiled_attention_score_recycling": KernelTargetSpec(
+        name="sm120_tiled_attention_score_recycling",
+        description="SM120-style Tiled Causal Attention with N64/N64 Score-Slot Register Recycling & Prologue Mask Peel",
+        baseline_code=BASELINE_TILED_ATTENTION_SCORE_BUFFER,
+        mutations=[
+            (
+                "(plane=l1_kernel,schedule=n64_score_slot_recycling)",
+                "Peel causal mask into reverse-traversal prologue and recycle dead N64 score slots across adjacent tiles",
+                "Reverse N-traversal prologue mask + symmetric N64/N64 score-slot reuse + branch-free drain",
+                MUTATION_ATTN_N64_REGISTER_RECYCLING,
             ),
         ],
     ),

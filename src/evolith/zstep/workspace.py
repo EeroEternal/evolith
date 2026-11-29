@@ -20,9 +20,16 @@ def _run(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProces
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True)
 
 
-def classify_plane(changed_files: list[str] | tuple[str, ...]) -> EvolutionPlane:
+def classify_plane(
+    changed_files: list[str] | tuple[str, ...],
+    *,
+    kernel_backend_dir: str | None = None,
+) -> EvolutionPlane:
+    prefixes = ["worker/zstep_worker/kernels_"]
+    if kernel_backend_dir:
+        prefixes.append(kernel_backend_dir.rstrip("/"))
     for path in changed_files:
-        if path.startswith("worker/zstep_worker/kernels_sm120"):
+        if any(path.startswith(prefix) for prefix in prefixes):
             return EvolutionPlane.L1_KERNEL
     return EvolutionPlane.L2_SCHEDULER
 

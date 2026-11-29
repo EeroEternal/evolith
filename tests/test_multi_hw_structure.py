@@ -7,10 +7,24 @@ import pytest
 from typer.testing import CliRunner
 
 from evolith.cli import app
-from evolith.hardware import get_hardware, list_hardware
-from evolith.model_families import get_model_family, list_model_families
-from evolith.targets import get_target, list_targets, load_profile
+from evolith.core.register_wall import (
+    KernelRegisterAudit,
+    format_register_wall_guidance,
+    recommend_attention_register_strategy,
+)
+from evolith.core.topology import PrecisionTrack
+from evolith.hardware import get_hardware, list_hardware, resolve_hardware_by_arch
+from evolith.model_families import (
+    AttentionGeometrySpec,
+    ModelFamilySpec,
+    get_model_family,
+    list_model_families,
+)
+from evolith.models import EvolutionPlane
+from evolith.targets import Sm120Policy, get_target, list_targets, load_profile
 from evolith.targets.export_nebula import export_profile_for_nebula
+from evolith.zstep.hardware import BUILTIN_HARDWARE_PROFILES
+from evolith.zstep.workspace import classify_plane
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -115,3 +129,116 @@ def test_cli_profiles_and_export_nebula(tmp_path: Path) -> None:
 def test_unknown_hardware_raises_clear_error() -> None:
     with pytest.raises(KeyError, match="Unknown hardware profile"):
         get_hardware("nonexistent_gpu")
+
+
+def test_orthogonal_microarch_attention_geometry_and_register_strategy() -> None:
+    sm120 = resolve_hardware_by_arch("sm_120a")
+    sm100 = resolve_hardware_by_arch("sm100")
+    sail = resolve_hardware_by_arch("sail")
+    assert sm120.name == "nvidia_sm120"
+    assert sm120.microarch.has_tensor_memory is False
+    assert sm100.microarch.has_tensor_memory is True
+    assert sail.microarch.mma_execution_model == "sail_matrix_ozaki"
+
+    # Every zstep hardware preset bridges cleanly to canonical evolith.hardware
+    for preset in BUILTIN_HARDWARE_PROFILES.values():
+        assert preset.canonical_hardware_spec().arch
+
+    dsv41 = get_model_family("deepseek_v41")
+    qwen35 = get_model_family("qwen35_moe")
+    assert dsv41.attention_geometry.has_compressed_kv_latent is True
+    assert qwen35.attention_geometry.v_head_dim == 256
+
+    dsv41_priors = recommend_attention_register_strategy(sm120, dsv41)
+    assert "mla_kv_rope_register_prefetch" in dsv41_priors
+    assert "within_gemm1_rz_zero_c" in dsv41_priors
+    assert "subtile_score_slot_recycling" not in dsv41_priors
+
+    qwen35_priors = recommend_attention_register_strategy(sm120, qwen35)
+    assert "within_gemm1_rz_zero_c" in qwen35_priors
+    assert "subtile_score_slot_recycling" not in qwen35_priors
+
+    narrow_gqa = ModelFamilySpec(
+        name="synthetic_d128",
+        architecture="GQA D=128",
+        operator_families=("attn_qkv_o_proj",),
+        default_speculative_method="none",
+        default_num_spec_tokens=0,
+        page_block_tokens=16,
+        attention_geometry=AttentionGeometrySpec(v_head_dim=128),
+    )
+    nvfp4_priors = recommend_attention_register_strategy(
+        sm120,
+        narrow_gqa,
+        precision_track=PrecisionTrack.CALIBRATED_LOSSY,
+        operand_bits=4,
+    )
+    assert "subtile_score_slot_recycling" in nvfp4_priors
+
+    # TMEM architectures (sm_100) do not trigger register-recycling alarms
+    sm100_audit = KernelRegisterAudit(
+        kernel_name="fmha_tcgen05",
+        arch_tag="sm_100a",
+        regs_per_thread=168,
+        threads_per_cta=384,
+        has_sequential_dual_mma=True,
+    )
+    assert sm100_audit.needs_register_recycling() is False
+    assert format_register_wall_guidance([sm100_audit]) == ()
+
+    assert classify_plane(["worker/zstep_worker/kernels_sail/dsv41_sail_ops.py"]) == EvolutionPlane.L1_KERNEL
+    assert classify_plane(["worker/zstep_worker/kernels_sm120/b12x_dsv41.py"]) == EvolutionPlane.L1_KERNEL
+    assert classify_plane(["worker/zstep_worker/runtime_loop.py"]) == EvolutionPlane.L2_SCHEDULER
+
+
+def test_sm120_policy_validation_and_nebula_precision_boundary(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="calibrated_lossy"):
+        Sm120Policy(precision_track="lossless", sm120_nvfp4_attention_enabled=True)
+
+    lossless_policy_file = tmp_path / "sm120_policy.json"
+    lossless_policy_file.write_text(
+        Sm120Policy(
+            mega_gate_min_tokens=4,
+            shm_pxb_bfp_mode=2,
+            sm120_fp8_fmha_zero_c_qk=True,
+            sm120_fp8_fmha_score_recycling=False,
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    profile_path = REPO_ROOT / "profiles" / "sm120_6000d_dsv41_zstep.json"
+    out_dir = tmp_path / "sm120_nebula"
+    result = export_profile_for_nebula(
+        profile_path,
+        image="zstep:sm120-6000d",
+        model_uid="deepseek-v4.1-flash",
+        model_dir="/models/DeepSeek-V4.1-Flash",
+        output_dir=out_dir,
+        policy_override_path=lossless_policy_file,
+        repo_root=REPO_ROOT,
+    )
+    assert result["status"] == "exported"
+    manifest = json.loads((out_dir / "nebula-deployment.json").read_text(encoding="utf-8"))
+    assert manifest["env"]["ZSTEP_BACKEND"] == "cuda"
+    assert manifest["env"]["ZSTEP_MEGA_GATE_MIN_TOKENS"] == "4"
+    assert manifest["env"]["ZSTEP_SHM_ENABLE_PXB_BFP"] == "2"
+    assert manifest["env"]["ZSTEP_SM120_FP8_FMHA_ZERO_C_QK"] == "1"
+    assert manifest["env"]["PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING"] == "0"
+
+    lossy_policy_file = tmp_path / "sm120_lossy_policy.json"
+    lossy_policy_file.write_text(
+        Sm120Policy(
+            precision_track="calibrated_lossy",
+            sm120_nvfp4_attention_enabled=True,
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Lossy Sm120Policy"):
+        export_profile_for_nebula(
+            profile_path,
+            image="zstep:sm120-6000d",
+            model_uid="deepseek-v4.1-flash",
+            model_dir="/models/DeepSeek-V4.1-Flash",
+            output_dir=tmp_path / "rejected_lossy",
+            policy_override_path=lossy_policy_file,
+            repo_root=REPO_ROOT,
+        )
