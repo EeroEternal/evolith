@@ -33,6 +33,7 @@ def main() -> None:
     p_micro.add_argument("--seed", type=int, required=True)
     p_micro.add_argument("--rounds", type=int, default=11)
     p_micro.add_argument("--iterations", type=int, default=30)
+    p_micro.add_argument("--context-len", type=int, default=256)
 
     p_model = sub.add_parser("model")
     p_model.add_argument("--zstep-bin", required=True)
@@ -44,6 +45,10 @@ def main() -> None:
     p_model.add_argument("--decode-tokens", type=int, default=32)
     p_model.add_argument("--bench-tier", default="evolve:8:16:256:64")
     p_model.add_argument("--warmup-prompts", type=int, default=4)
+    p_model.add_argument("--max-model-len", type=int, default=None)
+    p_model.add_argument("--max-pages-per-seq", type=int, default=None)
+    p_model.add_argument("--max-step-tokens", type=int, default=None)
+    p_model.add_argument("--max-prefill-chunk", type=int, default=None)
     p_model.add_argument("--observe", action="store_true")
 
     args = parser.parse_args()

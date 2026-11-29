@@ -56,17 +56,21 @@ DEFAULT_SAIL_CONTAINER_IMAGE: str = (
 class SailPolicy(StrictModel):
     """Bounded, typed PPU/SAIL runtime policy consumed via `ZSTEP_SAIL_POLICY_PATH`."""
 
-    version: Literal[1, 2, 3, 4] = 4
+    version: Literal[1, 2, 3, 4, 5] = 5
     ar_blocks: Literal[4, 8, 16, 24, 32, 64] = 8
     ar_threads: Literal[128, 256, 512] = 256
     ar_oneshot_max_bytes: Literal[65536, 131072, 262144, 524288] = 131072
-    ar_pccl_min_bytes: Literal[262144, 524288, 1048576, 2097152, 4194304, 67108864] = 67108864
+    ar_pccl_min_bytes: Literal[
+        262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 67108864
+    ] = 67108864
     ar_fuse_mhc_post: Literal[0, 1] = 0
     moe_gemv_max_rows: Literal[8, 16, 32, 64, 128, 256] = 16
     moe_gemv_threads: Literal[128, 256, 512] = 256
     moe_block_m: Literal[16, 32, 64] = 32
     moe_num_warps: Literal[4, 8] = 4
-    moe_prefill_backend: Literal["triton_grouped", "dequant_acblas"] = "triton_grouped"
+    moe_prefill_backend: Literal[
+        "triton_grouped", "dequant_acblas", "dequant_acblas_exact"
+    ] = "triton_grouped"
     moe_router_mode: Literal["fp32", "ozaki_bf16", "ozaki_fast_fp4"] = "fp32"
     sparse_attn_backend: Literal[
         "auto", "triton_tp8", "triton_splitk", "hggc_tp8", "flash_mla"
@@ -76,22 +80,24 @@ class SailPolicy(StrictModel):
     mhc_backend: Literal["legacy_2pass", "vec_1pass_ozaki"] = "legacy_2pass"
     qkv_fusion_mode: Literal["separate", "fused_qkv_epilogue"] = "separate"
     engram_indexer_backend: Literal[
-        "eager_py", "fused_hggc", "fused_hggc_ozaki"
+        "eager_py", "fused_hggc", "fused_hggc_ozaki", "fused_hggc_ozaki_tc"
     ] = "eager_py"
     lm_head_dtype: Literal["fp32", "bf16"] = "fp32"
+    longctx_graphs: Literal[0, 1] = 0
+    ar_algo: Literal["flat", "ring4_icn"] = "flat"
 
     @property
     def key(self) -> str:
         return (
             f"ar{self.ar_blocks}x{self.ar_threads}-os{self.ar_oneshot_max_bytes // 1024}k-"
-            f"pccl{self.ar_pccl_min_bytes // 1024}k-fmp{self.ar_fuse_mhc_post}-"
+            f"pccl{self.ar_pccl_min_bytes // 1024}k-fmp{self.ar_fuse_mhc_post}-{self.ar_algo}-"
             f"gemv{self.moe_gemv_max_rows}@{self.moe_gemv_threads}-"
             f"bm{self.moe_block_m}w{self.moe_num_warps}-{self.moe_prefill_backend}-"
             f"rtr-{self.moe_router_mode}-"
             f"attn-{self.sparse_attn_backend}-"
             f"mhc{self.mhc_split_k}r{self.mhc_fused_max_rows}-{self.mhc_backend}-"
             f"qkv-{self.qkv_fusion_mode}-ei-{self.engram_indexer_backend}-"
-            f"head-{self.lm_head_dtype}"
+            f"head-{self.lm_head_dtype}-lcg{self.longctx_graphs}"
         )
 
     def to_worker_policy_dict(self) -> dict[str, int | str]:
@@ -101,6 +107,7 @@ class SailPolicy(StrictModel):
             "ar_oneshot_max_bytes": self.ar_oneshot_max_bytes,
             "ar_pccl_min_bytes": self.ar_pccl_min_bytes,
             "ar_fuse_mhc_post": self.ar_fuse_mhc_post,
+            "ar_algo": self.ar_algo,
             "moe_gemv_max_rows": self.moe_gemv_max_rows,
             "moe_gemv_threads": self.moe_gemv_threads,
             "moe_block_m": self.moe_block_m,
@@ -114,6 +121,7 @@ class SailPolicy(StrictModel):
             "qkv_fusion_mode": self.qkv_fusion_mode,
             "engram_indexer_backend": self.engram_indexer_backend,
             "lm_head_dtype": self.lm_head_dtype,
+            "longctx_graphs": self.longctx_graphs,
         }
 
 
@@ -139,6 +147,10 @@ class ZstepSailEvolutionConfig(StrictModel):
         default="observe:4:4:256:16",
         pattern=r"^[A-Za-z0-9_-]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$",
     )
+    max_model_len: int | None = Field(default=None, ge=512, le=131072)
+    max_pages_per_seq: int | None = Field(default=None, ge=4, le=1024)
+    max_step_tokens: int | None = Field(default=None, ge=256, le=16384)
+    max_prefill_chunk: int | None = Field(default=None, ge=256, le=16384)
     cycles: int = Field(default=2, ge=1, le=8)
     evaluations: int = Field(default=12, ge=1, le=64)
     model_evaluations: int = Field(default=3, ge=1, le=12)
@@ -148,6 +160,12 @@ class ZstepSailEvolutionConfig(StrictModel):
     model_pairs: int = Field(default=5, ge=5, le=19)
     min_share: float = Field(default=0.03, gt=0.0, lt=1.0)
     seconds: int = Field(default=3600, ge=60, le=7200)
+
+    @property
+    def workload_context_len(self) -> int:
+        """Extract prompt input length from `bench_tier` (`name:conc:prompts:in_len:out_len`)."""
+        parts = self.bench_tier.split(":")
+        return int(parts[3]) if len(parts) == 5 else 256
 
 
 def ordered_sail_targets(families: list[dict], *, min_share: float = 0.03) -> list[dict]:
@@ -171,17 +189,36 @@ def family_candidates(incumbent: SailPolicy, family: str) -> list[SailPolicy]:
             if bk != incumbent.sparse_attn_backend:
                 candidates.append(incumbent.model_copy(update={"sparse_attn_backend": bk}))
     elif family == "icn_allreduce":
-        for blks, thrs, os_b, pccl_b, fmp in (
+        # Pure-ICN topology-aware 2x4 Hier + 4-Ring full-duplex (`ring4_icn`) avoids the
+        # empirical `alixpu 1.6.1 / SAIL 1.7.0` Xid 896 fault when mixing PCCL + IPC P2P.
+        for blks, thrs, os_b, pccl_b, fmp, algo in (
+            (
+                incumbent.ar_blocks,
+                incumbent.ar_threads,
+                incumbent.ar_oneshot_max_bytes,
+                67108864,
+                0,
+                "ring4_icn",
+            ),
             (
                 incumbent.ar_blocks,
                 incumbent.ar_threads,
                 incumbent.ar_oneshot_max_bytes,
                 67108864,
                 1,
+                "ring4_icn",
             ),
-            (16, 256, 262144, 67108864, 0),
-            (32, 256, incumbent.ar_oneshot_max_bytes, 67108864, 1),
-            (64, 512, 262144, 67108864, 1),
+            (
+                incumbent.ar_blocks,
+                incumbent.ar_threads,
+                incumbent.ar_oneshot_max_bytes,
+                67108864,
+                1,
+                "flat",
+            ),
+            (16, 256, 262144, 67108864, 0, "flat"),
+            (32, 256, incumbent.ar_oneshot_max_bytes, 67108864, 1, "flat"),
+            (64, 512, 262144, 67108864, 1, "flat"),
         ):
             cand = incumbent.model_copy(
                 update={
@@ -190,6 +227,7 @@ def family_candidates(incumbent: SailPolicy, family: str) -> list[SailPolicy]:
                     "ar_oneshot_max_bytes": os_b,
                     "ar_pccl_min_bytes": pccl_b,
                     "ar_fuse_mhc_post": fmp,
+                    "ar_algo": algo,
                 }
             )
             if cand != incumbent:
@@ -213,6 +251,13 @@ def family_candidates(incumbent: SailPolicy, family: str) -> list[SailPolicy]:
                 candidates.append(cand)
     elif family == "mxfp4_moe_prefill":
         for pb, bm, nw, gmax, rtr in (
+            (
+                "dequant_acblas_exact",
+                incumbent.moe_block_m,
+                incumbent.moe_num_warps,
+                incumbent.moe_gemv_max_rows,
+                incumbent.moe_router_mode,
+            ),
             ("dequant_acblas", incumbent.moe_block_m, incumbent.moe_num_warps, 256, "ozaki_fast_fp4"),
             ("dequant_acblas", incumbent.moe_block_m, incumbent.moe_num_warps, incumbent.moe_gemv_max_rows, "ozaki_fast_fp4"),
             ("dequant_acblas", 32, 4, incumbent.moe_gemv_max_rows, "ozaki_fast_fp4"),
@@ -247,11 +292,19 @@ def family_candidates(incumbent: SailPolicy, family: str) -> list[SailPolicy]:
             if qm != incumbent.qkv_fusion_mode:
                 candidates.append(incumbent.model_copy(update={"qkv_fusion_mode": qm}))
     elif family == "engram_compressor_indexer":
-        for eib in ("fused_hggc_ozaki", "fused_hggc", "eager_py"):
-            if eib != incumbent.engram_indexer_backend:
-                candidates.append(
-                    incumbent.model_copy(update={"engram_indexer_backend": eib})
-                )
+        for eib, lcg in (
+            ("fused_hggc_ozaki_tc", 1),
+            ("fused_hggc_ozaki_tc", 0),
+            (incumbent.engram_indexer_backend, 1),
+            ("fused_hggc_ozaki", incumbent.longctx_graphs),
+            ("fused_hggc", incumbent.longctx_graphs),
+            ("eager_py", incumbent.longctx_graphs),
+        ):
+            cand = incumbent.model_copy(
+                update={"engram_indexer_backend": eib, "longctx_graphs": lcg}
+            )
+            if cand != incumbent:
+                candidates.append(cand)
     elif family == "lm_head":
         for hd in ("bf16", "fp32"):
             if hd != incumbent.lm_head_dtype:
@@ -269,13 +322,28 @@ def family_candidates(incumbent: SailPolicy, family: str) -> list[SailPolicy]:
 
 
 def compose_sail_proposals(incumbent: SailPolicy, winners: list[dict]) -> list[SailPolicy]:
-    """Compose disjoint family winners ordered by descending predicted latency savings."""
+    """Compose disjoint family winners ordered by descending predicted latency savings.
+
+    Tries full composition first, then prefix and leave-one-out subsets (so a single family
+    that fails full-model greedy parity cannot block the remaining verified winners).
+    """
     ordered = sorted(winners, key=lambda w: -float(w["predicted_saving_us"]))
+    subsets: list[list[dict]] = []
+    if ordered:
+        subsets.append(ordered)
+    if len(ordered) >= 2:
+        for drop_idx in range(len(ordered) - 1, -1, -1):
+            subsets.append([w for i, w in enumerate(ordered) if i != drop_idx])
+    for count in range(len(ordered) - 2, 0, -1):
+        subsets.append(ordered[:count])
+    for w in ordered:
+        subsets.append([w])
+
     out: list[SailPolicy] = []
     seen: set[str] = {incumbent.key}
-    for count in range(len(ordered), 0, -1):
+    for subset in subsets:
         updates: dict[str, int | str] = {}
-        for w in ordered[:count]:
+        for w in subset:
             fam = w["family"]
             pol = SailPolicy.model_validate(w["policy"])
             if fam == "sparse_attn_backend" or fam == "sparse_attn_tp8":
@@ -287,6 +355,7 @@ def compose_sail_proposals(incumbent: SailPolicy, winners: list[dict]) -> list[S
                     ar_oneshot_max_bytes=pol.ar_oneshot_max_bytes,
                     ar_pccl_min_bytes=pol.ar_pccl_min_bytes,
                     ar_fuse_mhc_post=pol.ar_fuse_mhc_post,
+                    ar_algo=pol.ar_algo,
                 )
             elif fam == "mxfp4_moe_decode":
                 updates["moe_gemv_threads"] = pol.moe_gemv_threads
@@ -314,6 +383,7 @@ def compose_sail_proposals(incumbent: SailPolicy, winners: list[dict]) -> list[S
                 updates["qkv_fusion_mode"] = pol.qkv_fusion_mode
             elif fam == "engram_compressor_indexer":
                 updates["engram_indexer_backend"] = pol.engram_indexer_backend
+                updates["longctx_graphs"] = pol.longctx_graphs
             elif fam == "lm_head":
                 updates["lm_head_dtype"] = pol.lm_head_dtype
         composed = incumbent.model_copy(update=updates)
@@ -436,8 +506,11 @@ class ZstepSailEvolution:
         digest = hashlib.sha256()
         zroot = self.config.local_zstep_repo.resolve()
         worker_pkg = zroot / "worker" / "zstep_worker"
-        for p in sorted(worker_pkg.rglob("*.py")) + sorted(worker_pkg.rglob("*.cpp")) + sorted(
-            worker_pkg.rglob("*.cu")
+        for p in (
+            sorted(worker_pkg.rglob("*.py"))
+            + sorted(worker_pkg.rglob("*.cpp"))
+            + sorted(worker_pkg.rglob("*.cu"))
+            + sorted(worker_pkg.rglob("*.cuh"))
         ):
             if "__pycache__" in p.parts:
                 continue
@@ -536,10 +609,23 @@ class ZstepSailEvolution:
                     f"Unapplied SAIL policy knob {k}: expected {v!r}, worker reported {applied.get(k)!r}"
                 )
 
+    def _model_extra_cli_args(self) -> str:
+        parts: list[str] = []
+        if self.config.max_model_len is not None:
+            parts.append(f"--max-model-len {self.config.max_model_len}")
+        if self.config.max_pages_per_seq is not None:
+            parts.append(f"--max-pages-per-seq {self.config.max_pages_per_seq}")
+        if self.config.max_step_tokens is not None:
+            parts.append(f"--max-step-tokens {self.config.max_step_tokens}")
+        if self.config.max_prefill_chunk is not None:
+            parts.append(f"--max-prefill-chunk {self.config.max_prefill_chunk}")
+        return (" " + " ".join(parts)) if parts else ""
+
     def observe(self, policy: SailPolicy, cycle: int) -> dict:
         obs_dir = self.directory / f"cycle-{cycle:02d}" / "observe"
         self._idle(obs_dir / "idle")
         remote_work = self.config.remote_root / "_evolith" / self.run_id / f"observe-{cycle:02d}"
+        obs_warm = 1 if self.config.workload_context_len >= 4096 else 2
         inner = (
             f"{shlex.quote(str(self._helper_remote_path()))} model "
             f"--zstep-bin {shlex.quote(str(self.config.remote_root / 'bin' / 'zstep'))} "
@@ -550,9 +636,10 @@ class ZstepSailEvolution:
             f"--prompt-ids {shlex.quote(self.config.prompt_ids)} "
             f"--decode-tokens {self.config.decode_tokens} "
             f"--bench-tier {shlex.quote(self.config.observe_bench_tier)} "
-            f"--warmup-prompts 2 --observe"
+            f"--warmup-prompts {obs_warm} --observe"
+            f"{self._model_extra_cli_args()}"
         )
-        raw = self._remote_bash(self._container_cmd(inner), obs_dir, timeout=600)
+        raw = self._remote_bash(self._container_cmd(inner), obs_dir, timeout=900)
         parsed = self._extract_last_json_line(raw)
         self._verify_applied_policy(parsed, policy)
         obs = parsed.get("observation")
@@ -592,9 +679,10 @@ class ZstepSailEvolution:
             f"--family {shlex.quote(family)} "
             f"--baseline {shlex.quote(json.dumps(incumbent.to_worker_policy_dict()))} "
             f"--candidate {shlex.quote(json.dumps(candidate.to_worker_policy_dict()))} "
-            f"--seed {seed} --rounds {self.config.rounds} --iterations {self.config.iterations}"
+            f"--seed {seed} --rounds {self.config.rounds} --iterations {self.config.iterations} "
+            f"--context-len {self.config.workload_context_len}"
         )
-        raw = self._remote_bash(self._container_cmd(inner), directory, timeout=240)
+        raw = self._remote_bash(self._container_cmd(inner), directory, timeout=360)
         res = self._extract_last_json_line(raw)
         samples = res.get("baseline_us", []) + res.get("candidate_us", [])
         if (
@@ -619,6 +707,7 @@ class ZstepSailEvolution:
         self._idle(directory / "idle")
         rel = directory.relative_to(self.directory)
         remote_work = self.config.remote_root / "_evolith" / self.run_id / rel
+        model_warm = 1 if self.config.workload_context_len >= 4096 else 4
         inner = (
             f"{shlex.quote(str(self._helper_remote_path()))} model "
             f"--zstep-bin {shlex.quote(str(self.config.remote_root / 'bin' / 'zstep'))} "
@@ -629,9 +718,10 @@ class ZstepSailEvolution:
             f"--prompt-ids {shlex.quote(self.config.prompt_ids)} "
             f"--decode-tokens {self.config.decode_tokens} "
             f"--bench-tier {shlex.quote(self.config.bench_tier)} "
-            f"--warmup-prompts 4"
+            f"--warmup-prompts {model_warm}"
+            f"{self._model_extra_cli_args()}"
         )
-        raw = self._remote_bash(self._container_cmd(inner), directory, timeout=600)
+        raw = self._remote_bash(self._container_cmd(inner), directory, timeout=900)
         res = self._extract_last_json_line(raw)
         self._verify_applied_policy(res, policy)
         toks = res.get("tokens")
@@ -714,18 +804,26 @@ class ZstepSailEvolution:
         try:
             provenance = self.prepare()
             report["provenance"] = provenance
-            context = content_hash(
-                {
-                    "source": provenance["source"],
-                    "controller": provenance["controller"],
-                    "environment": provenance["environment"],
-                    "model_dir": str(self.config.model_dir),
-                    "gpus": self.config.gpus,
-                    "prompt_ids": self.config.prompt_ids,
-                    "decode_tokens": self.config.decode_tokens,
-                    "bench_tier": self.config.bench_tier,
-                }
-            )
+            ctx_payload: dict = {
+                "source": provenance["source"],
+                "controller": provenance["controller"],
+                "environment": provenance["environment"],
+                "model_dir": str(self.config.model_dir),
+                "gpus": self.config.gpus,
+                "prompt_ids": self.config.prompt_ids,
+                "decode_tokens": self.config.decode_tokens,
+                "bench_tier": self.config.bench_tier,
+            }
+            for opt_k in (
+                "max_model_len",
+                "max_pages_per_seq",
+                "max_step_tokens",
+                "max_prefill_chunk",
+            ):
+                opt_v = getattr(self.config, opt_k)
+                if opt_v is not None:
+                    ctx_payload[opt_k] = opt_v
+            context = content_hash(ctx_payload)
             report["context"] = context
 
             prior_micro_by_key: dict[str, dict] = {}

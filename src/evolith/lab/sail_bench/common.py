@@ -89,6 +89,7 @@ def _icn_worker(
     iterations: int,
     seed: int,
     out_file: str,
+    context_len: int = 256,
 ) -> None:
     from zstep_worker.kernels_sail import dsv41_sail_ops as ops
     from zstep_worker.kernels_sail.ppu_collectives import PpuIcnCollectives
@@ -112,6 +113,8 @@ def _icn_worker(
     c_pccl_min = int(candidate_cfg.get("ar_pccl_min_bytes", 67108864))
     b_fmp = int(baseline_cfg.get("ar_fuse_mhc_post", 0))
     c_fmp = int(candidate_cfg.get("ar_fuse_mhc_post", 0))
+    b_algo = str(baseline_cfg.get("ar_algo", "flat"))
+    c_algo = str(candidate_cfg.get("ar_algo", "flat"))
     pccl_pg = None
     if min(b_pccl_min, c_pccl_min) < 67108864:
         pccl_pg = dist.new_group(backend="nccl", timeout=timedelta(seconds=120))
@@ -119,6 +122,9 @@ def _icn_worker(
         dist.all_reduce(_w_pccl, group=pccl_pg)
         torch.cuda.synchronize(dev)
 
+    is_longctx = context_len >= 4096
+    max_bf16_rows = 2048 if is_longctx else 1024
+    max_f32_elems = (512 * min(context_len, 16384)) if is_longctx else (64 * 16384)
     base_comm = PpuIcnCollectives(
         name=f"evolith_sail_base_{os.getppid()}",
         rank=rank,
@@ -130,7 +136,9 @@ def _icn_worker(
         threads=int(baseline_cfg["ar_threads"]),
         oneshot_max_bytes=int(baseline_cfg["ar_oneshot_max_bytes"]),
         pccl_min_bytes=b_pccl_min,
-        max_bf16_ar_elements=1024 * 5120,
+        ar_algo=b_algo,
+        max_bf16_ar_elements=max_bf16_rows * 5120,
+        max_f32_ar_elements=max_f32_elems,
     )
     cand_comm = PpuIcnCollectives(
         name=f"evolith_sail_cand_{os.getppid()}",
@@ -143,16 +151,19 @@ def _icn_worker(
         threads=int(candidate_cfg["ar_threads"]),
         oneshot_max_bytes=int(candidate_cfg["ar_oneshot_max_bytes"]),
         pccl_min_bytes=c_pccl_min,
-        max_bf16_ar_elements=1024 * 5120,
+        ar_algo=c_algo,
+        max_bf16_ar_elements=max_bf16_rows * 5120,
+        max_f32_ar_elements=max_f32_elems,
     )
     try:
-        # Test representative decode (`M=1`, `10 KB`), batch decode (`M=16`, `160 KB`), and prefill (`M=512`, `5.24 MB`)
+        # Workload-driven shapes: decode (`M=1`, `M=16`) + prefill (`M=512` short-ctx or `M=2048` + FP32 Indexer long-ctx)
         gen = torch.Generator(device="cpu")
         gen.manual_seed(seed * 97 + rank + 1)
         gen_sh = torch.Generator(device="cpu")
         gen_sh.manual_seed(seed * 313 + 7)
 
-        row_shapes = (1, 16, 512)
+        row_shapes = (1, 16, 2048) if is_longctx else (1, 16, 512)
+        prefill_m = row_shapes[-1]
         xs_cpu = {
             m: (torch.randn((m, 5120), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16)
             for m in row_shapes
@@ -181,6 +192,23 @@ def _icn_worker(
         xs_orig = {m: xs[m].clone() for m in row_shapes}
         res_orig = {m: res_g[m].clone() for m in row_shapes}
 
+        f32_rows = 512 if is_longctx else 0
+        f32_cols = min(context_len, 16384) if is_longctx else 0
+        f32_x = None
+        f32_x_orig = None
+        f32_ref = None
+        f32_yb = None
+        f32_yc = None
+        if is_longctx:
+            f32_cpu = torch.randn((f32_rows, f32_cols), generator=gen, dtype=torch.float32) * 0.5
+            f32_x = _to_gpu_pinned(f32_cpu, dev, stage_u8)
+            f32_x_orig = f32_x.clone()
+            f32_d = f32_cpu.double()
+            dist.all_reduce(f32_d, group=pg)
+            f32_ref = _to_gpu_pinned(f32_d.float(), dev, stage_u8)
+            f32_yb = torch.zeros_like(f32_x)
+            f32_yc = torch.zeros_like(f32_x)
+
         # Independent FP64 reference across all 8 ranks (`AllReduce` + 4-stream `mhc_post`)
         refs = {}
         for m in row_shapes:
@@ -195,11 +223,16 @@ def _icn_worker(
             ) * ar_bf16_d.unsqueeze(1)
             refs[m] = _to_gpu_pinned(mixed_d.to(torch.bfloat16), dev, stage_u8)
 
-        scratch_red = torch.zeros((512, 5120), dtype=torch.bfloat16, device=dev)
+        scratch_red = torch.zeros((prefill_m, 5120), dtype=torch.bfloat16, device=dev)
         yb = {m: torch.zeros_like(res_g[m]) for m in row_shapes}
         yc = {m: torch.zeros_like(res_g[m]) for m in row_shapes}
 
-        def _exec_step(comm: PpuIcnCollectives, fmp: int, outs: dict[int, torch.Tensor]) -> None:
+        def _exec_step(
+            comm: PpuIcnCollectives,
+            fmp: int,
+            outs: dict[int, torch.Tensor],
+            f32_out: torch.Tensor | None,
+        ) -> None:
             for m in row_shapes:
                 if fmp == 1:
                     comm.all_reduce_mhc_post_bf16(
@@ -214,29 +247,37 @@ def _icn_worker(
                     red_m = scratch_red[:m]
                     comm.all_reduce_bf16(xs[m], output=red_m)
                     ops.mhc_post(red_m, res_g[m], pm_g[m], cm_g[m], out=outs[m])
+            if f32_x is not None and f32_out is not None:
+                comm.all_reduce_f32(f32_x, output=f32_out)
 
         for _ in range(4):
-            _exec_step(base_comm, b_fmp, yb)
-            _exec_step(cand_comm, c_fmp, yc)
+            _exec_step(base_comm, b_fmp, yb, f32_yb)
+            _exec_step(cand_comm, c_fmp, yc, f32_yc)
         torch.cuda.synchronize(dev)
 
-        inputs_unchanged = all(torch.equal(xs[m], xs_orig[m]) for m in row_shapes) and all(
-            torch.equal(res_g[m], res_orig[m]) for m in row_shapes
+        inputs_unchanged = (
+            all(torch.equal(xs[m], xs_orig[m]) for m in row_shapes)
+            and all(torch.equal(res_g[m], res_orig[m]) for m in row_shapes)
+            and (f32_x is None or f32_x_orig is None or torch.equal(f32_x, f32_x_orig))
         )
         ref_ok = all(
             float((yc[m].float() - refs[m].float()).abs().max().item()) <= 0.0625
             for m in row_shapes
+        ) and (
+            f32_yc is None
+            or f32_ref is None
+            or float((f32_yc - f32_ref).abs().max().item()) <= 1.0e-4
         )
 
-        # Verify all 8 ranks produced identical BF16 bit-patterns on BOTH ICNLink (M=16) and PCCL (M=512)
+        # Verify all 8 ranks produced identical BF16 bit-patterns on BOTH ICNLink (M=16) and prefill (`prefill_m`)
         y16_cpu = yc[16].view(torch.int16).to(torch.int32).cpu()
         g16 = [torch.empty_like(y16_cpu) for _ in range(world_size)]
         dist.all_gather(g16, y16_cpu, group=pg)
-        y512_cpu = yc[512].view(torch.int16).to(torch.int32).cpu()
-        g512 = [torch.empty_like(y512_cpu) for _ in range(world_size)]
-        dist.all_gather(g512, y512_cpu, group=pg)
+        yp_cpu = yc[prefill_m][:256].view(torch.int16).to(torch.int32).cpu()
+        gp = [torch.empty_like(yp_cpu) for _ in range(world_size)]
+        dist.all_gather(gp, yp_cpu, group=pg)
         ranks_agree = all(torch.equal(g16[0], g) for g in g16[1:]) and all(
-            torch.equal(g512[0], g) for g in g512[1:]
+            torch.equal(gp[0], g) for g in gp[1:]
         )
 
         ok_tensor = torch.tensor(
@@ -246,29 +287,31 @@ def _icn_worker(
 
         baseline_us: list[float] = []
         candidate_us: list[float] = []
+        op_count = len(row_shapes) + (1 if is_longctx else 0)
 
         def _time_comm(
             comm: PpuIcnCollectives,
             fmp: int,
             outs: dict[int, torch.Tensor],
+            f32_out: torch.Tensor | None,
         ) -> float:
             dist.barrier(group=pg)
             ev0 = torch.cuda.Event(enable_timing=True)
             ev1 = torch.cuda.Event(enable_timing=True)
             ev0.record()
             for _ in range(iterations):
-                _exec_step(comm, fmp, outs)
+                _exec_step(comm, fmp, outs, f32_out)
             ev1.record()
             ev1.synchronize()
-            return float(ev0.elapsed_time(ev1)) * 1000.0 / float(len(row_shapes) * iterations)
+            return float(ev0.elapsed_time(ev1)) * 1000.0 / float(op_count * iterations)
 
         for r_idx in range(rounds):
             if r_idx % 2 == 0:
-                b_t = _time_comm(base_comm, b_fmp, yb)
-                c_t = _time_comm(cand_comm, c_fmp, yc)
+                b_t = _time_comm(base_comm, b_fmp, yb, f32_yb)
+                c_t = _time_comm(cand_comm, c_fmp, yc, f32_yc)
             else:
-                c_t = _time_comm(cand_comm, c_fmp, yc)
-                b_t = _time_comm(base_comm, b_fmp, yb)
+                c_t = _time_comm(cand_comm, c_fmp, yc, f32_yc)
+                b_t = _time_comm(base_comm, b_fmp, yb, f32_yb)
             baseline_us.append(b_t)
             candidate_us.append(c_t)
 
