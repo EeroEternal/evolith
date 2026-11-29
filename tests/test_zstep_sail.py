@@ -176,6 +176,26 @@ def test_sail_policy_bounds_and_cli_help(tmp_path: Path) -> None:
     assert v1_pol.ar_fuse_mhc_post == 0
     assert v1_pol.moe_router_mode == "fp32"
     assert v1_pol.mhc_backend == "legacy_2pass"
+    assert v1_pol.longctx_graphs == 0
+    # Gen-5 long-context policy knobs validate cleanly and round-trip into worker dict
+    v5_pol = SailPolicy(
+        version=5,
+        ar_pccl_min_bytes=8388608,
+        moe_prefill_backend="dequant_acblas_exact",
+        engram_indexer_backend="fused_hggc_ozaki_tc",
+        longctx_graphs=1,
+    )
+    assert v5_pol.to_worker_policy_dict()["longctx_graphs"] == 1
+    assert v5_pol.to_worker_policy_dict()["engram_indexer_backend"] == "fused_hggc_ozaki_tc"
+    assert "lcg1" in v5_pol.key
+    lc_cfg = make_cfg(
+        tmp_path,
+        bench_tier="evolve_lc:2:4:8192:64",
+        max_model_len=36864,
+        max_pages_per_seq=288,
+        max_step_tokens=8192,
+    )
+    assert lc_cfg.workload_context_len == 8192
     assert CliRunner().invoke(app, ["zstep-sail-evolve", "--help"]).exit_code == 0
 
 
@@ -250,9 +270,10 @@ def test_compose_sail_proposals_orders_by_predicted_savings() -> None:
         },
     ]
     props = compose_sail_proposals(inc, winners)
-    assert len(props) == 2
+    assert len(props) == 3
     assert props[0].sparse_attn_backend == "triton_tp8" and props[0].ar_blocks == 16
     assert props[1].sparse_attn_backend == "triton_tp8" and props[1].ar_blocks == 8
+    assert props[2].sparse_attn_backend == "auto" and props[2].ar_blocks == 16
 
 
 def test_unapplied_sail_policy_fails_closed(tmp_path: Path) -> None:

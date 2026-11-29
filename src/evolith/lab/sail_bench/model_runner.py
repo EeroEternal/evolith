@@ -38,12 +38,19 @@ def _parse_applied_sail_from_log(log_text: str) -> dict | None:
         "qkv_fusion_mode": m.group(14),
         "engram_indexer_backend": m.group(15),
         "lm_head_dtype": m.group(16),
+        "longctx_graphs": 0,
+        "ar_algo": "flat",
     }
     m4 = re.search(r"sail_v4=\(fmp=(\d+),rtr=(\w+),mhc_bk=(\w+)\)", log_text)
     if m4:
         out["ar_fuse_mhc_post"] = int(m4.group(1))
         out["moe_router_mode"] = m4.group(2)
         out["mhc_backend"] = m4.group(3)
+    m5 = re.search(r"sail_v5=\(lcg=(\d+)(?:,ar_algo=(\w+))?\)", log_text)
+    if m5:
+        out["longctx_graphs"] = int(m5.group(1))
+        if m5.group(2) is not None:
+            out["ar_algo"] = m5.group(2)
     return out
 
 
@@ -62,6 +69,8 @@ def _run_zstep_model(args: argparse.Namespace) -> dict:
     env["TORCH_NCCL_ENABLE_MONITORING"] = "0"
     env["NCCL_SOCKET_IFNAME"] = "lo"
     env["PCCL_SOCKET_IFNAME"] = "lo"
+    if getattr(args, "max_model_len", None) is not None:
+        env["ZSTEP_MAX_MODEL_LEN"] = str(args.max_model_len)
     obs_prefix = work_dir / "obs"
     if args.observe:
         env["ZSTEP_SAIL_OBSERVE_PATH"] = str(obs_prefix)
@@ -95,10 +104,16 @@ def _run_zstep_model(args: argparse.Namespace) -> dict:
         "--ready-timeout-secs",
         "600",
         "--step-timeout-secs",
-        "180",
+        "300",
         "--heartbeat-timeout-ms",
         "30000",
     ]
+    if getattr(args, "max_pages_per_seq", None) is not None:
+        cmd.extend(["--max-pages-per-seq", str(args.max_pages_per_seq)])
+    if getattr(args, "max_step_tokens", None) is not None:
+        cmd.extend(["--max-step-tokens", str(args.max_step_tokens)])
+    if getattr(args, "max_prefill_chunk", None) is not None:
+        cmd.extend(["--max-prefill-chunk", str(args.max_prefill_chunk)])
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
     combined_log = proc.stdout + "\n" + proc.stderr
     (work_dir / "zstep.log").write_text(combined_log, encoding="utf-8")
