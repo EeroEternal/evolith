@@ -258,5 +258,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the original research blueprint.
 That blueprint is aspirational, not a list of implemented capabilities.
 
 Actual first-machine results and reproduction commands:
-[2026-11-04 validation](docs/validation-2026-11-04.md) and
-[zstep SM120 lessons](docs/zstep-session-lessons.md).
+[2026-11-04 validation](docs/validation-2026-11-04.md),
+[zstep SM120 lessons](docs/zstep-session-lessons.md), and the
+[vLLM bench matrix serving standard](docs/benchmarks/vllm-bench-matrix-standard.md)
+([`scripts/vllm_bench_matrix.sh`](scripts/vllm_bench_matrix.sh)).
