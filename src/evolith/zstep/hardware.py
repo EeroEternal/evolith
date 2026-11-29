@@ -134,15 +134,25 @@ class HardwareProfile(BaseModel):
     pp_size: int = Field(default=1, ge=1)
     numa_nodes: int = Field(default=2, ge=1)
     vram_per_gpu_mib: int = Field(default=85651, ge=1024)
-    interconnect: Literal["pcie_pxb_dual_numa", "pcie_pxb_single_numa", "nvswitch", "pcie_sys"] = (
-        "pcie_pxb_dual_numa"
-    )
+    interconnect: Literal[
+        "pcie_pxb_dual_numa",
+        "pcie_pxb_single_numa",
+        "nvswitch",
+        "pcie_sys",
+        "icnlink_p2p",
+    ] = "pcie_pxb_dual_numa"
     kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120"
     overlay_script: str = "scripts/prepare_sm120_overlay.sh"
     decode_pipeline_1f1b: bool = False
     max_single_pxb_bytes: int = 180 * 1024 * 1024
     max_pp1_pxb_bytes: int = 256 * 1024 * 1024
     max_pp2_pxb_bytes: int = 384 * 1024 * 1024
+
+    def canonical_hardware_spec(self):
+        """Bridge zstep's topology preset to the orthogonal `evolith.hardware` registry."""
+        from evolith.hardware import resolve_hardware_by_arch
+
+        return resolve_hardware_by_arch(self.gpu_arch)
 
 
 BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
@@ -232,6 +242,23 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         max_single_pxb_bytes=512 * 1024 * 1024,
         max_pp1_pxb_bytes=512 * 1024 * 1024,
         max_pp2_pxb_bytes=768 * 1024 * 1024,
+    ),
+    "ppu-8xzw810e-tp8": HardwareProfile(
+        profile_id="ppu-8xzw810e-tp8",
+        gpu_name="T-Head PPU-ZW810E",
+        gpu_arch="ppu_zw810e",
+        compute_capability="ppu001",
+        world_size=8,
+        tp_size=8,
+        pp_size=1,
+        numa_nodes=2,
+        vram_per_gpu_mib=98304,
+        interconnect="icnlink_p2p",
+        kernel_backend_dir="worker/zstep_worker/kernels_sail",
+        overlay_script="",
+        max_single_pxb_bytes=256 * 1024 * 1024,
+        max_pp1_pxb_bytes=384 * 1024 * 1024,
+        max_pp2_pxb_bytes=512 * 1024 * 1024,
     ),
 }
 

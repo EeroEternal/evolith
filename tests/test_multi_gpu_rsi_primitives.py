@@ -997,4 +997,115 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
     assert dec_lossy_ok.accepted
 
 
+def test_sm120_register_wall_audit_spill_gate_and_n64_recycling_target(tmp_path: Path) -> None:
+    import json
+    import numpy as np
+
+    from evolith.core import (
+        SM120_REGISTER_RECYCLING_PRIORS,
+        KernelRegisterAudit,
+        evaluate_register_spill_gate,
+        format_register_wall_guidance,
+        parse_ptxas_verbose_log,
+    )
+    from evolith.planes.l1_kernels import L1_KERNEL_TARGETS
+    from evolith.verifiers.kernel_sandbox import audit_sandboxed_python
+    from evolith.zstep.gates import evaluate_hot_prescreen
+    from evolith.zstep.profiling import build_sm120_reflection_card
+
+    assert len(SM120_REGISTER_RECYCLING_PRIORS) == 6
+
+    sample_ptxas = """
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'sm120_fmha_fp8_d256_q128_kv128' for 'sm_120a'
+ptxas info    : Function properties for sm120_fmha_fp8_d256_q128_kv128
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 240 registers, used 2 barriers, 98304 bytes smem, 424 bytes cmem[0]
+ptxas info    : Compiling entry function 'bad_spilling_mla_kernel' for 'sm_120a'
+ptxas info    : Function properties for bad_spilling_mla_kernel
+    64 bytes stack frame, 128 bytes spill stores, 128 bytes spill loads
+ptxas info    : Used 255 registers, 65536 bytes smem
+"""
+    parsed = parse_ptxas_verbose_log(sample_ptxas, has_sequential_dual_mma=True)
+    assert len(parsed) == 2
+    assert parsed[0].kernel_name == "sm120_fmha_fp8_d256_q128_kv128"
+    assert not parsed[0].has_local_memory_spill()
+    assert parsed[1].total_spill_bytes() == 320
+
+    # Warp-specialized CTA: 8 compute warps * 240 regs + 4 load/pad warps * 24 regs = 64,512 / 65,536 (98.4%)
+    ws_fmha = KernelRegisterAudit(
+        kernel_name="sm120_fmha_fp8_d256_q128_kv128",
+        regs_per_thread=240,
+        threads_per_cta=384,
+        warpgroup_reg_overrides=((256, 240), (128, 24)),
+        has_sequential_dual_mma=True,
+    )
+    assert ws_fmha.cta_register_footprint() == 64512
+    assert ws_fmha.register_occupancy_ratio() > 0.98
+    assert ws_fmha.needs_register_recycling()
+
+    ok_clean, reasons_clean = evaluate_register_spill_gate([ws_fmha])
+    assert ok_clean and not reasons_clean
+    ok_spill, reasons_spill = evaluate_register_spill_gate(parsed)
+    assert not ok_spill and any("bad_spilling_mla_kernel" in r for r in reasons_spill)
+
+    # Hot pre-screen must block spilling kernels even when raw geomean_speedup looks > 1.01x
+    probe_bad = tmp_path / "hot_bad.json"
+    probe_bad.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "geomean_speedup": 1.12,
+                "ptxas_log": sample_ptxas,
+            }
+        ),
+        encoding="utf-8",
+    )
+    dec_bad = evaluate_hot_prescreen(probe_bad)
+    assert not dec_bad.passed
+    assert any("register spill gate failed" in r for r in dec_bad.reasons)
+
+    # Reflection card surfaces SM120 Register-Wall Pipeline Hint from audited metadata
+    cand_dir = tmp_path / "cand_repo"
+    bench_dir = cand_dir / "docs/benchmarks"
+    bench_dir.mkdir(parents=True)
+    (bench_dir / "sm120_ptxas_register_audit.json").write_text(
+        json.dumps({"kernels": [ws_fmha.model_dump()]}),
+        encoding="utf-8",
+    )
+    card = build_sm120_reflection_card(cand_dir)
+    assert "[SM120 Register-Wall Pipeline Hint]" in card
+    assert "mla_kv_rope_register_prefetch" in card
+    assert "within_gemm1_rz_zero_c" in card
+    notes = format_register_wall_guidance([ws_fmha, parsed[1]])
+    assert any("subtile_score_slot_recycling" in n for n in notes)
+    assert any("[Register Spill Alert]" in n for n in notes)
+
+    # Verify L1 kernel target sandbox safety & exact numerical parity on prime/unaligned lengths
+    spec = L1_KERNEL_TARGETS["sm120_tiled_attention_score_recycling"]
+    ok_base, msg_base = audit_sandboxed_python(spec.baseline_code, allowed_modules=frozenset({"numpy"}))
+    ok_mut, msg_mut = audit_sandboxed_python(
+        spec.mutations[0][3], allowed_modules=frozenset({"numpy"})
+    )
+    assert ok_base, msg_base
+    assert ok_mut, msg_mut
+
+    ns_base: dict[str, object] = {}
+    ns_mut: dict[str, object] = {}
+    exec(spec.baseline_code, ns_base)
+    exec(spec.mutations[0][3], ns_mut)
+    base_fn = ns_base["kernel_fn"]
+    mut_fn = ns_mut["kernel_fn"]
+
+    rng = np.random.default_rng(20261128)
+    for seq_len in (65, 128, 193, 317):
+        q = rng.standard_normal((seq_len, 64)).astype(np.float32) * 0.5
+        k = rng.standard_normal((seq_len, 64)).astype(np.float32) * 0.5
+        v = rng.standard_normal((seq_len, 64)).astype(np.float32) * 0.5
+        ref_out = base_fn(q, k, v)  # type: ignore[operator]
+        opt_out = mut_fn(q, k, v)  # type: ignore[operator]
+        np.testing.assert_allclose(opt_out, ref_out, rtol=1e-5, atol=1e-5)
+
+
+
 

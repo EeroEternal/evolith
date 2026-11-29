@@ -13,6 +13,11 @@ import subprocess
 import sys
 
 from evolith.controller.engine import EvolithRSIEngine
+from evolith.core.register_wall import (
+    KernelRegisterAudit,
+    evaluate_register_spill_gate,
+    parse_ptxas_verbose_log,
+)
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.zstep.task import (
     ScreenDecision,
@@ -496,6 +501,29 @@ def evaluate_hot_prescreen(
     if payload.get("passed") is False:
         err = str(payload.get("error") or payload.get("reason") or "correctness/smoke failed")
         reasons.append(f"hot pre-screen failed check: {err}")
+
+    audits: list[KernelRegisterAudit] = []
+    raw_audits = payload.get("register_audits")
+    if isinstance(raw_audits, list):
+        for idx, item in enumerate(raw_audits):
+            if not isinstance(item, dict):
+                reasons.append(f"hot pre-screen register_audits[{idx}] must be an object")
+                continue
+            try:
+                audits.append(KernelRegisterAudit.model_validate(item))
+            except ValueError as exc:
+                reasons.append(f"hot pre-screen malformed register_audits[{idx}]: {exc}")
+    raw_ptxas_log = payload.get("ptxas_log")
+    if isinstance(raw_ptxas_log, str) and raw_ptxas_log.strip():
+        audits.extend(parse_ptxas_verbose_log(raw_ptxas_log))
+    if audits:
+        max_spill = int(payload.get("max_spill_bytes", 0))
+        spill_ok, spill_reasons = evaluate_register_spill_gate(
+            audits, max_spill_bytes=max_spill
+        )
+        if not spill_ok:
+            reasons.extend(f"register spill gate failed: {r}" for r in spill_reasons)
+
     raw_speedup = payload.get("geomean_speedup")
     if not isinstance(raw_speedup, (int, float)) or not math.isfinite(float(raw_speedup)) or float(raw_speedup) <= 0.0:
         reasons.append(f"hot pre-screen missing positive geomean_speedup (got {raw_speedup!r})")

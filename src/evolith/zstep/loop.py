@@ -28,7 +28,7 @@ from evolith.zstep.gates import (
     run_local_gates,
 )
 from evolith.zstep.memory_ring import load_memory_ring
-from evolith.zstep.profiling import build_sm120_reflection_card
+from evolith.zstep.profiling import build_hardware_reflection_card
 from evolith.zstep.proposer import build_proposer, parse_proposal_metadata
 from evolith.zstep.redteam import (
     PremiseStrikeError,
@@ -161,11 +161,14 @@ class ZStepRSILoop:
             hidden_tier_labels=hidden_labels,
         )
         allowed_list = "\n".join(f"  - {root}" for root in task.allowed_roots)
-        reflection_card = build_sm120_reflection_card(
+        reflection_card = build_hardware_reflection_card(
             candidate_dir,
             self._find_cached_baseline_screen(baseline_hash),
             blocked_niches=blocked_niches,
             candidate_screen_metrics=self._find_latest_candidate_screen(parent_id),
+            hardware_profile=hw,
+            model_type=task.model_type,
+            precision_track=task.precision_track,
         )
         campaign_section = (
             f"\n{active_campaign.blueprint}\n" if active_campaign is not None else ""

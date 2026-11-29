@@ -25,6 +25,8 @@ SAIL_DSV41_TARGET = register_target(
         ),
         evolution_mode="policy_search",
         entrypoint="evolith.lab.zstep_sail:ZstepSailEvolution",
+        supported_precision_tracks=("lossless",),
+        policy_schema="SailPolicy",
     )
 )
 
