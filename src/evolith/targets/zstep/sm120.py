@@ -24,6 +24,7 @@ class Sm120Policy(StrictModel):
     mega_gate_enable_pdl: bool = False
     enable_sm120_mhc_overlap: bool = True
     enable_sm120_fuse_mhc_ar: bool = True
+    enable_sm120_mla_rope_prefetch: bool = True
     shm_enable_pxb_p2p: bool = True
     shm_pxb_bfp_mode: Literal[0, 1, 2] = 1
     shm_max_ar_numel: int | None = Field(default=None, ge=0)
@@ -58,6 +59,7 @@ class Sm120Policy(StrictModel):
             "mega_gate_enable_pdl": int(self.mega_gate_enable_pdl),
             "enable_sm120_mhc_overlap": int(self.enable_sm120_mhc_overlap),
             "enable_sm120_fuse_mhc_ar": int(self.enable_sm120_fuse_mhc_ar),
+            "enable_sm120_mla_rope_prefetch": int(self.enable_sm120_mla_rope_prefetch),
             "shm_enable_pxb_p2p": int(self.shm_enable_pxb_p2p),
             "shm_pxb_bfp_mode": self.shm_pxb_bfp_mode,
             "prefill_tbo_min_tokens": self.prefill_tbo_min_tokens,
@@ -86,6 +88,9 @@ class Sm120Policy(StrictModel):
             "ZSTEP_MEGA_GATE_ENABLE_PDL": str(int(self.mega_gate_enable_pdl)),
             "ZSTEP_ENABLE_SM120_MHC_OVERLAP": str(int(self.enable_sm120_mhc_overlap)),
             "ZSTEP_ENABLE_SM120_FUSE_MHC_AR": str(int(self.enable_sm120_fuse_mhc_ar)),
+            "ZSTEP_ENABLE_SM120_MLA_ROPE_PREFETCH": str(
+                int(self.enable_sm120_mla_rope_prefetch)
+            ),
             "ZSTEP_SHM_ENABLE_PXB_P2P": str(int(self.shm_enable_pxb_p2p)),
             "ZSTEP_SHM_ENABLE_PXB_BFP": str(self.shm_pxb_bfp_mode),
             "ZSTEP_PREFILL_TBO_MIN_TOKENS": str(self.prefill_tbo_min_tokens),
