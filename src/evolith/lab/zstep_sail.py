@@ -480,6 +480,7 @@ class ZstepSailEvolution:
         zbin = zroot / "target" / "x86_64-unknown-linux-musl" / "release" / "zstep"
         worker_dir = zroot / "worker" / "zstep_worker"
         helper = Path(__file__).with_name("zstep_sail_bench.py")
+        helper_pkg_dir = Path(__file__).with_name("sail_bench")
         if not zbin.is_file() or not worker_dir.is_dir():
             raise ValueError("Local zstep repository is missing static binary or worker package.")
 
@@ -488,6 +489,14 @@ class ZstepSailEvolution:
             (zbin, "bin/zstep"),
             (helper, f"_evolith/{self.run_id}/zstep_sail_bench.py"),
         ]
+        helper_pkg_files = (
+            sorted(p for p in helper_pkg_dir.rglob("*.py") if "__pycache__" not in p.parts)
+            if helper_pkg_dir.is_dir()
+            else []
+        )
+        for p in helper_pkg_files:
+            rel_pkg = p.relative_to(helper_pkg_dir).as_posix()
+            files_to_sync.append((p, f"_evolith/{self.run_id}/sail_bench/{rel_pkg}"))
         for p in sorted(worker_dir.rglob("*")):
             if p.is_file() and "__pycache__" not in p.parts:
                 rel = p.relative_to(zroot).as_posix()
@@ -503,7 +512,10 @@ class ZstepSailEvolution:
             timeout=60,
         ).strip()
         src_fp = self._source_fingerprint()
-        ctrl_fp = hashlib.sha256(Path(__file__).read_bytes() + helper.read_bytes()).hexdigest()
+        ctrl_hasher = hashlib.sha256(Path(__file__).read_bytes() + helper.read_bytes())
+        for p in helper_pkg_files:
+            ctrl_hasher.update(p.read_bytes())
+        ctrl_fp = ctrl_hasher.hexdigest()
         return {
             "source": src_fp,
             "controller": ctrl_fp,
