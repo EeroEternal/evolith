@@ -4,6 +4,19 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class RegisterMicroarchSpec:
+    """Microarchitectural register-file and Tensor/Matrix-Core execution traits."""
+
+    regs_per_sm: int = 65536
+    max_regs_per_thread: int = 255
+    warpgroup_setmaxnreg_cap: int | None = 240
+    has_tensor_memory: bool = False
+    mma_execution_model: str = "sync_warp_mma"
+    spill_audit_tool: str = "ptxas"
+    pipeline_priors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class HardwareProfile:
     """Immutable description of an accelerator family supported by Evolith."""
 
@@ -18,13 +31,24 @@ class HardwareProfile:
         "TRITON_CACHE_DIR",
         "TORCH_EXTENSIONS_DIR",
     )
+    microarch: RegisterMicroarchSpec = RegisterMicroarchSpec()
 
 
 _HARDWARE_REGISTRY: dict[str, HardwareProfile] = {}
+_ARCH_ALIASES: dict[str, str] = {}
 
 
-def register_hardware(profile: HardwareProfile) -> HardwareProfile:
+def register_hardware(
+    profile: HardwareProfile,
+    *,
+    aliases: tuple[str, ...] = (),
+) -> HardwareProfile:
     _HARDWARE_REGISTRY[profile.name] = profile
+    _ARCH_ALIASES[profile.name.lower()] = profile.name
+    _ARCH_ALIASES[profile.arch.lower()] = profile.name
+    _ARCH_ALIASES[profile.arch.lower().replace("_", "")] = profile.name
+    for alias in aliases:
+        _ARCH_ALIASES[alias.strip().lower()] = profile.name
     return profile
 
 
@@ -33,6 +57,27 @@ def get_hardware(name: str) -> HardwareProfile:
         available = sorted(_HARDWARE_REGISTRY)
         raise KeyError(f"Unknown hardware profile {name!r}; available: {available}")
     return _HARDWARE_REGISTRY[name]
+
+
+def resolve_hardware_by_arch(arch_or_name: str) -> HardwareProfile:
+    """Resolve a canonical `HardwareProfile` from a profile name or compiler arch tag."""
+    raw = arch_or_name.strip()
+    if raw in _HARDWARE_REGISTRY:
+        return _HARDWARE_REGISTRY[raw]
+    norm = raw.lower()
+    if norm in _ARCH_ALIASES:
+        return _HARDWARE_REGISTRY[_ARCH_ALIASES[norm]]
+    # Strip trailing feature suffixes such as `sm_120a` or `sm_100a`
+    stripped = norm.rstrip("af")
+    if stripped in _ARCH_ALIASES:
+        return _HARDWARE_REGISTRY[_ARCH_ALIASES[stripped]]
+    stripped_compact = stripped.replace("_", "")
+    if stripped_compact in _ARCH_ALIASES:
+        return _HARDWARE_REGISTRY[_ARCH_ALIASES[stripped_compact]]
+    available = sorted(_HARDWARE_REGISTRY)
+    raise KeyError(
+        f"Unknown hardware profile or arch tag {arch_or_name!r}; available: {available}"
+    )
 
 
 def list_hardware() -> list[HardwareProfile]:
@@ -54,7 +99,88 @@ register_hardware(
             "TORCH_EXTENSIONS_DIR",
             "FLASHINFER_WORKSPACE_BASE",
         ),
-    )
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=65536,
+            max_regs_per_thread=255,
+            warpgroup_setmaxnreg_cap=240,
+            has_tensor_memory=False,
+            mma_execution_model="sync_warp_mma",
+            spill_audit_tool="ptxas",
+            pipeline_priors=(
+                "within_gemm1_rz_zero_c",
+                "subtile_score_slot_recycling",
+                "mla_kv_rope_register_prefetch",
+                "reverse_traversal_prologue_mask_peel",
+                "algebraic_coord_over_identity_tensor",
+                "compile_time_aux_output_elision",
+            ),
+        ),
+    ),
+    aliases=("sm120", "sm_120a", "sm120a", "cuda"),
+)
+
+register_hardware(
+    HardwareProfile(
+        name="nvidia_sm100",
+        vendor="nvidia",
+        arch="sm_100",
+        runtime="cuda-13.0+cutlass-tcgen05+flashinfer",
+        interconnect="nvswitch",
+        default_world_size=8,
+        docker_backend="sm100",
+        cache_env_vars=(
+            "TRITON_CACHE_DIR",
+            "TORCHINDUCTOR_CACHE_DIR",
+            "TORCH_EXTENSIONS_DIR",
+            "FLASHINFER_WORKSPACE_BASE",
+        ),
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=65536,
+            max_regs_per_thread=255,
+            warpgroup_setmaxnreg_cap=240,
+            has_tensor_memory=True,
+            mma_execution_model="async_tcgen05_tmem",
+            spill_audit_tool="ptxas",
+            pipeline_priors=(
+                "tmem_double_buffered_accumulators",
+                "two_cta_cluster_mma",
+                "compile_time_aux_output_elision",
+            ),
+        ),
+    ),
+    aliases=("sm100", "sm_100a", "sm100a"),
+)
+
+register_hardware(
+    HardwareProfile(
+        name="nvidia_sm90",
+        vendor="nvidia",
+        arch="sm_90",
+        runtime="cuda-12.8+wgmma+flashinfer",
+        interconnect="nvswitch",
+        default_world_size=8,
+        docker_backend="sm90",
+        cache_env_vars=(
+            "TRITON_CACHE_DIR",
+            "TORCHINDUCTOR_CACHE_DIR",
+            "TORCH_EXTENSIONS_DIR",
+            "FLASHINFER_WORKSPACE_BASE",
+        ),
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=65536,
+            max_regs_per_thread=255,
+            warpgroup_setmaxnreg_cap=240,
+            has_tensor_memory=False,
+            mma_execution_model="async_wgmma",
+            spill_audit_tool="ptxas",
+            pipeline_priors=(
+                "pingpong_warpgroup_schedule",
+                "wgmma_descriptor_pipelining",
+                "compile_time_aux_output_elision",
+            ),
+        ),
+    ),
+    aliases=("sm90", "sm_90a", "sm90a"),
 )
 
 register_hardware(
@@ -70,5 +196,19 @@ register_hardware(
             "TRITON_CACHE_DIR",
             "TORCH_EXTENSIONS_DIR",
         ),
-    )
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=65536,
+            max_regs_per_thread=255,
+            warpgroup_setmaxnreg_cap=None,
+            has_tensor_memory=False,
+            mma_execution_model="sail_matrix_ozaki",
+            spill_audit_tool="hggc",
+            pipeline_priors=(
+                "ozaki_bf16_split_mma",
+                "warp_shfl_fp4_moe_gemv",
+                "vec_1pass_mhc_fusion",
+            ),
+        ),
+    ),
+    aliases=("sail", "ppu001", "zw810e"),
 )

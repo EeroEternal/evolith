@@ -4,6 +4,21 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class AttentionGeometrySpec:
+    """Operator-level attention head geometry governing register footprint and tile fusion."""
+
+    attention_kind: str = "gqa"  # "mla_sparse_swa" | "hybrid_gdn_gqa" | "gqa" | "mha"
+    qk_nope_head_dim: int = 128
+    qk_rope_head_dim: int = 0
+    v_head_dim: int = 128
+    has_compressed_kv_latent: bool = False
+
+    @property
+    def total_qk_head_dim(self) -> int:
+        return int(self.qk_nope_head_dim + self.qk_rope_head_dim)
+
+
+@dataclass(frozen=True)
 class ModelFamilySpec:
     """Architecture-level operator inventory and serving metadata for a model family."""
 
@@ -14,6 +29,7 @@ class ModelFamilySpec:
     default_num_spec_tokens: int
     page_block_tokens: int
     parity_prompt_ids: tuple[int, ...] = (671, 6102, 294, 8760, 344)
+    attention_geometry: AttentionGeometrySpec = AttentionGeometrySpec()
 
 
 _MODEL_REGISTRY: dict[str, ModelFamilySpec] = {}
@@ -51,6 +67,13 @@ register_model_family(
         default_speculative_method="dspark",
         default_num_spec_tokens=5,
         page_block_tokens=128,
+        attention_geometry=AttentionGeometrySpec(
+            attention_kind="mla_sparse_swa",
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            v_head_dim=512,
+            has_compressed_kv_latent=True,
+        ),
     )
 )
 
@@ -68,5 +91,12 @@ register_model_family(
         default_speculative_method="mtp",
         default_num_spec_tokens=3,
         page_block_tokens=16,
+        attention_geometry=AttentionGeometrySpec(
+            attention_kind="hybrid_gdn_gqa",
+            qk_nope_head_dim=256,
+            qk_rope_head_dim=0,
+            v_head_dim=256,
+            has_compressed_kv_latent=False,
+        ),
     )
 )
