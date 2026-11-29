@@ -21,3 +21,4 @@ results/
 .ruff_cache/
 workloads/
 cache/
+.ci_linux.env

@@ -19,5 +19,11 @@ Keep synthetic demos separate from real measurements. Preserve failed trials
 and append-only lineage. Never cache outputs or mutate inputs to pass a gate.
 Do not modify existing services or publish changes without user authorization.
 
-Run CPU tests with `uv run pytest -q`; GPU validation requires the documented
-offline container and compatible hardware. Follow README measurement limits.
+All CI runs exclusively on intranet Linux via `./scripts/ci_linux.sh` (either
+executed directly in-place on an intranet Linux machine, or dispatched over
+`rsync + ssh` using `~/.config/evolith/ci_linux.env` or gitignored
+`.ci_linux.env`; never commit private host IPs, ports, or filesystem paths). Do
+not run CI locally on macOS, and never use, create, or enable GitHub Actions CI
+(`.github/workflows/`, `gh workflow run`). GPU validation requires the
+documented offline container and compatible hardware. Follow README measurement
+limits.
