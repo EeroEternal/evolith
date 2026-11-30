@@ -73,18 +73,21 @@ class SailPolicy(StrictModel):
     ] = "triton_grouped"
     moe_router_mode: Literal["fp32", "ozaki_bf16", "ozaki_fast_fp4"] = "fp32"
     sparse_attn_backend: Literal[
-        "auto", "triton_tp8", "triton_splitk", "hggc_tp8", "flash_mla"
+        "auto", "triton_tp8", "triton_splitk", "triton_splitk_fast", "hggc_tp8", "flash_mla"
     ] = "auto"
     mhc_split_k: Literal[1, 4, 8, 16] = 1
     mhc_fused_max_rows: Literal[16, 64, 256, 4096] = 16
     mhc_backend: Literal["legacy_2pass", "vec_1pass_ozaki"] = "legacy_2pass"
-    qkv_fusion_mode: Literal["separate", "fused_qkv_epilogue"] = "separate"
+    qkv_fusion_mode: Literal["separate", "fused_qkv_epilogue", "fused_epilogue_exact"] = (
+        "separate"
+    )
     engram_indexer_backend: Literal[
         "eager_py", "fused_hggc", "fused_hggc_ozaki", "fused_hggc_ozaki_tc"
     ] = "eager_py"
     lm_head_dtype: Literal["fp32", "bf16"] = "fp32"
-    longctx_graphs: Literal[0, 1] = 0
+    longctx_graphs: Literal[0, 1, 2] = 0
     ar_algo: Literal["flat", "ring4_icn"] = "flat"
+    indexer_candidate_sparse: Literal[0, 1] = 0
 
     @property
     def key(self) -> str:
@@ -97,7 +100,7 @@ class SailPolicy(StrictModel):
             f"attn-{self.sparse_attn_backend}-"
             f"mhc{self.mhc_split_k}r{self.mhc_fused_max_rows}-{self.mhc_backend}-"
             f"qkv-{self.qkv_fusion_mode}-ei-{self.engram_indexer_backend}-"
-            f"head-{self.lm_head_dtype}-lcg{self.longctx_graphs}"
+            f"head-{self.lm_head_dtype}-lcg{self.longctx_graphs}-ics{self.indexer_candidate_sparse}"
         )
 
     def to_worker_policy_dict(self) -> dict[str, int | str]:
@@ -122,6 +125,7 @@ class SailPolicy(StrictModel):
             "engram_indexer_backend": self.engram_indexer_backend,
             "lm_head_dtype": self.lm_head_dtype,
             "longctx_graphs": self.longctx_graphs,
+            "indexer_candidate_sparse": self.indexer_candidate_sparse,
         }
 
 
