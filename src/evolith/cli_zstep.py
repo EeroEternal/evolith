@@ -1007,4 +1007,126 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             f"({'PASSED' if rec['passed'] else 'FAILED'})"
         )
 
+    @app.command("zstep-audit-exec")
+    def zstep_audit_exec_cmd(
+        audit_json: Path = typer.Argument(
+            ...,
+            exists=True,
+            dir_okay=False,
+            help="Path to a zstep.exec_audit.v1 JSON report emitted by ZSTEP_EXEC_AUDIT_PATH.",
+        ),
+        out_json: Path | None = typer.Option(
+            None,
+            "--out",
+            help="Optional path to write the structured dispatch & fallback audit summary JSON.",
+        ),
+    ) -> None:
+        """Audit a live zstep execution-path report via Evolith's audit_operator_dispatch."""
+        import json
+
+        from evolith.zstep.policy_pipeline import audit_zstep_execution_path
+
+        payload = json.loads(audit_json.read_text(encoding="utf-8"))
+        summary, obs = audit_zstep_execution_path(payload)
+
+        table = Table(title="zstep Execution-Path Audit")
+        table.add_column("Metric")
+        table.add_column("Value")
+        table.add_row("Dispatch Hit Rate", f"{summary.dispatch_report.hit_rate:.1%} ({summary.dispatch_report.optimal_hits}/{summary.dispatch_report.total_audited_ops})")
+        table.add_row("CUDA Graph Hit Rate", f"{summary.graph_hit_rate:.1%} (eager fallbacks: {summary.eager_fallbacks})")
+        table.add_row("Bypassed Optimizations", str(len(summary.bypassed_optimizations)))
+        table.add_row("Policy Applied", str(summary.policy_applied))
+        if summary.policy_fallback_reason:
+            table.add_row("Policy Fallback Reason", markup_escape(summary.policy_fallback_reason))
+        if summary.derived_bottleneck_keys:
+            table.add_row("Derived Bottlenecks", ", ".join(summary.derived_bottleneck_keys))
+        console.print(table)
+
+        if out_json is not None:
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(
+                json.dumps(
+                    {
+                        "summary": summary.model_dump(mode="json"),
+                        "observations": [
+                            {
+                                "bottleneck_key": o.bottleneck_key,
+                                "measured_cost_share": o.measured_cost_share,
+                                "evidence": o.evidence,
+                            }
+                            for o in obs
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+    @app.command("zstep-synthesize-policy")
+    def zstep_synthesize_policy_cmd(
+        spec_json: Path = typer.Option(
+            ...,
+            "--spec",
+            exists=True,
+            dir_okay=False,
+            help="JSON spec containing fingerprint, base_policy, op_measurements, incumbent_by_op, and optional regimes/entries.",
+        ),
+        output_path: Path = typer.Option(
+            ...,
+            "--out",
+            help="Destination path for the fingerprinted zstep.policy.v1 JSON artifact.",
+        ),
+    ) -> None:
+        """Synthesize a fingerprinted piecewise zstep.policy.v1 artifact via MultiRegimeLedger + PiecewisePolicySynthesizer."""
+        import json
+
+        from evolith.core.regime import (
+            BackendCellMeasurement,
+            RegimeOperatorShare,
+            WorkloadRegime,
+        )
+        from evolith.core.topology import PrecisionTrack
+        from evolith.zstep.policy_pipeline import (
+            PolicyFingerprintSpec,
+            rank_multi_regime_workload,
+            synthesize_zstep_policy_artifact,
+            write_zstep_policy_artifact,
+        )
+
+        spec = json.loads(spec_json.read_text(encoding="utf-8"))
+        fp = PolicyFingerprintSpec.model_validate(spec["fingerprint"])
+        op_meas = {
+            op: [BackendCellMeasurement.model_validate(m) for m in items]
+            for op, items in spec.get("op_measurements", {}).items()
+        }
+        ranked_targets = []
+        if spec.get("regimes") and spec.get("entries"):
+            regimes = [WorkloadRegime.model_validate(r) for r in spec["regimes"]]
+            entries = [RegimeOperatorShare.model_validate(e) for e in spec["entries"]]
+            mr_summary, _ = rank_multi_regime_workload(regimes, entries)
+            ranked_targets = mr_summary.supported_targets
+
+        track = PrecisionTrack(str(spec.get("allowed_track", "lossless")))
+        artifact, plans = synthesize_zstep_policy_artifact(
+            policy_id=str(spec.get("policy_id", "evolith-synthesized")),
+            target_backend=str(spec.get("target_backend", "sail")),
+            fingerprint=fp,
+            base_policy=spec.get("base_policy", {}),
+            op_measurements=op_meas,
+            incumbent_by_op=spec.get("incumbent_by_op", {}),
+            allowed_track=track,
+            min_speedup_guardband=float(spec.get("min_speedup_guardband", 1.015)),
+            max_vram_used_mib=spec.get("max_vram_used_mib"),
+            max_p99_itl_ms=spec.get("max_p99_itl_ms"),
+            max_ttft_ms=spec.get("max_ttft_ms"),
+            ranked_targets=ranked_targets,
+        )
+        written = write_zstep_policy_artifact(artifact, output_path)
+        console.print(
+            f"[green]Synthesized fingerprinted policy[/green] `{artifact['policy_id']}` -> {written} "
+            f"(ops={len(plans)}, piecewise_rules={len(artifact['piecewise_rules'])})"
+        )
+
+
 

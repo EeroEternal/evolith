@@ -36,6 +36,10 @@ from evolith.zstep.gates import (
     write_gate_contract,
 )
 from evolith.zstep.memory_ring import load_memory_ring
+from evolith.zstep.policy_pipeline import (
+    audit_zstep_execution_path,
+    rank_multi_regime_workload,
+)
 from evolith.zstep.profiling import build_hardware_reflection_card
 from evolith.zstep.proposer import build_proposer, parse_proposal_metadata
 from evolith.zstep.redteam import (
@@ -540,6 +544,59 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     candidate_dir=candidate_dir,
                     baseline_screen_metrics=latest_baseline_screen,
                 )
+                regime_audit_meta: dict[str, object] = {}
+                if self.task.baseline_cache_dir.is_dir():
+                    audit_files = sorted(
+                        self.task.baseline_cache_dir.glob("*exec-audit*.json"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if audit_files:
+                        try:
+                            raw_audit = json.loads(audit_files[0].read_text(encoding="utf-8"))
+                            if isinstance(raw_audit, dict):
+                                audit_summary, audit_obs = audit_zstep_execution_path(raw_audit)
+                                workload_obs = [*audit_obs, *workload_obs]
+                                regime_audit_meta["exec_audit"] = audit_summary.model_dump(
+                                    mode="json"
+                                )
+                        except Exception:
+                            pass
+                    regime_file = self.task.baseline_cache_dir / "multi-regime-profile.json"
+                    if regime_file.is_file():
+                        try:
+                            from evolith.core.regime import (
+                                RegimeOperatorShare,
+                                WorkloadRegime,
+                            )
+
+                            raw_reg = json.loads(regime_file.read_text(encoding="utf-8"))
+                            if isinstance(raw_reg, dict):
+                                regimes = [
+                                    WorkloadRegime.model_validate(r)
+                                    for r in raw_reg.get("regimes", ())
+                                ]
+                                entries = [
+                                    RegimeOperatorShare.model_validate(e)
+                                    for e in raw_reg.get("entries", ())
+                                ]
+                                if regimes and entries:
+                                    mr_summary, mr_obs = rank_multi_regime_workload(
+                                        regimes,
+                                        entries,
+                                        blocked_niches=set(blocked.keys()),
+                                    )
+                                    workload_obs = [*mr_obs, *workload_obs]
+                                    regime_audit_meta["multi_regime"] = mr_summary.model_dump(
+                                        mode="json"
+                                    )
+                        except Exception:
+                            pass
+                if regime_audit_meta:
+                    (evidence_dir / "regime-audit-selection.json").write_text(
+                        json.dumps(regime_audit_meta, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
                 archive_outcomes = summarize_archive_outcomes(self.archive.list_candidates())
                 campaign_decision = select_campaign(
                     self.task.campaign,
