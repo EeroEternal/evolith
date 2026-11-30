@@ -8,10 +8,14 @@ import subprocess
 import pytest
 
 from evolith.zstep.gates import (
+    build_gate_contract,
     evaluate_candidate,
     evaluate_screen,
     load_benchmark,
     run_local_gates,
+    validate_monotonic_gate_contract,
+    verify_gate_contract,
+    write_gate_contract,
 )
 from evolith.zstep.task import ZStepRSITask
 
@@ -20,6 +24,7 @@ def make_task(tmp_path: Path, **overrides: object) -> ZStepRSITask:
     values: dict[str, object] = {
         "project_root": tmp_path,
         "source_repo": tmp_path / "source",
+        "verify_tiers": "public:1:8:512:64;hidden:16:48:512:256",
     }
     values.update(overrides)
     return ZStepRSITask(**values)  # type: ignore[arg-type]
@@ -106,7 +111,7 @@ def benchmark_file(
 ) -> Path:
     rows = []
     for label in labels:
-        for repeat in range(3):
+        for repeat in range(4):
             rows.append(
                 {
                     "label": label,
@@ -183,7 +188,7 @@ def test_benchmark_parser_groups_all_repeats(tmp_path: Path) -> None:
     parsed = benchmark(tmp_path, "baseline", 100.0)
 
     assert set(parsed) == {"public", "hidden"}
-    assert len(parsed["public"]) == 3
+    assert len(parsed["public"]) == 4
     assert parsed["public"][2].output_throughput_tok_s == 102.0  # type: ignore[attr-defined]
 
 
@@ -197,7 +202,7 @@ def test_acceptance_requires_gain_and_all_guards(tmp_path: Path) -> None:
     )
 
     assert decision.accepted
-    assert decision.geomean_gain == pytest.approx((106.0 / 101.0) - 1.0)
+    assert decision.geomean_gain == pytest.approx((106.5 / 101.5) - 1.0)
     assert "geomean=" in decision.metric_delta
 
 
@@ -441,6 +446,7 @@ def test_fail_closed_cv_nan_null_chunked_and_missing_parity_guards(tmp_path: Pat
             rows[0].model_copy(update={"output_throughput_tok_s": 80.0}),
             rows[1].model_copy(update={"output_throughput_tok_s": 115.0}),
             rows[2].model_copy(update={"output_throughput_tok_s": 150.0}),
+            rows[3].model_copy(update={"output_throughput_tok_s": 90.0}),
         ]
         for label, rows in cand_ok.items()
     }
@@ -456,3 +462,171 @@ def test_fail_closed_cv_nan_null_chunked_and_missing_parity_guards(tmp_path: Pat
     d_nan = evaluate_candidate(base, nan_cand, parity_report(tmp_path, 0, 1.0, "pnan.json"), task)  # type: ignore[arg-type]
     assert not d_nan.accepted
     assert any("invalid" in r.lower() or "finite" in r.lower() for r in d_nan.reasons)
+
+
+def test_evaluate_candidate_rejects_incomplete_tiers_repeats_and_unpaired_se_gate(
+    tmp_path: Path,
+) -> None:
+    # Default ZStepRSITask requires 4 verify_tiers x 3 repeats; enable paired SE gate too.
+    task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "source",
+        min_paired_se_z=2.0,
+    )
+    parity = parity_report(tmp_path, 0, 1.0, "parity-complete.json")
+    all_labels = ("in512_c16", "in512_c128", "in1024_c32", "in1024_c128")
+
+    def make_rows(
+        labels: tuple[str, ...],
+        repeats: tuple[int, ...],
+        throughput: float,
+    ) -> dict[str, list[object]]:
+        rows = [
+            {
+                "label": label,
+                "repeat": rep,
+                "output_throughput_tok_s": throughput + rep * 0.5,
+                "median_ttft_ms": 100.0,
+                "mean_tpot_ms": 10.0,
+                "p99_itl_ms": 20.0,
+            }
+            for label in labels
+            for rep in repeats
+        ]
+        path = tmp_path / f"m-{len(labels)}-{len(repeats)}-{throughput}.json"
+        path.write_text(json.dumps({"tiers": rows}), encoding="utf-8")
+        return load_benchmark(path)  # type: ignore[return-value]
+
+    # 1. Single tier + single repeat for both baseline and candidate must be rejected
+    dec_sparse = evaluate_candidate(
+        make_rows(("in512_c16",), (0,), 100.0),  # type: ignore[arg-type]
+        make_rows(("in512_c16",), (0,), 120.0),  # type: ignore[arg-type]
+        parity,
+        task,
+    )
+    assert not dec_sparse.accepted
+    assert any("baseline missing configured verify tier in512_c128" in r for r in dec_sparse.reasons)
+    assert any("candidate missing configured verify tier in1024_c128" in r for r in dec_sparse.reasons)
+    assert any("missing repeat(s) [1, 2, 3]" in r for r in dec_sparse.reasons)
+    assert any("paired round statistics unavailable" in r for r in dec_sparse.reasons)
+
+    # 2. All 4 tiers present, but missing 1 repeat on candidate -> rejected
+    base_full = make_rows(all_labels, (0, 1, 2, 3), 100.0)
+    cand_missing_rep = make_rows(all_labels, (0, 1, 2), 110.0)
+    dec_missing_rep = evaluate_candidate(
+        base_full,  # type: ignore[arg-type]
+        cand_missing_rep,  # type: ignore[arg-type]
+        parity,
+        task,
+    )
+    assert not dec_missing_rep.accepted
+    assert any("candidate in512_c16 missing repeat(s) [3]" in r for r in dec_missing_rep.reasons)
+
+    # 3. Duplicate repeat index (e.g. [0, 0, 1, 2]) -> rejected
+    dup_rows = [
+        {
+            "label": label,
+            "repeat": rep,
+            "output_throughput_tok_s": 110.0,
+            "median_ttft_ms": 100.0,
+            "mean_tpot_ms": 10.0,
+            "p99_itl_ms": 20.0,
+        }
+        for label in all_labels
+        for rep in (0, 0, 1, 2)
+    ]
+    dup_path = tmp_path / "cand-dup.json"
+    dup_path.write_text(json.dumps({"tiers": dup_rows}), encoding="utf-8")
+    dec_dup = evaluate_candidate(
+        base_full,  # type: ignore[arg-type]
+        load_benchmark(dup_path),
+        parity,
+        task,
+    )
+    assert not dec_dup.accepted
+    assert any("duplicate repeat entries" in r for r in dec_dup.reasons)
+
+    # 4. repeats=1 with min_paired_se_z > 0 cannot silently skip paired SE check
+    task_r1_se = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "source",
+        repeats=1,
+        min_paired_se_z=2.0,
+    )
+    dec_r1_se = evaluate_candidate(
+        make_rows(all_labels, (0,), 100.0),  # type: ignore[arg-type]
+        make_rows(all_labels, (0,), 115.0),  # type: ignore[arg-type]
+        parity,
+        task_r1_se,
+    )
+    assert not dec_r1_se.accepted
+    assert any("paired round statistics unavailable" in r for r in dec_r1_se.reasons)
+
+    # 5. Complete 4 tiers x 4 repeats with consistent gain passes all checks
+    cand_full = make_rows(all_labels, (0, 1, 2, 3), 110.0)
+    dec_ok = evaluate_candidate(
+        base_full,  # type: ignore[arg-type]
+        cand_full,  # type: ignore[arg-type]
+        parity,
+        task,
+    )
+    assert dec_ok.accepted
+    assert dec_ok.paired_lcb_2se is not None and dec_ok.paired_lcb_2se > 0.0
+
+
+def test_gate_contract_write_and_verify_detects_post_hoc_relaxation(tmp_path: Path) -> None:
+    ev = tmp_path / "evidence"
+    locked_task = make_task(tmp_path, max_vram_used_mib=74000.0, min_geomean_gain=0.03)
+    sha = write_gate_contract(locked_task, ev)
+    assert verify_gate_contract(locked_task, ev, expected_sha256=sha) == sha
+
+    relaxed_task = locked_task.model_copy(update={"max_vram_used_mib": 80000.0})
+    with pytest.raises(RuntimeError, match="do not match pre-measurement locked gate contract"):
+        verify_gate_contract(relaxed_task, ev, expected_sha256=sha)
+
+    contract_path = ev / "gate-contract.json"
+    tampered = json.loads(contract_path.read_text(encoding="utf-8"))
+    tampered["contract"]["min_geomean_gain"] = 0.01
+    contract_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="was modified"):
+        verify_gate_contract(locked_task, ev, expected_sha256=sha)
+
+
+def test_validate_monotonic_gate_contract_allows_tightening_and_blocks_relaxation(
+    tmp_path: Path,
+) -> None:
+    strict_task = make_task(
+        tmp_path,
+        repeats=4,
+        min_geomean_gain=0.03,
+        min_paired_se_z=2.0,
+        max_vram_used_mib=74000.0,
+    )
+    prev_contract, _ = build_gate_contract(strict_task)
+
+    tighter_task = strict_task.model_copy(
+        update={
+            "repeats": 6,
+            "min_geomean_gain": 0.04,
+            "max_vram_used_mib": 70000.0,
+        }
+    )
+    tighter_contract, _ = build_gate_contract(tighter_task)
+    ok_tight, violations_tight = validate_monotonic_gate_contract(prev_contract, tighter_contract)
+    assert ok_tight and not violations_tight
+
+    relaxed_task = strict_task.model_copy(
+        update={
+            "repeats": 2,
+            "min_geomean_gain": 0.015,
+            "min_paired_se_z": 0.0,
+            "max_vram_used_mib": None,
+        }
+    )
+    relaxed_contract, _ = build_gate_contract(relaxed_task)
+    ok_relax, violations_relax = validate_monotonic_gate_contract(prev_contract, relaxed_contract)
+    assert not ok_relax
+    assert any("repeats" in v for v in violations_relax)
+    assert any("min_geomean_gain" in v for v in violations_relax)
+    assert any("min_paired_se_z" in v for v in violations_relax)
+    assert any("max_vram_used_mib" in v for v in violations_relax)

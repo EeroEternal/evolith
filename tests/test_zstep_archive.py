@@ -184,3 +184,153 @@ def test_archive_redacts_hidden_verify_tier_labels_and_records_events(tmp_path: 
             "finish_candidate",
         ]
         assert len(archive.list_events()) == 3
+
+
+def test_archive_manual_override_lineage_and_origin_stats(tmp_path: Path) -> None:
+    with ZStepArchive(tmp_path / "lineage.sqlite3") as archive:
+        ok0, _ = archive.verify_baseline_lineage("f2c23b1")
+        assert ok0
+
+        archive.start_candidate(
+            "g0001",
+            1,
+            None,
+            b"diff1",
+            "s1",
+            upstream_sha="f2c23b1",
+            origin="proposer",
+            gate_contract_sha256="a" * 64,
+        )
+        archive.accept_candidate("g0001", "ev1", 0.04)
+
+        # Unrecorded baseline jump must be flagged
+        ok_jump, msg_jump = archive.verify_baseline_lineage("8ad676f")
+        assert not ok_jump
+        assert "unrecorded baseline advance" in msg_jump
+
+        # Recording an explicit manual override restores auditable lineage
+        ov = archive.record_manual_override(
+            previous_sha="f2c23b1",
+            new_sha="8ad676f",
+            reason="Landed curated multi-regime round2 composition",
+            active_gate_config={"min_geomean_gain": 0.03, "repeats": 4, "min_paired_se_z": 2.0},
+            candidate_id="g0002-human",
+        )
+        assert ov["new_sha"] == "8ad676f"
+        assert len(str(ov["gate_contract_sha256"])) == 64
+        ok_after, _ = archive.verify_baseline_lineage("8ad676f")
+        assert ok_after
+
+        archive.start_candidate(
+            "g0002",
+            2,
+            "g0001",
+            b"diff2",
+            "s2",
+            upstream_sha="8ad676f",
+            origin="human_override",
+        )
+        archive.accept_candidate("g0002", "ev2", 0.02)
+
+        stats = archive.origin_stats()
+        assert stats["total_candidates"] == 2
+        assert stats["total_accepted"] == 2
+        assert stats["autonomous_accepted"] == 1
+        assert stats["autonomous_accepted_ratio"] == 0.5
+        assert stats["manual_overrides"] == 1
+
+
+def test_archive_incumbent_triple_rebase_and_anchor_checks(tmp_path: Path) -> None:
+    import pytest
+
+    with ZStepArchive(tmp_path / "incumbents.sqlite3") as archive:
+        anchor = archive.ensure_initial_anchor(
+            upstream_sha="f2c23b1",
+            gate_contract_sha256="1" * 64,
+            gate_contract_json='{"min_geomean_gain":0.03,"repeats":4}',
+        )
+        assert anchor["is_anchor"] == 1
+        assert anchor["event_kind"] == "initial_anchor"
+
+        archive.start_candidate(
+            "g0001",
+            1,
+            None,
+            b"diff-a",
+            "s1",
+            upstream_sha="f2c23b1",
+            gate_contract_sha256="1" * 64,
+        )
+        archive.accept_candidate("g0001", "ev1", 0.045, metric_delta="geomean=+4.50%")
+        promoted = archive.current_incumbent()
+        assert promoted is not None
+        assert promoted["event_kind"] == "promotion"
+        assert promoted["candidate_id"] == "g0001"
+        assert promoted["patch_stack_hash"] != anchor["patch_stack_hash"]
+
+        # Unverified rebase must be rejected
+        with pytest.raises(ValueError, match="rebase refused"):
+            archive.record_rebase(
+                new_upstream_sha="3a1e298",
+                gate_contract_sha256="1" * 64,
+                verified_non_regression=False,
+                rebase_geomean_gain=-0.02,
+            )
+
+        rebased = archive.record_rebase(
+            new_upstream_sha="3a1e298",
+            gate_contract_sha256="1" * 64,
+            verified_non_regression=True,
+            rebase_geomean_gain=0.004,
+        )
+        assert rebased["event_kind"] == "rebase"
+        assert rebased["upstream_sha"] == "3a1e298"
+
+        check = archive.record_anchor_check(
+            incumbent_id=int(rebased["incumbent_id"]),
+            measured_gain_vs_anchor=0.049,
+            passed=True,
+            detail="cumulative gain confirmed against f2c23b1",
+        )
+        assert check["passed"] == 1
+        assert len(archive.list_anchor_checks()) == 1
+        assert archive.current_incumbent()["verified_vs_anchor_gain"] == pytest.approx(0.049)  # type: ignore[index]
+
+
+def test_archive_screening_calibration_stats_and_gain_per_gpu_hour(tmp_path: Path) -> None:
+    import pytest
+
+    with ZStepArchive(tmp_path / "calibration.sqlite3") as archive:
+        # 1. Rejected at screen
+        archive.start_candidate("g0001", 1, None, b"d1", "s1")
+        archive.update_stage("g0001", "screen", screen_gain=-0.01)
+        archive.finish_candidate("g0001", CandidateStatus.SCREEN_REJECTED, "ev1", "regressed", gpu_hours=0.5)
+
+        # 2. Passed screen (+5.0%) but rejected at verify (+0.5%) -> false positive, decay=+4.5%
+        archive.start_candidate("g0002", 2, None, b"d2", "s2")
+        archive.update_stage("g0002", "verify", screen_gain=0.05)
+        archive.finish_candidate(
+            "g0002",
+            CandidateStatus.VERIFY_REJECTED,
+            "ev2",
+            "below threshold",
+            geomean_gain=0.005,
+            gpu_hours=2.0,
+        )
+
+        # 3. Passed screen (+4.0%) and accepted at verify (+3.5%) -> decay=+0.5%
+        archive.start_candidate("g0003", 3, None, b"d3", "s3")
+        archive.update_stage("g0003", "verify", screen_gain=0.04)
+        archive.accept_candidate("g0003", "ev3", 0.035, gpu_hours=2.5)
+
+        cal = archive.screening_calibration_stats()
+        assert cal["screen_evaluated"] == 3
+        assert cal["screen_rejected"] == 1
+        assert cal["reached_verify"] == 2
+        assert cal["verify_accepted"] == 1
+        assert cal["verify_rejected"] == 1
+        assert cal["screen_pass_rate"] == pytest.approx(2 / 3, abs=1e-4)
+        assert cal["screen_false_positive_rate"] == pytest.approx(0.5)
+        assert cal["mean_screen_to_verify_decay"] == pytest.approx(0.025)
+        assert cal["total_gpu_hours"] == pytest.approx(5.0)
+        assert cal["verified_gain_per_gpu_hour"] == pytest.approx(0.035 / 5.0)

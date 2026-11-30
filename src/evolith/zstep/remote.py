@@ -770,17 +770,41 @@ fi
             self._cleanup_remote_stage(stage, lock)
 
     @staticmethod
-    def _load_valid_checkpoint(path: Path) -> list[dict[str, object]] | None:
+    def _load_valid_checkpoint(
+        path: Path,
+        *,
+        expected_order: tuple[str, str] | None = None,
+    ) -> list[dict[str, object]] | None:
         if not path.is_file():
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
+            if expected_order is not None and payload.get("round_order") != list(expected_order):
+                return None
             tiers = payload.get("tiers")
             if isinstance(tiers, list) and tiers:
                 return tiers
         except (OSError, ValueError):
             pass
         return None
+
+    @staticmethod
+    def _round_order(repeat: int) -> tuple[str, str]:
+        """Alternate candidate/baseline order per round (AB/BA) to balance drift and cache bias."""
+        return ("candidate", "baseline") if repeat % 2 == 0 else ("baseline", "candidate")
+
+    @staticmethod
+    def _method_matches_round_orders(
+        method_path: Path,
+        expected_round_orders: list[list[str]],
+    ) -> bool:
+        if not method_path.is_file():
+            return False
+        try:
+            payload = json.loads(method_path.read_text(encoding="utf-8"))
+            return payload.get("round_orders") == expected_round_orders
+        except (OSError, ValueError):
+            return False
 
     def verify(
         self,
@@ -792,10 +816,13 @@ fi
         candidate_out = evidence / "candidate-metrics.json"
         baseline_out = evidence / "baseline-metrics.json"
         parity_local = evidence / "verify-parity.json"
+        method_path = evidence / "verification-method.json"
+        expected_round_orders = [list(self._round_order(r)) for r in range(self.task.repeats)]
         if (
             self._load_valid_checkpoint(candidate_out) is not None
             and self._load_valid_checkpoint(baseline_out) is not None
             and parity_local.is_file()
+            and self._method_matches_round_orders(method_path, expected_round_orders)
         ):
             return candidate_out, baseline_out, parity_local
         stage = self._remote_run(candidate_id, "verify")
@@ -806,12 +833,17 @@ fi
             baseline_dir: str | None = None
             candidate_dir: str | None = None
             combined: dict[str, list[dict[str, object]]] = {"candidate": [], "baseline": []}
+            round_orders: list[list[str]] = []
             for repeat in range(self.task.repeats):
-                for name in ("candidate", "baseline"):
+                order = self._round_order(repeat)
+                round_orders.append(list(order))
+                for name in order:
                     output_name = f"{name}-r{repeat}.json"
                     local_round = evidence / output_name
                     need_parity = name == "candidate" and repeat == 0
-                    cached_rows = self._load_valid_checkpoint(local_round)
+                    cached_rows = self._load_valid_checkpoint(
+                        local_round, expected_order=order
+                    )
                     if cached_rows is not None and (not need_parity or parity_local.is_file()):
                         for row in cached_rows:
                             row_copy = dict(row)
@@ -846,6 +878,9 @@ fi
                     if need_parity:
                         self._download(f"{source_dir}/results/parity.json", parity_local)
                     payload = json.loads(local.read_text(encoding="utf-8"))
+                    payload["repeat"] = repeat
+                    payload["round_order"] = list(order)
+                    local.write_text(json.dumps(payload, indent=2), encoding="utf-8")
                     for row in payload["tiers"]:
                         row["repeat"] = repeat
                         combined[name].append(row)
@@ -858,12 +893,22 @@ fi
             baseline_metrics.write_text(
                 json.dumps({"tiers": combined["baseline"]}, indent=2), encoding="utf-8"
             )
-            (evidence / "verification-method.json").write_text(
+            candidate_first_rounds = sum(
+                1 for order in round_orders if order and order[0] == "candidate"
+            )
+            baseline_first_rounds = sum(
+                1 for order in round_orders if order and order[0] == "baseline"
+            )
+            method_path.write_text(
                 json.dumps(
                     {
                         "round_major_interleaved": True,
+                        "alternating_ab_ba": True,
+                        "balanced_ab_ba": candidate_first_rounds == baseline_first_rounds,
+                        "candidate_first_rounds": candidate_first_rounds,
+                        "baseline_first_rounds": baseline_first_rounds,
                         "repeats": self.task.repeats,
-                        "order": ["candidate", "baseline"],
+                        "round_orders": round_orders,
                     },
                     indent=2,
                 ),

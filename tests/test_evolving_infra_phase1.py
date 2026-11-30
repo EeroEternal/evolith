@@ -195,6 +195,8 @@ def test_paired_round_se_gate_and_remote_probe_runner(tmp_path: Path) -> None:
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-test",
+        verify_tiers="t1:1:8:512:64",
+        repeats=3,
         min_paired_se_z=2.0,
     )
     dec = evaluate_candidate(base, cand, parity, task)

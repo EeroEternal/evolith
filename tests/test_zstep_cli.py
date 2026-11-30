@@ -197,3 +197,49 @@ def test_zstep_submit_injects_patch_proposer(tmp_path: Path, monkeypatch) -> Non
     assert captured["proposer"].patch_path == patch_file.resolve()
     assert captured["proposer"].niche_key == "(plane=l2_scheduler,focus=dsv41_device_token_overlap)"
     assert "proposed" in res.stdout
+
+
+def test_cli_zstep_override_and_anchor_check_commands(tmp_path: Path, monkeypatch) -> None:
+    from evolith.zstep.archive import ZStepArchive
+
+    monkeypatch.chdir(tmp_path)
+    res_ov = runner.invoke(
+        app,
+        [
+            "zstep-override",
+            "--previous-sha",
+            "f2c23b1",
+            "--new-sha",
+            "8ad676f",
+            "--reason",
+            "Verified multi-regime rebase",
+        ],
+    )
+    assert res_ov.exit_code == 0, res_ov.stdout
+    assert "8ad676f" in res_ov.stdout
+
+    db_path = tmp_path / ".evolith/zstep-rsi/archive.sqlite3"
+    with ZStepArchive(db_path) as archive:
+        overrides = archive.list_baseline_overrides()
+        assert len(overrides) == 1
+        assert overrides[0]["new_sha"] == "8ad676f"
+        assert overrides[0]["reason"] == "Verified multi-regime rebase"
+        archive.ensure_initial_anchor(upstream_sha="f2c23b1", gate_contract_sha256="1" * 64)
+
+    res_anchor = runner.invoke(
+        app,
+        [
+            "zstep-anchor-check",
+            "--gain",
+            "0.049",
+            "--passed",
+            "--detail",
+            "verified cumulative gain",
+        ],
+    )
+    assert res_anchor.exit_code == 0, res_anchor.stdout
+    assert "+4.90%" in res_anchor.stdout
+    with ZStepArchive(db_path) as archive:
+        checks = archive.list_anchor_checks()
+        assert len(checks) == 1
+        assert checks[0]["passed"] == 1

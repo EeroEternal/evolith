@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import time
 from typing import Any
 import uuid
 
@@ -11,7 +12,10 @@ from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.campaigns import (
     CampaignSpec,
     apply_campaign_to_task,
+    extract_workload_observations,
     resolve_campaign,
+    select_campaign,
+    summarize_archive_outcomes,
 )
 from evolith.zstep.composer import extract_and_validate_scout_probe
 from evolith.zstep.dispatch_verifier import run_dispatch_verification
@@ -20,12 +24,16 @@ from evolith.zstep.formal_verifier import (
     run_formal_verification,
 )
 from evolith.zstep.gates import (
+    build_gate_contract,
     evaluate_candidate,
     evaluate_hot_prescreen,
     evaluate_screen,
     evaluate_secondary_guard,
     load_benchmark,
     run_local_gates,
+    validate_monotonic_gate_contract,
+    verify_gate_contract,
+    write_gate_contract,
 )
 from evolith.zstep.memory_ring import load_memory_ring
 from evolith.zstep.profiling import build_hardware_reflection_card
@@ -46,6 +54,10 @@ from evolith.zstep.workspace import ZStepWorkspace
 
 
 class ScreenRejectedError(RuntimeError):
+    pass
+
+
+class MonotonicGateViolation(RuntimeError):
     pass
 
 
@@ -397,9 +409,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         active_task: ZStepRSITask | None = None,
         expected_baseline_hash: str = "",
     ) -> CandidateStatus:
+        t0 = time.monotonic()
         candidate_json, baseline_json, parity_json = self.remote.verify(
             candidate_id, baseline_archive, candidate_archive, evidence_dir
         )
+        verify_elapsed_sec = max(0.0, time.monotonic() - t0)
         if hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash:
             raise RuntimeError("candidate source hash changed before verification")
         if (
@@ -417,6 +431,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 f"(expected {cand_row.get('parent_id')}, got {actual_parent})"
             )
         eff_task = active_task or self.task
+        expected_gate_sha = str(cand_row.get("gate_contract_sha256") or "")
+        if expected_gate_sha or (evidence_dir / "gate-contract.json").is_file():
+            verify_gate_contract(eff_task, evidence_dir, expected_sha256=expected_gate_sha)
+        gate_contract, _ = build_gate_contract(eff_task)
+        gate_contract_json = json.dumps(gate_contract, sort_keys=True, separators=(",", ":"))
         decision = evaluate_candidate(
             load_benchmark(baseline_json),
             load_benchmark(candidate_json),
@@ -454,6 +473,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             decision.model_dump_json(indent=2),
             encoding="utf-8",
         )
+        verify_gpu_hours = (
+            verify_elapsed_sec / 3600.0
+        ) * float(eff_task.resolved_hardware_profile().world_size)
         if decision.accepted:
             self.archive.accept_candidate(
                 candidate_id,
@@ -461,6 +483,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 decision.geomean_gain,
                 net_gate_ratio=decision.net_gate_ratio,
                 metric_delta=decision.metric_delta,
+                gpu_hours=verify_gpu_hours,
+                gate_contract_json=gate_contract_json,
             )
             return CandidateStatus.ACCEPTED
 
@@ -473,6 +497,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             geomean_gain=decision.geomean_gain,
             net_gate_ratio=decision.net_gate_ratio,
             metric_delta=decision.metric_delta,
+            gpu_hours=verify_gpu_hours,
         )
         return CandidateStatus.VERIFY_REJECTED
 
@@ -482,6 +507,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             generation = self.archive.next_generation()
             candidate_id = f"g{generation:04d}-{uuid.uuid4().hex[:8]}"
             upstream_sha = self._upstream_sha()
+            lineage_ok, lineage_msg = self.archive.verify_baseline_lineage(upstream_sha)
+            if not lineage_ok:
+                raise RuntimeError(lineage_msg)
             parent_id = self.archive.current_parent(upstream_sha=upstream_sha)
             candidate_dir = self.workspace.create_candidate(
                 candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
@@ -498,15 +526,92 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     parent_id=parent_id,
                     exclude_candidate_id=candidate_id,
                 )
-                active_campaign = resolve_campaign(self.task.campaign, blocked)
+                cached_screen_files = (
+                    sorted(
+                        self.task.baseline_cache_dir.glob("*-screen-metrics.json"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if self.task.baseline_cache_dir.is_dir()
+                    else []
+                )
+                latest_baseline_screen = cached_screen_files[0] if cached_screen_files else None
+                workload_obs = extract_workload_observations(
+                    candidate_dir=candidate_dir,
+                    baseline_screen_metrics=latest_baseline_screen,
+                )
+                archive_outcomes = summarize_archive_outcomes(self.archive.list_candidates())
+                campaign_decision = select_campaign(
+                    self.task.campaign,
+                    blocked,
+                    observations=workload_obs,
+                    archive_outcomes=archive_outcomes,
+                )
+                active_campaign = campaign_decision.selected
                 if (
                     self.task.campaign.strip().lower() == "auto"
                     and active_campaign is None
                 ):
-                    shutil.rmtree(candidate_dir, ignore_errors=True)
-                    shutil.rmtree(evidence_dir, ignore_errors=True)
+                    if campaign_decision.capability_gap is not None:
+                        (evidence_dir / "capability-gap.json").write_text(
+                            json.dumps(
+                                {
+                                    "rationale": campaign_decision.rationale,
+                                    "capability_gap": campaign_decision.capability_gap,
+                                    "ranked_candidates": list(campaign_decision.ranked_candidates),
+                                },
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                        self.archive.finish_candidate(
+                            candidate_id,
+                            CandidateStatus.FAILED,
+                            str(evidence_dir),
+                            campaign_decision.rationale,
+                        )
+                        statuses.append(CandidateStatus.FAILED)
+                    else:
+                        shutil.rmtree(candidate_dir, ignore_errors=True)
+                        shutil.rmtree(evidence_dir, ignore_errors=True)
                     break
                 active_task = apply_campaign_to_task(self.task, active_campaign)
+                active_gate_contract, gate_contract_sha = build_gate_contract(active_task)
+                active_gate_json = json.dumps(
+                    active_gate_contract, sort_keys=True, separators=(",", ":")
+                )
+                prior_incumbents = [
+                    inc
+                    for inc in self.archive.list_incumbents()
+                    if str(inc.get("event_kind") or "") in ("initial_anchor", "promotion", "rebase")
+                ]
+                if prior_incumbents:
+                    all_violations: list[str] = []
+                    for inc in prior_incumbents:
+                        try:
+                            prev_contract = json.loads(str(inc.get("gate_contract_json") or "{}"))
+                        except ValueError:
+                            prev_contract = {}
+                        if isinstance(prev_contract, dict) and prev_contract:
+                            mono_ok, mono_violations = validate_monotonic_gate_contract(
+                                prev_contract, active_gate_contract
+                            )
+                            if not mono_ok:
+                                for v in mono_violations:
+                                    if v not in all_violations:
+                                        all_violations.append(v)
+                    if all_violations:
+                        raise MonotonicGateViolation(
+                            "Monotonic gate contract violation vs historical incumbent envelope: "
+                            + "; ".join(all_violations)
+                        )
+                else:
+                    self.archive.ensure_initial_anchor(
+                        upstream_sha=upstream_sha,
+                        gate_contract_sha256=gate_contract_sha,
+                        gate_contract_json=active_gate_json,
+                    )
+                write_gate_contract(active_task, evidence_dir)
                 if active_campaign is not None:
                     (evidence_dir / "campaign.json").write_text(
                         json.dumps(
@@ -518,6 +623,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                                 "allowed_roots": list(active_campaign.allowed_roots),
                                 "complexity_free_lines": active_campaign.complexity_free_lines,
                                 "max_changed_lines": active_campaign.max_changed_lines,
+                                "selection_rationale": campaign_decision.rationale,
+                                "ranked_candidates": list(campaign_decision.ranked_candidates),
+                                "capability_gap": campaign_decision.capability_gap,
                             },
                             indent=2,
                         ),
@@ -609,6 +717,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     evidence_dir=str(evidence_dir),
                     baseline_hash=baseline_hash,
                     upstream_sha=upstream_sha,
+                    origin="proposer",
+                    gate_contract_sha256=gate_contract_sha,
                 )
 
                 stage = "local"
@@ -687,10 +797,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(final_status)
             except Exception as error:
-                is_infra = isinstance(error, (RemotePreflightError, RemoteInfraError))
+                is_fail_stop = isinstance(
+                    error, (RemotePreflightError, RemoteInfraError, MonotonicGateViolation)
+                )
                 if isinstance(error, FormalInconclusiveError):
                     status = CandidateStatus.FORMAL_INCONCLUSIVE
-                elif is_infra:
+                elif is_fail_stop:
                     status = CandidateStatus.FAILED
                 else:
                     status = {
@@ -704,7 +816,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 )
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(status)
-                if is_infra or stage in {
+                if is_fail_stop or stage in {
                     "preflight",
                     "baseline_screen",
                 }:
@@ -766,6 +878,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 pass
         active_campaign = resolve_campaign(campaign_selector)
         active_task = apply_campaign_to_task(self.task, active_campaign)
+        expected_gate_sha = str(row.get("gate_contract_sha256") or "")
+        if expected_gate_sha or (evidence_dir / "gate-contract.json").is_file():
+            verify_gate_contract(active_task, evidence_dir, expected_sha256=expected_gate_sha)
 
         changed_lines = int(row.get("changed_lines") or 0)
         stage = "preflight"

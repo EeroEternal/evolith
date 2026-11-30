@@ -454,6 +454,9 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         with ZStepArchive(Path.cwd() / ".evolith/zstep-rsi/archive.sqlite3") as archive:
             entries = archive.list_candidates()
             parent = archive.current_parent(upstream_sha=upstream_sha)
+            stats = archive.origin_stats()
+            incumbent = archive.current_incumbent()
+            cal = archive.screening_calibration_stats()
         if not entries:
             console.print("No zstep candidates recorded.")
             return
@@ -463,6 +466,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         )
         table.add_column("Candidate", no_wrap=True)
         table.add_column("Parent", no_wrap=True)
+        table.add_column("Origin", no_wrap=True)
         table.add_column("LOC", justify="right", no_wrap=True)
         table.add_column("Status", no_wrap=True)
         table.add_column("Gain", justify="right", no_wrap=True)
@@ -480,12 +484,31 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             table.add_row(
                 markup_escape(str(entry["candidate_id"])),
                 markup_escape(str(entry["parent_id"] or "-")),
+                markup_escape(str(entry.get("origin") or "proposer")),
                 str(entry.get("changed_lines") or 0),
                 markup_escape(str(entry["status"])),
                 f"{float(entry['geomean_gain']):.2%}",
                 markup_escape(summary[:120]),
             )
         console.print(table)
+        console.print(
+            f"Autonomous accepted: {stats['autonomous_accepted']}/{stats['total_accepted']} "
+            f"({float(stats['autonomous_accepted_ratio']):.1%}) | "
+            f"Manual baseline overrides: {stats['manual_overrides']}"
+        )
+        if incumbent is not None:
+            console.print(
+                f"Incumbent #{incumbent['incumbent_id']} ({incumbent['event_kind']}): "
+                f"sha={incumbent['upstream_sha'] or '-'} "
+                f"stack={str(incumbent['patch_stack_hash'])[:12]} "
+                f"gate={str(incumbent['gate_contract_sha256'])[:12] or '-'}"
+            )
+        if int(cal["screen_evaluated"]) > 0:
+            console.print(
+                f"Screen->Verify calibration: pass_rate={float(cal['screen_pass_rate']):.1%}, "
+                f"false_positive_rate={float(cal['screen_false_positive_rate']):.1%}, "
+                f"mean_decay={float(cal['mean_screen_to_verify_decay']):+.2%}"
+            )
 
 
     @app.command("zstep-evidence")
@@ -916,5 +939,72 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             for c in clusters:
                 ctable.add_row(c.category, str(c.count), markup_escape(c.sample_reason[:110]))
             console.print(ctable)
+
+    @app.command("zstep-override")
+    def zstep_override_cmd(
+        new_sha: str = typer.Option(..., "--new-sha", help="New upstream SHA being promoted manually."),
+        reason: str = typer.Option(..., "--reason", help="Explicit audit rationale for this manual baseline override."),
+        previous_sha: str = typer.Option("", "--previous-sha", help="Previous upstream SHA (auto-detected if omitted)."),
+        candidate_id: str = typer.Option("", "--candidate-id", help="Optional associated candidate ID."),
+        min_geomean_gain: float = typer.Option(0.03, "--min-geomean-gain", help="Active gate min_geomean_gain at override time."),
+        repeats: int = typer.Option(4, "--repeats", help="Active gate repeats at override time."),
+        min_paired_se_z: float = typer.Option(2.0, "--min-paired-se-z", help="Active gate min_paired_se_z at override time."),
+    ) -> None:
+        """Record an explicit, auditable manual baseline override in the append-only archive lineage."""
+        from evolith.zstep.archive import ZStepArchive
+        from evolith.zstep.gates import build_gate_contract
+        from evolith.zstep.task import ZStepRSITask
+
+        prev = previous_sha.strip() or (_detect_local_upstream_sha() or "")
+        task = ZStepRSITask(
+            project_root=Path.cwd(),
+            source_repo=Path.cwd() / "targets/zstep/upstream",
+            min_geomean_gain=min_geomean_gain,
+            repeats=repeats,
+            min_paired_se_z=min_paired_se_z,
+        )
+        gate_contract, _ = build_gate_contract(task)
+        db_path = Path.cwd() / ".evolith/zstep-rsi/archive.sqlite3"
+        with ZStepArchive(db_path) as archive:
+            rec = archive.record_manual_override(
+                previous_sha=prev,
+                new_sha=new_sha,
+                reason=reason,
+                active_gate_config=gate_contract,
+                candidate_id=candidate_id,
+            )
+        console.print(
+            f"[yellow]Recorded manual baseline override #{rec['override_id']}:[/yellow] "
+            f"{markup_escape(str(rec['previous_sha'] or '<none>'))} -> "
+            f"{markup_escape(str(rec['new_sha']))} "
+            f"(gate_sha={str(rec['gate_contract_sha256'])[:12]})"
+        )
+
+    @app.command("zstep-anchor-check")
+    def zstep_anchor_check_cmd(
+        measured_gain: float = typer.Option(..., "--gain", help="Measured geomean gain of current incumbent vs initial frozen anchor (e.g. 0.049 for +4.9%)."),
+        passed: bool = typer.Option(True, "--passed/--failed", help="Whether the cumulative gain vs initial anchor passed."),
+        detail: str = typer.Option("", "--detail", help="Optional verification notes or evidence path."),
+    ) -> None:
+        """Record a direct comparison between the current incumbent and the initial frozen anchor."""
+        from evolith.zstep.archive import ZStepArchive
+
+        db_path = Path.cwd() / ".evolith/zstep-rsi/archive.sqlite3"
+        with ZStepArchive(db_path) as archive:
+            inc = archive.current_incumbent()
+            if inc is None:
+                console.print("[red]No current incumbent recorded in archive.[/red]")
+                raise typer.Exit(code=1)
+            rec = archive.record_anchor_check(
+                incumbent_id=int(inc["incumbent_id"]),
+                measured_gain_vs_anchor=measured_gain,
+                passed=passed,
+                detail=detail,
+            )
+        console.print(
+            f"Recorded anchor check #{rec['check_id']} for incumbent #{rec['incumbent_id']} "
+            f"vs anchor #{rec['anchor_incumbent_id']}: {float(rec['measured_gain_vs_anchor']):+.2%} "
+            f"({'PASSED' if rec['passed'] else 'FAILED'})"
+        )
 
 

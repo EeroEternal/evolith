@@ -167,20 +167,23 @@ def test_verify_reuses_completed_round_checkpoints(tmp_path: Path) -> None:
     # Pre-populate round 0 and round 1 checkpoints + parity (simulating interrupted g0003)
     (evidence / "verify-parity.json").write_text("{}", encoding="utf-8")
     for repeat in (0, 1):
+        round_order = ["candidate", "baseline"] if repeat % 2 == 0 else ["baseline", "candidate"]
         for role in ("candidate", "baseline"):
             (evidence / f"{role}-r{repeat}.json").write_text(
                 json.dumps(
                     {
+                        "repeat": repeat,
+                        "round_order": round_order,
                         "tiers": [
                             {
                                 "label": "in512_c16",
-                                "repeat": 0,
+                                "repeat": repeat,
                                 "output_throughput_tok_s": 800.0 + repeat,
                                 "median_ttft_ms": 50.0,
                                 "mean_tpot_ms": 18.0,
                                 "p99_itl_ms": 22.0,
                             }
-                        ]
+                        ],
                     }
                 ),
                 encoding="utf-8",
@@ -410,3 +413,197 @@ def test_cli_zstep_status_escapes_rich_markup_and_requires_host_without_propose_
     ok = cli_runner.invoke(app, ["zstep-status"])
     assert ok.exit_code == 0
     assert "g0001-markup" in ok.output
+
+
+def test_verify_alternates_ab_ba_round_order_and_records_method(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(parents=True)
+    base_tar = tmp_path / "base.tar.gz"
+    cand_tar = tmp_path / "cand.tar.gz"
+    base_tar.write_bytes(b"base")
+    cand_tar.write_bytes(b"cand")
+
+    executed_outputs: list[str] = []
+
+    def abba_executor(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(args)
+        if "nvidia-smi" in joined:
+            return subprocess.CompletedProcess(
+                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+            )
+        if "docker run" in joined:
+            for repeat in range(3):
+                for role in ("candidate", "baseline"):
+                    marker = f"{role}-r{repeat}.json"
+                    if marker in joined:
+                        executed_outputs.append(marker)
+        if args[0] == "scp" and args[-1].endswith(".json"):
+            local_dest = Path(args[-1])
+            if local_dest.name == "verify-parity.json":
+                local_dest.write_text("{}", encoding="utf-8")
+            else:
+                local_dest.write_text(
+                    json.dumps(
+                        {
+                            "tiers": [
+                                {
+                                    "label": "in512_c16",
+                                    "repeat": 0,
+                                    "output_throughput_tok_s": 800.0,
+                                    "median_ttft_ms": 50.0,
+                                    "mean_tpot_ms": 18.0,
+                                    "p99_itl_ms": 22.0,
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    runner = ZStepRemoteRunner(make_task(tmp_path, repeats=3), executor=abba_executor)
+    runner.verify("g0010", base_tar, cand_tar, evidence)
+
+    assert executed_outputs == [
+        "candidate-r0.json",
+        "baseline-r0.json",
+        "baseline-r1.json",
+        "candidate-r1.json",
+        "candidate-r2.json",
+        "baseline-r2.json",
+    ]
+    method = json.loads((evidence / "verification-method.json").read_text(encoding="utf-8"))
+    assert method["round_major_interleaved"] is True
+    assert method["alternating_ab_ba"] is True
+    assert method["balanced_ab_ba"] is False
+    assert method["candidate_first_rounds"] == 2
+    assert method["baseline_first_rounds"] == 1
+    assert method["repeats"] == 3
+    assert method["round_orders"] == [
+        ["candidate", "baseline"],
+        ["baseline", "candidate"],
+        ["candidate", "baseline"],
+    ]
+
+    # Even repeats (e.g. 4) achieves exact AB/BA balance
+    ev4 = tmp_path / "evidence-4"
+    ev4.mkdir(parents=True)
+    runner4 = ZStepRemoteRunner(make_task(tmp_path, repeats=4), executor=abba_executor)
+    runner4.verify("g0011", base_tar, cand_tar, ev4)
+    method4 = json.loads((ev4 / "verification-method.json").read_text(encoding="utf-8"))
+    assert method4["alternating_ab_ba"] is True
+    assert method4["balanced_ab_ba"] is True
+    assert method4["candidate_first_rounds"] == 2
+    assert method4["baseline_first_rounds"] == 2
+
+
+def test_verify_invalidates_stale_order_checkpoints(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence-stale"
+    evidence.mkdir(parents=True)
+    (evidence / "verify-parity.json").write_text("{}", encoding="utf-8")
+
+    # Round 0 matches new order ["candidate", "baseline"] -> should be reused
+    for role in ("candidate", "baseline"):
+        (evidence / f"{role}-r0.json").write_text(
+            json.dumps(
+                {
+                    "repeat": 0,
+                    "round_order": ["candidate", "baseline"],
+                    "tiers": [
+                        {
+                            "label": "in512_c16",
+                            "repeat": 0,
+                            "output_throughput_tok_s": 800.0,
+                            "median_ttft_ms": 50.0,
+                            "mean_tpot_ms": 18.0,
+                            "p99_itl_ms": 22.0,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+    # Round 1 has legacy/mismatched order (missing round_order on baseline, old order on candidate)
+    (evidence / "candidate-r1.json").write_text(
+        json.dumps(
+            {
+                "repeat": 1,
+                "round_order": ["candidate", "baseline"],
+                "tiers": [
+                    {
+                        "label": "in512_c16",
+                        "repeat": 1,
+                        "output_throughput_tok_s": 800.0,
+                        "median_ttft_ms": 50.0,
+                        "mean_tpot_ms": 18.0,
+                        "p99_itl_ms": 22.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (evidence / "baseline-r1.json").write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c16",
+                        "repeat": 1,
+                        "output_throughput_tok_s": 800.0,
+                        "median_ttft_ms": 50.0,
+                        "mean_tpot_ms": 18.0,
+                        "p99_itl_ms": 22.0,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    base_tar = tmp_path / "base.tar.gz"
+    cand_tar = tmp_path / "cand.tar.gz"
+    base_tar.write_bytes(b"base")
+    cand_tar.write_bytes(b"cand")
+
+    executed_outputs: list[str] = []
+
+    def executor(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(args)
+        if "nvidia-smi" in joined:
+            return subprocess.CompletedProcess(
+                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+            )
+        if "docker run" in joined:
+            for repeat in range(2):
+                for role in ("candidate", "baseline"):
+                    marker = f"{role}-r{repeat}.json"
+                    if marker in joined:
+                        executed_outputs.append(marker)
+        if args[0] == "scp" and args[-1].endswith(".json"):
+            Path(args[-1]).write_text(
+                json.dumps(
+                    {
+                        "tiers": [
+                            {
+                                "label": "in512_c16",
+                                "repeat": 0,
+                                "output_throughput_tok_s": 810.0,
+                                "median_ttft_ms": 50.0,
+                                "mean_tpot_ms": 18.0,
+                                "p99_itl_ms": 22.0,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    runner = ZStepRemoteRunner(make_task(tmp_path, repeats=2), executor=executor)
+    runner.verify("g0012", base_tar, cand_tar, evidence)
+
+    # Round 0 was reused; stale Round 1 checkpoints were invalidated and re-run in BA order!
+    assert executed_outputs == ["baseline-r1.json", "candidate-r1.json"]
+    r1_cand = json.loads((evidence / "candidate-r1.json").read_text(encoding="utf-8"))
+    assert r1_cand["round_order"] == ["baseline", "candidate"]
