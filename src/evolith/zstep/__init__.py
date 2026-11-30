@@ -1,5 +1,13 @@
 from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.campaigns import CampaignSpec, list_campaigns, resolve_campaign
+from evolith.zstep.campaigns import (
+    ArchivedNicheOutcome,
+    CampaignSelectionDecision,
+    CampaignSpec,
+    WorkloadBottleneckObservation,
+    list_campaigns,
+    resolve_campaign,
+    select_campaign,
+)
 from evolith.zstep.dispatch_verifier import (
     DispatchVerificationError,
     DispatchVerificationReport,
@@ -26,7 +34,10 @@ from evolith.zstep.task import (
 )
 
 __all__ = [
+    "ArchivedNicheOutcome",
+    "CampaignSelectionDecision",
     "CampaignSpec",
+    "WorkloadBottleneckObservation",
     "CandidateStatus",
     "DispatchVerificationError",
     "DispatchVerificationReport",
@@ -49,4 +60,5 @@ __all__ = [
     "list_campaigns",
     "resolve_campaign",
     "run_dispatch_verification",
+    "select_campaign",
 ]

@@ -427,19 +427,28 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
 
         def verify(self, cid: str, ba: Path, ca: Path, ev: Path) -> tuple[Path, Path, Path]:
             self.verify_calls += 1
+            verify_tiers = (
+                self.task.verify_tiers
+                if self.task is not None
+                else "ctx8k_c16:16:32:8192:128;ctx16k_c12:12:24:16384:128;ctx32k_c4:4:8:32768:128;ctx32k_c8:8:16:32768:128"
+            )
+            repeats = self.task.repeats if self.task is not None else 3
+            labels = [item.split(":", 1)[0] for item in verify_tiers.split(";") if item]
             for name, tp in (("baseline.json", 100.0), ("candidate.json", 110.0)):
                 (ev / name).write_text(
                     json.dumps(
                         {
                             "tiers": [
                                 {
-                                    "label": "ctx8k_c16",
-                                    "repeat": 0,
+                                    "label": label,
+                                    "repeat": rep,
                                     "output_throughput_tok_s": tp,
                                     "median_ttft_ms": 50.0,
                                     "mean_tpot_ms": 10.0,
                                     "p99_itl_ms": 15.0,
                                 }
+                                for label in labels
+                                for rep in range(repeats)
                             ]
                         }
                     ),
@@ -634,60 +643,32 @@ def test_pareto_vram_tail_latency_guards_and_speculative_regime_rows(tmp_path: P
         ),
         encoding="utf-8",
     )
-    base_json.write_text(
-        json.dumps(
-            {
-                "tiers": [
-                    {
-                        "label": "spec_c2",
-                        "repeat": 0,
-                        "output_throughput_tok_s": 300.0,
-                        "median_ttft_ms": 40.0,
-                        "mean_tpot_ms": 5.0,
-                        "p99_itl_ms": 12.0,
-                        "peak_vram_used_mib": 84950.0,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    cand_vram_bad.write_text(
-        json.dumps(
-            {
-                "tiers": [
-                    {
-                        "label": "spec_c2",
-                        "repeat": 0,
-                        "output_throughput_tok_s": 420.0,
-                        "median_ttft_ms": 38.0,
-                        "mean_tpot_ms": 3.5,
-                        "p99_itl_ms": 11.0,
-                        "peak_vram_used_mib": 84500.0,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    cand_ok.write_text(
-        json.dumps(
-            {
-                "tiers": [
-                    {
-                        "label": "spec_c2",
-                        "repeat": 0,
-                        "output_throughput_tok_s": 420.0,
-                        "median_ttft_ms": 38.0,
-                        "mean_tpot_ms": 3.5,
-                        "p99_itl_ms": 11.0,
-                        "peak_vram_used_mib": 73150.0,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    cold_verify_labels = [item.split(":", 1)[0] for item in t_cold.verify_tiers.split(";") if item]
+    for path, tp, ttft, tpot, itl, vram in (
+        (base_json, 300.0, 40.0, 5.0, 12.0, 84950.0),
+        (cand_vram_bad, 420.0, 38.0, 3.5, 11.0, 84500.0),
+        (cand_ok, 420.0, 38.0, 3.5, 11.0, 73150.0),
+    ):
+        path.write_text(
+            json.dumps(
+                {
+                    "tiers": [
+                        {
+                            "label": label,
+                            "repeat": rep,
+                            "output_throughput_tok_s": tp,
+                            "median_ttft_ms": ttft,
+                            "mean_tpot_ms": tpot,
+                            "p99_itl_ms": itl,
+                            "peak_vram_used_mib": vram,
+                        }
+                        for label in cold_verify_labels
+                        for rep in range(t_cold.repeats)
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
     assert not evaluate_screen(cand_vram_bad, None, t_cold, base_json).passed
     v_bad = evaluate_candidate(load_benchmark(base_json), load_benchmark(cand_vram_bad), parity_json, t_cold)
     assert not v_bad.accepted and any("max_vram_used_mib" in r for r in v_bad.reasons)
@@ -801,19 +782,22 @@ def test_green_context_topology_and_cold_prefill_step_tokens_and_ttft_gates(tmp_
         ),
         encoding="utf-8",
     )
+    cold_verify_labels = [item.split(":", 1)[0] for item in t_cold.verify_tiers.split(";") if item]
     for p, tp, ttft in ((base_f, 40.0, 1500.0), (cand_bad_ttft, 55.0, 1300.0), (cand_good_ttft, 60.0, 950.0)):
         p.write_text(
             json.dumps(
                 {
                     "tiers": [
                         {
-                            "label": "prefill16k_v",
-                            "repeat": 0,
+                            "label": label,
+                            "repeat": rep,
                             "output_throughput_tok_s": tp,
                             "median_ttft_ms": ttft,
                             "mean_tpot_ms": 9.0,
                             "p99_itl_ms": 11.0,
                         }
+                        for label in cold_verify_labels
+                        for rep in range(t_cold.repeats)
                     ]
                 }
             ),
@@ -920,24 +904,6 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
     cand_f = ev_dir / "cand.json"
     par_f = ev_dir / "parity.json"
     q_f = ev_dir / "lossy-quality.json"
-    for p, tp in ((base_f, 100.0), (cand_f, 145.0)):
-        p.write_text(
-            json.dumps(
-                {
-                    "tiers": [
-                        {
-                            "label": "prefill8k_v",
-                            "repeat": 0,
-                            "output_throughput_tok_s": tp,
-                            "median_ttft_ms": 280.0,
-                            "mean_tpot_ms": 5.0,
-                            "p99_itl_ms": 7.0,
-                        }
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
     par_f.write_text(
         json.dumps(
             {
@@ -962,10 +928,9 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
         source_repo=tmp_path / "src",
         remote_host="gpu-host",
         hardware_profile="sm120-8x6000d-dp2tp4",
+        benchmark_profile="nvfp4-dp2tp4",
         precision_track=PrecisionTrack.LOSSLESS,
     )
-    dec_blocked = evaluate_candidate(load_benchmark(base_f), load_benchmark(cand_f), par_f, t_lossless)
-    assert not dec_blocked.accepted and any("PrecisionTrack.LOSSLESS" in r for r in dec_blocked.reasons)
 
     # CALIBRATED_LOSSY task fails without lossy-quality.json, then passes once calibrated metrics pass!
     t_lossy = ZStepRSITask(
@@ -975,6 +940,29 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
         hardware_profile="sm120-8x6000d-dp2tp4",
         benchmark_profile="nvfp4-dp2tp4",
     )
+    lossy_verify_labels = [item.split(":", 1)[0] for item in t_lossy.verify_tiers.split(";") if item]
+    for p, tp in ((base_f, 100.0), (cand_f, 145.0)):
+        p.write_text(
+            json.dumps(
+                {
+                    "tiers": [
+                        {
+                            "label": label,
+                            "repeat": rep,
+                            "output_throughput_tok_s": tp,
+                            "median_ttft_ms": 280.0,
+                            "mean_tpot_ms": 5.0,
+                            "p99_itl_ms": 7.0,
+                        }
+                        for label in lossy_verify_labels
+                        for rep in range(t_lossy.repeats)
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+    dec_blocked = evaluate_candidate(load_benchmark(base_f), load_benchmark(cand_f), par_f, t_lossless)
+    assert not dec_blocked.accepted and any("PrecisionTrack.LOSSLESS" in r for r in dec_blocked.reasons)
     script_dp2 = ZStepRemoteRunner(t_lossy).benchmark_script(
         "runs/g0001/screen/src", "runs/g0001/screen/metrics.json", t_lossy.screen_tiers, 1, None
     )

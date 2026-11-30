@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import json
 import math
@@ -657,6 +658,149 @@ def compute_paired_round_stats(
     return mean_g, se_g, mean_g - 2.0 * se_g
 
 
+def _expected_tier_labels(tier_spec: str) -> tuple[str, ...]:
+    labels: list[str] = []
+    for item in tier_spec.split(";"):
+        part = item.strip()
+        if not part:
+            continue
+        label = part.split(":", 1)[0].strip()
+        if label and label not in labels:
+            labels.append(label)
+    return tuple(labels)
+
+
+def build_gate_contract(task: ZStepRSITask) -> tuple[dict[str, object], str]:
+    """Build a canonical immutable gate-threshold contract and its SHA256 digest before measurement."""
+    contract: dict[str, object] = {
+        "repeats": task.repeats,
+        "screen_tiers": task.screen_tiers,
+        "verify_tiers": task.verify_tiers,
+        "min_geomean_gain": task.min_geomean_gain,
+        "max_tier_throughput_regression": task.max_tier_throughput_regression,
+        "max_ttft_regression": task.max_ttft_regression,
+        "max_tpot_regression": task.max_tpot_regression,
+        "max_p99_itl_regression": task.max_p99_itl_regression,
+        "max_vram_used_mib": task.max_vram_used_mib,
+        "max_p99_itl_ms": task.max_p99_itl_ms,
+        "max_ttft_ms": task.max_ttft_ms,
+        "max_tier_cv": task.max_tier_cv,
+        "min_paired_se_z": task.min_paired_se_z,
+        "complexity_free_lines": task.complexity_free_lines,
+        "complexity_penalty_weight": task.complexity_penalty_weight,
+        "max_changed_lines": task.max_changed_lines,
+        "precision_track": task.precision_track.value,
+        "max_cross_mode_logit_drift": task.max_cross_mode_logit_drift,
+        "secondary_benchmark_profiles": list(task.secondary_benchmark_profiles),
+        "lossy_quality_gate": (
+            task.lossy_quality_gate.model_dump() if task.lossy_quality_gate is not None else None
+        ),
+    }
+    canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return contract, digest
+
+
+def write_gate_contract(task: ZStepRSITask, evidence_dir: Path) -> str:
+    """Persist the pre-measurement gate contract and SHA256 into `evidence_dir/gate-contract.json`."""
+    contract, digest = build_gate_contract(task)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    (evidence_dir / "gate-contract.json").write_text(
+        json.dumps({"sha256": digest, "contract": contract}, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    return digest
+
+
+def verify_gate_contract(
+    task: ZStepRSITask,
+    evidence_dir: Path,
+    *,
+    expected_sha256: str = "",
+) -> str:
+    """Verify that the active task gate thresholds match the pre-measurement locked contract."""
+    contract_path = evidence_dir / "gate-contract.json"
+    if not contract_path.is_file():
+        raise RuntimeError(f"locked gate contract missing at {contract_path}")
+    try:
+        payload = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"locked gate contract malformed JSON: {exc}") from exc
+    saved_sha = str(payload.get("sha256") or "")
+    saved_contract = payload.get("contract")
+    if not saved_sha or not isinstance(saved_contract, dict):
+        raise RuntimeError("locked gate contract missing sha256 or contract object")
+    rehashed = hashlib.sha256(
+        json.dumps(saved_contract, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if rehashed != saved_sha:
+        raise RuntimeError("locked gate contract file was modified (sha256 mismatch)")
+    if expected_sha256 and saved_sha != expected_sha256:
+        raise RuntimeError(
+            f"locked gate contract sha256 {saved_sha[:12]} does not match archive record {expected_sha256[:12]}"
+        )
+    _, active_sha = build_gate_contract(task)
+    if active_sha != saved_sha:
+        raise RuntimeError(
+            f"active gate thresholds ({active_sha[:12]}) do not match pre-measurement locked "
+            f"gate contract ({saved_sha[:12]})"
+        )
+    return active_sha
+
+
+def validate_monotonic_gate_contract(
+    previous_contract: dict[str, object],
+    next_contract: dict[str, object],
+) -> tuple[bool, list[str]]:
+    """
+    Verify that trusted admission gate thresholds only tighten (never relax) across
+    incumbent evolution unless explicitly overridden by a human operator.
+    """
+    violations: list[str] = []
+    if not previous_contract:
+        return True, violations
+
+    # Lower-bounded thresholds (must not decrease)
+    for key in ("repeats", "min_geomean_gain", "min_paired_se_z"):
+        if key in previous_contract and key in next_contract:
+            prev_v = float(previous_contract[key])  # type: ignore[arg-type]
+            next_v = float(next_contract[key])  # type: ignore[arg-type]
+            if next_v < prev_v:
+                violations.append(f"gate relaxed `{key}` from {prev_v} to {next_v}")
+
+    # Upper-bounded thresholds (must not increase)
+    for key in (
+        "max_tier_throughput_regression",
+        "max_ttft_regression",
+        "max_tpot_regression",
+        "max_p99_itl_regression",
+        "max_tier_cv",
+        "max_cross_mode_logit_drift",
+    ):
+        if key in previous_contract and key in next_contract:
+            prev_v = float(previous_contract[key])  # type: ignore[arg-type]
+            next_v = float(next_contract[key])  # type: ignore[arg-type]
+            if next_v > prev_v:
+                violations.append(f"gate relaxed `{key}` from {prev_v} to {next_v}")
+
+    # Optional hard ceilings (once set, cannot be removed or raised)
+    for key in ("max_vram_used_mib", "max_p99_itl_ms", "max_ttft_ms"):
+        prev_raw = previous_contract.get(key)
+        next_raw = next_contract.get(key)
+        if prev_raw is not None:
+            if next_raw is None:
+                violations.append(f"gate removed hard ceiling `{key}` (was {prev_raw})")
+            elif float(next_raw) > float(prev_raw):  # type: ignore[arg-type]
+                violations.append(f"gate relaxed hard ceiling `{key}` from {prev_raw} to {next_raw}")
+
+    prev_track = str(previous_contract.get("precision_track") or "").strip().lower()
+    next_track = str(next_contract.get("precision_track") or "").strip().lower()
+    if prev_track == PrecisionTrack.LOSSLESS.value and next_track == PrecisionTrack.CALIBRATED_LOSSY.value:
+        violations.append("gate weakened `precision_track` from lossless to calibrated_lossy")
+
+    return not violations, violations
+
+
 def evaluate_candidate(
     baseline: dict[str, list[TierMetric]],
     candidate: dict[str, list[TierMetric]],
@@ -670,6 +814,38 @@ def evaluate_candidate(
         reasons.append("baseline benchmark produced no tier metrics")
     if not candidate:
         reasons.append("candidate benchmark produced no tier metrics")
+
+    expected_labels = _expected_tier_labels(task.verify_tiers)
+    if not expected_labels:
+        reasons.append("task verify_tiers configured no tier labels")
+    expected_label_set = set(expected_labels)
+    expected_repeats = set(range(task.repeats))
+
+    for role_name, grouped in (("baseline", baseline), ("candidate", candidate)):
+        for label in expected_labels:
+            if label not in grouped:
+                reasons.append(f"{role_name} missing configured verify tier {label}")
+                continue
+            rows = grouped[label]
+            rep_list = [r.repeat for r in rows]
+            rep_set = set(rep_list)
+            if len(rep_list) != len(rep_set):
+                reasons.append(f"{role_name} {label} has duplicate repeat entries ({rep_list})")
+            missing_reps = sorted(expected_repeats - rep_set)
+            if missing_reps:
+                reasons.append(
+                    f"{role_name} {label} missing repeat(s) {missing_reps} "
+                    f"(expected {task.repeats} repeats)"
+                )
+            extra_reps = sorted(rep_set - expected_repeats)
+            if extra_reps:
+                reasons.append(
+                    f"{role_name} {label} has unexpected repeat(s) {extra_reps} "
+                    f"(expected 0..{task.repeats - 1})"
+                )
+        for unexpected_label in sorted(set(grouped) - expected_label_set):
+            reasons.append(f"{role_name} reported unconfigured verify tier {unexpected_label}")
+
     labels = sorted(set(baseline) & set(candidate))
     for label in sorted(set(baseline) - set(candidate)):
         reasons.append(f"candidate missing tier {label}")
@@ -807,13 +983,19 @@ def evaluate_candidate(
 
     paired = compute_paired_round_stats(baseline, candidate)
     paired_lcb_2se = paired[2] if paired is not None else None
-    if paired is not None and task.min_paired_se_z > 0.0:
-        mean_g, se_g, _ = paired
-        threshold = task.min_paired_se_z * se_g
-        if mean_g <= threshold:
+    if task.min_paired_se_z > 0.0:
+        if paired is None:
             reasons.append(
-                f"paired round mean gain {mean_g:+.2%} <= {task.min_paired_se_z:.1f}*SE ({threshold:.2%})"
+                f"paired round statistics unavailable for min_paired_se_z={task.min_paired_se_z:.2f} "
+                f"(requires >=2 complete paired repeats across all tiers)"
             )
+        else:
+            mean_g, se_g, _ = paired
+            threshold = task.min_paired_se_z * se_g
+            if mean_g <= threshold:
+                reasons.append(
+                    f"paired round mean gain {mean_g:+.2%} <= {task.min_paired_se_z:.1f}*SE ({threshold:.2%})"
+                )
 
     lcb_suffix = f", lcb_2se={paired_lcb_2se:+.2%}" if paired_lcb_2se is not None else ""
     metric_delta = (

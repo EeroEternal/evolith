@@ -138,7 +138,7 @@ class ZStepRSITask(BaseModel):
     local_timeout_sec: int = Field(default=600, ge=1)
     remote_timeout_sec: int = Field(default=7200, ge=60)
     max_gpu_idle_mib: int = Field(default=32, ge=0)
-    repeats: int = Field(default=3, ge=1)
+    repeats: int = Field(default=4, ge=1)
     min_geomean_gain: float = 0.03
     max_tier_throughput_regression: float = 0.03
     max_ttft_regression: float = 0.05
@@ -151,7 +151,7 @@ class ZStepRSITask(BaseModel):
     lossy_quality_gate: LossyQualityGateSpec | None = None
     lossy_quality_report_path: Path | None = None
     max_tier_cv: float = Field(default=0.10, ge=0.0)
-    min_paired_se_z: float = Field(default=0.0, ge=0.0)
+    min_paired_se_z: float = Field(default=2.0, ge=0.0)
     max_screen_throughput_regression: float = 0.02
     max_screen_latency_regression: float = 0.08
     min_screen_gain: float | None = None

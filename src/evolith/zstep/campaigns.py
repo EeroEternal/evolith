@@ -1,9 +1,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 
 from evolith.models import EvolutionPlane
 from evolith.zstep.task import ZStepRSITask
+
+
+@dataclass(frozen=True)
+class WorkloadBottleneckObservation:
+    """Measured workload cost signal used to rank supported campaigns."""
+
+    bottleneck_key: str
+    measured_cost_share: float
+    evidence: str = ""
+
+
+@dataclass(frozen=True)
+class ArchivedNicheOutcome:
+    """Aggregated historical archive outcomes for a campaign niche."""
+
+    niche_key: str
+    attempts: int
+    accepted: int
+    rejected: int
+    best_gain: float
+    mean_gain: float
 
 
 @dataclass(frozen=True)
@@ -20,6 +43,15 @@ class CampaignSpec:
     max_changed_lines: int
     blueprint: str
     extra_pinned_files: tuple[str, ...] = ()
+    target_bottlenecks: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CampaignSelectionDecision:
+    selected: CampaignSpec | None
+    rationale: str
+    ranked_candidates: tuple[dict[str, object], ...] = ()
+    capability_gap: dict[str, object] | None = None
 
 
 CAMPAIGNS: tuple[CampaignSpec, ...] = (
@@ -54,6 +86,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "buffers and `start_events[parity]`/`end_events[parity]` so `launch(step N+1)` never overwrites "
             "buffers still read by `step N`."
         ),
+        target_bottlenecks=("device_decode", "host_staging", "engram_lookup"),
     ),
     CampaignSpec(
         campaign_id="t1-2-dispatch-buckets",
@@ -86,6 +119,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "coverage, bounds (`num_seqs <= bucket <= max_bucket`), monotonicity, idempotence, and "
             "128-bit vector alignment (`% 8 == 0`) before GPU execution."
         ),
+        target_bottlenecks=("dispatch_buckets", "allreduce_crossover", "decode_padding"),
     ),
     CampaignSpec(
         campaign_id="t1-3-chunked-prefill",
@@ -108,6 +142,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "while `c128` protects `p99_itl_ms` and `mean_tpot_ms` from prefill head-of-line stalls.\n"
             "  - Preserve all `zs-scheduler` RAII slot/KV reservation & `chunked_schedule` exposure invariants."
         ),
+        target_bottlenecks=("chunked_prefill", "prefill_hol", "mixed_step_itl"),
     ),
     CampaignSpec(
         campaign_id="t2-1-step-overlap",
@@ -134,6 +169,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "until `finish(step N)` stop-evidence; `QUARANTINED`/`signal_abort()` on unstopped timeout)."
         ),
         extra_pinned_files=("crates/zs-kv/src/lib.rs",),
+        target_bottlenecks=("host_step_bubble", "host_staging"),
     ),
     CampaignSpec(
         campaign_id="t2-2-sm120-fusion",
@@ -164,6 +200,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "    3. `algebraic_coord_over_identity_tensor`: compute logical `(row, col)` from `(lane, idx)` "
             "bit-shifts instead of keeping CuTe `identity_tensor` registers live across loops."
         ),
+        target_bottlenecks=("kernel_fusion", "router_overhead", "norm_quant"),
     ),
     CampaignSpec(
         campaign_id="t2-3-spec-decode-graph",
@@ -198,6 +235,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "on timeout without GPU step completion evidence."
         ),
         extra_pinned_files=("crates/zs-kv/src/lib.rs",),
+        target_bottlenecks=("spec_decode", "spec_verify_overhead"),
     ),
     CampaignSpec(
         campaign_id="t2-4-agent-adaptive-kv-sched",
@@ -227,6 +265,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "holdout validation, solve the quadratic prefill chunk cap under `cached_tokens`, and clamp "
             "pure-prefill mixed steps to `max_mixed_step_tokens` (`3072`) so SM120 stays on `shm_v5_pxb`."
         ),
+        target_bottlenecks=("prefix_cache_miss", "longctx_itl", "chunked_prefill"),
     ),
 )
 
@@ -242,28 +281,311 @@ def list_campaigns() -> tuple[CampaignSpec, ...]:
     return CAMPAIGNS
 
 
-def resolve_campaign(
+def summarize_archive_outcomes(
+    rows: list[dict[str, object]],
+) -> dict[str, ArchivedNicheOutcome]:
+    """Aggregate historical candidate archive rows by `niche_key`."""
+    grouped: dict[str, list[dict[str, object]]] = {}
+    for row in rows:
+        niche = str(row.get("niche_key", "")).strip()
+        if not niche:
+            continue
+        grouped.setdefault(niche, []).append(row)
+    summaries: dict[str, ArchivedNicheOutcome] = {}
+    for niche, items in grouped.items():
+        accepted = sum(1 for item in items if str(item.get("status", "")) == "accepted")
+        rejected = sum(
+            1
+            for item in items
+            if str(item.get("status", ""))
+            in ("local_rejected", "screen_rejected", "verify_rejected", "failed")
+        )
+        gains = [
+            float(item["geomean_gain"])
+            for item in items
+            if isinstance(item.get("geomean_gain"), (int, float))
+        ]
+        best_gain = max(gains) if gains else 0.0
+        mean_gain = (sum(gains) / len(gains)) if gains else 0.0
+        summaries[niche] = ArchivedNicheOutcome(
+            niche_key=niche,
+            attempts=len(items),
+            accepted=accepted,
+            rejected=rejected,
+            best_gain=best_gain,
+            mean_gain=mean_gain,
+        )
+    return summaries
+
+
+def extract_workload_observations(
+    candidate_dir: Path | None = None,
+    baseline_screen_metrics: Path | None = None,
+) -> list[WorkloadBottleneckObservation]:
+    """Derive measured workload bottleneck observations from baseline screen telemetry and audit profiles."""
+    raw_weights: dict[str, tuple[float, list[str]]] = {}
+
+    def _add(key: str, weight: float, note: str) -> None:
+        if weight <= 0.0:
+            return
+        prev_w, prev_notes = raw_weights.get(key, (0.0, []))
+        raw_weights[key] = (prev_w + weight, [*prev_notes, note])
+
+    if baseline_screen_metrics is not None and baseline_screen_metrics.is_file():
+        try:
+            payload = json.loads(baseline_screen_metrics.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+        tiers = payload.get("tiers", []) if isinstance(payload, dict) else []
+        if isinstance(tiers, list):
+            for row in tiers:
+                if not isinstance(row, dict):
+                    continue
+                label = str(row.get("label", "tier"))
+                tpot = float(row.get("mean_tpot_ms") or 0.0)
+                p99_itl = float(row.get("p99_itl_ms") or 0.0)
+                ttft = float(row.get("median_ttft_ms") or 0.0)
+                if tpot > 0.0 and p99_itl > 0.0:
+                    tail_ratio = p99_itl / tpot
+                    if tail_ratio > 2.5:
+                        _add(
+                            "chunked_prefill",
+                            min(1.0, (tail_ratio - 2.0) * 0.25),
+                            f"{label} p99_itl/tpot={tail_ratio:.2f}x ({p99_itl:.1f}/{tpot:.1f}ms)",
+                        )
+                acc_len = row.get("mean_acceptance_length")
+                if isinstance(acc_len, (int, float)) and float(acc_len) > 0.0:
+                    _add(
+                        "spec_decode",
+                        0.45,
+                        f"{label} mean_acceptance_length={float(acc_len):.2f}",
+                    )
+                hit_rate = row.get("prefix_cache_hit_rate")
+                if isinstance(hit_rate, (int, float)) and float(hit_rate) < 0.5 and ttft > 200.0:
+                    _add(
+                        "prefix_cache_miss",
+                        min(0.6, (0.5 - float(hit_rate)) + 0.15),
+                        f"{label} prefix_cache_hit_rate={float(hit_rate):.2%}, ttft={ttft:.1f}ms",
+                    )
+                steps = row.get("steps")
+                overlapped = row.get("overlapped_decode_steps")
+                if isinstance(steps, int) and steps > 0 and isinstance(overlapped, int):
+                    overlap_ratio = overlapped / steps
+                    if overlap_ratio < 0.8:
+                        _add(
+                            "host_step_bubble",
+                            min(0.6, 1.0 - overlap_ratio),
+                            f"{label} overlap_ratio={overlap_ratio:.2%}",
+                        )
+
+    if candidate_dir is not None:
+        ar_path = candidate_dir / "docs/benchmarks/step_05b_pcie_allreduce_8gpu.json"
+        if ar_path.is_file():
+            try:
+                ar_data = json.loads(ar_path.read_text(encoding="utf-8"))
+                shm_rows = ar_data.get("host_mapped_shm", {}).get("results", {})
+                if isinstance(shm_rows, dict):
+                    t4096 = shm_rows.get("4096", {})
+                    if isinstance(t4096, dict) and t4096.get("80_call_budget_ms"):
+                        budget_ms = float(t4096["80_call_budget_ms"])
+                        _add(
+                            "allreduce_crossover",
+                            min(0.8, budget_ms / 100.0),
+                            f"step_05b T4096 80-call shm budget={budget_ms:.2f}ms",
+                        )
+            except (OSError, ValueError, TypeError):
+                pass
+        moe_path = candidate_dir / "docs/benchmarks/step_03_moe_mxfp4_sm120.json"
+        if moe_path.is_file():
+            try:
+                moe_data = json.loads(moe_path.read_text(encoding="utf-8"))
+                router = moe_data.get("router", {}).get("with_correction_bias", {})
+                if isinstance(router, dict):
+                    r48 = router.get("48", {})
+                    if isinstance(r48, dict) and r48.get("latency_us"):
+                        lat_us = float(r48["latency_us"])
+                        _add(
+                            "router_overhead",
+                            min(0.4, lat_us / 500.0),
+                            f"step_03 router T48={lat_us:.1f}us",
+                        )
+            except (OSError, ValueError, TypeError):
+                pass
+
+    total_w = sum(w for w, _ in raw_weights.values())
+    if total_w <= 0.0:
+        return []
+    observations = [
+        WorkloadBottleneckObservation(
+            bottleneck_key=key,
+            measured_cost_share=round(weight / total_w, 4),
+            evidence="; ".join(notes),
+        )
+        for key, (weight, notes) in raw_weights.items()
+    ]
+    observations.sort(key=lambda item: (-item.measured_cost_share, item.bottleneck_key))
+    return observations
+
+
+def select_campaign(
     campaign_selector: str,
     blocked_niches: dict[str, list[str]] | None = None,
-) -> CampaignSpec | None:
+    *,
+    observations: list[WorkloadBottleneckObservation] | None = None,
+    archive_outcomes: dict[str, ArchivedNicheOutcome] | None = None,
+) -> CampaignSelectionDecision:
     """
-    Resolves a campaign selector (`'none'`, `'auto'`, or a campaign ID/alias like `'t1-1'`).
-    In `'auto'` mode, selects the highest-ROI campaign whose primary niche has not been
-    frozen by the Premise 2-Strike circuit breaker.
+    Selects a campaign and records why it won (or reports an explicit capability gap
+    when the largest measured workload bottleneck is unsupported).
     """
     key = campaign_selector.strip().lower()
     if not key or key == "none":
-        return None
-    if key == "auto":
-        blocked = blocked_niches or {}
-        for spec in CAMPAIGNS:
-            if spec.primary_niche_key not in blocked:
-                return spec
-        return None
-    if key not in _CAMPAIGN_LOOKUP:
-        valid = ", ".join(["auto", "none", *[c.campaign_id for c in CAMPAIGNS]])
-        raise ValueError(f"Unknown campaign `{campaign_selector}`; valid options: {valid}")
-    return _CAMPAIGN_LOOKUP[key]
+        return CampaignSelectionDecision(
+            selected=None,
+            rationale="campaign selector is 'none'; running unconstrained search",
+        )
+    if key != "auto":
+        if key not in _CAMPAIGN_LOOKUP:
+            valid = ", ".join(["auto", "none", *[c.campaign_id for c in CAMPAIGNS]])
+            raise ValueError(f"Unknown campaign `{campaign_selector}`; valid options: {valid}")
+        spec = _CAMPAIGN_LOOKUP[key]
+        return CampaignSelectionDecision(
+            selected=spec,
+            rationale=f"explicitly requested campaign `{spec.campaign_id}`",
+        )
+
+    blocked = blocked_niches or {}
+    available = [spec for spec in CAMPAIGNS if spec.primary_niche_key not in blocked]
+    if not available:
+        return CampaignSelectionDecision(
+            selected=None,
+            rationale="all supported campaigns are blocked by the premise strike breaker",
+        )
+
+    obs_list = [o for o in (observations or []) if o.measured_cost_share > 0.0]
+    outcomes = archive_outcomes or {}
+
+    if not obs_list and not outcomes:
+        winner = available[0]
+        return CampaignSelectionDecision(
+            selected=winner,
+            rationale=(
+                f"no workload observations or archive outcomes provided; "
+                f"selected first unblocked campaign `{winner.campaign_id}` ({winner.priority_rank})"
+            ),
+            ranked_candidates=tuple(
+                {
+                    "campaign_id": spec.campaign_id,
+                    "workload_score": 0.0,
+                    "archive_adjustment": 0.0,
+                    "total_score": 0.0,
+                    "matched_bottlenecks": [],
+                }
+                for spec in available
+            ),
+        )
+
+    capability_gap: dict[str, object] | None = None
+    if obs_list:
+        top_obs = max(obs_list, key=lambda o: o.measured_cost_share)
+        all_supported_for_top = [
+            spec for spec in CAMPAIGNS if top_obs.bottleneck_key in spec.target_bottlenecks
+        ]
+        unblocked_for_top = [
+            spec for spec in available if top_obs.bottleneck_key in spec.target_bottlenecks
+        ]
+        if not unblocked_for_top:
+            if all_supported_for_top:
+                gap_reason = (
+                    f"largest measured bottleneck `{top_obs.bottleneck_key}` "
+                    f"(cost_share={top_obs.measured_cost_share:.2%}) is only covered by "
+                    f"blocked campaign(s): {[s.campaign_id for s in all_supported_for_top]}"
+                )
+            else:
+                gap_reason = (
+                    f"largest measured bottleneck `{top_obs.bottleneck_key}` "
+                    f"(cost_share={top_obs.measured_cost_share:.2%}) is unsupported by any campaign"
+                )
+            capability_gap = {
+                "bottleneck_key": top_obs.bottleneck_key,
+                "measured_cost_share": top_obs.measured_cost_share,
+                "evidence": top_obs.evidence,
+                "reason": gap_reason,
+            }
+
+    scored: list[tuple[float, float, int, CampaignSpec, dict[str, object]]] = []
+    for idx, spec in enumerate(available):
+        matched = [o for o in obs_list if o.bottleneck_key in spec.target_bottlenecks]
+        workload_score = sum(o.measured_cost_share for o in matched)
+        hist = outcomes.get(spec.primary_niche_key)
+        archive_adj = 0.0
+        if hist is not None and hist.attempts > 0:
+            if hist.accepted > 0 and hist.best_gain > 0.0:
+                accept_rate = hist.accepted / hist.attempts
+                archive_adj = min(0.25, hist.best_gain * 2.0) * accept_rate
+            elif hist.rejected >= 2 and hist.accepted == 0:
+                archive_adj = -min(0.45, 0.15 * hist.rejected)
+        total_score = workload_score + archive_adj
+        entry: dict[str, object] = {
+            "campaign_id": spec.campaign_id,
+            "workload_score": round(workload_score, 4),
+            "archive_adjustment": round(archive_adj, 4),
+            "total_score": round(total_score, 4),
+            "matched_bottlenecks": [o.bottleneck_key for o in matched],
+        }
+        scored.append((total_score, workload_score, -idx, spec, entry))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    ranked_entries = tuple(item[4] for item in scored)
+    best_total, best_workload, _, winner, winner_entry = scored[0]
+
+    # If workload observations exist and NO unblocked campaign matches ANY measured bottleneck,
+    # report the capability gap explicitly instead of fabricating an unrelated campaign target.
+    if obs_list and best_workload <= 0.0 and capability_gap is not None:
+        return CampaignSelectionDecision(
+            selected=None,
+            rationale=(
+                f"capability gap: {capability_gap['reason']}; "
+                "no unblocked supported campaign matches any observed workload bottleneck"
+            ),
+            ranked_candidates=ranked_entries,
+            capability_gap=capability_gap,
+        )
+
+    matched_str = ", ".join(winner_entry["matched_bottlenecks"]) or "archive_outcomes"  # type: ignore[arg-type]
+    rationale = (
+        f"selected `{winner.campaign_id}` (total_score={best_total:+.4f}, "
+        f"workload_score={best_workload:.4f}, archive_adjustment={winner_entry['archive_adjustment']:+.4f}, "
+        f"drivers=[{matched_str}])"
+    )
+    if capability_gap is not None:
+        rationale = f"{rationale}; CAPABILITY_GAP reported: {capability_gap['reason']}"
+    return CampaignSelectionDecision(
+        selected=winner,
+        rationale=rationale,
+        ranked_candidates=ranked_entries,
+        capability_gap=capability_gap,
+    )
+
+
+def resolve_campaign(
+    campaign_selector: str,
+    blocked_niches: dict[str, list[str]] | None = None,
+    *,
+    observations: list[WorkloadBottleneckObservation] | None = None,
+    archive_outcomes: dict[str, ArchivedNicheOutcome] | None = None,
+) -> CampaignSpec | None:
+    """
+    Resolves a campaign selector (`'none'`, `'auto'`, or a campaign ID/alias like `'t1-1'`).
+    In `'auto'` mode, ranks unblocked campaigns using measured workload observations and
+    archived outcomes (falling back to static priority order when neither is supplied).
+    """
+    return select_campaign(
+        campaign_selector,
+        blocked_niches,
+        observations=observations,
+        archive_outcomes=archive_outcomes,
+    ).selected
 
 
 def apply_campaign_to_task(task: ZStepRSITask, spec: CampaignSpec | None) -> ZStepRSITask:

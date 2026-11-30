@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -23,7 +24,19 @@ _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("stage", "TEXT NOT NULL DEFAULT 'propose'"),
     ("baseline_hash", "TEXT NOT NULL DEFAULT ''"),
     ("upstream_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("origin", "TEXT NOT NULL DEFAULT 'proposer'"),
+    ("gate_contract_sha256", "TEXT NOT NULL DEFAULT ''"),
+    ("gpu_hours", "REAL NOT NULL DEFAULT 0"),
 )
+
+
+def compute_patch_stack_hash(patches: list[bytes]) -> str:
+    """Compute a deterministic SHA256 digest of the ordered accepted patch stack."""
+    hasher = hashlib.sha256()
+    for patch in patches:
+        hasher.update(len(patch).to_bytes(8, "big"))
+        hasher.update(patch)
+    return hasher.hexdigest()
 
 
 _NOISE_TAIL_TOKENS: tuple[str, ...] = (
@@ -179,6 +192,53 @@ class ZStepArchive:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS baseline_overrides (
+                override_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                previous_sha TEXT NOT NULL DEFAULT '',
+                new_sha TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                active_gate_config TEXT NOT NULL,
+                gate_contract_sha256 TEXT NOT NULL DEFAULT '',
+                candidate_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS incumbents (
+                incumbent_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                upstream_sha TEXT NOT NULL DEFAULT '',
+                patch_stack_hash TEXT NOT NULL,
+                gate_contract_sha256 TEXT NOT NULL DEFAULT '',
+                gate_contract_json TEXT NOT NULL DEFAULT '{}',
+                parent_incumbent_id INTEGER,
+                candidate_id TEXT NOT NULL DEFAULT '',
+                event_kind TEXT NOT NULL,
+                is_anchor INTEGER NOT NULL DEFAULT 0,
+                verified_vs_previous INTEGER NOT NULL DEFAULT 1,
+                geomean_gain_vs_previous REAL NOT NULL DEFAULT 0,
+                verified_vs_anchor_gain REAL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS anchor_checks (
+                check_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                incumbent_id INTEGER NOT NULL,
+                anchor_incumbent_id INTEGER NOT NULL,
+                measured_gain_vs_anchor REAL NOT NULL,
+                passed INTEGER NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         self._conn.commit()
 
     def _log_event(
@@ -225,13 +285,17 @@ class ZStepArchive:
         generation: int,
         parent_id: str | None,
         evidence_dir: str = "",
+        *,
+        origin: str = "proposer",
+        gate_contract_sha256: str = "",
     ) -> None:
         """Records a candidate slot immediately before running the proposer so failed proposals never leave unindexed ghost directories."""
         self._conn.execute(
             """
             INSERT OR IGNORE INTO candidates (
-                candidate_id, generation, parent_id, patch, source_hash, status, evidence_dir, stage
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'propose')
+                candidate_id, generation, parent_id, patch, source_hash, status,
+                evidence_dir, stage, origin, gate_contract_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'propose', ?, ?)
             """,
             (
                 candidate_id,
@@ -241,6 +305,8 @@ class ZStepArchive:
                 "",
                 CandidateStatus.PROPOSED.value,
                 evidence_dir,
+                origin,
+                gate_contract_sha256,
             ),
         )
         self._log_event(
@@ -248,6 +314,7 @@ class ZStepArchive:
             "register_attempt",
             stage="propose",
             status=CandidateStatus.PROPOSED.value,
+            detail=f"origin={origin}",
         )
         self._conn.commit()
 
@@ -268,6 +335,8 @@ class ZStepArchive:
         evidence_dir: str = "",
         baseline_hash: str = "",
         upstream_sha: str = "",
+        origin: str = "proposer",
+        gate_contract_sha256: str = "",
     ) -> None:
         files_json = json.dumps(list(changed_files))
         self._conn.execute(
@@ -275,8 +344,9 @@ class ZStepArchive:
             INSERT INTO candidates (
                 candidate_id, generation, parent_id, patch, source_hash, status,
                 evidence_dir, plane, niche_key, changed_lines, changed_files,
-                hypothesis, patch_summary, stage, baseline_hash, upstream_sha
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?)
+                hypothesis, patch_summary, stage, baseline_hash, upstream_sha,
+                origin, gate_contract_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 patch = excluded.patch,
                 source_hash = excluded.source_hash,
@@ -290,7 +360,9 @@ class ZStepArchive:
                 patch_summary = excluded.patch_summary,
                 stage = 'local',
                 baseline_hash = CASE WHEN excluded.baseline_hash != '' THEN excluded.baseline_hash ELSE candidates.baseline_hash END,
-                upstream_sha = CASE WHEN excluded.upstream_sha != '' THEN excluded.upstream_sha ELSE candidates.upstream_sha END
+                upstream_sha = CASE WHEN excluded.upstream_sha != '' THEN excluded.upstream_sha ELSE candidates.upstream_sha END,
+                origin = CASE WHEN excluded.origin != '' THEN excluded.origin ELSE candidates.origin END,
+                gate_contract_sha256 = CASE WHEN excluded.gate_contract_sha256 != '' THEN excluded.gate_contract_sha256 ELSE candidates.gate_contract_sha256 END
             """,
             (
                 candidate_id,
@@ -308,6 +380,8 @@ class ZStepArchive:
                 patch_summary,
                 baseline_hash,
                 upstream_sha,
+                origin,
+                gate_contract_sha256,
             ),
         )
         self._log_event(
@@ -423,6 +497,7 @@ class ZStepArchive:
         geomean_gain: float | None = None,
         net_gate_ratio: float | None = None,
         metric_delta: str | None = None,
+        gpu_hours: float | None = None,
     ) -> None:
         compact_reason = (
             _summarize_failure_reason(failure_reason) if failure_reason.strip() else ""
@@ -438,6 +513,9 @@ class ZStepArchive:
         if metric_delta is not None:
             fields.append("metric_delta = ?")
             params.append(metric_delta)
+        if gpu_hours is not None and gpu_hours >= 0.0:
+            fields.append("gpu_hours = ?")
+            params.append(gpu_hours)
         params.append(candidate_id)
         self._conn.execute(
             f"UPDATE candidates SET {', '.join(fields)} WHERE candidate_id = ?",
@@ -460,12 +538,15 @@ class ZStepArchive:
         *,
         net_gate_ratio: float = 1.0,
         metric_delta: str = "",
+        gpu_hours: float | None = None,
+        gate_contract_json: str = "",
     ) -> None:
         self._conn.execute(
             """
             UPDATE candidates
             SET status = ?, evidence_dir = ?, geomean_gain = ?, net_gate_ratio = ?,
                 metric_delta = CASE WHEN ? != '' THEN ? ELSE metric_delta END,
+                gpu_hours = CASE WHEN ? IS NOT NULL AND ? >= 0 THEN ? ELSE gpu_hours END,
                 failure_reason = '', stage = 'done'
             WHERE candidate_id = ?
             """,
@@ -476,6 +557,9 @@ class ZStepArchive:
                 net_gate_ratio,
                 metric_delta,
                 metric_delta,
+                gpu_hours,
+                gpu_hours,
+                gpu_hours,
                 candidate_id,
             ),
         )
@@ -488,6 +572,24 @@ class ZStepArchive:
         )
         self._conn.commit()
         self._sync_stepping_stone(candidate_id)
+        row = self._conn.execute(
+            "SELECT upstream_sha, gate_contract_sha256 FROM candidates WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row is not None:
+            upstream_sha = str(row["upstream_sha"] or "")
+            gate_sha = str(row["gate_contract_sha256"] or "")
+            patches = self.accepted_patches(upstream_sha=upstream_sha or None)
+            self.record_incumbent(
+                upstream_sha=upstream_sha,
+                patch_stack_hash=compute_patch_stack_hash(patches),
+                gate_contract_sha256=gate_sha,
+                gate_contract_json=gate_contract_json,
+                candidate_id=candidate_id,
+                event_kind="promotion",
+                geomean_gain_vs_previous=geomean_gain,
+                note=metric_delta,
+            )
 
     def get_candidate(self, candidate_id: str) -> dict[str, object]:
         row = self._conn.execute(
@@ -658,3 +760,367 @@ class ZStepArchive:
 
     def list_envelope_gaps(self) -> list[EnvelopeGap]:
         return self.envelope_log.list_gaps()
+
+    def record_manual_override(
+        self,
+        *,
+        new_sha: str,
+        reason: str,
+        active_gate_config: dict[str, object],
+        previous_sha: str = "",
+        candidate_id: str = "",
+    ) -> dict[str, object]:
+        """Record an explicit append-only manual baseline override with rationale and active gate thresholds."""
+        clean_sha = new_sha.strip()
+        clean_reason = reason.strip()
+        if not clean_sha:
+            raise ValueError("manual baseline override requires a non-empty new_sha")
+        if not clean_reason:
+            raise ValueError("manual baseline override requires a non-empty reason")
+        canonical_gate = json.dumps(active_gate_config, sort_keys=True, separators=(",", ":"))
+        gate_sha = hashlib.sha256(canonical_gate.encode("utf-8")).hexdigest()
+        cur = self._conn.execute(
+            """
+            INSERT INTO baseline_overrides (
+                previous_sha, new_sha, reason, active_gate_config, gate_contract_sha256, candidate_id
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                previous_sha.strip(),
+                clean_sha,
+                clean_reason,
+                canonical_gate,
+                gate_sha,
+                candidate_id.strip(),
+            ),
+        )
+        override_id = int(cur.lastrowid or 0)
+        self._log_event(
+            candidate_id.strip() or f"override-{override_id}",
+            "manual_baseline_override",
+            stage="baseline",
+            status="override",
+            detail=f"{previous_sha.strip() or '<none>'} -> {clean_sha}: {clean_reason}",
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM baseline_overrides WHERE override_id = ?", (override_id,)
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def list_baseline_overrides(self) -> list[dict[str, object]]:
+        rows = self._conn.execute(
+            "SELECT * FROM baseline_overrides ORDER BY override_id ASC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def verify_baseline_lineage(self, upstream_sha: str) -> tuple[bool, str]:
+        """
+        Verify that `upstream_sha` is either the initial archive baseline, matches an
+        accepted lineage SHA, or was explicitly recorded via `record_manual_override`.
+        """
+        clean_sha = upstream_sha.strip()
+        if not clean_sha:
+            return True, "no upstream_sha provided"
+        known_shas = [
+            str(row["upstream_sha"])
+            for row in self._conn.execute(
+                "SELECT DISTINCT upstream_sha FROM candidates WHERE upstream_sha != ''"
+            ).fetchall()
+        ]
+        override_shas = [
+            str(row["new_sha"])
+            for row in self._conn.execute(
+                "SELECT new_sha FROM baseline_overrides ORDER BY override_id ASC"
+            ).fetchall()
+        ]
+        if not known_shas and not override_shas:
+            return True, f"initial baseline {clean_sha}"
+        if clean_sha in known_shas or clean_sha in override_shas:
+            return True, f"baseline {clean_sha} is anchored in archive lineage"
+        latest_prev = override_shas[-1] if override_shas else known_shas[-1]
+        return (
+            False,
+            f"unrecorded baseline advance from `{latest_prev}` to `{clean_sha}` without "
+            "an ACCEPTED archive lineage entry or explicit manual override record",
+        )
+
+    def origin_stats(self) -> dict[str, object]:
+        """Compute autonomous vs human-override patch attribution ratios across archived candidates."""
+        rows = self.list_candidates()
+        by_origin: dict[str, dict[str, int]] = {}
+        total_accepted = 0
+        autonomous_accepted = 0
+        autonomous_origins = {"proposer", "scout_synthesized"}
+        for row in rows:
+            origin = str(row.get("origin") or "proposer").strip() or "proposer"
+            bucket = by_origin.setdefault(origin, {"attempts": 0, "accepted": 0})
+            bucket["attempts"] += 1
+            if str(row.get("status", "")) == CandidateStatus.ACCEPTED.value:
+                bucket["accepted"] += 1
+                total_accepted += 1
+                if origin in autonomous_origins:
+                    autonomous_accepted += 1
+        ratio = (autonomous_accepted / total_accepted) if total_accepted > 0 else 0.0
+        return {
+            "total_candidates": len(rows),
+            "total_accepted": total_accepted,
+            "autonomous_accepted": autonomous_accepted,
+            "autonomous_accepted_ratio": round(ratio, 4),
+            "by_origin": by_origin,
+            "manual_overrides": len(self.list_baseline_overrides()),
+        }
+
+    def record_incumbent(
+        self,
+        *,
+        upstream_sha: str,
+        patch_stack_hash: str,
+        gate_contract_sha256: str = "",
+        gate_contract_json: str = "",
+        candidate_id: str = "",
+        event_kind: str = "promotion",
+        is_anchor: bool = False,
+        verified_vs_previous: bool = True,
+        geomean_gain_vs_previous: float = 0.0,
+        note: str = "",
+    ) -> dict[str, object]:
+        """Record an explicit incumbent triple `(upstream_sha, patch_stack_hash, gate_contract_sha256)`."""
+        prev = self.current_incumbent()
+        parent_inc_id = int(prev["incumbent_id"]) if prev is not None else None
+        anchor_flag = 1 if (is_anchor or prev is None and event_kind == "initial_anchor") else 0
+        cur = self._conn.execute(
+            """
+            INSERT INTO incumbents (
+                upstream_sha, patch_stack_hash, gate_contract_sha256, gate_contract_json,
+                parent_incumbent_id, candidate_id, event_kind, is_anchor,
+                verified_vs_previous, geomean_gain_vs_previous, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                upstream_sha.strip(),
+                patch_stack_hash.strip(),
+                gate_contract_sha256.strip(),
+                gate_contract_json or "{}",
+                parent_inc_id,
+                candidate_id.strip(),
+                event_kind.strip(),
+                anchor_flag,
+                1 if verified_vs_previous else 0,
+                float(geomean_gain_vs_previous),
+                note.strip()[:500],
+            ),
+        )
+        inc_id = int(cur.lastrowid or 0)
+        self._log_event(
+            candidate_id.strip() or f"incumbent-{inc_id}",
+            f"incumbent_{event_kind.strip()}",
+            stage="incumbent",
+            status="active",
+            detail=(
+                f"sha={upstream_sha.strip() or '-'} stack={patch_stack_hash[:12]} "
+                f"gate={gate_contract_sha256[:12] or '-'}"
+            ),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM incumbents WHERE incumbent_id = ?", (inc_id,)
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def ensure_initial_anchor(
+        self,
+        *,
+        upstream_sha: str,
+        gate_contract_sha256: str = "",
+        gate_contract_json: str = "",
+    ) -> dict[str, object]:
+        """Ensure the archive has an immutable initial frozen anchor incumbent."""
+        existing = self.anchor_incumbent()
+        if existing is not None:
+            return existing
+        return self.record_incumbent(
+            upstream_sha=upstream_sha,
+            patch_stack_hash=compute_patch_stack_hash([]),
+            gate_contract_sha256=gate_contract_sha256,
+            gate_contract_json=gate_contract_json,
+            event_kind="initial_anchor",
+            is_anchor=True,
+            verified_vs_previous=True,
+            geomean_gain_vs_previous=0.0,
+            note="initial frozen anchor baseline",
+        )
+
+    def current_incumbent(self) -> dict[str, object] | None:
+        row = self._conn.execute(
+            "SELECT * FROM incumbents ORDER BY incumbent_id DESC LIMIT 1"
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def anchor_incumbent(self) -> dict[str, object] | None:
+        row = self._conn.execute(
+            "SELECT * FROM incumbents WHERE is_anchor = 1 ORDER BY incumbent_id ASC LIMIT 1"
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_incumbents(self) -> list[dict[str, object]]:
+        rows = self._conn.execute(
+            "SELECT * FROM incumbents ORDER BY incumbent_id ASC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_rebase(
+        self,
+        *,
+        new_upstream_sha: str,
+        gate_contract_sha256: str,
+        gate_contract_json: str = "{}",
+        verified_non_regression: bool,
+        rebase_geomean_gain: float,
+        new_patches: list[bytes] | None = None,
+        note: str = "",
+    ) -> dict[str, object]:
+        """
+        Advance the incumbent onto a rebased upstream SHA only after verifying
+        that the new baseline does not regress against the previous incumbent.
+        """
+        if not new_upstream_sha.strip():
+            raise ValueError("rebase requires a non-empty new_upstream_sha")
+        if not verified_non_regression:
+            raise ValueError(
+                "rebase refused: new baseline must be verified non-regressing against previous incumbent"
+            )
+        stack_hash = compute_patch_stack_hash(new_patches or [])
+        return self.record_incumbent(
+            upstream_sha=new_upstream_sha,
+            patch_stack_hash=stack_hash,
+            gate_contract_sha256=gate_contract_sha256,
+            gate_contract_json=gate_contract_json,
+            event_kind="rebase",
+            verified_vs_previous=True,
+            geomean_gain_vs_previous=rebase_geomean_gain,
+            note=note or f"verified rebase to {new_upstream_sha} ({rebase_geomean_gain:+.2%})",
+        )
+
+    def record_anchor_check(
+        self,
+        *,
+        incumbent_id: int,
+        measured_gain_vs_anchor: float,
+        passed: bool,
+        detail: str = "",
+    ) -> dict[str, object]:
+        """Record a direct comparison between the current incumbent and the initial frozen anchor."""
+        anchor = self.anchor_incumbent()
+        if anchor is None:
+            raise RuntimeError("no initial anchor incumbent recorded in archive")
+        anchor_id = int(anchor["incumbent_id"])
+        cur = self._conn.execute(
+            """
+            INSERT INTO anchor_checks (
+                incumbent_id, anchor_incumbent_id, measured_gain_vs_anchor, passed, detail
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                incumbent_id,
+                anchor_id,
+                float(measured_gain_vs_anchor),
+                1 if passed else 0,
+                detail.strip()[:500],
+            ),
+        )
+        self._conn.execute(
+            "UPDATE incumbents SET verified_vs_anchor_gain = ? WHERE incumbent_id = ?",
+            (float(measured_gain_vs_anchor), incumbent_id),
+        )
+        self._log_event(
+            f"incumbent-{incumbent_id}",
+            "anchor_check",
+            stage="incumbent",
+            status="passed" if passed else "failed",
+            detail=f"vs anchor #{anchor_id}: {measured_gain_vs_anchor:+.2%} {detail}".strip(),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM anchor_checks WHERE check_id = ?", (int(cur.lastrowid or 0),)
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def list_anchor_checks(self) -> list[dict[str, object]]:
+        rows = self._conn.execute(
+            "SELECT * FROM anchor_checks ORDER BY check_id ASC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def screening_calibration_stats(self) -> dict[str, object]:
+        """
+        Measure predictive fidelity of each screening funnel stage:
+        - screen pass rate & screen->verify false-positive rate
+        - mean screen-to-verify gain decay (screen_gain - verify_gain)
+        - verified serving gain per GPU-hour across all trials (including rejected/failed runs)
+        """
+        rows = self.list_candidates()
+        screen_rejected = 0
+        reached_verify = 0
+        verify_accepted = 0
+        verify_rejected = 0
+        screen_gains_verified: list[float] = []
+        verify_gains_verified: list[float] = []
+        decays: list[float] = []
+        total_gpu_hours = 0.0
+        total_accepted_gain = 0.0
+
+        for row in rows:
+            status = str(row.get("status", ""))
+            total_gpu_hours += max(0.0, float(row.get("gpu_hours") or 0.0))
+            if status == CandidateStatus.SCREEN_REJECTED.value:
+                screen_rejected += 1
+            elif status in (CandidateStatus.ACCEPTED.value, CandidateStatus.VERIFY_REJECTED.value):
+                reached_verify += 1
+                s_gain = float(row.get("screen_gain") or 0.0)
+                v_gain = float(row.get("geomean_gain") or 0.0)
+                screen_gains_verified.append(s_gain)
+                verify_gains_verified.append(v_gain)
+                decays.append(s_gain - v_gain)
+                if status == CandidateStatus.ACCEPTED.value:
+                    verify_accepted += 1
+                    total_accepted_gain += v_gain
+                else:
+                    verify_rejected += 1
+
+        screen_total = screen_rejected + reached_verify
+        screen_pass_rate = (reached_verify / screen_total) if screen_total > 0 else 0.0
+        screen_fp_rate = (verify_rejected / reached_verify) if reached_verify > 0 else 0.0
+        mean_screen_gain = (
+            sum(screen_gains_verified) / len(screen_gains_verified)
+            if screen_gains_verified
+            else 0.0
+        )
+        mean_verify_gain = (
+            sum(verify_gains_verified) / len(verify_gains_verified)
+            if verify_gains_verified
+            else 0.0
+        )
+        mean_decay = (sum(decays) / len(decays)) if decays else 0.0
+        gain_per_gpu_hr = (
+            total_accepted_gain / total_gpu_hours if total_gpu_hours > 0.0 else None
+        )
+        return {
+            "screen_evaluated": screen_total,
+            "screen_rejected": screen_rejected,
+            "reached_verify": reached_verify,
+            "verify_accepted": verify_accepted,
+            "verify_rejected": verify_rejected,
+            "screen_pass_rate": round(screen_pass_rate, 4),
+            "screen_false_positive_rate": round(screen_fp_rate, 4),
+            "mean_screen_gain": round(mean_screen_gain, 4),
+            "mean_verify_gain": round(mean_verify_gain, 4),
+            "mean_screen_to_verify_decay": round(mean_decay, 4),
+            "total_gpu_hours": round(total_gpu_hours, 4),
+            "verified_gain_per_gpu_hour": (
+                round(gain_per_gpu_hr, 4) if gain_per_gpu_hr is not None else None
+            ),
+        }

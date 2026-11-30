@@ -27,6 +27,8 @@ def test_task_keeps_all_source_inside_evolith(tmp_path: Path) -> None:
     assert screen_labels == {"in512_c1", "in512_c32"}
     assert task.premise_strike_limit == 2
     assert task.parity_prefill_chunk == 24
+    assert task.repeats == 4
+    assert task.min_paired_se_z == 2.0
 
 
 def test_task_rejects_overlapping_public_and_hidden_tiers(tmp_path: Path) -> None:

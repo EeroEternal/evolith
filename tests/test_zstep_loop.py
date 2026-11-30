@@ -83,8 +83,13 @@ class FakeRemote:
         index = min(self.verify_calls, len(self.candidate_throughputs) - 1)
         self.verify_calls += 1
         throughput = self.candidate_throughputs[index]
-        candidate = self._benchmark(evidence / "candidate.json", throughput)
-        baseline = self._benchmark(evidence / "baseline.json", 100.0)
+        verify_labels = ("in512_c16", "in512_c128", "in1024_c32", "in1024_c128")
+        candidate = self._benchmark(
+            evidence / "candidate.json", throughput, labels=verify_labels, repeats=4
+        )
+        baseline = self._benchmark(
+            evidence / "baseline.json", 100.0, labels=verify_labels, repeats=4
+        )
         parity = self._parity(evidence / "parity.json", 0)
         return candidate, baseline, parity
 
@@ -109,19 +114,29 @@ class FakeRemote:
         return path
 
     @staticmethod
-    def _benchmark(path: Path, throughput: float, label: str = "hidden") -> Path:
+    def _benchmark(
+        path: Path,
+        throughput: float,
+        label: str = "hidden",
+        *,
+        labels: tuple[str, ...] | None = None,
+        repeats: int = 1,
+    ) -> Path:
+        tier_labels = labels or (label,)
         path.write_text(
             json.dumps(
                 {
                     "tiers": [
                         {
-                            "label": label,
-                            "repeat": 0,
+                            "label": tier_label,
+                            "repeat": rep,
                             "output_throughput_tok_s": throughput,
                             "median_ttft_ms": 100.0,
                             "mean_tpot_ms": 10.0,
                             "p99_itl_ms": 20.0,
                         }
+                        for tier_label in tier_labels
+                        for rep in range(repeats)
                     ]
                 }
             ),
@@ -401,8 +416,25 @@ def test_propose_only_campaign_freezes_candidate_and_resumes_with_campaign_budge
     assert row["stage"] == "preflight"
     assert row["changed_lines"] == 160
     assert (evidence_dir / "campaign.json").is_file()
+    assert (evidence_dir / "gate-contract.json").is_file()
     assert (evidence_dir / "dispatch-verification.json").is_file()
     assert (evidence_dir / "candidate.tar.gz").is_file()
+
+    # Relaxing gate threshold on resume must be blocked by the pre-measurement gate contract!
+    relaxed_task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "source",
+        min_geomean_gain=0.01,
+    )
+    relaxed_loop = ZStepRSILoop(
+        relaxed_task,
+        workspace=FakeWorkspace(relaxed_task),
+        archive=archive,
+        proposer=proposer,
+        remote=FakeRemote(candidate_throughputs=[103.5]),
+    )
+    with pytest.raises(RuntimeError, match="gate contract"):
+        relaxed_loop.resume(candidate_id)
 
     resume_task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "source")
     resume_remote = FakeRemote(candidate_throughputs=[103.5])
@@ -655,6 +687,109 @@ def test_screen_infra_error_records_failed_zero_strikes_and_resumes_cleanly(
         )
         with pytest.raises(RuntimeError, match="lineage parent moved"):
             loop.resume("g0000-stale")
+    finally:
+        archive.close()
+
+
+def test_loop_blocks_monotonic_gate_relaxation_across_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.zstep.loop.run_local_gates", lambda *args: None)
+    strict_task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "source",
+        repeats=4,
+        min_geomean_gain=0.03,
+        min_paired_se_z=2.0,
+    )
+    archive = ZStepArchive(strict_task.state_dir / "archive.sqlite3")
+    try:
+        loop1 = ZStepRSILoop(
+            strict_task,
+            workspace=FakeWorkspace(strict_task),
+            archive=archive,
+            proposer=FakeProposer(),
+            remote=FakeRemote(candidate_throughputs=[106.0]),
+        )
+        assert loop1.run() == [CandidateStatus.ACCEPTED]
+        assert archive.current_incumbent() is not None
+
+        # Attempting a subsequent generation with relaxed thresholds must fail-stop monotonically
+        relaxed_task = strict_task.model_copy(
+            update={"min_geomean_gain": 0.01, "max_generations": 3}
+        )
+        loop2 = ZStepRSILoop(
+            relaxed_task,
+            workspace=FakeWorkspace(relaxed_task),
+            archive=archive,
+            proposer=FakeProposer(),
+            remote=FakeRemote(candidate_throughputs=[106.0]),
+        )
+        statuses = loop2.run()
+        assert statuses == [CandidateStatus.FAILED]
+        latest = archive.list_candidates()[-1]
+        assert "Monotonic gate contract violation" in str(latest["failure_reason"])
+
+        # Even if a manual_override incumbent with relaxed thresholds exists, autonomous
+        # evolution still checks against the strict historical incumbent envelope!
+        archive.record_incumbent(
+            upstream_sha="override-sha",
+            patch_stack_hash="0" * 64,
+            gate_contract_sha256="f" * 64,
+            gate_contract_json='{"min_geomean_gain":0.005,"repeats":1,"min_paired_se_z":0.0}',
+            event_kind="manual_override",
+        )
+        loop3 = ZStepRSILoop(
+            relaxed_task,
+            workspace=FakeWorkspace(relaxed_task),
+            archive=archive,
+            proposer=FakeProposer(),
+            remote=FakeRemote(candidate_throughputs=[106.0]),
+        )
+        statuses3 = loop3.run()
+        assert statuses3 == [CandidateStatus.FAILED]
+        assert "Monotonic gate contract violation" in str(
+            archive.list_candidates()[-1]["failure_reason"]
+        )
+    finally:
+        archive.close()
+
+
+def test_loop_fails_fast_on_unrecorded_upstream_sha_jump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.zstep.loop.run_local_gates", lambda *args: None)
+    task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "source",
+        repeats=4,
+        min_geomean_gain=0.03,
+        min_paired_se_z=2.0,
+    )
+    archive = ZStepArchive(task.state_dir / "archive.sqlite3")
+    try:
+        archive.start_candidate("g0001", 1, None, b"diff", "s1", upstream_sha="f2c23b1")
+        archive.accept_candidate("g0001", "ev1", 0.05)
+
+        loop = ZStepRSILoop(
+            task,
+            workspace=FakeWorkspace(task),
+            archive=archive,
+            proposer=FakeProposer(),
+            remote=FakeRemote(candidate_throughputs=[106.0]),
+        )
+        monkeypatch.setattr(loop, "_upstream_sha", lambda: "8ad676f")
+        with pytest.raises(RuntimeError, match="unrecorded baseline advance"):
+            loop.run()
+
+        # Once explicitly recorded via manual override, the loop proceeds cleanly
+        archive.record_manual_override(
+            previous_sha="f2c23b1",
+            new_sha="8ad676f",
+            reason="Curated rebase verified offline",
+            active_gate_config={"min_geomean_gain": 0.03, "repeats": 4, "min_paired_se_z": 2.0},
+        )
+        assert loop.run() == [CandidateStatus.ACCEPTED]
     finally:
         archive.close()
 
