@@ -57,6 +57,7 @@ from evolith.zstep.formal_cross_lang import (
     verify_z3_cross_lang_swa_pool_safety,
     verify_z3_dspark_bt_cache_horizon,
 )
+from evolith.zstep.cuda_diff import verify_cuda_guard_differential
 
 MAX_SAFE_PXB_HBM_BYTES: int = 180 * 1024 * 1024  # 180 MiB static PXB IPC ring ceiling
 
@@ -2006,6 +2007,7 @@ def _compute_formal_hashes(
                 "STATIC_PXB_RING_BYTES_BOUND",
                 "DIFF_PY_DESCRIPTOR_EQUIVALENCE",
                 "DIFF_CPP_GUARD_EQUIVALENCE",
+                "DIFF_CUDA_GUARD_EQUIVALENCE",
                 "Z3_FUSED_AR_3WAY_SOUNDNESS",
                 "CU_SMALL_LIM_BRANCH_PARITY",
                 "Z3_CROSS_LANG_SWA_POOL_SAFETY",
@@ -2141,6 +2143,14 @@ def run_formal_verification(
                 verify_cu_small_lim_branch_parity(
                     sources,
                     clause_cls=ClauseResult,
+                )
+            )
+            clauses.append(
+                verify_cuda_guard_differential(
+                    sources,
+                    clause_cls=ClauseResult,
+                    clause_id="DIFF_CUDA_GUARD_EQUIVALENCE",
+                    timeout_sec=diff_timeout_sec,
                 )
             )
     elif expect_shm_allreduce:

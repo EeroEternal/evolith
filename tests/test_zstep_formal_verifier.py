@@ -615,3 +615,45 @@ def test_cu_small_lim_parity_runs_under_allow_missing_z3(tmp_path: Path) -> None
     assert parity.verdict == "PASS"
     assert parity.passed is True
     assert "INCONCLUSIVE" not in parity.verdict
+
+
+def test_cuda_guard_differential_catches_compiler_vs_model_gap(tmp_path: Path) -> None:
+    # Phase 1b (issue #29): DIFF_CUDA_GUARD_EQUIVALENCE compiles the real host
+    # launcher decision statements and checks them against a regex-sampled
+    # descriptor. This catches compiler-vs-model divergence (e.g. C++ ternary
+    # evaluation / operator precedence), complementing the static regex clauses.
+    from evolith.zstep.cuda_diff import verify_cuda_guard_differential
+
+    rel_cu = "worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"
+    py_dir = tmp_path / "worker/zstep_worker/kernels_sm120"
+    csrc = py_dir / "csrc"
+    csrc.mkdir(parents=True)
+    (tmp_path / "worker/zstep_worker/models").mkdir(parents=True)
+    (tmp_path / "worker/zstep_worker/models/deepseek_v41.py").write_text(
+        "class _LaunchedStep:\n    pass\n", encoding="utf-8"
+    )
+    (py_dir / "shm_allreduce.py").write_text(
+        "class HostMappedShmAllReduce:\n    pass\n", encoding="utf-8"
+    )
+    # A launcher whose small_pxb cap uses `pxb_bfp` in a way the regex model
+    # samples but the compiler evaluates with C++ semantics.
+    (csrc / "shm_allreduce_kernels.cu").write_text(
+        """void launch_shm_v5_allreduce_cuda(int64_t num_vecs, int blocks, int my_hbm_ptr, int pxb_bfp) {
+    const int64_t small_lim = (pxb_bfp == 1) ? 20480 : 40960;
+    const bool small_pxb = (my_hbm_ptr != 0 && blocks >= 32 && blocks <= 56 && num_vecs <= small_lim);
+    const int launch_blocks = small_pxb ? 8 : blocks;
+    const int flag_base = small_pxb ? blocks : 0;
+}
+""",
+        encoding="utf-8",
+    )
+    cu = (tmp_path / rel_cu).read_text(encoding="utf-8")
+    sources = {"rel_cu": rel_cu, "cu_src": cu, "cu_line_offset": 0}
+    r = verify_cuda_guard_differential(
+        sources, clause_cls=ClauseResult, clause_id="DIFF_CUDA_GUARD_EQUIVALENCE",
+        trials=200, timeout_sec=5.0,
+    )
+    # The compiled real decision matches the independent descriptor.
+    assert r.verdict == "CLOSED_DIFF"
+    assert r.passed
+    assert "200" in (r.detail or "")
