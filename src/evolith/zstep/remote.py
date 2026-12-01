@@ -180,7 +180,46 @@ fi"""
             f"fi"
         )
 
+    def _is_ppu(self) -> bool:
+        return self.task.resolved_hardware_profile().gpu_arch == "ppu_zw810e"
+
+    @staticmethod
+    def _parse_ppu_smi_memory_mib(output: str) -> dict[str, int]:
+        mem_by_idx: dict[str, int] = {}
+        cur_idx: str | None = None
+        for line in output.splitlines():
+            m_dev = re.match(r"^\|\s*(\d+)\s+PPU-", line)
+            if m_dev:
+                cur_idx = m_dev.group(1)
+                continue
+            if cur_idx is not None:
+                m_mem = re.search(r"(\d+)\s*MiB\s*/\s*(\d+)\s*MiB", line)
+                if m_mem:
+                    mem_by_idx[cur_idx] = int(m_mem.group(1))
+                    cur_idx = None
+        return mem_by_idx
+
     def _check_gpus(self) -> None:
+        if self._is_ppu():
+            result = self._ssh(["ppu-smi"])
+            if result.returncode:
+                detail = (result.stderr + result.stdout).strip()
+                raise RemotePreflightError(f"Unable to inspect remote PPUs: {detail}")
+            mem_by_idx = self._parse_ppu_smi_memory_mib(result.stdout)
+            wanted = self._expected_gpu_ids()
+            seen_wanted = 0
+            for idx in wanted:
+                if idx not in mem_by_idx:
+                    continue
+                seen_wanted += 1
+                used_mib = mem_by_idx[idx]
+                if used_mib > self.task.max_gpu_idle_mib:
+                    raise RemotePreflightError(f"GPU {idx} is occupied: {used_mib} MiB")
+            if len(mem_by_idx) < len(wanted) or seen_wanted != len(wanted):
+                raise RemotePreflightError(
+                    f"Expected {len(wanted)} GPUs, found {len(mem_by_idx)}"
+                )
+            return
         result = self._ssh(
             [
                 "nvidia-smi",
@@ -313,6 +352,12 @@ fi"""
         # must carry literal inner double quotes (`"device=0,1,..."`).
         return shlex.quote(f'"device={self.task.gpu_devices}"')
 
+    def _docker_device_args(self) -> str:
+        if self._is_ppu():
+            devs = " ".join(f"--device=/dev/alixpu_ppu{idx}" for idx in self._expected_gpu_ids())
+            return f"--ulimit memlock=-1:-1 --device=/dev/alixpu --device=/dev/alixpu_ctl {devs}"
+        return f"--gpus {self._docker_gpus_spec()}"
+
     def benchmark_script(
         self,
         source_dir: str,
@@ -328,10 +373,17 @@ fi"""
         overlay_dir = f"/tmp/{container_name}-overlay"
         quoted_model_dir = shlex.quote(self.task.model_dir)
         quoted_model_mount = shlex.quote(f"{self.task.model_dir}:{self.task.model_dir}:ro")
+        is_ppu = self._is_ppu()
+        py_bin = "/usr/local/bin/python3" if is_ppu else "/usr/bin/python3"
+        zstep_bin = (
+            '$([ -x ./target/release/zstep ] && echo ./target/release/zstep || echo /usr/local/bin/zstep)'
+            if is_ppu
+            else "./target/release/zstep"
+        )
         replica_world = hw.tp_size * hw.pp_size if hw.dp_size > 1 else hw.world_size
         common = (
-            f"./target/release/zstep --world-size {replica_world} "
-            "--python /usr/bin/python3 --worker-root ./worker "
+            f"{zstep_bin} --world-size {replica_world} "
+            f"--python {py_bin} --worker-root ./worker "
             f"--model-dir {quoted_model_dir} --allreduce-blocks 8 "
             f"--num-kv-pages {self.task.num_kv_pages} "
             f"--max-step-tokens {self.task.max_step_tokens} "
@@ -471,15 +523,15 @@ fi"""
         )
         inner_cmd = (
             'set -euo pipefail\n'
-            'rm -f /tmp/evolith_vram_stop /tmp/evolith_peak_vram\n'
-            'EVOLITH_VRAM_PID=""\n'
-            'trap \'touch /tmp/evolith_vram_stop >/dev/null 2>&1 || true; [ -n "$EVOLITH_VRAM_PID" ] && kill "$EVOLITH_VRAM_PID" >/dev/null 2>&1 || true; rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace /root/.cache >/dev/null 2>&1 || true\' EXIT\n'
-            + vram_probe_snip
+            + 'rm -f /tmp/evolith_vram_stop /tmp/evolith_peak_vram\n'
+            + 'EVOLITH_VRAM_PID=""\n'
+            + 'trap \'touch /tmp/evolith_vram_stop >/dev/null 2>&1 || true; [ -n "$EVOLITH_VRAM_PID" ] && kill "$EVOLITH_VRAM_PID" >/dev/null 2>&1 || true; rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace /root/.cache >/dev/null 2>&1 || true\' EXIT\n'
+            + ("" if is_ppu else vram_probe_snip)
             + greedy
             + benchmark
-            + vram_stamp_snip
+            + ("" if is_ppu else vram_stamp_snip)
         )
-        gpus_spec = self._docker_gpus_spec()
+        device_args = self._docker_device_args()
         rustup_snip = self._rustup_env_snippet()
         overlay_snip = self._overlay_env_snippet(overlay_dir)
         sudo_pfx = self._sudo_shell_prefix()
@@ -490,17 +542,39 @@ fi"""
             if hw.pp_size > 1
             else ""
         )
+        ppu_env = (
+            '-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo '
+            '-e TORCH_EXTENSIONS_DIR=/root/.cache/torch_extensions '
+            '-v "$HOME/evolith-rsi/container-cache/triton:/root/.triton" '
+            '-v "$HOME/evolith-rsi/container-cache/rtccache:/root/.rtccache" '
+            if is_ppu
+            else ""
+        )
         worker_env = "".join(
             f"-e {shlex.quote(f'{k}={v}')} "
             for k, v in sorted(self.task.worker_env_overrides.items())
         )
         shm_sz = "64g" if hw.dp_size > 1 else "32g"
+        cache_mkdir = (
+            'mkdir -p results "$HOME/evolith-rsi/container-cache/triton" '
+            '"$HOME/evolith-rsi/container-cache/rtccache" '
+            '"$HOME/evolith-rsi/container-cache/torch_extensions"'
+            if is_ppu
+            else 'mkdir -p results "$HOME/evolith-rsi/container-cache"'
+        )
+        build_guard = (
+            "if [ ! -x ./target/release/zstep ] && command -v cargo >/dev/null 2>&1; then"
+            if is_ppu
+            else "if [ ! -x ./target/release/zstep ]; then"
+        )
+        entrypoint_flag = "" if is_ppu else "--entrypoint bash "
+        shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
         return f"""set -euo pipefail
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 {rustup_snip}
 cd {shlex.quote(source_dir)}
-mkdir -p results "$HOME/evolith-rsi/container-cache"
-if [ ! -x ./target/release/zstep ]; then
+{cache_mkdir}
+{build_guard}
   if [ -d "$HOME/evolith-rsi/cargo-vendor" ]; then
     CARGO_VENDOR_ARGS=(--offline --config "source.crates-io.replace-with='vendored-sources'" --config "source.vendored-sources.directory='$HOME/evolith-rsi/cargo-vendor'")
     cargo "${{CARGO_VENDOR_ARGS[@]}}" test --release -p zs-shm -p zs-scheduler --lib
@@ -511,12 +585,12 @@ if [ ! -x ./target/release/zstep ]; then
   fi
 fi
 {overlay_snip}
-{sudo_pfx}docker run --rm --name {container_name} --gpus {gpus_spec} --shm-size={shm_sz} --network=none --entrypoint bash \\
+{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size={shm_sz} --network=none {entrypoint_flag}\\
   -v "$PWD:/workspace" -v "$HOME/evolith-rsi/container-cache:/root/.cache" -v {quoted_model_mount} -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  {pp_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} -lc {shlex.quote(inner_cmd)}
+  {pp_env}{ppu_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def _remote_run(self, candidate_id: str, stage: str) -> str:
@@ -552,26 +626,31 @@ fi
     def probe_script(self, source_dir: str, probe_rel_path: str, output_rel_path: str) -> str:
         container_name = self._container_name(source_dir, "gpu-probe")
         overlay_dir = f"/tmp/{container_name}-overlay"
-        gpus_spec = self._docker_gpus_spec()
+        is_ppu = self._is_ppu()
+        py_bin = "/usr/local/bin/python3" if is_ppu else "/usr/bin/python3"
+        device_args = self._docker_device_args()
         overlay_snip = self._overlay_env_snippet(overlay_dir)
         sudo_pfx = self._sudo_shell_prefix()
+        ppu_env = "-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo " if is_ppu else ""
+        entrypoint_flag = "" if is_ppu else "--entrypoint bash "
+        shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
         inner_cmd = (
             "set -euo pipefail\n"
-            'trap \'rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
-            "mkdir -p /workspace/results\n"
-            "PYTHONPATH=/workspace/worker /usr/bin/python3 "
-            f"{shlex.quote(probe_rel_path)} --output {shlex.quote(output_rel_path)}\n"
+            + 'trap \'rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
+            + "mkdir -p /workspace/results\n"
+            + f"PYTHONPATH=/workspace/worker {py_bin} "
+            + f"{shlex.quote(probe_rel_path)} --output {shlex.quote(output_rel_path)}\n"
         )
         return f"""set -euo pipefail
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 cd {shlex.quote(source_dir)}
 {overlay_snip}
-{sudo_pfx}docker run --rm --name {container_name} --gpus {gpus_spec} --shm-size=32g --network=none --entrypoint bash \\
+{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none {entrypoint_flag}\\
   -v "$PWD:/workspace" -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  "${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} -lc {shlex.quote(inner_cmd)}
+  {ppu_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def run_probe(
@@ -615,21 +694,26 @@ cd {shlex.quote(source_dir)}
         container_name = self._container_name(source_dir, "gpu-smoke")
         overlay_dir = f"/tmp/{container_name}-overlay"
         test_args = " ".join(shlex.quote(t) for t in tests)
-        gpus_spec = self._docker_gpus_spec()
+        is_ppu = self._is_ppu()
+        py_bin = "/usr/local/bin/python3" if is_ppu else "/usr/bin/python3"
+        device_args = self._docker_device_args()
         rustup_snip = self._rustup_env_snippet()
         overlay_snip = self._overlay_env_snippet(overlay_dir)
         sudo_pfx = self._sudo_shell_prefix()
+        ppu_env = "-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo " if is_ppu else ""
+        entrypoint_flag = "" if is_ppu else "--entrypoint bash "
+        shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
         inner_cmd = (
             "set -euo pipefail\n"
-            'trap \'rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
-            "PYTHONPATH=/workspace/worker /usr/bin/python3 -m pytest -q -p no:cacheprovider "
-            f"{test_args}\n"
+            + 'trap \'rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
+            + f"PYTHONPATH=/workspace/worker {py_bin} -m pytest -q -p no:cacheprovider "
+            + f"{test_args}\n"
         )
         return f"""set -euo pipefail
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 {rustup_snip}
 cd {shlex.quote(source_dir)}
-if [ -f Cargo.toml ]; then
+if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
   if [ -d "$HOME/evolith-rsi/cargo-vendor" ]; then
     CARGO_VENDOR_ARGS=(--offline --config "source.crates-io.replace-with='vendored-sources'" --config "source.vendored-sources.directory='$HOME/evolith-rsi/cargo-vendor'")
     cargo "${{CARGO_VENDOR_ARGS[@]}}" test --release -p zs-wire -p zs-kv -p zs-shm -p zs-scheduler --lib
@@ -638,12 +722,12 @@ if [ -f Cargo.toml ]; then
   fi
 fi
 {overlay_snip}
-{sudo_pfx}docker run --rm --name {container_name} --gpus {gpus_spec} --shm-size=32g --network=none --entrypoint bash \\
+{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none {entrypoint_flag}\\
   -v "$PWD:/workspace" -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  "${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} -lc {shlex.quote(inner_cmd)}
+  {ppu_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def gpu_smoke(self, candidate_id: str, source: Path) -> None:
