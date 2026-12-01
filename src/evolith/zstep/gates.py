@@ -414,16 +414,27 @@ def evaluate_screen(
     # threshold at screen lets high-variance candidates be rejected before the
     # ~60 minute 8xGPU interleaved verify. Disabled by default (``None``).
     if task.screen_cv_threshold is not None:
+        # Fail-closed: if a tier was configured for the CV early-stop but the
+        # benchmark emitted too few valid samples (e.g. truncated screen-metrics.json),
+        # do NOT silently skip the check — reject so the gate cannot be bypassed.
+        min_samples = max(2, task.screen_repeats)
         for label, rows in sorted(candidate.items()):
             tp_samples = [
                 float(r.output_throughput_tok_s)
                 for r in rows
                 if math.isfinite(r.output_throughput_tok_s) and r.output_throughput_tok_s > 0.0
             ]
-            if len(tp_samples) < 2:
+            if len(tp_samples) < min_samples:
+                reasons.append(
+                    f"screen {label} has {len(tp_samples)} valid throughput sample(s) "
+                    f"< required {min_samples} for screen_cv_threshold check (fail-closed)"
+                )
                 continue
             mean_tp = statistics.mean(tp_samples)
             if mean_tp <= 0:
+                reasons.append(
+                    f"screen {label} non-positive mean throughput {mean_tp} for CV check (fail-closed)"
+                )
                 continue
             cv = statistics.pstdev(tp_samples) / mean_tp
             if cv > task.screen_cv_threshold:

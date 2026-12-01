@@ -252,6 +252,38 @@ def test_screen_cv_threshold_rejects_high_variance_candidate(tmp_path: Path) -> 
     assert d_calm.passed
 
 
+def test_screen_cv_threshold_fail_closed_on_truncated_samples(tmp_path: Path) -> None:
+    # Phase 0 follow-up: a truncated screen-metrics.json (e.g. only 1 valid sample)
+    # must NOT silently skip the CV early-stop; it must fail closed.
+    base_screen = benchmark_file(tmp_path, "base-trunc", 90.0, labels=("in512_c1",))
+    cv_task = make_task(tmp_path, screen_cv_threshold=0.10, screen_repeats=3)
+
+    # Only 1 valid throughput sample (below required max(2, screen_repeats)=3).
+    truncated = tmp_path / "screen-trunc.json"
+    truncated.write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c1",
+                        "repeat": 0,
+                        "output_throughput_tok_s": 120.0,
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    d = evaluate_screen(
+        truncated, parity_report(tmp_path, 0, 1.0, "ptrunc.json"), cv_task, base_screen
+    )
+    assert not d.passed
+    assert any("fail-closed" in r and "valid throughput sample" in r for r in d.reasons)
+
+
 def test_benchmark_parser_groups_all_repeats(tmp_path: Path) -> None:
     parsed = benchmark(tmp_path, "baseline", 100.0)
 
