@@ -409,6 +409,29 @@ def evaluate_screen(
                 )
                 break
 
+    # Optional screen-stage dispersion early-stop. The verify stage already bounds
+    # per-tier throughput CV via ``max_tier_cv``; mirroring a (typically looser)
+    # threshold at screen lets high-variance candidates be rejected before the
+    # ~60 minute 8xGPU interleaved verify. Disabled by default (``None``).
+    if task.screen_cv_threshold is not None:
+        for label, rows in sorted(candidate.items()):
+            tp_samples = [
+                float(r.output_throughput_tok_s)
+                for r in rows
+                if math.isfinite(r.output_throughput_tok_s) and r.output_throughput_tok_s > 0.0
+            ]
+            if len(tp_samples) < 2:
+                continue
+            mean_tp = statistics.mean(tp_samples)
+            if mean_tp <= 0:
+                continue
+            cv = statistics.pstdev(tp_samples) / mean_tp
+            if cv > task.screen_cv_threshold:
+                reasons.append(
+                    f"screen {label} throughput dispersion CV={cv:.2%} exceeds "
+                    f"screen_cv_threshold {task.screen_cv_threshold:.2%} (early-stop)"
+                )
+
     gains: list[float] = []
     delta_parts: list[str] = []
     if baseline_metrics_path is not None and baseline_metrics_path.is_file():

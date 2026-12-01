@@ -155,6 +155,12 @@ class ZStepRSITask(BaseModel):
     max_screen_throughput_regression: float = 0.02
     max_screen_latency_regression: float = 0.08
     min_screen_gain: float | None = None
+    # Optional early-stop dispersion guard at the screen stage. When set, a screen
+    # tier whose throughput sample CV (pstdev/mean) exceeds this threshold is
+    # rejected before committing ~60 minutes of 8xGPU interleaved verification.
+    # ``None`` (default) preserves the historical behavior: CV is only enforced at the
+    # verify stage via ``max_tier_cv``.
+    screen_cv_threshold: float | None = Field(default=None, ge=0.0)
     hot_prescreen_script: Path | None = None
     min_hot_prescreen_speedup: float = Field(default=1.01, ge=0.0)
     secondary_benchmark_profiles: tuple[str, ...] = ()
