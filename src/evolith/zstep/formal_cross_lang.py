@@ -513,6 +513,203 @@ def _run_z3_smt2(z3_bin: str, smt2_query: str, timeout_sec: float = 10.0) -> tup
     return first, out
 
 
+def _strip_rust_comments(src: str) -> str:
+    """Strip Rust `//` and nested `/* ... */` comments while preserving line numbers and strings."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ast_const_int(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    return None
+
+
+def _is_int_indexed_call(node: ast.AST, var_name: str) -> bool:
+    """Match ``int(<var_name>[...])`` or bare ``<var_name>[...]`` in AST."""
+    inner = node
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "int"
+        and len(node.args) == 1
+    ):
+        inner = node.args[0]
+    return (
+        isinstance(inner, ast.Subscript)
+        and isinstance(inner.value, ast.Name)
+        and inner.value.id == var_name
+    )
+
+
+def _extract_swa_pool_params_ast(
+    py_text: str, rel_py: str
+) -> tuple[bool, int | None, int | None, int, int, str | None]:
+    """AST-extract ``(has_cls, swa_lookback, page_tokens, py_line, spec_k, error)``."""
+    try:
+        tree = ast.parse(py_text, filename=rel_py)
+    except SyntaxError as exc:
+        return True, None, None, 1, 3, f"SyntaxError in {rel_py}: {exc}"
+
+    swa_cls = next(
+        (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_SwaPagePool"),
+        None,
+    )
+    if swa_cls is None:
+        return False, None, None, 1, 3, None
+
+    p_lo_params: tuple[int, int, int] | None = None
+    p_hi_page_tokens: int | None = None
+
+    for node in ast.walk(swa_cls):
+        target_name: str | None = None
+        val_node: ast.AST | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            target_name = node.target.id
+            val_node = node.value
+        if target_name is None or val_node is None:
+            continue
+
+        if (
+            target_name == "p_lo"
+            and isinstance(val_node, ast.Call)
+            and isinstance(val_node.func, ast.Name)
+            and val_node.func.id == "max"
+            and len(val_node.args) == 2
+            and _ast_const_int(val_node.args[0]) == 0
+            and isinstance(val_node.args[1], ast.BinOp)
+            and isinstance(val_node.args[1].op, ast.FloorDiv)
+        ):
+            div_node = val_node.args[1]
+            page_toks = _ast_const_int(div_node.right)
+            if (
+                page_toks is not None
+                and page_toks > 0
+                and isinstance(div_node.left, ast.BinOp)
+                and isinstance(div_node.left.op, ast.Sub)
+                and _is_int_indexed_call(div_node.left.left, "seq_pos_min")
+            ):
+                lookback = _ast_const_int(div_node.left.right)
+                if lookback is not None and lookback >= 0:
+                    p_lo_params = (lookback, page_toks, node.lineno)
+
+        elif (
+            target_name == "p_hi"
+            and isinstance(val_node, ast.Call)
+            and isinstance(val_node.func, ast.Name)
+            and val_node.func.id == "min"
+            and len(val_node.args) == 2
+            and isinstance(val_node.args[1], ast.BinOp)
+            and isinstance(val_node.args[1].op, ast.FloorDiv)
+            and _is_int_indexed_call(val_node.args[1].left, "seq_pos_max")
+        ):
+            hi_page_toks = _ast_const_int(val_node.args[1].right)
+            if hi_page_toks is not None and hi_page_toks > 0:
+                p_hi_page_tokens = hi_page_toks
+
+    spec_k = 3
+    for node in ast.walk(tree):
+        val_expr: ast.AST | None = None
+        is_spec_target = False
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if (isinstance(tgt, ast.Name) and tgt.id == "num_spec_tokens") or (
+                    isinstance(tgt, ast.Attribute) and tgt.attr == "num_spec_tokens"
+                ):
+                    is_spec_target = True
+            val_expr = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            tgt = node.target
+            if (isinstance(tgt, ast.Name) and tgt.id == "num_spec_tokens") or (
+                isinstance(tgt, ast.Attribute) and tgt.attr == "num_spec_tokens"
+            ):
+                is_spec_target = True
+            val_expr = node.value
+        if is_spec_target and val_expr is not None:
+            k_val = _ast_const_int(val_expr)
+            if k_val is not None:
+                spec_k = max(spec_k, k_val)
+        elif isinstance(node, ast.FunctionDef):
+            args_all = list(node.args.args) + list(node.args.kwonlyargs)
+            defaults_pos = list(node.args.defaults)
+            offset = len(node.args.args) - len(defaults_pos)
+            for idx, arg in enumerate(node.args.args):
+                if arg.arg == "num_spec_tokens" and idx >= offset:
+                    k_val = _ast_const_int(defaults_pos[idx - offset])
+                    if k_val is not None:
+                        spec_k = max(spec_k, k_val)
+            for arg, dflt in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                if arg.arg == "num_spec_tokens" and dflt is not None:
+                    k_val = _ast_const_int(dflt)
+                    if k_val is not None:
+                        spec_k = max(spec_k, k_val)
+            _ = args_all
+
+    if p_lo_params is None or p_hi_page_tokens is None or p_lo_params[1] != p_hi_page_tokens:
+        return (
+            True,
+            None,
+            None,
+            swa_cls.lineno,
+            spec_k,
+            "Unparseable _SwaPagePool p_lo / p_hi window expressions in deepseek_v41.py",
+        )
+    return True, p_lo_params[0], p_lo_params[1], p_lo_params[2], spec_k, None
+
+
 def verify_z3_cross_lang_swa_pool_safety(
     candidate_dir: Path,
     z3_bin: str | None,
@@ -540,7 +737,10 @@ def verify_z3_cross_lang_swa_pool_safety(
         )
 
     py_text = py_path.read_text(encoding="utf-8")
-    if "class _SwaPagePool" not in py_text or not serve_path.is_file():
+    has_swa_cls, swa_lookback, page_tokens, py_line, spec_k, py_err = _extract_swa_pool_params_ast(
+        py_text, rel_py
+    )
+    if not has_swa_cls or not serve_path.is_file():
         return clause_cls(
             clause_id="Z3_CROSS_LANG_SWA_POOL_SAFETY",
             pillar="CrossLanguageConservation",
@@ -551,7 +751,7 @@ def verify_z3_cross_lang_swa_pool_safety(
             detail="Decoupled _SwaPagePool / serve.rs SWA reservation not present in this tree",
         )
 
-    serve_text = serve_path.read_text(encoding="utf-8")
+    serve_text = _strip_rust_comments(serve_path.read_text(encoding="utf-8"))
     if "min_active_swa" not in serve_text:
         return clause_cls(
             clause_id="Z3_CROSS_LANG_SWA_POOL_SAFETY",
@@ -564,7 +764,7 @@ def verify_z3_cross_lang_swa_pool_safety(
         )
 
     m_serve = re.search(
-        r"let\s+min_active_swa\s*=\s*(\d+)\s*\*\s*args\.max_seqs", serve_text
+        r"\blet\s+min_active_swa\s*=\s*(\d+)\s*\*\s*args\.max_seqs\b", serve_text
     )
     if m_serve is None:
         return clause_cls(
@@ -583,10 +783,10 @@ def verify_z3_cross_lang_swa_pool_safety(
 
     cli_mult = serve_mult
     if cli_path.is_file():
-        cli_text = cli_path.read_text(encoding="utf-8")
+        cli_text = _strip_rust_comments(cli_path.read_text(encoding="utf-8"))
         if "min_active_swa" in cli_text:
             m_cli = re.search(
-                r"let\s+min_active_swa\s*=\s*(\d+)\s*\*\s*args\.max_seqs", cli_text
+                r"\blet\s+min_active_swa\s*=\s*(\d+)\s*\*\s*args\.max_seqs\b", cli_text
             )
             if m_cli is None:
                 return clause_cls(
@@ -603,15 +803,7 @@ def verify_z3_cross_lang_swa_pool_safety(
             cli_line = cli_text[: m_cli.start()].count("\n") + 1
             anchors.append(f"{rel_cli}:{cli_line}")
 
-    m_plo = re.search(
-        r"p_lo\s*=\s*max\(\s*0\s*,\s*\(\s*int\(seq_pos_min\[i\]\)\s*-\s*(\d+)\s*\)\s*//\s*(\d+)\s*\)",
-        py_text,
-    )
-    m_phi = re.search(
-        r"p_hi\s*=\s*min\([^,]+,\s*int\(seq_pos_max\[i\]\)\s*//\s*(\d+)\s*\)",
-        py_text,
-    )
-    if m_plo is None or m_phi is None or int(m_plo.group(2)) != int(m_phi.group(1)):
+    if py_err is not None or swa_lookback is None or page_tokens is None:
         return clause_cls(
             clause_id="Z3_CROSS_LANG_SWA_POOL_SAFETY",
             pillar="CrossLanguageConservation",
@@ -619,20 +811,10 @@ def verify_z3_cross_lang_swa_pool_safety(
             enforced=True,
             verdict="INCONCLUSIVE_PARSE_ERROR",
             passed=False,
-            anchored_sites=[*anchors, f"{rel_py}:1"],
-            counterexample="Unparseable _SwaPagePool p_lo / p_hi window expressions in deepseek_v41.py",
+            anchored_sites=[*anchors, f"{rel_py}:{py_line}"],
+            counterexample=py_err or "Unparseable _SwaPagePool p_lo / p_hi window expressions in deepseek_v41.py",
         )
-
-    swa_lookback = int(m_plo.group(1))
-    page_tokens = int(m_plo.group(2))
-    py_line = py_text[: m_plo.start()].count("\n") + 1
     anchors.append(f"{rel_py}:{py_line}")
-
-    # Default DSpark verify window spans k+1 tokens (pos_max - pos_min <= k, default k = 3)
-    spec_k = 3
-    m_spec = re.search(r"num_spec_tokens[^\n]*?=\s*(\d+)", py_text)
-    if m_spec is not None:
-        spec_k = max(spec_k, int(m_spec.group(1)))
 
     if z3_bin is None:
         return clause_cls(
@@ -710,6 +892,242 @@ def verify_z3_cross_lang_swa_pool_safety(
     )
 
 
+def _is_dspark_verify_c_hi_ref(node: ast.AST) -> bool:
+    """Match ``verify_c_hi``, ``_verified_bt_c_hi``, ``runner.<name>``, or ``getattr(..., '<name>', ...)``."""
+    valid_names = {"verify_c_hi", "_verified_bt_c_hi"}
+    if isinstance(node, ast.Name) and node.id in valid_names:
+        return True
+    if isinstance(node, ast.Attribute) and node.attr in valid_names:
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+        and node.args[1].value in valid_names
+    ):
+        return True
+    return False
+
+
+def _expr_contains_col_bound_guard(node: ast.AST, tracked_guard_vars: set[str]) -> bool:
+    """Return True iff an executable boolean expression asserts a ``<= verify_c_hi`` bound."""
+    if isinstance(node, ast.Name):
+        return node.id in tracked_guard_vars
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool":
+        return len(node.args) == 1 and _expr_contains_col_bound_guard(node.args[0], tracked_guard_vars)
+    if isinstance(node, ast.Compare):
+        for op, comp in zip(node.ops, node.comparators):
+            if isinstance(op, ast.LtE) and _is_dspark_verify_c_hi_ref(comp):
+                return True
+        return False
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        # Statically false conjunct (e.g. `False and ...`) never makes a live guard.
+        if any(isinstance(v, ast.Constant) and v.value is False for v in node.values):
+            return False
+        return any(_expr_contains_col_bound_guard(v, tracked_guard_vars) for v in node.values)
+    return False
+
+
+def _is_statically_false_test(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and not bool(node.value):
+        return True
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return any(_is_statically_false_test(v) for v in node.values)
+    return False
+
+
+def _extract_dspark_verify_horizon_ast(
+    v41_text: str, rel_v41: str
+) -> tuple[bool, int | None, int, str | None]:
+    """AST-extract ``(applicable, verify_extra_toks, sig_line, error)`` from ``deepseek_v41.py``."""
+    try:
+        tree = ast.parse(v41_text, filename=rel_v41)
+    except SyntaxError as exc:
+        return True, None, 1, f"SyntaxError in {rel_v41}: {exc}"
+
+    has_cache_fn = any(
+        isinstance(n, ast.FunctionDef) and n.name == "_matches_gpu_bt_cache" for n in ast.walk(tree)
+    )
+    if not has_cache_fn:
+        return False, None, 1, None
+
+    # Find enclosing FunctionDef that assigns `self._last_verify_bt_sig = (...)`
+    sig_fn: ast.FunctionDef | None = None
+    sig_line = 1
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if (
+                        isinstance(tgt, ast.Attribute)
+                        and isinstance(tgt.value, ast.Name)
+                        and tgt.value.id == "self"
+                        and tgt.attr == "_last_verify_bt_sig"
+                        and isinstance(node.value, ast.Tuple)
+                    ):
+                        sig_fn = fn
+                        sig_line = node.lineno
+                        break
+            if sig_fn is not None:
+                break
+        if sig_fn is not None:
+            break
+
+    if sig_fn is None:
+        return False, None, 1, None
+
+    # Inspect `c_hi = np.minimum(..., <expr>)` inside `sig_fn`
+    verify_extra_toks: int | None = None
+    for node in ast.walk(sig_fn):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "c_hi"
+        ):
+            continue
+        call = node.value
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "np"
+            and call.func.attr == "minimum"
+            and len(call.args) == 2
+        ):
+            continue
+        rhs = call.args[1]
+        if not (
+            isinstance(rhs, ast.BinOp)
+            and isinstance(rhs.op, ast.FloorDiv)
+            and _ast_const_int(rhs.right) == 128
+        ):
+            continue
+        num = rhs.left
+        if isinstance(num, ast.Name) and num.id == "p_max":
+            verify_extra_toks = 0
+            break
+        if isinstance(num, ast.BinOp) and isinstance(num.op, ast.Add):
+            left_n, right_n = num.left, num.right
+            if isinstance(right_n, ast.Name) and right_n.id == "p_max":
+                left_n, right_n = right_n, left_n
+            if isinstance(left_n, ast.Name) and left_n.id == "p_max":
+                if (
+                    isinstance(right_n, ast.Attribute)
+                    and isinstance(right_n.value, ast.Name)
+                    and right_n.value.id == "self"
+                    and right_n.attr == "num_spec_tokens"
+                ):
+                    verify_extra_toks = -1
+                    break
+                c_val = _ast_const_int(right_n)
+                if c_val is not None:
+                    verify_extra_toks = c_val
+                    break
+
+    if verify_extra_toks is None:
+        return (
+            True,
+            None,
+            sig_line,
+            "Unparseable verify `c_hi` horizon expression in deepseek_v41.py",
+        )
+    return True, verify_extra_toks, sig_line, None
+
+
+def _analyze_dspark_draft_ast(
+    dsp_text: str, rel_dsp: str
+) -> tuple[bool, bool, int, str | None]:
+    """AST-analyze ``deepseek_v41_dspark.py`` -> ``(uses_sig, guards_col_bound, sig_line, error)``.
+
+    Immune to comment-forged guards, docstrings, unused string literals,
+    statically dead branches (``if False:``), and unlinked comparison statements
+    that do not actually gate ``bt_cached``.
+    """
+    try:
+        tree = ast.parse(dsp_text, filename=rel_dsp)
+    except SyntaxError as exc:
+        return True, False, 1, f"SyntaxError in {rel_dsp}: {exc}"
+
+    sig_line: int | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "_last_verify_bt_sig":
+            sig_line = node.lineno
+            break
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "_last_verify_bt_sig"
+        ):
+            sig_line = node.lineno
+            break
+    if sig_line is None:
+        return False, False, 1, None
+
+    # Walk executable statements tracking boolean guard variables and active `if` guards
+    # to confirm `bt_cached` is genuinely gated by a `<= verify_c_hi` comparison.
+    guards_found = False
+
+    def _walk_block(
+        stmts: list[ast.stmt],
+        tracked_vars: set[str],
+        in_col_guarded_if: bool,
+    ) -> None:
+        nonlocal guards_found
+        local_vars = set(tracked_vars)
+        for st in stmts:
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                name = st.targets[0].id
+                rhs_guarded = _expr_contains_col_bound_guard(st.value, local_vars)
+                if name == "bt_cached":
+                    if rhs_guarded or in_col_guarded_if:
+                        guards_found = True
+                elif rhs_guarded:
+                    local_vars.add(name)
+                else:
+                    local_vars.discard(name)
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+                name = st.target.id
+                rhs_guarded = _expr_contains_col_bound_guard(st.value, local_vars)
+                if name == "bt_cached":
+                    if rhs_guarded or in_col_guarded_if:
+                        guards_found = True
+                elif rhs_guarded:
+                    local_vars.add(name)
+                else:
+                    local_vars.discard(name)
+            elif isinstance(st, ast.If):
+                if _is_statically_false_test(st.test):
+                    _walk_block(st.orelse, local_vars, in_col_guarded_if)
+                else:
+                    test_guards = _expr_contains_col_bound_guard(st.test, local_vars)
+                    _walk_block(st.body, local_vars, in_col_guarded_if or test_guards)
+                    _walk_block(st.orelse, local_vars, in_col_guarded_if)
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _walk_block(st.body, set(), False)
+            elif isinstance(st, ast.ClassDef):
+                _walk_block(st.body, set(), False)
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                _walk_block(st.body, local_vars, in_col_guarded_if)
+            elif isinstance(st, ast.Try):
+                _walk_block(st.body, local_vars, in_col_guarded_if)
+                for h in st.handlers:
+                    _walk_block(h.body, local_vars, in_col_guarded_if)
+                _walk_block(st.orelse, local_vars, in_col_guarded_if)
+                _walk_block(st.finalbody, local_vars, in_col_guarded_if)
+
+    _walk_block(tree.body, set(), False)
+    return True, guards_found, sig_line, None
+
+
 def verify_z3_dspark_bt_cache_horizon(
     candidate_dir: Path,
     z3_bin: str | None,
@@ -736,7 +1154,15 @@ def verify_z3_dspark_bt_cache_horizon(
 
     v41_text = v41_path.read_text(encoding="utf-8")
     dsp_text = dsp_path.read_text(encoding="utf-8")
-    if "_matches_gpu_bt_cache" not in v41_text or "_last_verify_bt_sig" not in dsp_text:
+
+    v41_app, verify_extra_toks, sig_line, v41_err = _extract_dspark_verify_horizon_ast(
+        v41_text, rel_v41
+    )
+    dsp_uses_sig, draft_guards_col_bound, dsp_line, dsp_err = _analyze_dspark_draft_ast(
+        dsp_text, rel_dsp
+    )
+
+    if not v41_app or not dsp_uses_sig:
         return clause_cls(
             clause_id="Z3_DSPARK_BT_CACHE_HORIZON",
             pillar="CacheCoherence",
@@ -747,48 +1173,8 @@ def verify_z3_dspark_bt_cache_horizon(
             detail="GPU block-table cross-step cache (_matches_gpu_bt_cache / _last_verify_bt_sig) not present",
         )
 
-    # Locate verify block-table cache check around `_last_verify_bt_sig = (`
-    m_sig_set = re.search(r"self\._last_verify_bt_sig\s*=\s*\(", v41_text)
-    if m_sig_set is None:
-        return clause_cls(
-            clause_id="Z3_DSPARK_BT_CACHE_HORIZON",
-            pillar="CacheCoherence",
-            method="z3_smt2",
-            enforced=False,
-            verdict="NOT_APPLICABLE",
-            passed=True,
-            detail="self._last_verify_bt_sig is never populated in deepseek_v41.py",
-        )
-
-    window_start = max(0, m_sig_set.start() - 8000)
-    verify_region = v41_text[window_start : m_sig_set.end() + 200]
-    sig_line = v41_text[: m_sig_set.start()].count("\n") + 1
-
-    # Check how verify computes the upper column validated by _matches_gpu_bt_cache
-    verify_extra_toks: int | None = None
-    if re.search(
-        r"c_hi\s*=\s*np\.minimum\([^,]+,\s*\(\s*p_max\s*\+\s*self\.num_spec_tokens\s*\)\s*//\s*128\s*\)",
-        verify_region,
-    ):
-        verify_extra_toks = -1  # symbolic `k` (`self.num_spec_tokens`)
-    elif re.search(
-        r"c_hi\s*=\s*np\.minimum\([^,]+,\s*\(\s*p_max\s*\+\s*(\d+)\s*\)\s*//\s*128\s*\)",
-        verify_region,
-    ):
-        m_const = re.search(
-            r"c_hi\s*=\s*np\.minimum\([^,]+,\s*\(\s*p_max\s*\+\s*(\d+)\s*\)\s*//\s*128\s*\)",
-            verify_region,
-        )
-        assert m_const is not None
-        verify_extra_toks = int(m_const.group(1))
-    elif re.search(r"c_hi\s*=\s*np\.minimum\([^,]+,\s*p_max\s*//\s*128\s*\)", verify_region):
-        verify_extra_toks = 0
-
-    m_dsp_sig = re.search(r"_last_verify_bt_sig", dsp_text)
-    dsp_line = (dsp_text[: m_dsp_sig.start()].count("\n") + 1) if m_dsp_sig else 1
     anchors = [f"{rel_v41}:{sig_line}", f"{rel_dsp}:{dsp_line}"]
-
-    if verify_extra_toks is None:
+    if v41_err is not None or verify_extra_toks is None:
         return clause_cls(
             clause_id="Z3_DSPARK_BT_CACHE_HORIZON",
             pillar="CacheCoherence",
@@ -797,14 +1183,19 @@ def verify_z3_dspark_bt_cache_horizon(
             verdict="INCONCLUSIVE_PARSE_ERROR",
             passed=False,
             anchored_sites=anchors,
-            counterexample="Unparseable verify `c_hi` horizon expression in deepseek_v41.py",
+            counterexample=v41_err or "Unparseable verify `c_hi` horizon expression in deepseek_v41.py",
         )
-
-    # Check whether dspark.py explicitly guards `bt_cached` with a column-bound check against verify_c_hi
-    draft_guards_col_bound = bool(
-        re.search(r"verify_c_hi|_verified_bt_c_hi", dsp_text)
-        and re.search(r"<=\s*(?:runner\.)?(?:verify_c_hi|_verified_bt_c_hi)", dsp_text)
-    )
+    if dsp_err is not None:
+        return clause_cls(
+            clause_id="Z3_DSPARK_BT_CACHE_HORIZON",
+            pillar="CacheCoherence",
+            method="z3_smt2",
+            enforced=True,
+            verdict="INCONCLUSIVE_PARSE_ERROR",
+            passed=False,
+            anchored_sites=anchors,
+            counterexample=dsp_err,
+        )
 
     if z3_bin is None:
         return clause_cls(

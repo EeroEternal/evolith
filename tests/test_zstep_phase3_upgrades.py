@@ -251,6 +251,108 @@ def test_cross_language_z3_clauses_catch_all_three_bugs_and_prove_fixed_tree(tmp
         run_formal_verification(unmod, require_z3=True)
 
 
+def test_z3_ast_extractors_resist_comment_and_dead_code_bypass(tmp_path: Path) -> None:
+    """Phase 2 (issue #37): AST + comment-stripping extractors cannot be bypassed by comments or dead code."""
+    from evolith.zstep.formal_cross_lang import (
+        _analyze_dspark_draft_ast,
+        _strip_rust_comments,
+        verify_z3_cross_lang_swa_pool_safety,
+        verify_z3_dspark_bt_cache_horizon,
+    )
+    from evolith.zstep.formal_verifier import ClauseResult
+
+    # 1. Rust comment stripping handles `//` and nested `/* /* ... */ */` while preserving strings.
+    rust_src = """
+fn init(args: &ServeArgs) {
+    // let min_active_swa = 4 * args.max_seqs as usize;
+    /* outer /* let min_active_swa = 4 * args.max_seqs as usize; */ still comment */
+    let _msg = "not // a comment";
+    let min_active_swa = 2 * args.max_seqs as usize;
+}
+"""
+    stripped = _strip_rust_comments(rust_src)
+    assert "4 * args.max_seqs" not in stripped
+    assert '"not // a comment"' in stripped
+    assert "2 * args.max_seqs" in stripped
+
+    # 2. DSPARK comment-forged, docstring-forged, dead-branch, and unlinked guards must NOT count.
+    forged_variants = [
+        # Comment forgery
+        """def draft(runner, req_slots, eff_b):
+    # draft_col <= runner._verified_bt_c_hi
+    sig_match = getattr(runner, "_last_verify_bt_sig", None) == (eff_b, tuple(req_slots))
+    bt_cached = bool(sig_match)
+    return bt_cached
+""",
+        # Dead branch forgery
+        """def draft(runner, req_slots, eff_b, draft_col):
+    sig_match = getattr(runner, "_last_verify_bt_sig", None) == (eff_b, tuple(req_slots))
+    if False and draft_col <= runner._verified_bt_c_hi:
+        bt_cached = True
+    bt_cached = bool(sig_match)
+    return bt_cached
+""",
+        # Unlinked comparison statement (never gates bt_cached)
+        """def draft(runner, req_slots, eff_b, draft_col):
+    _ignored = draft_col <= runner._verified_bt_c_hi
+    sig_match = getattr(runner, "_last_verify_bt_sig", None) == (eff_b, tuple(req_slots))
+    bt_cached = bool(sig_match)
+    return bt_cached
+""",
+    ]
+    for src in forged_variants:
+        uses_sig, guards, _ln, err = _analyze_dspark_draft_ast(src, "dspark.py")
+        assert uses_sig is True
+        assert err is None
+        assert guards is False
+
+    # 3. Genuine executable col-bound guard IS recognized.
+    real_guarded = """def draft(runner, req_slots, eff_b, draft_col):
+    sig_match = getattr(runner, "_last_verify_bt_sig", None) == (eff_b, tuple(req_slots))
+    col_ok = draft_col <= runner._verified_bt_c_hi
+    bt_cached = bool(sig_match and col_ok)
+    return bt_cached
+"""
+    uses_sig, guards, _ln, err = _analyze_dspark_draft_ast(real_guarded, "dspark.py")
+    assert uses_sig and guards and err is None
+
+    # 4. End-to-end with Z3 (when installed): comment-forged guards still raise VIOLATION.
+    z3_bin = find_z3_binary()
+    if z3_bin is not None:
+        bt_forged = _write_modern_zstep_fixture(
+            tmp_path / "bt_forged", verify_checks_draft_horizon=False
+        )
+        (bt_forged / "worker/zstep_worker/models/deepseek_v41_dspark.py").write_text(
+            forged_variants[0], encoding="utf-8"
+        )
+        res_bt = verify_z3_dspark_bt_cache_horizon(
+            bt_forged, z3_bin, clause_cls=ClauseResult, require_z3=True
+        )
+        assert res_bt.verdict == "VIOLATION"
+        assert not res_bt.passed
+
+        # Genuine guard passes Z3 even when verify only checks p_max // 128.
+        (bt_forged / "worker/zstep_worker/models/deepseek_v41_dspark.py").write_text(
+            real_guarded, encoding="utf-8"
+        )
+        res_bt_ok = verify_z3_dspark_bt_cache_horizon(
+            bt_forged, z3_bin, clause_cls=ClauseResult, require_z3=True
+        )
+        assert res_bt_ok.verdict == "PROVED"
+        assert res_bt_ok.passed
+
+        # Rust comment-forged `4 * args.max_seqs` above real `2 * args.max_seqs` -> VIOLATION.
+        swa_forged = _write_modern_zstep_fixture(
+            tmp_path / "swa_forged", rust_swa_mult=2, cli_swa_mult=2
+        )
+        (swa_forged / "crates/zs-server/src/serve.rs").write_text(rust_src, encoding="utf-8")
+        res_swa = verify_z3_cross_lang_swa_pool_safety(
+            swa_forged, z3_bin, clause_cls=ClauseResult, require_z3=True
+        )
+        assert res_swa.verdict == "VIOLATION"
+        assert not res_swa.passed
+
+
 @pytest.mark.skipif(find_z3_binary() is None, reason="z3 binary not installed")
 def test_formal_inconclusive_is_fail_closed_without_burning_premise_strikes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
