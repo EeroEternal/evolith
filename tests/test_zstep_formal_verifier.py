@@ -546,6 +546,9 @@ def test_cu_small_lim_branch_parity_proved_and_violation(tmp_path: Path) -> None
         _srcs(_cu_src("match", ar_bfp1=20480, fused_bfp1=20480)), clause_cls=ClauseResult
     )
     assert ok.passed and ok.verdict == "PASS"
+    # Anchors use precise rel_cu:line (per-launcher), not a single file header.
+    assert all(a.startswith(rel_cu + ":") for a in ok.anchored_sites)
+    assert len(ok.anchored_sites) == 2
 
     # 2. Divergent bfp1 branch -> VIOLATION with a branch-divergence witness.
     bad = verify_cu_small_lim_branch_parity(

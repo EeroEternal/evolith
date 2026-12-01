@@ -1539,11 +1539,14 @@ def verify_cu_small_lim_branch_parity(
     branch across both launchers.
 
     This is a PURE STATIC check (no Z3), so it runs unconditionally
-    (`enforced=True`) regardless of `require_z3`. For each launcher that uses
-    `small_pxb`, the effective `(pxb_bfp==1, pxb_bfp!=1)` cap pair is derived:
-    - `num_vecs <= small_lim` -> `(small_lim_bfp1, small_lim_bfp0)`;
-    - `num_vecs <= L` (literal) -> `(L, L)` (no pxb_bfp branch).
-    The two launchers' effective pairs must match. Fail-closed:
+    (`enforced=True`) regardless of `require_z3`. Branch parity is only
+    meaningful when BOTH launchers gate `small_pxb` on `num_vecs <= small_lim`
+    (so each exposes a `(pxb_bfp==1, pxb_bfp!=1)` cap pair); their pairs must
+    match. A launcher that gates on a *literal* cap has no `small_lim` branch,
+    and deciding whether that diverges from a `small_lim` peer requires
+    reachability analysis (are both launchers ever invoked for the same shape
+    at `pxb_bfp==1`?) which is out of scope for a static clause -> NOT_APPLICABLE.
+    Fail-closed:
     - a `small_lim` gate whose definition cannot be parsed ->
       `INCONCLUSIVE_PARSE_ERROR` (enforced, not passed);
     - disagreement on either branch -> `VIOLATION`.
@@ -1626,22 +1629,26 @@ def verify_cu_small_lim_branch_parity(
 
     def _effective_caps(
         body: str, fn_name: str, line: int
-    ) -> tuple[tuple[int, int] | None, str | None]:
-        """Both launchers gate on small_lim here; extract (bfp1, bfp0) or error."""
+    ) -> tuple[tuple[int, int] | None, str | None, str]:
+        """Both launchers gate on small_lim here; extract (bfp1, bfp0) or error.
+
+        Returns (caps, error, anchor).
+        """
         anchor = f"{rel_cu}:{cu_off + line}"
         bfp1, bfp0, err = _extract_cu_small_lim_branches(
             cu_src, fn_name, rel_cu=rel_cu, line_offset=cu_off
         )
         if err is not None or bfp1 is None or bfp0 is None:
-            return None, err or f"{fn_name}: unparseable small_lim"
-        return (bfp1, bfp0), anchor
+            return None, err or f"{fn_name}: unparseable small_lim", anchor
+        return (bfp1, bfp0), None, anchor
 
-    fused_caps, fused_err = _effective_caps(fused_body, fused_fn, fused_line)
-    ar_caps, ar_err = _effective_caps(ar_body, ar_fn, ar_line)
+    fused_caps, fused_err, fused_anchor = _effective_caps(fused_body, fused_fn, fused_line)
+    ar_caps, ar_err, ar_anchor = _effective_caps(ar_body, ar_fn, ar_line)
 
     # Fail closed on parse failure (verifier limitation, not a proven candidate bug).
     if fused_caps is None or ar_caps is None:
         err_fn = fused_err if fused_caps is None else ar_err
+        err_anchor = fused_anchor if fused_caps is None else ar_anchor
         return clause_cls(
             clause_id="CU_SMALL_LIM_BRANCH_PARITY",
             pillar="Integrity",
@@ -1649,7 +1656,7 @@ def verify_cu_small_lim_branch_parity(
             enforced=True,
             verdict="INCONCLUSIVE_PARSE_ERROR",
             passed=False,
-            anchored_sites=[f"{rel_cu}:1"],
+            anchored_sites=[err_anchor],
             counterexample=f"pxb_bfp branch caps could not be extracted: {err_fn}",
         )
 
@@ -1661,7 +1668,7 @@ def verify_cu_small_lim_branch_parity(
             enforced=True,
             verdict="VIOLATION",
             passed=False,
-            anchored_sites=[f"{rel_cu}:1"],
+            anchored_sites=[fused_anchor, ar_anchor],
             counterexample=(
                 f"pxb_bfp small_lim branch divergence between CUDA launchers: "
                 f"fused(bfp1={fused_caps[0]}, bfp0={fused_caps[1]}) vs "
@@ -1676,7 +1683,7 @@ def verify_cu_small_lim_branch_parity(
         enforced=True,
         verdict="PASS",
         passed=True,
-        anchored_sites=[f"{rel_cu}:1"],
+        anchored_sites=[fused_anchor, ar_anchor],
         detail=(
             f"CUDA launchers agree on pxb_bfp caps "
             f"(fused bfp1={fused_caps[0]}/bfp0={fused_caps[1]}, "
