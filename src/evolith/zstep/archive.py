@@ -665,25 +665,39 @@ class ZStepArchive:
         limit: int = 8,
         *,
         hidden_tier_labels: set[str] | frozenset[str] = frozenset(),
+        exclude_candidate_id: str | None = None,
     ) -> str:
         """
         Formats historical zstep candidates as AIDE^2 16x compressed 4-tuples
         ([Hypothesis, PatchSummary, MetricDelta, FailureRootCause]).
         Falls back to candidate rows if any legacy rows were never synced into lineage_nodes.
+        Excludes ``exclude_candidate_id`` and unpopulated in-flight ``register_attempt``
+        placeholders so the current generation's empty shell never leaks into its own prompt.
         """
         nodes = [
             n
             for n in self.stepping_stones.list_nodes(target_name="zstep_deepseek_v41")
+            if not (exclude_candidate_id and n.node_id == exclude_candidate_id)
         ][-limit:]
         synced_ids = {n.node_id for n in nodes}
         lines = [n.to_compressed_4tuple() for n in nodes]
         for row in self.list_candidates()[-limit:]:
             cid = str(row["candidate_id"])
-            if cid in synced_ids:
+            if cid in synced_ids or (exclude_candidate_id and cid == exclude_candidate_id):
                 continue
             status = str(row["status"])
-            hyp = str(row.get("hypothesis") or "legacy candidate")
-            summary = str(row.get("patch_summary") or "unannotated patch")
+            raw_hyp = str(row.get("hypothesis") or "").strip()
+            raw_summary = str(row.get("patch_summary") or "").strip()
+            raw_patch = bytes(row.get("patch") or b"")
+            if (
+                status == CandidateStatus.PROPOSED.value
+                and not raw_patch
+                and not raw_hyp
+                and not raw_summary
+            ):
+                continue
+            hyp = raw_hyp or "legacy candidate"
+            summary = raw_summary or "unannotated patch"
             delta = str(row.get("metric_delta") or f"gain={float(row['geomean_gain']):+.2%}")
             reason = str(row.get("failure_reason") or "None")
             lines.append(
@@ -698,6 +712,31 @@ class ZStepArchive:
             rendered = pattern.sub("verify_tier", rendered)
         return rendered
 
+    @staticmethod
+    def _local_rejection_signature(reason: str) -> str | None:
+        """Normalize a ``local_rejected`` reason into a repeatable-failure signature.
+
+        Returns ``None`` for cascading Premise 2-strike self-rejections so they do not
+        double-count against the underlying niche.
+        """
+        cleaned = " ".join(reason.split()).strip()
+        if not cleaned or "Premise 2-strike circuit breaker" in cleaned:
+            return None
+        m_formal = re.search(
+            r"Formal verification REJECTED:\s*([A-Z0-9_]+)", cleaned
+        )
+        if m_formal:
+            return f"formal:{m_formal.group(1)}"
+        m_redteam = re.search(r"Red-Team gate rejected patch:\s*([^;|]+)", cleaned)
+        if m_redteam:
+            return f"redteam:{m_redteam.group(1).strip()[:80]}"
+        m_local_gate = re.search(r"Local gate\s+(.+?)\s+exited\s+-?\d+", cleaned)
+        if m_local_gate:
+            return f"local_gate:{m_local_gate.group(1).strip()[:80]}"
+        if cleaned.startswith("Dispatch verification"):
+            return f"dispatch:{cleaned[:80]}"
+        return f"local:{cleaned[:80]}"
+
     def blocked_niches(
         self,
         strike_limit: int = 2,
@@ -707,8 +746,14 @@ class ZStepArchive:
         """
         Implements vstack's 'Attack the Premise' 2-strike rule: tracks consecutive
         gate rejections per explicit `niche_key` under the active `parent_id`.
-        Infrastructure failures (`failed`) and empty-patch proposer crashes do not
-        count as premise strikes.
+        - Empirical GPU rejections (`screen_rejected`, `verify_rejected`) always count
+          as premise strikes against the niche.
+        - Fast static/local rejections (`local_rejected`) count toward a strike streak
+          only when the proposer repeats the same normalized failure signature (e.g.,
+          hitting the same formal clause twice), so two distinct 2-second formal
+          guardrails during campaign exploration do not prematurely lock out the niche.
+        - Infrastructure failures (`failed`) and empty-patch proposer crashes do not
+          count as premise strikes.
         """
         rows = self._conn.execute(
             """
@@ -719,9 +764,9 @@ class ZStepArchive:
             """,
             (parent_id,),
         ).fetchall()
-        streaks: dict[str, list[str]] = {}
-        rejected_statuses = {
-            CandidateStatus.LOCAL_REJECTED.value,
+        empirical_streaks: dict[str, list[str]] = {}
+        local_sig_streaks: dict[str, dict[str, list[str]]] = {}
+        empirical_rejected = {
             CandidateStatus.SCREEN_REJECTED.value,
             CandidateStatus.VERIFY_REJECTED.value,
         }
@@ -734,15 +779,33 @@ class ZStepArchive:
                 continue
             status = str(row["status"])
             if status == CandidateStatus.ACCEPTED.value:
-                streaks[niche] = []
-            elif status in rejected_statuses and bytes(row["patch"] or b""):
+                empirical_streaks[niche] = []
+                local_sig_streaks[niche] = {}
+            elif not bytes(row["patch"] or b""):
+                continue
+            elif status in empirical_rejected:
                 reason = str(row["failure_reason"] or status).strip()
-                streaks.setdefault(niche, []).append(reason)
-        return {
-            niche: reasons
-            for niche, reasons in streaks.items()
-            if len(reasons) >= strike_limit
-        }
+                empirical_streaks.setdefault(niche, []).append(reason)
+            elif status == CandidateStatus.LOCAL_REJECTED.value:
+                reason = str(row["failure_reason"] or status).strip()
+                sig = self._local_rejection_signature(reason)
+                if sig is not None:
+                    local_sig_streaks.setdefault(niche, {}).setdefault(sig, []).append(reason)
+
+        blocked: dict[str, list[str]] = {}
+        for niche in set(empirical_streaks) | set(local_sig_streaks):
+            emp = empirical_streaks.get(niche, [])
+            if len(emp) >= strike_limit:
+                blocked[niche] = emp
+                continue
+            repeated_local = [
+                reasons
+                for reasons in local_sig_streaks.get(niche, {}).values()
+                if len(reasons) >= strike_limit
+            ]
+            if repeated_local:
+                blocked[niche] = max(repeated_local, key=len)
+        return blocked
 
     def record_envelope_gap(self, gap: EnvelopeGap) -> EnvelopeGap:
         """Persist an explicit capability/envelope gap alongside candidate lineage."""

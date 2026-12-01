@@ -730,3 +730,72 @@ def test_validate_monotonic_gate_contract_allows_tightening_and_blocks_relaxatio
     assert any("min_geomean_gain" in v for v in violations_relax)
     assert any("min_paired_se_z" in v for v in violations_relax)
     assert any("max_vram_used_mib" in v for v in violations_relax)
+
+
+def test_p4_calibrated_screen_tightens_default_regression_floor_without_overriding_explicit(
+    tmp_path: Path,
+) -> None:
+    # Historical defaults stay unchanged when screen_cv_threshold is not set or > 0.05.
+    t_default = make_task(tmp_path)
+    assert t_default.max_screen_throughput_regression == pytest.approx(0.02)
+
+    t_loose_cv = make_task(tmp_path, screen_repeats=2, screen_cv_threshold=0.10)
+    assert t_loose_cv.max_screen_throughput_regression == pytest.approx(0.02)
+
+    # Enabling calibrated P4 low-noise screening (repeats >= 2, CV <= 0.05) tightens default to 0.01.
+    t_cal = make_task(tmp_path, screen_repeats=2, screen_cv_threshold=0.05)
+    assert t_cal.max_screen_throughput_regression == pytest.approx(0.01)
+
+    # Explicit caller override is always respected.
+    t_explicit = make_task(
+        tmp_path,
+        screen_repeats=2,
+        screen_cv_threshold=0.05,
+        max_screen_throughput_regression=0.025,
+    )
+    assert t_explicit.max_screen_throughput_regression == pytest.approx(0.025)
+
+    # Verify a -1.96% tier regression (observed in real 8x6000D drill) is caught at screen under t_cal.
+    base_path = tmp_path / "base-screen.json"
+    cand_path = tmp_path / "cand-screen.json"
+    base_path.write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c32",
+                        "repeat": r,
+                        "output_throughput_tok_s": 1100.0 + r * 0.5,
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                    }
+                    for r in (0, 1)
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    cand_path.write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c32",
+                        "repeat": r,
+                        "output_throughput_tok_s": 1078.5 + r * 0.5,  # -1.95% regression, low CV
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                    }
+                    for r in (0, 1)
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    parity = parity_report(tmp_path, 0, 1.0, "parity-p4-floor.json")
+    dec = evaluate_screen(cand_path, parity, t_cal, baseline_metrics_path=base_path)
+    assert not dec.passed
+    assert any("regressed" in r and "-1.00%" in r for r in dec.reasons)
+
