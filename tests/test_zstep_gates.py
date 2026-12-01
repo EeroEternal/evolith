@@ -184,6 +184,73 @@ def test_screen_gate_blocks_throughput_regression_and_recompilation(tmp_path: Pa
     assert ok_decision.gain > 0
 
 
+def test_screen_cv_threshold_rejects_high_variance_candidate(tmp_path: Path) -> None:
+    # P4: optional screen-stage CV early-stop (default-off, backward compatible).
+    base_screen = benchmark_file(tmp_path, "base-cv", 90.0, labels=("in512_c1",))
+
+    # 3 repeats with throughput 80/115/150 tok/s -> mean=115, pstdev ~= 28.7, CV ~= 0.25.
+    noisy = tmp_path / "screen-noisy.json"
+    noisy.write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c1",
+                        "repeat": r,
+                        "output_throughput_tok_s": tp,
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                    }
+                    for r, tp in enumerate((80.0, 115.0, 150.0))
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Default (screen_cv_threshold=None): no CV gate at screen -> passes on parity+throughput.
+    default_task = make_task(tmp_path)
+    assert default_task.screen_cv_threshold is None
+    d_default = evaluate_screen(
+        noisy, parity_report(tmp_path, 0, 1.0, "pcv-def.json"), default_task, base_screen
+    )
+    assert d_default.passed
+
+    # With a 0.10 threshold: high-variance screen candidate rejected before verify.
+    cv_task = make_task(tmp_path, screen_cv_threshold=0.10)
+    d_cv = evaluate_screen(
+        noisy, parity_report(tmp_path, 0, 1.0, "pcv-on.json"), cv_task, base_screen
+    )
+    assert not d_cv.passed
+    assert any("early-stop" in r and "CV" in r for r in d_cv.reasons)
+
+    # Low-variance candidate (throughput 100/101/102, CV ~= 0.008) passes even with the gate.
+    calm = tmp_path / "screen-calm.json"
+    calm.write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c1",
+                        "repeat": r,
+                        "output_throughput_tok_s": tp,
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                    }
+                    for r, tp in enumerate((100.0, 101.0, 102.0))
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    d_calm = evaluate_screen(
+        calm, parity_report(tmp_path, 0, 1.0, "pcv-calm.json"), cv_task, base_screen
+    )
+    assert d_calm.passed
+
+
 def test_benchmark_parser_groups_all_repeats(tmp_path: Path) -> None:
     parsed = benchmark(tmp_path, "baseline", 100.0)
 
