@@ -1,0 +1,31 @@
+# Benchmark 单一事实源说明 (Single Source of Truth)
+
+本目录是 Evolith 精选实测结果的**归档事实源**。为避免"双份维护漂移"，明确两类 benchmark 目录的职责与权威性：
+
+## 1. 顶层 `docs/benchmarks/`（本目录，git 跟踪，权威）
+
+Evolith 自身产出的精选 campaign 报告，是**对外引用的单一事实源**：
+
+- `sm120_6000d_rsi_20261127/` — SM120 6000D DeepSeek-V4.1-Flash RSI 多轮 campaign（round1–8）实测结果。
+- `ppu_zw810e_sail_20261128/` 与 `approved-sail-policy-gen6.json` — PPU-ZW810E SAIL 策略演化与晋升报告。
+- `vllm-bench-matrix-standard.md`、`ppu-zw810e-sail-gen6-rsi-2026-11-30.md` — 评测标准与阶段总结。
+
+这些文件被文档与测试引用为权威来源（如 `tests/test_multi_hw_structure.py` 读取
+`ppu_zw810e_sail_20261128/approved_sail_policy.json`）。**晋升/对外引用的实测数字以本目录为准。**
+
+## 2. `targets/zstep/candidates/*/docs/benchmarks/`（git 忽略，非权威）
+
+这些是 [`zstep`](https://github.com/EeroEternal/zstep) **上游源码树自带的 benchmark ledger**
+在每个候选工作区（冻结的源码副本）中的本地快照。它们：
+
+- **不被 git 跟踪**（`/targets/` 在 `.gitignore` 中），仅用于本地 profiling / redteam 反射卡读取
+  （见 `src/evolith/zstep/profiling.py`、`src/evolith/zstep/redteam.py`）。
+- 是上游产物，**不是** Evolith 精选结果的副本，命名与内容均与本目录不重复。
+- 不应被当作对外引用的事实源；它们的存在是为让候选源码树保持上游结构完整。
+
+## 维护规则
+
+- 新增对外引用的实测结果 → 归档到本目录对应子目录，并在本 README 登记。
+- 不要把本目录的文件复制到 `targets/` 候选树，也不要反向从候选树提升数字到本目录（晋升须经
+  `evaluate_candidate` 的实测门控，再人工精选至此）。
+- 历史失败 trials 与完整 evidence 留在 `.evolith/zstep-rsi/.../evidence/`，本目录只放精选结论。
