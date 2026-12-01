@@ -420,6 +420,7 @@ def test_subprocess_timeout_dunder_ban_and_modeling_mismatch_semantics(tmp_path:
     assert "not a proven candidate bug" in msg
 
 
+@pytest.mark.skipif(find_z3_binary() is None, reason="z3 binary not installed")
 def test_formal_verification_cache_hit_skips_recompute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # P3 (issue #29): process-level cache keyed by (contract_sha, target_tree_sha,
     # require_z3, z3_version). A second call on the same tree must NOT re-invoke Z3 /
@@ -459,6 +460,7 @@ def test_formal_verification_cache_hit_skips_recompute(tmp_path: Path, monkeypat
     assert (ev_dir / "formal-verification.json").is_file()
 
 
+@pytest.mark.skipif(find_z3_binary() is None, reason="z3 binary not installed")
 def test_formal_cache_disabled_recomputes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import evolith.zstep.formal_verifier as fv
 
