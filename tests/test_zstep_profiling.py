@@ -213,3 +213,34 @@ def test_reflection_card_diagnoses_high_tau_wallclock_divergence(
     # c32 achieved 1.14x >= 1.05x and is NOT falsely flagged despite TPOT=29.0ms > 8ms
     assert "in512_c32(tau=2.40" not in card
     assert "segmented draft/verify CUDAGraphs" in card
+
+
+def test_gate_timing_attribution_renders_stage_durations(tmp_path: Path) -> None:
+    # P3 (issue #29): gate timing attribution reads evidence artifact mtimes to
+    # surface per-stage coordinator CPU wall-clock in the reflection card.
+    import os
+    import time
+
+    from evolith.zstep.profiling import gate_timing_attribution
+
+    ev = tmp_path / "evidence"
+    ev.mkdir()
+    seq = [
+        ("proposer.log", 0.0),
+        ("redteam-report.json", 1.5),
+        ("screen-metrics.json", 4.0),
+        ("decision.json", 64.0),
+    ]
+    for fname, offset in seq:
+        (ev / fname).write_text("{}", encoding="utf-8")
+        # Stagger mtimes deterministically.
+        ts = time.time() + offset
+        os.utime(ev / fname, (ts, ts))
+
+    lines = gate_timing_attribution(ev)
+    assert any("propose->redteam" in ln and "1.5s" in ln for ln in lines)
+    assert any("redteam->screen" in ln for ln in lines)
+    assert any("screen->decision" in ln for ln in lines)
+
+    # Missing evidence dir -> empty (no crash).
+    assert gate_timing_attribution(tmp_path / "nope") == []

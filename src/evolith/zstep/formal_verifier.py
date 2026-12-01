@@ -60,6 +60,44 @@ from evolith.zstep.formal_cross_lang import (
 
 MAX_SAFE_PXB_HBM_BYTES: int = 180 * 1024 * 1024  # 180 MiB static PXB IPC ring ceiling
 
+# Process-level memoization for ``run_formal_verification``. The key captures the
+# verification contract (budgets + watched files + clause catalog), the exact
+# candidate source tree hash, the Z3 requirement flag, and the resolved Z3 version.
+# A candidate tree is read-only during verification, so a hit is semantically
+# identical to a re-run. This is intentionally process-local (no cross-process
+# persistence) to honor fail-stop: a stale on-disk cache can never silently pass.
+# Set ``EVOLITH_FORMAL_CACHE=0`` to disable.
+_FORMAL_VERIFICATION_CACHE: dict[tuple[str, str, bool, str], FormalVerificationReport] = {}
+
+
+def _formal_cache_enabled() -> bool:
+    return os.environ.get("EVOLITH_FORMAL_CACHE", "1") != "0"
+
+
+def _formal_cache_key(
+    contract_sha: str,
+    target_tree_sha: str,
+    *,
+    require_z3: bool,
+    z3_version: str,
+) -> tuple[str, str, bool, str]:
+    return (contract_sha, target_tree_sha, require_z3, z3_version)
+
+
+def _tree_sha256(root: Path) -> str:
+    """Deterministic SHA-256 over a directory tree (sorted relative paths + bytes)."""
+    hasher = hashlib.sha256()
+    if not root.is_dir():
+        return hasher.hexdigest()
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            hasher.update(p.relative_to(root).as_posix().encode("utf-8") + b"\0")
+            try:
+                hasher.update(p.read_bytes() + b"\0")
+            except OSError:
+                hasher.update(b"<unreadable>\0")
+    return hasher.hexdigest()
+
 # Ground-truth outcomes on real historical candidate trees in targets/zstep/candidates/
 HISTORICAL_CANDIDATE_EXPECTATIONS: dict[str, tuple[bool, str]] = {
     "g0001-03408986": (False, "Rank 6 OOM: 4-slot PXB ring = 320.125 MiB (> 180 MiB)"),
@@ -1819,6 +1857,24 @@ def run_formal_verification(
     )
     z3_ver = _detect_z3_version(z3_bin)
 
+    cache_key = _formal_cache_key(
+        contract_sha,
+        target_tree_sha,
+        require_z3=require_z3,
+        z3_version=z3_ver,
+ )
+    if _formal_cache_enabled() and cache_key in _FORMAL_VERIFICATION_CACHE:
+        cached = _FORMAL_VERIFICATION_CACHE[cache_key]
+        # Replay the evidence artifact so downstream tooling sees the same output
+        # as a fresh run, without re-invoking Z3 / subprocess differentials.
+        if evidence_dir is not None:
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            (evidence_dir / "formal-verification.json").write_text(
+                json.dumps(cached.model_dump(), indent=2),
+                encoding="utf-8",
+            )
+        return cached
+
     clauses: list[ClauseResult] = []
     shm_py = candidate_dir / f"{shm_rel_dir}/shm_allreduce.py"
 
@@ -1973,6 +2029,8 @@ def run_formal_verification(
         raise err_cls(
             f"Formal verification {gate_verdict}: " + "; ".join(violations)
         )
+    if _formal_cache_enabled():
+        _FORMAL_VERIFICATION_CACHE[cache_key] = report
     return report
 
 
@@ -2043,6 +2101,9 @@ def calibrate_historical_candidates(
     return rows
 
 
+_FORMAL_CALIBRATION_CACHE: dict[tuple[str, str, str], MutationCalibrationReport] = {}
+
+
 def calibrate_formal_mutations(
     reference_dir: Path,
     *,
@@ -2061,6 +2122,18 @@ def calibrate_formal_mutations(
         raise FormalVerificationError(
             "Z3 binary is required to run full formal source-mutation calibration"
         )
+
+    # Process-level memoization: calibration is deterministic given the reference
+    # tree, the historical candidates tree, and the Z3 version. Process-local only
+    # (no cross-process persistence) to preserve fail-stop semantics.
+    calib_z3 = find_z3_binary() or ""
+    calib_cache_key = (
+        _tree_sha256(reference_dir),
+        _tree_sha256(candidates_dir) if candidates_dir is not None else "",
+        _detect_z3_version(calib_z3),
+    )
+    if _formal_cache_enabled() and calib_cache_key in _FORMAL_CALIBRATION_CACHE:
+        return _FORMAL_CALIBRATION_CACHE[calib_cache_key]
 
     base_report = run_formal_verification(reference_dir, require_z3=True)
     baseline_closed = base_report.passed and base_report.gate_verdict == "CLOSED"
@@ -2353,7 +2426,7 @@ def calibrate_formal_mutations(
     total = len(rows)
     kill_rate = killed / total if total else 0.0
     hist_ok = (hist_matched == len(hist_rows))
-    return MutationCalibrationReport(
+    report = MutationCalibrationReport(
         passed=(baseline_closed and killed == total and hist_ok),
         baseline_passed=baseline_closed,
         total_mutants=total,
@@ -2364,3 +2437,6 @@ def calibrate_formal_mutations(
         historical_matched=hist_matched,
         historical_rows=hist_rows,
     )
+    if _formal_cache_enabled():
+        _FORMAL_CALIBRATION_CACHE[calib_cache_key] = report
+    return report
