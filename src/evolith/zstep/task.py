@@ -139,6 +139,11 @@ class ZStepRSITask(BaseModel):
     remote_timeout_sec: int = Field(default=7200, ge=60)
     max_gpu_idle_mib: int = Field(default=32, ge=0)
     repeats: int = Field(default=4, ge=1)
+    # Screen-stage benchmark repeats. Defaults to 1 (historical behavior: a single
+    # measurement per tier). When ``screen_cv_threshold`` is set, this MUST be >= 2
+    # so the dispersion early-stop has >1 sample to compute CV over; enforced by a
+    # validator to prevent a silent no-op gate on real hardware.
+    screen_repeats: int = Field(default=1, ge=1)
     min_geomean_gain: float = 0.03
     max_tier_throughput_regression: float = 0.03
     max_ttft_regression: float = 0.05
@@ -247,6 +252,13 @@ class ZStepRSITask(BaseModel):
 
     @model_validator(mode="after")
     def validate_tiers(self) -> ZStepRSITask:
+        # P4: screen CV early-stop needs >= 2 repeats to have a sample to measure.
+        # Fail fast rather than silently no-op on real hardware (screen repeats=1 -> CV=0).
+        if self.screen_cv_threshold is not None and self.screen_repeats < 2:
+            raise ValueError(
+                "screen_cv_threshold requires screen_repeats >= 2 "
+                "(a single screen repeat yields CV=0 and would make the early-stop a no-op)"
+            )
         bprof = self.benchmark_profile.strip().lower()
         if bprof and bprof != "custom":
             from evolith.zstep.hardware import resolve_benchmark_profile

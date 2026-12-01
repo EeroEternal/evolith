@@ -218,7 +218,8 @@ def test_screen_cv_threshold_rejects_high_variance_candidate(tmp_path: Path) -> 
     assert d_default.passed
 
     # With a 0.10 threshold: high-variance screen candidate rejected before verify.
-    cv_task = make_task(tmp_path, screen_cv_threshold=0.10)
+    # screen_repeats>=2 is required for the CV early-stop to have >1 sample (validator-enforced).
+    cv_task = make_task(tmp_path, screen_cv_threshold=0.10, screen_repeats=3)
     d_cv = evaluate_screen(
         noisy, parity_report(tmp_path, 0, 1.0, "pcv-on.json"), cv_task, base_screen
     )

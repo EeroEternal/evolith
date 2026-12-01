@@ -742,7 +742,7 @@ fi
             source_dir = self._upload_and_extract(baseline_archive, stage)
             metrics_remote = f"{stage}/metrics.json"
             self._run_benchmark(
-                source_dir, metrics_remote, self.task.screen_tiers, 1, None
+                source_dir, metrics_remote, self.task.screen_tiers, self.task.screen_repeats, None
             )
             self._download(f"{source_dir}/results/metrics.json", cached)
             return cached
@@ -759,7 +759,11 @@ fi
             metrics_remote = f"{stage}/metrics.json"
             parity_remote = f"{stage}/parity.json"
             self._run_benchmark(
-                source_dir, metrics_remote, self.task.screen_tiers, 1, parity_remote
+                source_dir,
+                metrics_remote,
+                self.task.screen_tiers,
+                self.task.screen_repeats,
+                parity_remote,
             )
             self._download(f"{source_dir}/results/parity.json", evidence / "screen-parity.json")
             out = self._download(

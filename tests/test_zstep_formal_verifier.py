@@ -360,6 +360,28 @@ def test_missing_mutation_pattern_errors_and_campaigns_pin_kv_ledger(tmp_path: P
     assert na_report.gate_verdict == "NOT_APPLICABLE"
 
 
+def test_formal_cache_key_distinguishes_expect_shm_allreduce(tmp_path: Path) -> None:
+    # P3 fix: a tree lacking shm_allreduce.py yields NOT_APPLICABLE (expect=False) vs
+    # INCONCLUSIVE_MISSING_FILE (expect=True). The cache key MUST include
+    # expect_shm_allreduce so the second call cannot silently hit the first's verdict
+    # and bypass the missing-file fail-stop.
+    import evolith.zstep.formal_verifier as fv
+
+    fv._FORMAL_VERIFICATION_CACHE.clear()
+    empty_worker = tmp_path / "empty_worker_cache"
+    (empty_worker / "worker/zstep_worker").mkdir(parents=True)
+
+    # First call (expect=False) is cacheable and returns NOT_APPLICABLE.
+    na_report = fv.run_formal_verification(empty_worker, expect_shm_allreduce=False)
+    assert na_report.gate_verdict == "NOT_APPLICABLE"
+
+    # Second call (expect=True) on the SAME tree must NOT hit the NOT_APPLICABLE cache;
+    # it must fail closed as INCONCLUSIVE_MISSING_FILE (the correct fail-stop verdict).
+    with pytest.raises(FormalVerificationError, match="INCONCLUSIVE_MISSING_FILE"):
+        fv.run_formal_verification(empty_worker, expect_shm_allreduce=True)
+    fv._FORMAL_VERIFICATION_CACHE.clear()
+
+
 @pytest.mark.skipif(find_z3_binary() is None, reason="z3 binary not installed")
 def test_subprocess_timeout_dunder_ban_and_modeling_mismatch_semantics(tmp_path: Path) -> None:
     import time
