@@ -80,8 +80,13 @@ def _formal_cache_key(
     *,
     require_z3: bool,
     z3_version: str,
-) -> tuple[str, str, bool, str]:
-    return (contract_sha, target_tree_sha, require_z3, z3_version)
+    expect_shm_allreduce: bool = False,
+) -> tuple[str, str, bool, str, bool]:
+    # `expect_shm_allreduce` MUST be part of the key: a directory lacking
+    # `shm_allreduce.py` produces a different (fail-closed) verdict when the caller
+    # expects the file (`INCONCLUSIVE_MISSING_FILE`) vs not (`NOT_APPLICABLE`). Caching
+    # across that flag would silently bypass the missing-file fail-stop.
+    return (contract_sha, target_tree_sha, require_z3, z3_version, expect_shm_allreduce)
 
 
 def _tree_sha256(root: Path) -> str:
@@ -1862,7 +1867,8 @@ def run_formal_verification(
         target_tree_sha,
         require_z3=require_z3,
         z3_version=z3_ver,
- )
+        expect_shm_allreduce=expect_shm_allreduce,
+    )
     if _formal_cache_enabled() and cache_key in _FORMAL_VERIFICATION_CACHE:
         cached = _FORMAL_VERIFICATION_CACHE[cache_key]
         # Replay the evidence artifact so downstream tooling sees the same output

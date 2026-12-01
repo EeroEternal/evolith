@@ -40,3 +40,27 @@ def test_task_rejects_overlapping_public_and_hidden_tiers(tmp_path: Path) -> Non
             screen_tiers="in512_c1:1:8:512:64",
             verify_tiers="in512_c1:1:8:512:256",
         )
+
+
+def test_screen_cv_threshold_requires_screen_repeats(tmp_path: Path) -> None:
+    # P4 fix: screen CV early-stop with the default screen_repeats=1 would be a
+    # silent no-op (CV=0). The task validator must fail fast instead.
+    with pytest.raises(ValidationError, match="screen_repeats >= 2"):
+        ZStepRSITask(
+            project_root=tmp_path,
+            source_repo=tmp_path / "original-zstep",
+            baseline_sha="596d4ef",
+            screen_cv_threshold=0.10,
+            screen_repeats=1,
+        )
+
+    # >= 2 repeats is accepted.
+    task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "original-zstep",
+        baseline_sha="596d4ef",
+        screen_cv_threshold=0.10,
+        screen_repeats=2,
+    )
+    assert task.screen_repeats == 2
+    assert task.screen_cv_threshold == 0.10
