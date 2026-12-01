@@ -274,7 +274,7 @@ int main() {{
 
     edge_rows = (1, 2, 3, 4, 7, 8, 9, 12, 16, 17, 24, 32, 48, 56, 64, 96, 128, 256, 512, 1024, 4096)
     hiddens = (2048, 4096, 5120, 7168, 8192, 12288, 12296, 16384)
-    block_choices = (8, 16, 24, 32, 40, 48, 56, 64)
+    block_choices = (1, 7, 8, 16, 24, 31, 32, 40, 48, 56, 57, 64, 65)
     thread_choices = (128, 256, 512, 1024)
     oneshot_choices = (64, 512, 4096, 15360, 16384, 65536)
     world_choices = (4, 8)
@@ -293,12 +293,13 @@ int main() {{
         samples.append((r, h, b, t, os_v, ws, pxb_v))
 
     cache_key = (hashlib.sha256(harness_cpp.encode("utf-8")).hexdigest(), trials, seed)
-    if cache_key in _CPP_DIFF_CACHE:
-        real_bools = _CPP_DIFF_CACHE[cache_key]
-    else:
-        with tempfile.TemporaryDirectory(prefix="evolith_cpp_diff_") as td:
+    with tempfile.TemporaryDirectory(prefix="evolith_cpp_diff_") as td:
+        bin_file = Path(td) / "harness_bin"
+
+        def _ensure_cpp_compiled() -> str | None:
+            if bin_file.is_file():
+                return None
             src_file = Path(td) / "harness.cpp"
-            bin_file = Path(td) / "harness_bin"
             src_file.write_text(harness_cpp, encoding="utf-8")
             comp = subprocess.run(
                 [compiler, "-std=c++17", "-O1", str(src_file), "-o", str(bin_file)],
@@ -308,7 +309,14 @@ int main() {{
                 check=False,
             )
             if comp.returncode != 0:
-                err_tail = (comp.stderr or comp.stdout).strip()[:280]
+                return (comp.stderr or comp.stdout).strip()[:280]
+            return None
+
+        if cache_key in _CPP_DIFF_CACHE:
+            real_bools = _CPP_DIFF_CACHE[cache_key]
+        else:
+            comp_err = _ensure_cpp_compiled()
+            if comp_err is not None:
                 return clause_cls(
                     clause_id="DIFF_CPP_GUARD_EQUIVALENCE",
                     pillar="ModelCalibration",
@@ -317,7 +325,7 @@ int main() {{
                     verdict="INCONCLUSIVE_MODEL_MISMATCH",
                     passed=False,
                     anchored_sites=[cpp_spec["anchor"]],
-                    counterexample=f"C++ guard harness failed to compile ({fn_name}): {err_tail}",
+                    counterexample=f"C++ guard harness failed to compile ({fn_name}): {comp_err}",
                 )
 
             stdin_payload = "".join(
@@ -370,34 +378,77 @@ int main() {{
                     counterexample=f"Expected {len(samples)} C++ results, got {len(out_lines)}",
                 )
 
-        real_bools = [ln == "1" for ln in out_lines]
-        _CPP_DIFF_CACHE[cache_key] = real_bools
-    for idx, (r, h, b, t, os_v, ws, pxb_v) in enumerate(samples):
-        spec_val = _eval_cpp_spec_descriptor(
-            cpp_spec,
-            rows=r,
-            hidden=h,
-            blocks=b,
-            one_shot_max_vecs=os_v,
-            pxb=bool(pxb_v),
-            world_size=ws,
-        )
-        if real_bools[idx] != spec_val:
-            return clause_cls(
-                clause_id="DIFF_CPP_GUARD_EQUIVALENCE",
-                pillar="ModelCalibration",
-                method="compiled_cpp_diff_3000",
-                enforced=True,
-                verdict="INCONCLUSIVE_MODEL_MISMATCH",
-                passed=False,
-                anchored_sites=[cpp_spec["anchor"]],
-                explored_states=idx + 1,
-                counterexample=(
-                    f"C++ model mismatch on (rows={r}, hidden={h}, blocks={b}, "
-                    f"one_shot_max_vecs={os_v}, world_size={ws}, pxb={bool(pxb_v)}): "
-                    f"compiled_cpp={real_bools[idx]} != extracted_spec={spec_val}"
-                ),
+            real_bools = [ln == "1" for ln in out_lines]
+            _CPP_DIFF_CACHE[cache_key] = real_bools
+
+        for idx, (r, h, b, t, os_v, ws, pxb_v) in enumerate(samples):
+            spec_val = _eval_cpp_spec_descriptor(
+                cpp_spec,
+                rows=r,
+                hidden=h,
+                blocks=b,
+                one_shot_max_vecs=os_v,
+                pxb=bool(pxb_v),
+                world_size=ws,
             )
+            if real_bools[idx] != spec_val:
+                shrunk_suffix = ""
+                if _ensure_cpp_compiled() is None:
+                    from evolith.zstep.cuda_diff import shrink_failing_input
+
+                    def _cpp_disagrees(cand: tuple[int, ...]) -> bool:
+                        cr, cvpr, cb, ct, cos, cws, cpxb = cand
+                        ch = cvpr * 8
+                        res = subprocess.run(
+                            [str(bin_file)],
+                            input=f"{cr} {ch} {cb} {ct} {cos} {cws} {cpxb}\n",
+                            text=True,
+                            capture_output=True,
+                            timeout=min(2.0, timeout_sec),
+                            check=False,
+                        )
+                        if res.returncode != 0:
+                            return False
+                        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+                        if len(lines) != 1:
+                            return False
+                        got_b = lines[0] == "1"
+                        exp_b = _eval_cpp_spec_descriptor(
+                            cpp_spec,
+                            rows=cr,
+                            hidden=ch,
+                            blocks=cb,
+                            one_shot_max_vecs=cos,
+                            pxb=bool(cpxb),
+                            world_size=cws,
+                        )
+                        return got_b != exp_b
+
+                    shrunk = shrink_failing_input(
+                        (r, h // 8, b, t, os_v, ws, pxb_v),
+                        _cpp_disagrees,
+                        min_vals=(1, 1, 1, 1, 1, 1, 0),
+                    )
+                    shrunk_suffix = (
+                        f"; shrunk minimal: (rows={shrunk[0]}, hidden={shrunk[1] * 8}, "
+                        f"blocks={shrunk[2]}, one_shot_max_vecs={shrunk[4]}, "
+                        f"world_size={shrunk[5]}, pxb={bool(shrunk[6])})"
+                    )
+                return clause_cls(
+                    clause_id="DIFF_CPP_GUARD_EQUIVALENCE",
+                    pillar="ModelCalibration",
+                    method="compiled_cpp_diff_3000",
+                    enforced=True,
+                    verdict="INCONCLUSIVE_MODEL_MISMATCH",
+                    passed=False,
+                    anchored_sites=[cpp_spec["anchor"]],
+                    explored_states=idx + 1,
+                    counterexample=(
+                        f"C++ model mismatch on (rows={r}, hidden={h}, blocks={b}, "
+                        f"one_shot_max_vecs={os_v}, world_size={ws}, pxb={bool(pxb_v)}): "
+                        f"compiled_cpp={real_bools[idx]} != extracted_spec={spec_val}{shrunk_suffix}"
+                    ),
+                )
 
     # Anti-vacuity self-checks: perturbed descriptors MUST disagree with compiled C++ outputs
     pert_vpr = dict(cpp_spec, max_vecs_per_row=max(256, cpp_spec["max_vecs_per_row"] // 2))

@@ -57,6 +57,7 @@ from evolith.zstep.formal_cross_lang import (
     verify_z3_cross_lang_swa_pool_safety,
     verify_z3_dspark_bt_cache_horizon,
 )
+from evolith.zstep.cuda_diff import verify_cuda_guard_differential
 
 MAX_SAFE_PXB_HBM_BYTES: int = 180 * 1024 * 1024  # 180 MiB static PXB IPC ring ceiling
 
@@ -984,15 +985,46 @@ def _run_py_diff_worker(
 
     edge_rows = (1, 2, 3, 4, 7, 8, 9, 12, 16, 17, 24, 32, 48, 56, 64, 96, 128, 256, 512, 1024, 4096)
     hiddens = (2048, 4096, 5120, 7168, 8192, 12288, 16384)
-    block_choices = (8, 16, 24, 32, 40, 48, 56, 64)
+    block_choices = (1, 7, 8, 16, 24, 31, 32, 40, 48, 56, 57, 64, 65)
     thread_choices = (128, 256, 512, 1024)
     oneshot_choices = (64, 512, 4096, 16384, 65536)
     pxb_choices = (False, True) if py_spec["has_pxb_init"] else (False,)
 
-    def _run_batch(spec_to_test: dict[str, Any], n_trials: int, batch_seed: int) -> tuple[int, str | None]:
+    def _eval_one(
+        spec_to_test: dict[str, Any],
+        rows: int,
+        hidden: int,
+        blocks: int,
+        threads: int,
+        one_shot: int,
+        pxb: bool,
+    ) -> tuple[bool, bool]:
+        dummy_self = _DummyShmSelf(
+            pxb=pxb,
+            blocks=blocks,
+            threads=threads,
+            one_shot_max_vecs=one_shot,
+        )
+        dummy_in = _DummyTensor2D(rows, hidden)
+        real_out = bool(real_fn(dummy_self, dummy_in))
+        desc_out = _eval_py_spec_descriptor(
+            spec_to_test,
+            rows=rows,
+            hidden=hidden,
+            blocks=blocks,
+            threads=threads,
+            one_shot_max_vecs=one_shot,
+            pxb=pxb,
+        )
+        return real_out, desc_out
+
+    def _run_batch(
+        spec_to_test: dict[str, Any], n_trials: int, batch_seed: int, *, shrink: bool = False
+    ) -> tuple[int, str | None]:
         rng = random.Random(batch_seed)
         mismatches = 0
         first_witness: str | None = None
+        first_sample: tuple[int, int, int, int, int, int] | None = None
         for i in range(n_trials):
             rows = edge_rows[i % len(edge_rows)] if (i % 2 == 0) else rng.randint(1, 4096)
             hidden = rng.choice(hiddens)
@@ -1000,34 +1032,37 @@ def _run_py_diff_worker(
             threads = rng.choice(thread_choices)
             one_shot = rng.choice(oneshot_choices)
             pxb = rng.choice(pxb_choices)
-            dummy_self = _DummyShmSelf(
-                pxb=pxb,
-                blocks=blocks,
-                threads=threads,
-                one_shot_max_vecs=one_shot,
-            )
-            dummy_in = _DummyTensor2D(rows, hidden)
-            real_out = bool(real_fn(dummy_self, dummy_in))
-            desc_out = _eval_py_spec_descriptor(
-                spec_to_test,
-                rows=rows,
-                hidden=hidden,
-                blocks=blocks,
-                threads=threads,
-                one_shot_max_vecs=one_shot,
-                pxb=pxb,
-            )
+            real_out, desc_out = _eval_one(spec_to_test, rows, hidden, blocks, threads, one_shot, pxb)
             if real_out != desc_out:
                 mismatches += 1
                 if first_witness is None:
+                    first_sample = (rows, hidden // 8, blocks, threads, one_shot, int(pxb))
                     first_witness = (
                         f"trial={i} (rows={rows}, hidden={hidden}, blocks={blocks}, "
                         f"threads={threads}, pxb={pxb}): real_py={real_out} != descriptor={desc_out}"
                     )
+        if shrink and first_sample is not None:
+            from evolith.zstep.cuda_diff import shrink_failing_input
+
+            def _is_bad(cand: tuple[int, ...]) -> bool:
+                cr, cvpr, cb, ct, cos, cpxb = cand
+                r_o, d_o = _eval_one(spec_to_test, cr, cvpr * 8, cb, ct, cos, bool(cpxb))
+                return r_o != d_o
+
+            shrunk = shrink_failing_input(
+                first_sample,
+                _is_bad,
+                min_vals=(1, 1, 1, 1, 1, 0),
+            )
+            first_witness = (
+                f"{first_witness}; shrunk minimal: (rows={shrunk[0]}, hidden={shrunk[1] * 8}, "
+                f"blocks={shrunk[2]}, threads={shrunk[3]}, one_shot_max_vecs={shrunk[4]}, "
+                f"pxb={bool(shrunk[5])})"
+            )
         return mismatches, first_witness
 
     try:
-        bad_count, bad_witness = _run_batch(py_spec, trials, seed)
+        bad_count, bad_witness = _run_batch(py_spec, trials, seed, shrink=True)
     except Exception as exc:
         return {
             "ok": False,
@@ -2006,6 +2041,7 @@ def _compute_formal_hashes(
                 "STATIC_PXB_RING_BYTES_BOUND",
                 "DIFF_PY_DESCRIPTOR_EQUIVALENCE",
                 "DIFF_CPP_GUARD_EQUIVALENCE",
+                "DIFF_CUDA_GUARD_EQUIVALENCE",
                 "Z3_FUSED_AR_3WAY_SOUNDNESS",
                 "CU_SMALL_LIM_BRANCH_PARITY",
                 "Z3_CROSS_LANG_SWA_POOL_SAFETY",
@@ -2141,6 +2177,14 @@ def run_formal_verification(
                 verify_cu_small_lim_branch_parity(
                     sources,
                     clause_cls=ClauseResult,
+                )
+            )
+            clauses.append(
+                verify_cuda_guard_differential(
+                    sources,
+                    clause_cls=ClauseResult,
+                    clause_id="DIFF_CUDA_GUARD_EQUIVALENCE",
+                    timeout_sec=diff_timeout_sec,
                 )
             )
     elif expect_shm_allreduce:
