@@ -418,3 +418,58 @@ def test_subprocess_timeout_dunder_ban_and_modeling_mismatch_semantics(tmp_path:
     assert msg.startswith("Formal verification INCONCLUSIVE:")
     assert "INCONCLUSIVE_MODEL_MISMATCH" in msg
     assert "not a proven candidate bug" in msg
+
+
+@pytest.mark.skipif(find_z3_binary() is None, reason="z3 binary not installed")
+def test_formal_verification_cache_hit_skips_recompute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # P3 (issue #29): process-level cache keyed by (contract_sha, target_tree_sha,
+    # require_z3, z3_version). A second call on the same tree must NOT re-invoke Z3 /
+    # subprocess differentials. Fail-stop semantics preserved: cache disabled -> recompute.
+    import evolith.zstep.formal_verifier as fv
+
+    tree = _write_synthetic_zstep_tree(tmp_path / "cached_tree")
+    ev_dir = tmp_path / "evidence"
+
+    # First call populates the cache.
+    rep1 = fv.run_formal_verification(tree, evidence_dir=ev_dir, require_z3=True)
+    assert (ev_dir / "formal-verification.json").is_file()
+
+    # Count subsequent Z3 SMT proof invocations (`z3 -smt2 -in`); a cache hit
+    # must skip re-running the cross-language proof. (`z3 --version` probe is exempt.)
+    z3_calls = {"n": 0}
+    real_run = fv.subprocess.run
+
+    def _counting_run(*args: object, **kwargs: object) -> object:
+        cmd = args[0] if args else kwargs.get("args")
+        if (
+            isinstance(cmd, (list, tuple))
+            and len(cmd) >= 3
+            and cmd[0] == fv.find_z3_binary()
+            and cmd[1] == "-smt2"
+        ):
+            z3_calls["n"] += 1
+        return real_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(fv.subprocess, "run", _counting_run)
+    rep2 = fv.run_formal_verification(tree, evidence_dir=ev_dir, require_z3=True)
+
+    # Cache hit: identical report, zero new Z3 invocations, evidence replayed.
+    assert rep2.contract_sha256 == rep1.contract_sha256
+    assert rep2.target_tree_sha256 == rep1.target_tree_sha256
+    assert z3_calls["n"] == 0
+    assert (ev_dir / "formal-verification.json").is_file()
+
+
+@pytest.mark.skipif(find_z3_binary() is None, reason="z3 binary not installed")
+def test_formal_cache_disabled_recomputes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import evolith.zstep.formal_verifier as fv
+
+    tree = _write_synthetic_zstep_tree(tmp_path / "nocache_tree")
+    fv._FORMAL_VERIFICATION_CACHE.clear()
+    monkeypatch.setenv("EVOLITH_FORMAL_CACHE", "0")
+
+    rep1 = fv.run_formal_verification(tree, require_z3=True)
+    rep2 = fv.run_formal_verification(tree, require_z3=True)
+    # Disabled -> both runs actually execute; report content is still identical.
+    assert rep1.target_tree_sha256 == rep2.target_tree_sha256
+    fv._FORMAL_VERIFICATION_CACHE.clear()

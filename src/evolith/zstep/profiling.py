@@ -134,6 +134,42 @@ def _extract_allreduce_budget(candidate_dir: Path) -> str | None:
     return ", ".join(comparisons) if comparisons else None
 
 
+def gate_timing_attribution(evidence_dir: Path) -> list[str]:
+    """Infer per-stage coordinator gate durations from evidence artifact mtimes.
+
+    P3 (issue #29): quantify how much CPU the multi-stage gate stack spends per
+    candidate so the reflection card can flag low-ROI gating (呼应 playbook 定律 2:
+    distinguish CPU-launch vs GPU-active cost). Uses artifact modification times as a
+    cheap wall-clock proxy; returns human-readable lines (empty when no evidence).
+    """
+    if not evidence_dir.is_dir():
+        return []
+    # Ordered stage markers: (label, artifact filename).
+    markers: tuple[tuple[str, str], ...] = (
+        ("propose", "proposer.log"),
+        ("redteam", "redteam-report.json"),
+        ("dispatch", "dispatch-verification.json"),
+        ("formal", "formal-verification.json"),
+        ("local-gates", "local-00-cargo.log"),
+        ("baseline-screen", "baseline-screen-metrics.json"),
+        ("screen", "screen-metrics.json"),
+        ("verify", "verify-parity.json"),
+        ("decision", "decision.json"),
+    )
+    stamps: list[tuple[str, float]] = []
+    for label, fname in markers:
+        fpath = evidence_dir / fname
+        if fpath.is_file():
+            stamps.append((label, fpath.stat().st_mtime))
+    if len(stamps) < 2:
+        return []
+    lines: list[str] = []
+    for (prev_label, prev_t), (cur_label, cur_t) in zip(stamps, stamps[1:]):
+        dt = max(0.0, cur_t - prev_t)
+        lines.append(f"{prev_label}->{cur_label}: {dt:.1f}s")
+    return lines
+
+
 def build_hardware_reflection_card(
     candidate_dir: Path,
     baseline_screen_metrics: Path | None = None,
@@ -368,6 +404,11 @@ def build_hardware_reflection_card(
                 f"    * BLOCKED `{niche_key}` ({len(reasons)} consecutive failures; "
                 f"last: {last_reason}) -> Attack a DIFFERENT premise/niche!"
             )
+
+    timing_lines = gate_timing_attribution(candidate_dir)
+    if timing_lines:
+        lines.append("  - [Gate Timing Attribution] (coordinator CPU wall-clock per stage):")
+        lines.append("    " + " | ".join(timing_lines))
 
     lines.extend(
         [
