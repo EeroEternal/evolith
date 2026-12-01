@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -8,6 +9,7 @@ from typer.testing import CliRunner
 from evolith.cli import app
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.formal_verifier import (
+    ClauseResult,
     FormalVerificationError,
     calibrate_formal_mutations,
     calibrate_historical_candidates,
@@ -187,14 +189,14 @@ def test_fail_stop_inline_and_split_3way_z3_plus_real_source_mutations(tmp_path:
     # Real source-file mutation suite (both split and inline _CPP_SOURCE/_CUDA_SOURCE layouts)
     cal_split = calibrate_formal_mutations(split_tree)
     assert cal_split.passed
-    assert cal_split.total_mutants == 11
-    assert cal_split.killed_mutants == 11
+    assert cal_split.total_mutants == 12
+    assert cal_split.killed_mutants == 12
     assert cal_split.kill_rate == 1.0
 
     inline_tree = _write_synthetic_zstep_tree(tmp_path / "inline_clean", inline_csrc=True)
     cal_inline = calibrate_formal_mutations(inline_tree)
     assert cal_inline.passed
-    assert cal_inline.killed_mutants == 11
+    assert cal_inline.killed_mutants == 12
 
     # g0001-class: missing NUM_PXB_RING_SLOTS using 4-slot NUM_RING_SLOTS in inline layout -> REJECTED!
     g0001_like = _write_synthetic_zstep_tree(
@@ -495,3 +497,121 @@ def test_formal_cache_disabled_recomputes(tmp_path: Path, monkeypatch: pytest.Mo
     # Disabled -> both runs actually execute; report content is still identical.
     assert rep1.target_tree_sha256 == rep2.target_tree_sha256
     fv._FORMAL_VERIFICATION_CACHE.clear()
+
+
+def _write_small_lim_tree(
+    root: Path,
+    *,
+    ar_bfp1: int,
+    fused_bfp1: int,
+    ar_cap: int | None = None,
+    fused_cap: int | None = None,
+) -> Path:
+    """Synthetic split csrc tree whose two CUDA launchers gate small_pxb on small_lim.
+
+    ``ar_cap``/``fused_cap`` (when given) override the small_lim gate with a
+    *literal* cap (no pxb_bfp branch) to exercise the mixed-cap parity path.
+    """
+    py_dir = root / "worker/zstep_worker/kernels_sm120"
+    csrc = py_dir / "csrc"
+    csrc.mkdir(parents=True, exist_ok=True)
+    (root / "worker/zstep_worker/models").mkdir(parents=True, exist_ok=True)
+    (root / "worker/zstep_worker/models/deepseek_v41.py").write_text(
+        "class _LaunchedStep:\n    pass\n", encoding="utf-8"
+    )
+    (py_dir / "shm_allreduce.py").write_text(
+        "class HostMappedShmAllReduce:\n    pass\n", encoding="utf-8"
+    )
+    (csrc / "shm_allreduce.cpp").write_text(
+        "void launch_shm_v5_allreduce_cuda() {}\n", encoding="utf-8"
+    )
+    ar_gate = f"num_vecs <= {ar_cap}" if ar_cap is not None else "num_vecs <= small_lim"
+    fused_gate = (
+        f"num_vecs <= {fused_cap}" if fused_cap is not None else "num_vecs <= small_lim"
+    )
+    (csrc / "shm_allreduce_kernels.cu").write_text(
+        f"""void launch_shm_v5_allreduce_cuda(int64_t num_vecs, int blocks, int my_hbm_ptr, int pxb_bfp) {{
+    const int64_t small_lim = (pxb_bfp == 1) ? {ar_bfp1} : 40960;
+    const bool small_pxb = (my_hbm_ptr != 0 && blocks >= 32 && blocks <= 56 && {ar_gate});
+    const int launch_blocks = small_pxb ? 8 : blocks;
+}}
+
+void launch_shm_v5_allreduce_add_rmsnorm_cuda(int64_t num_vecs, int blocks, int my_hbm_ptr, int pxb_bfp) {{
+    const int64_t small_lim = (pxb_bfp == 1) ? {fused_bfp1} : 40960;
+    const bool small_pxb = (my_hbm_ptr != 0 && blocks >= 32 && blocks <= 56 && {fused_gate});
+    const int launch_blocks = small_pxb ? 8 : blocks;
+}}
+""",
+        encoding="utf-8",
+    )
+    return root
+
+
+@pytest.mark.skipif(find_z3_binary() is None, reason="z3 binary not installed")
+def test_cu_small_lim_branch_parity_proved_and_violation(tmp_path: Path) -> None:
+    # Phase 1a (issue #29): the two CUDA launchers must agree on BOTH pxb_bfp
+    # caps. This is a pure static check (no Z3) and must run even when
+    # require_z3=False (e.g. --allow-missing-z3) without false INCONCLUSIVE.
+    from evolith.zstep.formal_verifier import verify_cu_small_lim_branch_parity
+
+    rel_cu = "worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"
+
+    def _cu_src(sub: str, **kw: int) -> str:
+        tree = _write_small_lim_tree(tmp_path / sub, **kw)
+        return (tree / rel_cu).read_text(encoding="utf-8")
+
+    def _srcs(cu: str) -> dict[str, Any]:
+        return {"rel_cu": rel_cu, "cu_src": cu, "cu_line_offset": 0}
+
+    # 1. Matching small_lim branches -> PASS.
+    ok = verify_cu_small_lim_branch_parity(
+        _srcs(_cu_src("match", ar_bfp1=20480, fused_bfp1=20480)), clause_cls=ClauseResult
+    )
+    assert ok.passed and ok.verdict == "PASS"
+    # Anchors use precise rel_cu:line (per-launcher), not a single file header.
+    assert all(a.startswith(rel_cu + ":") for a in ok.anchored_sites)
+    assert len(ok.anchored_sites) == 2
+
+    # 2. Divergent bfp1 branch -> VIOLATION with a branch-divergence witness.
+    bad = verify_cu_small_lim_branch_parity(
+        _srcs(_cu_src("div", ar_bfp1=20480, fused_bfp1=10240)), clause_cls=ClauseResult
+    )
+    assert not bad.passed and bad.verdict == "VIOLATION"
+    assert "branch divergence" in (bad.counterexample or "")
+
+    # 3. Mixed: fused uses small_lim(20480), AR uses literal 40960. Branch
+    # parity requires BOTH to gate on small_lim; a literal-cap launcher needs
+    # reachability analysis (out of scope) -> NOT_APPLICABLE (no false PASS/VIOLATION).
+    mixed = verify_cu_small_lim_branch_parity(
+        _srcs(_cu_src("mixed", ar_bfp1=20480, fused_bfp1=20480, ar_cap=40960)),
+        clause_cls=ClauseResult,
+    )
+    assert mixed.verdict == "NOT_APPLICABLE"
+
+    # 4. Both launchers use literal caps (no small_pxb pxb_bfp branch) -> NOT_APPLICABLE.
+    na = verify_cu_small_lim_branch_parity(
+        _srcs(
+            _cu_src("dual_lit", ar_bfp1=20480, fused_bfp1=20480, ar_cap=40960, fused_cap=40960)
+        ),
+        clause_cls=ClauseResult,
+    )
+    assert na.verdict == "NOT_APPLICABLE"
+
+
+def test_cu_small_lim_parity_runs_under_allow_missing_z3(tmp_path: Path) -> None:
+    # Gemini review #36 bug #1: CU_SMALL_LIM_BRANCH_PARITY is a pure static check
+    # and must run unconditionally (like STATIC_PXB_RING_BYTES_BOUND), even when
+    # require_z3=False (e.g. --allow-missing-z3), returning PASS rather than a
+    # false INCONCLUSIVE_NO_Z3 that would fail the whole report.
+    from evolith.zstep.formal_verifier import verify_cu_small_lim_branch_parity
+
+    tree = _write_small_lim_tree(tmp_path / "allow_missing", ar_bfp1=20480, fused_bfp1=20480)
+    rel_cu = "worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"
+    cu_src = (tree / rel_cu).read_text(encoding="utf-8")
+    sources = {"rel_cu": rel_cu, "cu_src": cu_src, "cu_line_offset": 0}
+
+    # No require_z3 parameter exists (it was removed); the clause is unconditional.
+    parity = verify_cu_small_lim_branch_parity(sources, clause_cls=ClauseResult)
+    assert parity.verdict == "PASS"
+    assert parity.passed is True
+    assert "INCONCLUSIVE" not in parity.verdict

@@ -587,11 +587,17 @@ def _parse_cu_launcher_strict(
         )
 
     small_lim_default: int | None = None
+    small_lim_bfp1: int | None = None
     m_lim = re.search(
         r"small_lim\s*=\s*\(\s*pxb_bfp\s*==\s*1\s*\)\s*\?\s*(\d+)\s*:\s*(\d+)\s*;",
         fn_body,
     )
     if m_lim is not None:
+        # group(1) = pxb_bfp == 1 branch cap; group(2) = pxb_bfp != 1 (default) cap.
+        # Both must be modeled: the two CUDA launchers (fused + AR) MUST agree on
+        # both branches, or the pxb_bfp=1 path diverges (historical g0010 lockstep
+        # crash was a fused-vs-AR cap mismatch).
+        small_lim_bfp1 = int(m_lim.group(1))
         small_lim_default = int(m_lim.group(2))
 
     m_sp_range = re.search(
@@ -635,6 +641,8 @@ def _parse_cu_launcher_strict(
             "blocks_hi": blocks_hi,
             "small_vecs_cap": small_vecs_cap,
             "small_launch_blocks": int(m_lb.group(1)),
+            "small_lim_bfp1": small_lim_bfp1,
+            "small_lim_bfp0": small_lim_default,
         },
         None,
     )
@@ -1497,6 +1505,198 @@ def verify_z3_fused_ar_3way_soundness(
     )
 
 
+# pxb_bfp == 1 / default small_lim cap branch extraction (shared by the parity clause).
+_SMALL_LIM_RE = re.compile(
+    r"small_lim\s*=\s*\(\s*pxb_bfp\s*==\s*1\s*\)\s*\?\s*(\d+)\s*:\s*(\d+)\s*;"
+)
+
+
+def _extract_cu_small_lim_branches(
+    cu_src: str | None, fn_name: str, *, rel_cu: str, line_offset: int
+) -> tuple[int | None, int | None, str | None]:
+    """Return (bfp1_cap, bfp0_cap, error) for one CUDA launcher's `small_lim`."""
+    if cu_src is None:
+        return None, None, f"{rel_cu}:1 missing CUDA launcher source"
+    extracted = _extract_c_fn_body(cu_src, fn_name)
+    if extracted is None:
+        return None, None, f"{rel_cu}:1 missing CUDA function {fn_name}"
+    fn_body, rel_line = extracted
+    m = _SMALL_LIM_RE.search(fn_body)
+    if m is None:
+        return None, None, (
+            f"{rel_cu}:{line_offset + rel_line} {fn_name} missing parseable "
+            "small_lim = (pxb_bfp == 1) ? A : B; definition"
+        )
+    return int(m.group(1)), int(m.group(2)), None
+
+
+def verify_cu_small_lim_branch_parity(
+    sources: dict[str, Any],
+    *,
+    clause_cls: type[ClauseResult],
+) -> ClauseResult:
+    """Enforce that the fused and plain-AR CUDA launchers agree on BOTH `pxb_bfp`
+    `small_lim` cap branches.
+
+    The historical `g0010` lockstep crash was a fused-vs-AR cap divergence
+    (`10240` vs `40960`). The 3-way soundness clause models only the default
+    (`pxb_bfp != 1`) cap; this clause additionally pins the `pxb_bfp == 1`
+    branch across both launchers.
+
+    This is a PURE STATIC check (no Z3), so it runs unconditionally
+    (`enforced=True`) regardless of `require_z3`. Branch parity is only
+    meaningful when BOTH launchers gate `small_pxb` on `num_vecs <= small_lim`
+    (so each exposes a `(pxb_bfp==1, pxb_bfp!=1)` cap pair); their pairs must
+    match. A launcher that gates on a *literal* cap has no `small_lim` branch,
+    and deciding whether that diverges from a `small_lim` peer requires
+    reachability analysis (are both launchers ever invoked for the same shape
+    at `pxb_bfp==1`?) which is out of scope for a static clause -> NOT_APPLICABLE.
+    Fail-closed:
+    - a `small_lim` gate whose definition cannot be parsed ->
+      `INCONCLUSIVE_PARSE_ERROR` (enforced, not passed);
+    - disagreement on either branch -> `VIOLATION`.
+    """
+    rel_cu: str = sources["rel_cu"]
+    cu_off: int = sources["cu_line_offset"]
+    cu_src = sources["cu_src"]
+    fused_fn = "launch_shm_v5_allreduce_add_rmsnorm_cuda"
+    ar_fn = "launch_shm_v5_allreduce_cuda"
+
+    def _extract_body(fn_name: str) -> tuple[str, int]:
+        if not cu_src:
+            return "", 0
+        ext = _extract_c_fn_body(cu_src, fn_name)
+        return (ext[0], ext[1]) if ext else ("", 0)
+
+    fused_body, fused_line = _extract_body(fused_fn)
+    ar_body, ar_line = _extract_body(ar_fn)
+
+    fused_uses_small_pxb = "small_pxb" in fused_body
+    ar_uses_small_pxb = "small_pxb" in ar_body
+
+    # If neither launcher uses small_pxb, there is no pxb_bfp branch to compare.
+    if not fused_uses_small_pxb and not ar_uses_small_pxb:
+        return clause_cls(
+            clause_id="CU_SMALL_LIM_BRANCH_PARITY",
+            pillar="Integrity",
+            method="regex_branch_parity",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            anchored_sites=[f"{rel_cu}:1"],
+            detail="No CUDA launcher uses small_pxb; pxb_bfp branch parity not applicable",
+        )
+
+    # Branch parity is only meaningful when BOTH launchers route small shapes
+    # through small_pxb; if only one does, there is no small_pxb-vs-small_pxb
+    # lockstep to check here.
+    if not (fused_uses_small_pxb and ar_uses_small_pxb):
+        return clause_cls(
+            clause_id="CU_SMALL_LIM_BRANCH_PARITY",
+            pillar="Integrity",
+            method="regex_branch_parity",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            anchored_sites=[f"{rel_cu}:1"],
+            detail="Only one CUDA launcher uses small_pxb; no small_pxb lockstep to compare",
+        )
+
+    # Branch parity is only meaningful when BOTH launchers route small shapes
+    # through a `small_pxb` gate that depends on `small_lim`. If only one does
+    # (the other uses a literal cap), deciding whether that is a real lockstep
+    # divergence requires reachability semantics (whether both launchers are ever
+    # invoked for the same shape at pxb_bfp=1), which is out of scope for this
+    # static clause and would false-positive on accepted upstream trees. Such
+    # mixed cases are reported as NOT_APPLICABLE with an explanatory detail.
+    fused_uses_small_lim = fused_uses_small_pxb and bool(
+        re.search(r"\bnum_vecs\s*<=\s*small_lim\b", fused_body)
+    )
+    ar_uses_small_lim = ar_uses_small_pxb and bool(
+        re.search(r"\bnum_vecs\s*<=\s*small_lim\b", ar_body)
+    )
+
+    if not (fused_uses_small_lim and ar_uses_small_lim):
+        return clause_cls(
+            clause_id="CU_SMALL_LIM_BRANCH_PARITY",
+            pillar="Integrity",
+            method="regex_branch_parity",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            anchored_sites=[f"{rel_cu}:1"],
+            detail=(
+                "Branch parity requires BOTH launchers to gate small_pxb on "
+                "small_lim; a literal-cap launcher needs reachability analysis "
+                "(out of scope for this static clause)"
+            ),
+        )
+
+    def _effective_caps(
+        body: str, fn_name: str, line: int
+    ) -> tuple[tuple[int, int] | None, str | None, str]:
+        """Both launchers gate on small_lim here; extract (bfp1, bfp0) or error.
+
+        Returns (caps, error, anchor).
+        """
+        anchor = f"{rel_cu}:{cu_off + line}"
+        bfp1, bfp0, err = _extract_cu_small_lim_branches(
+            cu_src, fn_name, rel_cu=rel_cu, line_offset=cu_off
+        )
+        if err is not None or bfp1 is None or bfp0 is None:
+            return None, err or f"{fn_name}: unparseable small_lim", anchor
+        return (bfp1, bfp0), None, anchor
+
+    fused_caps, fused_err, fused_anchor = _effective_caps(fused_body, fused_fn, fused_line)
+    ar_caps, ar_err, ar_anchor = _effective_caps(ar_body, ar_fn, ar_line)
+
+    # Fail closed on parse failure (verifier limitation, not a proven candidate bug).
+    if fused_caps is None or ar_caps is None:
+        err_fn = fused_err if fused_caps is None else ar_err
+        err_anchor = fused_anchor if fused_caps is None else ar_anchor
+        return clause_cls(
+            clause_id="CU_SMALL_LIM_BRANCH_PARITY",
+            pillar="Integrity",
+            method="regex_branch_parity",
+            enforced=True,
+            verdict="INCONCLUSIVE_PARSE_ERROR",
+            passed=False,
+            anchored_sites=[err_anchor],
+            counterexample=f"pxb_bfp branch caps could not be extracted: {err_fn}",
+        )
+
+    if fused_caps != ar_caps:
+        return clause_cls(
+            clause_id="CU_SMALL_LIM_BRANCH_PARITY",
+            pillar="Integrity",
+            method="regex_branch_parity",
+            enforced=True,
+            verdict="VIOLATION",
+            passed=False,
+            anchored_sites=[fused_anchor, ar_anchor],
+            counterexample=(
+                f"pxb_bfp small_lim branch divergence between CUDA launchers: "
+                f"fused(bfp1={fused_caps[0]}, bfp0={fused_caps[1]}) vs "
+                f"ar(bfp1={ar_caps[0]}, bfp0={ar_caps[1]})"
+            ),
+        )
+
+    return clause_cls(
+        clause_id="CU_SMALL_LIM_BRANCH_PARITY",
+        pillar="Integrity",
+        method="regex_branch_parity",
+        enforced=True,
+        verdict="PASS",
+        passed=True,
+        anchored_sites=[fused_anchor, ar_anchor],
+        detail=(
+            f"CUDA launchers agree on pxb_bfp caps "
+            f"(fused bfp1={fused_caps[0]}/bfp0={fused_caps[1]}, "
+            f"ar bfp1={ar_caps[0]}/bfp0={ar_caps[1]})"
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Reference Protocol Models (Explicitly Non-Gating / MODEL_ONLY on Candidate Code)
 # ---------------------------------------------------------------------------
@@ -1807,6 +2007,7 @@ def _compute_formal_hashes(
                 "DIFF_PY_DESCRIPTOR_EQUIVALENCE",
                 "DIFF_CPP_GUARD_EQUIVALENCE",
                 "Z3_FUSED_AR_3WAY_SOUNDNESS",
+                "CU_SMALL_LIM_BRANCH_PARITY",
                 "Z3_CROSS_LANG_SWA_POOL_SAFETY",
                 "Z3_DSPARK_BT_CACHE_HORIZON",
                 "STATIC_RUNNER_PXB_TOTAL_BUDGET",
@@ -1934,6 +2135,12 @@ def run_formal_verification(
                     sources,
                     z3_bin,
                     require_z3=require_z3,
+                )
+            )
+            clauses.append(
+                verify_cu_small_lim_branch_parity(
+                    sources,
+                    clause_cls=ClauseResult,
                 )
             )
     elif expect_shm_allreduce:
@@ -2413,6 +2620,55 @@ def calibrate_formal_mutations(
         "STATIC_RUNNER_PXB_TOTAL_BUDGET",
         "VIOLATION",
         _inject_dual_pxb_pp1_overflow,
+    )
+
+    # M12: Real source edit -> diverge the pxb_bfp==1 small_lim branch between the
+    # fused and AR CUDA launchers. The 3-way soundness clause models only the default
+    # (pxb_bfp!=1) cap, so this MUST be caught by CU_SMALL_LIM_BRANCH_PARITY instead.
+    # Self-contained: if a launcher uses a literal cap (no small_lim), first rewrite it
+    # to a matching small_lim form, then diverge the fused launcher's bfp1 branch.
+    def _inject_cuda_bfp1_branch_divergence(root: Path) -> None:
+        p = root / (rel_cu if is_split else rel_py)
+        txt = p.read_text(encoding="utf-8")
+        small_lim_def = "const int64_t small_lim = (pxb_bfp == 1) ? 20480 : 40960;"
+        # Ensure both launchers expose a parseable small_lim (inject if missing).
+        for fn in ("launch_shm_v5_allreduce_cuda", "launch_shm_v5_allreduce_add_rmsnorm_cuda"):
+            fn_block = re.search(
+                rf"void\s+{fn}\s*\([^)]*\)\s*\{{[^}}]*num_vecs\s*<=\s*\d+",
+                txt,
+                re.S,
+            )
+            if fn_block and "num_vecs <= small_lim" not in fn_block.group(0):
+                txt = txt.replace(
+                    "num_vecs <= 40960",
+                    "num_vecs <= small_lim",
+                    1,
+                )
+                # Insert the small_lim definition right after the function's opening brace.
+                txt = re.sub(
+                    rf"(void\s+{fn}\s*\([^)]*\)\s*\{{)",
+                    r"\1\n    " + small_lim_def,
+                    txt,
+                    count=1,
+                )
+        # Now diverge ONLY the fused (first) launcher's pxb_bfp==1 branch.
+        new_txt, n = re.subn(
+            r"small_lim\s*=\s*\(\s*pxb_bfp\s*==\s*1\s*\)\s*\?\s*20480\s*:\s*40960",
+            "small_lim = (pxb_bfp == 1) ? 10240 : 40960",
+            txt,
+            count=1,
+        )
+        if n != 1:
+            raise FormalVerificationError(
+                "Could not inject fused-launcher small_lim pxb_bfp==1 branch for M12"
+            )
+        p.write_text(new_txt, encoding="utf-8")
+
+    _run_source_mutant(
+        "M12_src_cuda_bfp1_branch_divergence",
+        "CU_SMALL_LIM_BRANCH_PARITY",
+        "VIOLATION",
+        _inject_cuda_bfp1_branch_divergence,
     )
 
     resolved_cands = candidates_dir
