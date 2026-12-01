@@ -1,0 +1,439 @@
+"""End-to-end Evolith <-> zstep execution-path audit, multi-regime targeting, and
+fingerprinted piecewise policy synthesis pipeline (EeroEternal/evolith#27, zstep#106).
+
+Wires the existing core primitives in ``evolith.core.regime``:
+- ``audit_operator_dispatch``
+- ``MultiRegimeLedger``
+- ``PiecewisePolicySynthesizer``
+directly into the main ``evolith.zstep`` campaign selection & policy emission flow so
+measured workload observations and real runtime execution-path audits replace manual
+``ZSTEP_*`` environment variable tuning.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from evolith.core.regime import (
+    BackendCellMeasurement,
+    DispatchAuditReport,
+    MultiRegimeLedger,
+    MultiRegimeTargetScore,
+    PiecewiseDispatchPlan,
+    PiecewisePolicySynthesizer,
+    RegimeOperatorShare,
+    WorkloadRegime,
+    audit_operator_dispatch,
+)
+from evolith.core.topology import (
+    HardwareTopologySnapshot,
+    LossyQualityGateSpec,
+    PrecisionTrack,
+)
+from evolith.models import EvolutionPlane
+from evolith.zstep.campaigns import WorkloadBottleneckObservation
+
+ZSTEP_POLICY_SCHEMA_VERSION = "zstep.policy.v1"
+
+# Maps runtime operator families to campaign bottleneck keys in `campaigns.py`
+_OP_FAMILY_TO_BOTTLENECK: dict[str, str] = {
+    "icn_allreduce": "allreduce_crossover",
+    "collective.icn_allreduce": "allreduce_crossover",
+    "sparse_attn_tp8": "kernel_fusion",
+    "mxfp4_moe_decode": "dispatch_buckets",
+    "mxfp4_moe_prefill": "chunked_prefill",
+    "mhc_mixes": "kernel_fusion",
+    "attn_qkv_o_proj": "kernel_fusion",
+    "qkv_fusion": "kernel_fusion",
+    "engram_compressor_indexer": "engram_lookup",
+    "moe_router": "router_overhead",
+    "lm_head": "device_decode",
+    "qwen4_gdn_decode": "kernel_fusion",
+    "qwen4_full_attn_paged": "dispatch_buckets",
+    "qwen4_bf16_moe": "dispatch_buckets",
+}
+
+
+class ExecutionAuditSummary(BaseModel):
+    """Structured result of auditing a live ``zstep.exec_audit.v1`` JSON report."""
+
+    dispatch_report: DispatchAuditReport
+    graph_hit_rate: float = 1.0
+    eager_fallbacks: int = 0
+    eager_fallback_reasons: dict[str, int] = Field(default_factory=dict)
+    bypassed_optimizations: list[dict[str, Any]] = Field(default_factory=list)
+    policy_applied: bool | None = None
+    policy_fallback_reason: str = ""
+    derived_bottleneck_keys: list[str] = Field(default_factory=list)
+
+
+class PolicyFingerprintSpec(BaseModel):
+    """Environment fingerprint bound to a synthesized ``zstep.policy.v1`` artifact."""
+
+    model: str
+    precision: str
+    device: str
+    world_size: int = Field(ge=1)
+    interconnect: str = "icn_p2p"
+    runtime_sdk: str = ""
+    compiler_version: str = ""
+    source_fingerprint: str = ""
+
+    def to_zstep_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "precision": self.precision,
+            "device": self.device,
+            "topology": {
+                "world_size": self.world_size,
+                "interconnect": self.interconnect,
+            },
+            "runtime": {
+                "sdk": self.runtime_sdk,
+                "compiler": self.compiler_version,
+            },
+            "source_fingerprint": self.source_fingerprint,
+        }
+
+
+class MultiRegimeSelectionSummary(BaseModel):
+    """Ranked multi-regime bottlenecks produced by ``MultiRegimeLedger``."""
+
+    supported_targets: list[MultiRegimeTargetScore] = Field(default_factory=list)
+    capability_gaps: list[MultiRegimeTargetScore] = Field(default_factory=list)
+    observations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def default_topology_from_audit(audit_payload: Mapping[str, Any]) -> HardwareTopologySnapshot:
+    """Construct a best-effort ``HardwareTopologySnapshot`` from a zstep audit payload."""
+    env = audit_payload.get("environment")
+    env_map = env if isinstance(env, Mapping) else {}
+    topo = env_map.get("topology")
+    topo_map = topo if isinstance(topo, Mapping) else {}
+    world_size = max(
+        1,
+        int(topo_map.get("world_size") or audit_payload.get("world_size") or 1),
+    )
+    device_name = str(env_map.get("device") or "unknown-device")
+    interconnect = str(topo_map.get("interconnect") or "pcie_p2p").lower()
+    is_sail = "810e" in device_name.lower() or "ppu" in device_name.lower() or "icn" in interconnect
+    p2p_matrix = tuple(
+        tuple(True for _ in range(world_size))
+        for _ in range(world_size)
+    )
+    return HardwareTopologySnapshot(
+        arch_tag="sail_810e" if is_sail else "sm120",
+        device_name=device_name,
+        world_size=world_size,
+        compute_units_per_device=128 if is_sail else 188,
+        vram_gib_per_device=96.0,
+        p2p_matrix=p2p_matrix,
+        interconnect_kind="icn_p2p" if is_sail else "pcie_p2p",
+    )
+
+
+def audit_zstep_execution_path(
+    audit_payload: Mapping[str, Any],
+    topology: HardwareTopologySnapshot | None = None,
+) -> tuple[ExecutionAuditSummary, list[WorkloadBottleneckObservation]]:
+    """Audit a ``zstep.exec_audit.v1`` report via ``audit_operator_dispatch``.
+
+    Returns both the structured ``ExecutionAuditSummary`` and derived
+    ``WorkloadBottleneckObservation`` items so ``select_campaign('auto', ...)``
+    automatically targets real runtime fallbacks / bypassed optimizations.
+    """
+    topo = topology or default_topology_from_audit(audit_payload)
+    raw_obs = audit_payload.get("dispatch_observations")
+    dispatch_obs = [
+        dict(item)
+        for item in (raw_obs if isinstance(raw_obs, Sequence) else ())
+        if isinstance(item, Mapping)
+    ]
+    report = audit_operator_dispatch(topo, dispatch_obs)
+
+    graph_audit = audit_payload.get("graph_audit")
+    graph_map = graph_audit if isinstance(graph_audit, Mapping) else {}
+    graph_hit_rate = float(graph_map.get("graph_hit_rate", 1.0))
+    eager_fallbacks = int(graph_map.get("eager_fallbacks", 0))
+    eager_reasons = {
+        str(k): int(v)
+        for k, v in (graph_map.get("eager_fallback_reasons") or {}).items()
+    }
+    bypassed = [
+        dict(item)
+        for item in (audit_payload.get("bypassed_optimizations") or ())
+        if isinstance(item, Mapping)
+    ]
+    policy_audit = audit_payload.get("policy_audit")
+    policy_map = policy_audit if isinstance(policy_audit, Mapping) else {}
+    policy_applied = (
+        bool(policy_map["applied"]) if "applied" in policy_map else None
+    )
+    policy_fallback_reason = str(policy_map.get("fallback_reason") or "")
+
+    raw_weights: dict[str, tuple[float, list[str]]] = {}
+
+    def _add_signal(key: str, weight: float, note: str) -> None:
+        if weight <= 0.0:
+            return
+        cur_w, notes = raw_weights.get(key, (0.0, []))
+        notes.append(note)
+        raw_weights[key] = (cur_w + weight, notes)
+
+    for issue in report.issues:
+        bkey = _OP_FAMILY_TO_BOTTLENECK.get(issue.op_name, "kernel_fusion")
+        _add_signal(bkey, 0.25, f"dispatch_audit:{issue.severity}:{issue.op_name}")
+
+    for item in bypassed:
+        op_name = str(item.get("op_name", "unknown"))
+        bkey = _OP_FAMILY_TO_BOTTLENECK.get(op_name, "kernel_fusion")
+        reason = str(item.get("fallback_reason") or "configured_ne_executed")
+        _add_signal(bkey, 0.30, f"bypassed:{op_name}({reason})")
+
+    if eager_fallbacks > 0 and graph_hit_rate < 0.90:
+        for reason, cnt in eager_reasons.items():
+            if "longctx" in reason or "bucket" in reason:
+                _add_signal(
+                    "dispatch_buckets",
+                    0.35 * (1.0 - graph_hit_rate),
+                    f"graph_eager_fallback:{reason}x{cnt}",
+                )
+            elif "prefill" in reason:
+                _add_signal(
+                    "chunked_prefill",
+                    0.25 * (1.0 - graph_hit_rate),
+                    f"graph_eager_fallback:{reason}x{cnt}",
+                )
+
+    total_w = sum(w for w, _ in raw_weights.values())
+    observations: list[WorkloadBottleneckObservation] = []
+    if total_w > 0.0:
+        for key, (weight, notes) in sorted(
+            raw_weights.items(), key=lambda kv: (-kv[1][0], kv[0])
+        ):
+            observations.append(
+                WorkloadBottleneckObservation(
+                    bottleneck_key=key,
+                    measured_cost_share=round(weight / total_w, 4),
+                    evidence="; ".join(notes),
+                )
+            )
+
+    summary = ExecutionAuditSummary(
+        dispatch_report=report,
+        graph_hit_rate=graph_hit_rate,
+        eager_fallbacks=eager_fallbacks,
+        eager_fallback_reasons=eager_reasons,
+        bypassed_optimizations=bypassed,
+        policy_applied=policy_applied,
+        policy_fallback_reason=policy_fallback_reason,
+        derived_bottleneck_keys=[o.bottleneck_key for o in observations],
+    )
+    return summary, observations
+
+
+def rank_multi_regime_workload(
+    regimes: Sequence[WorkloadRegime],
+    entries: Sequence[RegimeOperatorShare],
+    *,
+    blocked_niches: set[str] | None = None,
+) -> tuple[MultiRegimeSelectionSummary, list[WorkloadBottleneckObservation]]:
+    """Run ``MultiRegimeLedger`` and emit campaign-ready ``WorkloadBottleneckObservation``s."""
+    ledger = MultiRegimeLedger(regimes, entries)
+    supported, gaps = ledger.rank_targets(blocked_niches=blocked_niches)
+
+    agg: dict[str, tuple[float, list[str]]] = {}
+    for target in supported:
+        bkey = _OP_FAMILY_TO_BOTTLENECK.get(target.op_name, target.op_name)
+        cur_w, notes = agg.get(bkey, (0.0, []))
+        notes.append(
+            f"{target.op_name}={target.weighted_share:.2%}(dom={target.dominant_regime_id})"
+        )
+        agg[bkey] = (cur_w + target.weighted_share, notes)
+
+    total_w = sum(w for w, _ in agg.values())
+    observations: list[WorkloadBottleneckObservation] = []
+    if total_w > 0.0:
+        for bkey, (weight, notes) in sorted(
+            agg.items(), key=lambda kv: (-kv[1][0], kv[0])
+        ):
+            observations.append(
+                WorkloadBottleneckObservation(
+                    bottleneck_key=bkey,
+                    measured_cost_share=round(weight / total_w, 4),
+                    evidence="multi_regime_ledger: " + "; ".join(notes),
+                )
+            )
+
+    summary = MultiRegimeSelectionSummary(
+        supported_targets=supported,
+        capability_gaps=gaps,
+        observations=[
+            {
+                "bottleneck_key": o.bottleneck_key,
+                "measured_cost_share": o.measured_cost_share,
+                "evidence": o.evidence,
+            }
+            for o in observations
+        ],
+    )
+    return summary, observations
+
+
+def load_regime_entries_from_sail_observer(
+    regime: WorkloadRegime,
+    observer_json: Mapping[str, Any],
+    *,
+    unsupported_ops: set[str] | None = None,
+) -> list[RegimeOperatorShare]:
+    """Convert a zstep ``_SailOperatorObserver`` JSON into ``RegimeOperatorShare`` entries."""
+    unsupported = unsupported_ops or set()
+    families = observer_json.get("families")
+    if not isinstance(families, Mapping):
+        return []
+    total_us = float(observer_json.get("total_observed_us") or 0.0)
+    if total_us <= 0.0:
+        total_us = sum(
+            float(v.get("estimated_total_us") or 0.0)
+            for v in families.values()
+            if isinstance(v, Mapping)
+        )
+    if total_us <= 0.0:
+        return []
+
+    entries: list[RegimeOperatorShare] = []
+    for fam_name, stats in families.items():
+        if not isinstance(stats, Mapping):
+            continue
+        est_us = float(stats.get("estimated_total_us") or 0.0)
+        if est_us <= 0.0:
+            continue
+        plane = (
+            EvolutionPlane.L2_SCHEDULER
+            if "prefill" in fam_name or "engram" in fam_name
+            else EvolutionPlane.L1_KERNEL
+        )
+        entries.append(
+            RegimeOperatorShare(
+                regime_id=regime.regime_id,
+                op_name=str(fam_name),
+                plane=plane,
+                step_us=est_us,
+                total_regime_step_us=total_us,
+                supported=str(fam_name) not in unsupported,
+            )
+        )
+    return entries
+
+
+def synthesize_zstep_policy_artifact(
+    *,
+    policy_id: str,
+    target_backend: str,
+    fingerprint: PolicyFingerprintSpec,
+    base_policy: Mapping[str, Any],
+    op_measurements: Mapping[str, Sequence[BackendCellMeasurement]],
+    incumbent_by_op: Mapping[str, str],
+    allowed_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
+    min_speedup_guardband: float = 1.015,
+    max_vram_used_mib: float | None = None,
+    max_p99_itl_ms: float | None = None,
+    max_ttft_ms: float | None = None,
+    lossy_quality_gate: LossyQualityGateSpec | None = None,
+    ranked_targets: Sequence[MultiRegimeTargetScore] = (),
+    audit_summary: ExecutionAuditSummary | None = None,
+) -> tuple[dict[str, Any], dict[str, PiecewiseDispatchPlan]]:
+    """Synthesize a fingerprinted ``zstep.policy.v1`` artifact via ``PiecewisePolicySynthesizer``.
+
+    Returns ``(artifact_dict, plans_by_op)``. The emitted JSON is directly loadable
+    by ``zstep`` via ``ZSTEP_SAIL_POLICY_PATH`` / ``ZSTEP_SM120_POLICY_PATH``, and
+    automatically triggers safe fallback on any environment fingerprint mismatch.
+    """
+    plans_by_op: dict[str, PiecewiseDispatchPlan] = {}
+    piecewise_rules_out: list[dict[str, Any]] = []
+    synthesized_summary: dict[str, Any] = {}
+
+    for op_name, measurements in sorted(op_measurements.items()):
+        incumbent = incumbent_by_op.get(op_name)
+        if not incumbent:
+            raise ValueError(f"Missing incumbent backend for op `{op_name}`")
+        synth = PiecewisePolicySynthesizer(
+            incumbent_backend=incumbent,
+            allowed_track=allowed_track,
+            min_speedup_guardband=min_speedup_guardband,
+            max_vram_used_mib=max_vram_used_mib,
+            max_p99_itl_ms=max_p99_itl_ms,
+            max_ttft_ms=max_ttft_ms,
+            lossy_quality_gate=lossy_quality_gate,
+        )
+        plan = synth.synthesize(measurements)
+        plans_by_op[op_name] = plan
+        for rule in plan.rules:
+            piecewise_rules_out.append(
+                {
+                    "op_name": op_name,
+                    "phase": rule.phase,
+                    "seq_len": rule.seq_len,
+                    "min_batch_tokens": rule.min_batch_tokens,
+                    "max_batch_tokens": rule.max_batch_tokens,
+                    "selected_backend": rule.selected_backend,
+                    "cell_count": rule.cell_count,
+                    "geomean_speedup_vs_incumbent": rule.geomean_speedup_vs_incumbent,
+                    "worst_cell_speedup_vs_incumbent": rule.worst_cell_speedup_vs_incumbent,
+                }
+            )
+        synthesized_summary[op_name] = {
+            "incumbent_backend": plan.incumbent_backend,
+            "upgraded_cells": plan.upgraded_cells,
+            "total_cells": plan.total_cells,
+            "overall_geomean_speedup": plan.overall_geomean_speedup,
+            "rejected_candidates": list(plan.rejected_candidates),
+        }
+
+    artifact: dict[str, Any] = {
+        "schema_version": ZSTEP_POLICY_SCHEMA_VERSION,
+        "policy_id": policy_id,
+        "target_backend": target_backend,
+        "fingerprint": fingerprint.to_zstep_dict(),
+        "policy": dict(base_policy),
+        "piecewise_rules": piecewise_rules_out,
+        "provenance": {
+            "synthesized_by": "evolith.PiecewisePolicySynthesizer",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "allowed_track": allowed_track.value,
+            "min_speedup_guardband": min_speedup_guardband,
+            "per_op_summary": synthesized_summary,
+            "multi_regime_ranked_targets": [
+                {
+                    "op_name": t.op_name,
+                    "weighted_share": t.weighted_share,
+                    "dominant_regime_id": t.dominant_regime_id,
+                }
+                for t in ranked_targets
+            ],
+            "exec_audit_hit_rate": (
+                audit_summary.dispatch_report.hit_rate
+                if audit_summary is not None
+                else None
+            ),
+            "exec_audit_graph_hit_rate": (
+                audit_summary.graph_hit_rate
+                if audit_summary is not None
+                else None
+            ),
+        },
+    }
+    return artifact, plans_by_op
+
+
+def write_zstep_policy_artifact(artifact: Mapping[str, Any], output_path: Path) -> Path:
+    """Write a synthesized ``zstep.policy.v1`` artifact JSON to disk."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")
+    return output_path

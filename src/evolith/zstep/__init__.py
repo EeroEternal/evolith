@@ -14,6 +14,17 @@ from evolith.zstep.dispatch_verifier import (
     run_dispatch_verification,
 )
 from evolith.zstep.loop import ZStepRSILoop
+from evolith.zstep.policy_pipeline import (
+    ZSTEP_POLICY_SCHEMA_VERSION,
+    ExecutionAuditSummary,
+    MultiRegimeSelectionSummary,
+    PolicyFingerprintSpec,
+    audit_zstep_execution_path,
+    load_regime_entries_from_sail_observer,
+    rank_multi_regime_workload,
+    synthesize_zstep_policy_artifact,
+    write_zstep_policy_artifact,
+)
 from evolith.zstep.proposer import (
     KimiCodeProposer,
     OpenAICompatibleProposer,
@@ -56,9 +67,18 @@ __all__ = [
     "ZStepArchive",
     "ZStepRSILoop",
     "ZStepRSITask",
+    "ZSTEP_POLICY_SCHEMA_VERSION",
+    "ExecutionAuditSummary",
+    "MultiRegimeSelectionSummary",
+    "PolicyFingerprintSpec",
+    "audit_zstep_execution_path",
     "build_proposer",
     "list_campaigns",
+    "load_regime_entries_from_sail_observer",
+    "rank_multi_regime_workload",
     "resolve_campaign",
     "run_dispatch_verification",
     "select_campaign",
+    "synthesize_zstep_policy_artifact",
+    "write_zstep_policy_artifact",
 ]
