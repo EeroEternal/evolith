@@ -68,7 +68,7 @@ MAX_SAFE_PXB_HBM_BYTES: int = 180 * 1024 * 1024  # 180 MiB static PXB IPC ring c
 # identical to a re-run. This is intentionally process-local (no cross-process
 # persistence) to honor fail-stop: a stale on-disk cache can never silently pass.
 # Set ``EVOLITH_FORMAL_CACHE=0`` to disable.
-_FORMAL_VERIFICATION_CACHE: dict[tuple[str, str, bool, str], FormalVerificationReport] = {}
+_FORMAL_VERIFICATION_CACHE: dict[tuple[str, str, bool, str, bool, bool], FormalVerificationReport] = {}
 
 
 def _formal_cache_enabled() -> bool:
@@ -82,12 +82,18 @@ def _formal_cache_key(
     require_z3: bool,
     z3_version: str,
     expect_shm_allreduce: bool = False,
-) -> tuple[str, str, bool, str, bool]:
-    # `expect_shm_allreduce` MUST be part of the key: a directory lacking
-    # `shm_allreduce.py` produces a different (fail-closed) verdict when the caller
-    # expects the file (`INCONCLUSIVE_MISSING_FILE`) vs not (`NOT_APPLICABLE`). Caching
-    # across that flag would silently bypass the missing-file fail-stop.
-    return (contract_sha, target_tree_sha, require_z3, z3_version, expect_shm_allreduce)
+    enforce_protocol_models: bool = False,
+) -> tuple[str, str, bool, str, bool, bool]:
+    # `expect_shm_allreduce` and `enforce_protocol_models` MUST be part of the key:
+    # missing files or trace replay enforcement yield different fail-closed verdicts.
+    return (
+        contract_sha,
+        target_tree_sha,
+        require_z3,
+        z3_version,
+        expect_shm_allreduce,
+        enforce_protocol_models,
+    )
 
 
 def _tree_sha256(root: Path) -> str:
@@ -2001,6 +2007,168 @@ def model_check_kv_prefix_spec_lifecycle(
     )
 
 
+def verify_zs_ledger_trace_conformance(
+    candidate_dir: Path,
+    *,
+    clause_cls: type[ClauseResult],
+    enforce_protocol_models: bool = False,
+    timeout_sec: float = 90.0,
+) -> ClauseResult:
+    """Candidate-anchored VS-1 trace validation against real Rust `crates/zs-kv/src/ledger.rs`.
+
+    Unlike the design-only `SM_*_MODEL` clauses, this gate executes the candidate's
+    actual compiled Rust `zs-kv` ledger trace emitter (`zs_ledger_emit_verification_traces`)
+    and independently validates every emitted `ZS_LEDGER_TRACE_JSON:` event against
+    all six VS-1 safety invariants + mandatory anti-vacuity witness coverage.
+    """
+    from evolith.core.formal_replay import validate_zs_ledger_traces
+
+    rel_ledger = "crates/zs-kv/src/ledger.rs"
+    ledger_path = candidate_dir / rel_ledger
+    cargo_toml = candidate_dir / "Cargo.toml"
+
+    if not ledger_path.is_file() or not cargo_toml.is_file():
+        if enforce_protocol_models:
+            return clause_cls(
+                clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+                pillar="Isolation",
+                method="rust_cargo_trace_replay",
+                enforced=True,
+                verdict="INCONCLUSIVE_MISSING_FILE",
+                passed=False,
+                anchored_sites=[f"{rel_ledger}:1"],
+                counterexample=(
+                    f"enforce_protocol_models=True requires candidate {rel_ledger} and Cargo.toml "
+                    "(refusing vacuous protocol pass)"
+                ),
+            )
+        return clause_cls(
+            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+            pillar="Isolation",
+            method="rust_cargo_trace_replay",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            anchored_sites=[f"{rel_ledger}:1"],
+            detail="Candidate tree does not contain crates/zs-kv/src/ledger.rs",
+        )
+
+    cargo_bin = shutil.which("cargo")
+    if cargo_bin is None:
+        if enforce_protocol_models:
+            return clause_cls(
+                clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+                pillar="Isolation",
+                method="rust_cargo_trace_replay",
+                enforced=True,
+                verdict="INCONCLUSIVE_PARSE_ERROR",
+                passed=False,
+                anchored_sites=[f"{rel_ledger}:1"],
+                counterexample="cargo binary not found; cannot execute candidate ZsLedger trace replay",
+            )
+        return clause_cls(
+            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+            pillar="Isolation",
+            method="rust_cargo_trace_replay",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            anchored_sites=[f"{rel_ledger}:1"],
+            detail="cargo binary not installed; ZsLedger trace replay skipped",
+        )
+
+    try:
+        proc = subprocess.run(
+            [
+                cargo_bin,
+                "test",
+                "-p",
+                "zs-kv",
+                "zs_ledger_emit_verification_traces",
+                "--",
+                "--nocapture",
+            ],
+            cwd=str(candidate_dir),
+            text=True,
+            capture_output=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return clause_cls(
+            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+            pillar="Isolation",
+            method="rust_cargo_trace_replay",
+            enforced=True,
+            verdict="INCONCLUSIVE_TIMEOUT",
+            passed=False,
+            anchored_sites=[f"{rel_ledger}:1"],
+            counterexample=f"Candidate zs-kv ZsLedger trace emission timed out after {timeout_sec:.1f}s",
+        )
+
+    combined_lines = (proc.stdout + "\n" + proc.stderr).splitlines()
+    if proc.returncode != 0:
+        # Even if the Rust test itself panicked/failed (e.g. a LedgerViolation assertion),
+        # check whether emitted traces already exhibit an invariant violation first.
+        trace_res = validate_zs_ledger_traces(combined_lines, require_witness_coverage=False)
+        if trace_res.verdict == "VIOLATION":
+            return clause_cls(
+                clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+                pillar="Isolation",
+                method="rust_cargo_trace_replay",
+                enforced=True,
+                verdict="VIOLATION",
+                passed=False,
+                anchored_sites=[f"{rel_ledger}:1"],
+                explored_states=trace_res.events_checked,
+                counterexample=f"{trace_res.violated_invariant}: {trace_res.counterexample}",
+            )
+        tail = "\n".join(combined_lines[-8:])[:360]
+        return clause_cls(
+            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+            pillar="Isolation",
+            method="rust_cargo_trace_replay",
+            enforced=True,
+            verdict="VIOLATION",
+            passed=False,
+            anchored_sites=[f"{rel_ledger}:1"],
+            counterexample=f"Candidate zs-kv ZsLedger trace test failed (rc={proc.returncode}): {tail}",
+        )
+
+    trace_res = validate_zs_ledger_traces(combined_lines, require_witness_coverage=True)
+    if trace_res.passed:
+        return clause_cls(
+            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+            pillar="Isolation",
+            method="rust_cargo_trace_replay",
+            enforced=True,
+            verdict="CLOSED_TRACE",
+            passed=True,
+            anchored_sites=[f"{rel_ledger}:1"],
+            explored_states=trace_res.events_checked,
+            detail=(
+                f"Validated {trace_res.events_checked} real Rust ZsLedger trace events across "
+                f"{trace_res.traces_checked} trace(s); coverage={trace_res.witness_coverage}"
+            ),
+        )
+
+    return clause_cls(
+        clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+        pillar="Isolation",
+        method="rust_cargo_trace_replay",
+        enforced=True,
+        verdict="VIOLATION" if trace_res.verdict == "VIOLATION" else "INCONCLUSIVE_PARSE_ERROR",
+        passed=False,
+        anchored_sites=[f"{rel_ledger}:1"],
+        explored_states=trace_res.events_checked,
+        counterexample=(
+            f"{trace_res.violated_invariant}: {trace_res.counterexample}"
+            if trace_res.violated_invariant
+            else (trace_res.counterexample or "ZsLedger trace validation failed")
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Top-Level Candidate Gate & Real Source / Historical Calibration
 # ---------------------------------------------------------------------------
@@ -2047,6 +2215,7 @@ def _compute_formal_hashes(
                 "Z3_CROSS_LANG_SWA_POOL_SAFETY",
                 "Z3_DSPARK_BT_CACHE_HORIZON",
                 "STATIC_RUNNER_PXB_TOTAL_BUDGET",
+                "TRACE_ZS_LEDGER_CONFORMANCE",
             ],
         },
         sort_keys=True,
@@ -2062,6 +2231,8 @@ def _compute_formal_hashes(
         "worker/zstep_worker/models/deepseek_v41_dspark.py",
         "crates/zs-server/src/serve.rs",
         "crates/zs-server/src/serve/cli.rs",
+        "crates/zs-kv/src/lib.rs",
+        "crates/zs-kv/src/ledger.rs",
     )
     for rel in watched_rels:
         fp = candidate_dir / rel
@@ -2077,13 +2248,14 @@ def run_formal_verification(
     *,
     require_z3: bool = False,
     expect_shm_allreduce: bool = False,
+    enforce_protocol_models: bool = False,
     diff_timeout_sec: float = 5.0,
     max_single_pxb_bytes: int = MAX_SAFE_PXB_HBM_BYTES,
     max_pp1_pxb_bytes: int = MAX_SAFE_PP1_TOTAL_PXB_BYTES,
     max_pp2_pxb_bytes: int = MAX_SAFE_PP2_TOTAL_PXB_BYTES,
     shm_rel_dir: str = "worker/zstep_worker/kernels_sm120",
 ) -> FormalVerificationReport:
-    """Run fail-stop AST + subprocess-isolated Python/C++ differential + cross-language Z3 verification."""
+    """Run fail-stop AST + subprocess-isolated Python/C++/CUDA differential + Z3 + Rust trace verification."""
     z3_bin = find_z3_binary()
     if z3_bin is None and require_z3:
         raise FormalInconclusiveError(
@@ -2105,6 +2277,7 @@ def run_formal_verification(
         require_z3=require_z3,
         z3_version=z3_ver,
         expect_shm_allreduce=expect_shm_allreduce,
+        enforce_protocol_models=enforce_protocol_models,
     )
     if _formal_cache_enabled() and cache_key in _FORMAL_VERIFICATION_CACHE:
         cached = _FORMAL_VERIFICATION_CACHE[cache_key]
@@ -2229,7 +2402,17 @@ def run_formal_verification(
         )
     )
 
-    # Non-gating protocol design models (explicitly reported as MODEL_ONLY, enforced=False)
+    # Candidate-anchored Rust ZsLedger trace conformance (VS-1 / Issue #38)
+    clauses.append(
+        verify_zs_ledger_trace_conformance(
+            candidate_dir,
+            clause_cls=ClauseResult,
+            enforce_protocol_models=enforce_protocol_models,
+        )
+    )
+
+    # Non-gating protocol design models (explicitly reported as MODEL_ONLY, enforced=False;
+    # real enforcement is performed by TRACE_ZS_LEDGER_CONFORMANCE against candidate code).
     clauses.append(model_check_double_buffer_ring(enforced=False))
     clauses.append(model_check_kv_prefix_spec_lifecycle(enforced=False))
 
