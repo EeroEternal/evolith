@@ -344,11 +344,16 @@ def test_missing_mutation_pattern_errors_and_campaigns_pin_kv_ledger(tmp_path: P
     with pytest.raises(FormalVerificationError, match="Calibration source pattern"):
         calibrate_formal_mutations(alt_tree)
 
-    # 2. Campaigns T2-1 and T2-3 SHA-256 pin crates/zs-kv/src/lib.rs (BlockPool/BlockLease choke-point)
+    # 2. Campaigns T2-1, T2-3, T2-4 and VS-1 zs_ledger_locked SHA-256 pin ZsLedger choke-points
     base_task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "source")
-    for alias in ("t2-1", "t2-3"):
+    for alias in ("t2-1", "t2-3", "t2-4"):
         applied = apply_campaign_to_task(base_task, resolve_campaign(alias))
         assert "crates/zs-kv/src/lib.rs" in applied.pinned_spec_files
+        assert "crates/zs-kv/src/ledger.rs" in applied.pinned_spec_files
+    vs1_applied = apply_campaign_to_task(base_task, resolve_campaign("zs_ledger_locked"))
+    assert "crates/zs-kv/src/lib.rs" in vs1_applied.pinned_spec_files
+    assert "crates/zs-kv/src/ledger.rs" in vs1_applied.pinned_spec_files
+    assert "crates/zs-kv/src/prefix_cache.rs" in vs1_applied.pinned_spec_files
 
     # 3. expect_shm_allreduce=True fails closed as INCONCLUSIVE_MISSING_FILE if shm_allreduce.py is absent
     empty_worker = tmp_path / "empty_worker"
@@ -711,3 +716,136 @@ void launch_shm_v5_allreduce_cuda(int64_t num_vecs, int blocks, uintptr_t my_hbm
     assert not r_unk.passed
     assert "unmodeled identifier" in (r_unk.counterexample or "")
     assert "mystery_flag" in (r_unk.counterexample or "")
+
+
+def test_zs_ledger_trace_validation_invariants_and_fail_closed_gate(tmp_path: Path) -> None:
+    """Phase 3 (issue #38 / VS-1): candidate-anchored ZsLedger trace replay catches every bug mutant."""
+    import json
+
+    from evolith.core.formal_replay import ZS_LEDGER_TRACE_PREFIX, validate_zs_ledger_traces
+    import evolith.zstep.formal_verifier as fv
+    from evolith.zstep.formal_verifier import verify_zs_ledger_trace_conformance
+
+    def _ev(
+        trace_id: str,
+        seq: int,
+        action: str,
+        *,
+        page_id: int | None = None,
+        req_id: int | None = None,
+        slot: int | None = None,
+        generation: int | None = None,
+        apc_enabled: bool = True,
+        raw_restore_slot: int = -1,
+        inflight_slots: int = 0,
+        num_slots: int = 2,
+        free: int = 4,
+        private: int = 0,
+        shared: int = 0,
+        draining: int = 0,
+        quarantined: int = 0,
+        capacity: int = 4,
+    ) -> str:
+        return ZS_LEDGER_TRACE_PREFIX + json.dumps(
+            {
+                "trace_id": trace_id,
+                "seq": seq,
+                "action": action,
+                "page_id": page_id,
+                "req_id": req_id,
+                "slot": slot,
+                "generation": generation,
+                "apc_enabled": apc_enabled,
+                "raw_restore_slot": raw_restore_slot,
+                "inflight_slots": inflight_slots,
+                "num_slots": num_slots,
+                "free": free,
+                "private": private,
+                "shared": shared,
+                "draining": draining,
+                "quarantined": quarantined,
+                "capacity": capacity,
+            }
+        )
+
+    # 1. Valid trace covering cancel_inflight -> draining -> finish_slot -> drained_to_free,
+    #    quarantine_page, and restore_slot_guard passes cleanly.
+    valid_lines = [
+        _ev("t1", 0, "restore_slot_guard", apc_enabled=True, raw_restore_slot=0, free=4),
+        _ev("t1", 1, "acquire_slot", slot=0, generation=1, inflight_slots=1, free=4),
+        _ev("t1", 2, "allocate_private", page_id=0, req_id=1, inflight_slots=1, free=3, private=1),
+        _ev("t1", 3, "bind_fence", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=3, private=1),
+        _ev("t1", 4, "cancel_inflight", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=3, draining=1),
+        _ev("t1", 5, "gpu_done", slot=0, generation=1, inflight_slots=1, free=3, draining=1),
+        _ev("t1", 6, "finish_slot", slot=0, generation=1, inflight_slots=0, free=4, draining=0),
+        _ev("t1", 7, "drained_to_free", page_id=0, slot=0, generation=1, inflight_slots=0, free=4, draining=0),
+        _ev("t1", 8, "allocate_private", page_id=1, req_id=2, free=3, private=1),
+        _ev("t1", 9, "quarantine_page", page_id=1, free=3, quarantined=1),
+    ]
+    res_ok = validate_zs_ledger_traces(valid_lines)
+    assert res_ok.passed is True
+    assert res_ok.verdict == "CLOSED_TRACE"
+    assert res_ok.events_checked == 10
+
+    # 2. Mutant A (VS-1 Drop for BlockLease bug): cancel_inflight returns page to Free instead of Draining.
+    mutant_premature_free = list(valid_lines)
+    mutant_premature_free[4] = _ev(
+        "t1", 4, "cancel_inflight", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=4, draining=0
+    )
+    res_m1 = validate_zs_ledger_traces(mutant_premature_free)
+    assert not res_m1.passed and res_m1.verdict == "VIOLATION"
+    assert res_m1.violated_invariant == "INV_NO_PREMATURE_FREE_WHILE_INFLIGHT"
+
+    # 3. Mutant B: another request allocates a Draining page before finish_slot retires fence.
+    mutant_reuse = [
+        _ev("t2", 0, "acquire_slot", slot=0, generation=1, inflight_slots=1, free=4),
+        _ev("t2", 1, "allocate_private", page_id=0, req_id=1, inflight_slots=1, free=3, private=1),
+        _ev("t2", 2, "bind_fence", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=3, private=1),
+        _ev("t2", 3, "cancel_inflight", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=3, draining=1),
+        _ev("t2", 4, "allocate_private", page_id=0, req_id=2, inflight_slots=1, free=2, private=1, draining=1),
+    ]
+    res_m2 = validate_zs_ledger_traces(mutant_reuse, require_witness_coverage=False)
+    assert not res_m2.passed and res_m2.verdict == "VIOLATION"
+    assert res_m2.violated_invariant == "INV_NO_CROSS_REQUEST_REUSE_BEFORE_FENCE"
+
+    # 4. Mutant C: zero-init restore sentinel collision (apc_enabled=False, raw_restore_slot=0).
+    mutant_sentinel = [
+        _ev("t3", 0, "restore_slot_guard", apc_enabled=False, raw_restore_slot=0, free=4),
+    ]
+    res_m3 = validate_zs_ledger_traces(mutant_sentinel, require_witness_coverage=False)
+    assert not res_m3.passed and res_m3.verdict == "VIOLATION"
+    assert res_m3.violated_invariant == "INV_ZERO_RESTORE_SENTINEL_ISOLATION"
+
+    # 5. Mutant D: quarantined page silently resurrected into allocate_private.
+    mutant_quar = [
+        _ev("t4", 0, "allocate_private", page_id=1, req_id=1, free=3, private=1),
+        _ev("t4", 1, "quarantine_page", page_id=1, free=3, quarantined=1),
+        _ev("t4", 2, "allocate_private", page_id=1, req_id=2, free=2, private=1, quarantined=1),
+    ]
+    res_m4 = validate_zs_ledger_traces(mutant_quar, require_witness_coverage=False)
+    assert not res_m4.passed and res_m4.verdict == "VIOLATION"
+    assert res_m4.violated_invariant == "INV_QUARANTINE_FINALITY"
+
+    # 6. Anti-vacuity: empty or witness-stripped trace fails closed.
+    res_empty = validate_zs_ledger_traces(["no trace lines here"])
+    assert not res_empty.passed and res_empty.verdict == "INCONCLUSIVE_VACUOUS_TRACE"
+
+    # 7. Gate fail-closed when enforce_protocol_models=True on missing ledger.rs,
+    #    and cache key distinguishes enforce_protocol_models=False vs True.
+    fv._FORMAL_VERIFICATION_CACHE.clear()
+    empty_tree = tmp_path / "no_ledger_tree"
+    (empty_tree / "worker/zstep_worker").mkdir(parents=True)
+    na = verify_zs_ledger_trace_conformance(
+        empty_tree, clause_cls=ClauseResult, enforce_protocol_models=False
+    )
+    assert na.verdict == "NOT_APPLICABLE" and na.passed
+    missing = verify_zs_ledger_trace_conformance(
+        empty_tree, clause_cls=ClauseResult, enforce_protocol_models=True
+    )
+    assert missing.verdict == "INCONCLUSIVE_MISSING_FILE" and not missing.passed
+
+    rep_off = fv.run_formal_verification(empty_tree, enforce_protocol_models=False)
+    assert rep_off.gate_verdict == "NOT_APPLICABLE"
+    with pytest.raises(FormalVerificationError, match="INCONCLUSIVE_MISSING_FILE"):
+        fv.run_formal_verification(empty_tree, enforce_protocol_models=True)
+    fv._FORMAL_VERIFICATION_CACHE.clear()

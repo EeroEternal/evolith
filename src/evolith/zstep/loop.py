@@ -796,11 +796,21 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 has_shm_now = (
                     candidate_dir / f"{hw.kernel_backend_dir}/shm_allreduce.py"
                 ).is_file()
+                enforce_vs1_ledger = bool(
+                    active_campaign is not None
+                    and active_campaign.campaign_id
+                    in {"zs-ledger-locked", "t2-1-step-overlap", "t2-4-agent-adaptive-kv-sched"}
+                    and (candidate_dir / "crates/zs-kv/src/ledger.rs").is_file()
+                ) or (
+                    active_campaign is not None
+                    and active_campaign.campaign_id == "zs-ledger-locked"
+                )
                 run_formal_verification(
                     candidate_dir,
                     evidence_dir,
                     require_z3=(had_shm_allreduce or has_shm_now),
                     expect_shm_allreduce=had_shm_allreduce,
+                    enforce_protocol_models=enforce_vs1_ledger,
                     max_single_pxb_bytes=hw.max_single_pxb_bytes,
                     max_pp1_pxb_bytes=hw.max_pp1_pxb_bytes,
                     max_pp2_pxb_bytes=hw.max_pp2_pxb_bytes,

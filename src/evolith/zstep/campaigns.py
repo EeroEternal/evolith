@@ -168,7 +168,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "slots to `FREE` while an overlapped GPU `step N` may still read/write them (`DRAINING` "
             "until `finish(step N)` stop-evidence; `QUARANTINED`/`signal_abort()` on unstopped timeout)."
         ),
-        extra_pinned_files=("crates/zs-kv/src/lib.rs",),
+        extra_pinned_files=("crates/zs-kv/src/lib.rs", "crates/zs-kv/src/ledger.rs"),
         target_bottlenecks=("host_step_bubble", "host_staging"),
     ),
     CampaignSpec(
@@ -234,7 +234,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "rejection rewind so online `idle_kv_cache_usage == 0.0` always holds; never reclaim pages "
             "on timeout without GPU step completion evidence."
         ),
-        extra_pinned_files=("crates/zs-kv/src/lib.rs",),
+        extra_pinned_files=("crates/zs-kv/src/lib.rs", "crates/zs-kv/src/ledger.rs"),
         target_bottlenecks=("spec_decode", "spec_verify_overhead"),
     ),
     CampaignSpec(
@@ -265,12 +265,47 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "holdout validation, solve the quadratic prefill chunk cap under `cached_tokens`, and clamp "
             "pure-prefill mixed steps to `max_mixed_step_tokens` (`3072`) so SM120 stays on `shm_v5_pxb`."
         ),
+        extra_pinned_files=("crates/zs-kv/src/lib.rs", "crates/zs-kv/src/ledger.rs"),
         target_bottlenecks=("prefix_cache_miss", "longctx_itl", "chunked_prefill"),
     ),
 )
 
+# Opt-in safety-locked campaigns resolved explicitly by name/alias (kept separate
+# from the ROI-ordered `CAMPAIGNS` tuple used by `auto` selection).
+EXPLICIT_CAMPAIGNS: tuple[CampaignSpec, ...] = (
+    CampaignSpec(
+        campaign_id="zs-ledger-locked",
+        aliases=("zs_ledger_locked", "vs-1"),
+        priority_rank="VS-1",
+        title="VS-1 Locked ZsLedger Peripheral Scheduler & Kernel Optimization",
+        plane=EvolutionPlane.L2_SCHEDULER,
+        expected_gain="Enables safe async overlap (T2-1) and DRAM KV tiering (T2-4) with locked ZsLedger",
+        primary_niche_key="(plane=l2_scheduler,focus=zs_ledger_locked_async_overlap)",
+        allowed_roots=(
+            "crates/zs-scheduler/src",
+            "worker/zstep_worker/models/deepseek_v41.py",
+            "worker/zstep_worker/models/qwen35_moe.py",
+        ),
+        complexity_free_lines=140,
+        max_changed_lines=260,
+        blueprint=(
+            "[Active Campaign VS-1 Blueprint — Locked ZsLedger Async Overlap & KV Safety]\n"
+            "  - `crates/zs-kv/src/{lib,ledger,prefix_cache}.rs` are SHA-256 pinned and immutable.\n"
+            "  - All physical KV page transitions and double-buffer `(slot, generation)` fences "
+            "MUST flow through `ZsLedger`; Evolith enforces live Rust trace replay "
+            "(`TRACE_ZS_LEDGER_CONFORMANCE`) against candidate code before GPU screen/verify."
+        ),
+        extra_pinned_files=(
+            "crates/zs-kv/src/lib.rs",
+            "crates/zs-kv/src/ledger.rs",
+            "crates/zs-kv/src/prefix_cache.rs",
+        ),
+        target_bottlenecks=("host_step_bubble", "async_kv_transfer", "spec_verify_overhead"),
+    ),
+)
+
 _CAMPAIGN_LOOKUP: dict[str, CampaignSpec] = {}
-for _spec in CAMPAIGNS:
+for _spec in (*CAMPAIGNS, *EXPLICIT_CAMPAIGNS):
     _CAMPAIGN_LOOKUP[_spec.campaign_id] = _spec
     _CAMPAIGN_LOOKUP[_spec.priority_rank.lower()] = _spec
     for _alias in _spec.aliases:
