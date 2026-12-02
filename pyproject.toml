@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "evolith"
-version = "1.0.1"
+version = "1.0.2"
 description = "Measured GPU inference optimization with independent correctness and promotion gates"
 readme = "README.md"
 requires-python = ">=3.10"
