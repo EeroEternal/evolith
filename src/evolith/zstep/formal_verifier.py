@@ -58,6 +58,7 @@ from evolith.zstep.formal_cross_lang import (
     verify_z3_dspark_bt_cache_horizon,
 )
 from evolith.zstep.cuda_diff import verify_cuda_guard_differential
+from evolith.zstep.sail_guards import verify_decode_graph_sampling_orthogonality
 
 MAX_SAFE_PXB_HBM_BYTES: int = 180 * 1024 * 1024  # 180 MiB static PXB IPC ring ceiling
 
@@ -2216,6 +2217,7 @@ def _compute_formal_hashes(
                 "Z3_DSPARK_BT_CACHE_HORIZON",
                 "STATIC_RUNNER_PXB_TOTAL_BUDGET",
                 "TRACE_ZS_LEDGER_CONFORMANCE",
+                "STATIC_DECODE_GRAPH_SAMPLING_ORTHOGONALITY",
             ],
         },
         sort_keys=True,
@@ -2237,6 +2239,14 @@ def _compute_formal_hashes(
     for rel in watched_rels:
         fp = candidate_dir / rel
         if fp.is_file():
+            tree_hasher.update(rel.encode("utf-8") + b"\0")
+            tree_hasher.update(fp.read_bytes() + b"\0")
+    models_dir = candidate_dir / "worker/zstep_worker/models"
+    if models_dir.is_dir():
+        for fp in sorted(models_dir.rglob("*.py")):
+            rel = fp.relative_to(candidate_dir).as_posix()
+            if rel in watched_rels:
+                continue
             tree_hasher.update(rel.encode("utf-8") + b"\0")
             tree_hasher.update(fp.read_bytes() + b"\0")
     return contract_sha, tree_hasher.hexdigest()
@@ -2408,6 +2418,14 @@ def run_formal_verification(
             candidate_dir,
             clause_cls=ClauseResult,
             enforce_protocol_models=enforce_protocol_models,
+        )
+    )
+
+    # Cross-backend (SM120 + 810E SAIL) decode-graph / sampling orthogonality AST guard
+    clauses.append(
+        verify_decode_graph_sampling_orthogonality(
+            candidate_dir,
+            clause_cls=ClauseResult,
         )
     )
 
