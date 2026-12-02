@@ -849,3 +849,138 @@ def test_zs_ledger_trace_validation_invariants_and_fail_closed_gate(tmp_path: Pa
     with pytest.raises(FormalVerificationError, match="INCONCLUSIVE_MISSING_FILE"):
         fv.run_formal_verification(empty_tree, enforce_protocol_models=True)
     fv._FORMAL_VERIFICATION_CACHE.clear()
+
+
+def test_vs2_scheduler_anchored_zs_ledger_trace_conformance_and_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+    import subprocess as _subprocess
+
+    import evolith.zstep.formal_verifier as fv
+    from evolith.zstep.formal_verifier import ClauseResult, verify_zs_ledger_trace_conformance
+
+    def _ev(
+        trace_id: str,
+        seq: int,
+        action: str,
+        *,
+        page_id: int | None = None,
+        req_id: int | None = None,
+        slot: int | None = None,
+        generation: int | None = None,
+        apc_enabled: bool = True,
+        raw_restore_slot: int = -1,
+        inflight_slots: int = 0,
+        num_slots: int = 2,
+        free: int = 4,
+        private: int = 0,
+        shared: int = 0,
+        draining: int = 0,
+        quarantined: int = 0,
+        capacity: int = 4,
+    ) -> str:
+        return "ZS_LEDGER_TRACE_JSON:" + _json.dumps(
+            {
+                "trace_id": trace_id,
+                "seq": seq,
+                "action": action,
+                "page_id": page_id,
+                "req_id": req_id,
+                "slot": slot,
+                "generation": generation,
+                "apc_enabled": apc_enabled,
+                "raw_restore_slot": raw_restore_slot,
+                "inflight_slots": inflight_slots,
+                "num_slots": num_slots,
+                "free": free,
+                "private": private,
+                "shared": shared,
+                "draining": draining,
+                "quarantined": quarantined,
+                "capacity": capacity,
+            }
+        )
+
+    def _valid_trace(tid: str) -> str:
+        return "\n".join(
+            [
+                _ev(tid, 0, "restore_slot_guard", apc_enabled=False, raw_restore_slot=-1, free=4),
+                _ev(tid, 1, "acquire_slot", slot=0, generation=1, inflight_slots=1, free=4),
+                _ev(tid, 2, "allocate_private", page_id=0, req_id=1, inflight_slots=1, free=3, private=1),
+                _ev(tid, 3, "bind_fence", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=3, private=1),
+                _ev(tid, 4, "cancel_inflight", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=3, draining=1),
+                _ev(tid, 5, "gpu_done", slot=0, generation=1, inflight_slots=1, free=3, draining=1),
+                _ev(tid, 6, "finish_slot", slot=0, generation=1, inflight_slots=0, free=4, draining=0),
+                _ev(tid, 7, "drained_to_free", page_id=0, slot=0, generation=1, inflight_slots=0, free=4, draining=0),
+                _ev(tid, 8, "allocate_private", page_id=1, req_id=2, free=3, private=1),
+                _ev(tid, 9, "quarantine_page", page_id=1, free=3, quarantined=1),
+            ]
+        )
+
+    tree = tmp_path / "cand"
+    (tree / "crates/zs-kv/src").mkdir(parents=True)
+    (tree / "crates/zs-scheduler/src/serving").mkdir(parents=True)
+    (tree / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    (tree / "crates/zs-kv/src/ledger.rs").write_text("// ledger\n", encoding="utf-8")
+    (tree / "crates/zs-scheduler/src/serving.rs").write_text("// serving v1\n", encoding="utf-8")
+    (tree / "crates/zs-scheduler/src/serving/tests.rs").write_text(
+        "fn zs_scheduler_emit_ledger_verification_traces() {}\n", encoding="utf-8"
+    )
+
+    seen_crates: list[str] = []
+
+    def fake_run_ok(cmd, **kwargs):
+        crate = cmd[cmd.index("-p") + 1]
+        seen_crates.append(crate)
+        return _subprocess.CompletedProcess(
+            cmd, 0, stdout=_valid_trace(f"trace_{crate}"), stderr=""
+        )
+
+    monkeypatch.setattr(fv.shutil, "which", lambda name: "/usr/bin/cargo" if name == "cargo" else None)
+    monkeypatch.setattr(fv.subprocess, "run", fake_run_ok)
+
+    res = verify_zs_ledger_trace_conformance(
+        tree, clause_cls=ClauseResult, enforce_protocol_models=True
+    )
+    assert res.passed and res.verdict == "CLOSED_TRACE"
+    assert seen_crates == ["zs-kv", "zs-scheduler"]
+    assert "crates/zs-scheduler/src/serving.rs:1" in res.anchored_sites
+    assert res.explored_states == 20
+    assert "zs-kv+zs-scheduler" in res.detail
+
+    # Cache key MUST change when crates/zs-scheduler/src/serving.rs changes.
+    h_kwargs = dict(
+        max_single_pxb_bytes=fv.MAX_SAFE_PXB_HBM_BYTES,
+        max_pp1_pxb_bytes=fv.MAX_SAFE_PP1_TOTAL_PXB_BYTES,
+        max_pp2_pxb_bytes=fv.MAX_SAFE_PP2_TOTAL_PXB_BYTES,
+        shm_rel_dir="worker/zstep_worker/kernels_sm120",
+    )
+    _, sha1 = fv._compute_formal_hashes(tree, **h_kwargs)
+    (tree / "crates/zs-scheduler/src/serving.rs").write_text("// serving v2\n", encoding="utf-8")
+    _, sha2 = fv._compute_formal_hashes(tree, **h_kwargs)
+    assert sha1 != sha2
+
+    # If zs-scheduler emits a violating trace (premature free while in-flight), gate rejects.
+    def fake_run_sched_violation(cmd, **kwargs):
+        crate = cmd[cmd.index("-p") + 1]
+        if crate == "zs-kv":
+            return _subprocess.CompletedProcess(cmd, 0, stdout=_valid_trace("kv_ok"), stderr="")
+        bad_sched = "\n".join(
+            [
+                _ev("s_bad", 0, "acquire_slot", slot=0, generation=1, inflight_slots=1, free=4),
+                _ev("s_bad", 1, "allocate_private", page_id=0, req_id=1, inflight_slots=1, free=3, private=1),
+                _ev("s_bad", 2, "bind_fence", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=3, private=1),
+                _ev("s_bad", 3, "cancel_inflight", page_id=0, req_id=1, slot=0, generation=1, inflight_slots=1, free=4, draining=0),
+            ]
+        )
+        return _subprocess.CompletedProcess(cmd, 0, stdout=bad_sched, stderr="")
+
+    monkeypatch.setattr(fv.subprocess, "run", fake_run_sched_violation)
+    res_bad = verify_zs_ledger_trace_conformance(
+        tree, clause_cls=ClauseResult, enforce_protocol_models=True
+    )
+    assert not res_bad.passed and res_bad.verdict == "VIOLATION"
+    assert "[zs-scheduler]" in str(res_bad.counterexample)
+    assert "INV_NO_PREMATURE_FREE_WHILE_INFLIGHT" in str(res_bad.counterexample)
+

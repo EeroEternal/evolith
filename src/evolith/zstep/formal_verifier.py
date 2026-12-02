@@ -2024,6 +2024,8 @@ def verify_zs_ledger_trace_conformance(
     from evolith.core.formal_replay import validate_zs_ledger_traces
 
     rel_ledger = "crates/zs-kv/src/ledger.rs"
+    rel_sched = "crates/zs-scheduler/src/serving.rs"
+    rel_sched_tests = "crates/zs-scheduler/src/serving/tests.rs"
     ledger_path = candidate_dir / rel_ledger
     cargo_toml = candidate_dir / "Cargo.toml"
 
@@ -2077,8 +2079,12 @@ def verify_zs_ledger_trace_conformance(
             detail="cargo binary not installed; ZsLedger trace replay skipped",
         )
 
-    try:
-        proc = subprocess.run(
+    # Always run VS-1 zs-kv ledger trace emitter; when candidate also includes the VS-2
+    # scheduler-anchored emitter, run BOTH so serving.rs / prefix_cache.rs mutations are
+    # directly validated against ZsLedger invariants.
+    trace_cmds: list[tuple[str, list[str]]] = [
+        (
+            "zs-kv",
             [
                 cargo_bin,
                 "test",
@@ -2088,30 +2094,74 @@ def verify_zs_ledger_trace_conformance(
                 "--",
                 "--nocapture",
             ],
-            cwd=str(candidate_dir),
-            text=True,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
         )
-    except subprocess.TimeoutExpired:
-        return clause_cls(
-            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
-            pillar="Isolation",
-            method="rust_cargo_trace_replay",
-            enforced=True,
-            verdict="INCONCLUSIVE_TIMEOUT",
-            passed=False,
-            anchored_sites=[f"{rel_ledger}:1"],
-            counterexample=f"Candidate zs-kv ZsLedger trace emission timed out after {timeout_sec:.1f}s",
-        )
+    ]
+    anchored_sites = [f"{rel_ledger}:1"]
+    sched_tests_path = candidate_dir / rel_sched_tests
+    if sched_tests_path.is_file():
+        try:
+            sched_tests_text = sched_tests_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            sched_tests_text = ""
+        if "zs_scheduler_emit_ledger_verification_traces" in sched_tests_text:
+            trace_cmds.append(
+                (
+                    "zs-scheduler",
+                    [
+                        cargo_bin,
+                        "test",
+                        "-p",
+                        "zs-scheduler",
+                        "zs_scheduler_emit_ledger_verification_traces",
+                        "--",
+                        "--nocapture",
+                    ],
+                )
+            )
+            anchored_sites.append(f"{rel_sched}:1")
 
-    combined_lines = (proc.stdout + "\n" + proc.stderr).splitlines()
-    if proc.returncode != 0:
-        # Even if the Rust test itself panicked/failed (e.g. a LedgerViolation assertion),
-        # check whether emitted traces already exhibit an invariant violation first.
-        trace_res = validate_zs_ledger_traces(combined_lines, require_witness_coverage=False)
-        if trace_res.verdict == "VIOLATION":
+    all_lines: list[str] = []
+    executed_crates: list[str] = []
+    for crate_name, cmd in trace_cmds:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(candidate_dir),
+                text=True,
+                capture_output=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return clause_cls(
+                clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+                pillar="Isolation",
+                method="rust_cargo_trace_replay",
+                enforced=True,
+                verdict="INCONCLUSIVE_TIMEOUT",
+                passed=False,
+                anchored_sites=anchored_sites,
+                counterexample=(
+                    f"Candidate {crate_name} ZsLedger trace emission timed out after {timeout_sec:.1f}s"
+                ),
+            )
+
+        crate_lines = (proc.stdout + "\n" + proc.stderr).splitlines()
+        if proc.returncode != 0:
+            trace_res = validate_zs_ledger_traces(crate_lines, require_witness_coverage=False)
+            if trace_res.verdict == "VIOLATION":
+                return clause_cls(
+                    clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+                    pillar="Isolation",
+                    method="rust_cargo_trace_replay",
+                    enforced=True,
+                    verdict="VIOLATION",
+                    passed=False,
+                    anchored_sites=anchored_sites,
+                    explored_states=trace_res.events_checked,
+                    counterexample=f"[{crate_name}] {trace_res.violated_invariant}: {trace_res.counterexample}",
+                )
+            tail = "\n".join(crate_lines[-8:])[:360]
             return clause_cls(
                 clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
                 pillar="Isolation",
@@ -2119,23 +2169,31 @@ def verify_zs_ledger_trace_conformance(
                 enforced=True,
                 verdict="VIOLATION",
                 passed=False,
-                anchored_sites=[f"{rel_ledger}:1"],
-                explored_states=trace_res.events_checked,
-                counterexample=f"{trace_res.violated_invariant}: {trace_res.counterexample}",
+                anchored_sites=anchored_sites,
+                counterexample=f"Candidate {crate_name} ZsLedger trace test failed (rc={proc.returncode}): {tail}",
             )
-        tail = "\n".join(combined_lines[-8:])[:360]
-        return clause_cls(
-            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
-            pillar="Isolation",
-            method="rust_cargo_trace_replay",
-            enforced=True,
-            verdict="VIOLATION",
-            passed=False,
-            anchored_sites=[f"{rel_ledger}:1"],
-            counterexample=f"Candidate zs-kv ZsLedger trace test failed (rc={proc.returncode}): {tail}",
-        )
+        # Validate each crate's emitted trace stream individually so neither can be vacuous.
+        crate_res = validate_zs_ledger_traces(crate_lines, require_witness_coverage=True)
+        if not crate_res.passed:
+            return clause_cls(
+                clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+                pillar="Isolation",
+                method="rust_cargo_trace_replay",
+                enforced=True,
+                verdict="VIOLATION" if crate_res.verdict == "VIOLATION" else "INCONCLUSIVE_PARSE_ERROR",
+                passed=False,
+                anchored_sites=anchored_sites,
+                explored_states=crate_res.events_checked,
+                counterexample=(
+                    f"[{crate_name}] {crate_res.violated_invariant}: {crate_res.counterexample}"
+                    if crate_res.violated_invariant
+                    else f"[{crate_name}] {crate_res.counterexample or 'ZsLedger trace validation failed'}"
+                ),
+            )
+        all_lines.extend(crate_lines)
+        executed_crates.append(crate_name)
 
-    trace_res = validate_zs_ledger_traces(combined_lines, require_witness_coverage=True)
+    trace_res = validate_zs_ledger_traces(all_lines, require_witness_coverage=True)
     if trace_res.passed:
         return clause_cls(
             clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
@@ -2144,11 +2202,12 @@ def verify_zs_ledger_trace_conformance(
             enforced=True,
             verdict="CLOSED_TRACE",
             passed=True,
-            anchored_sites=[f"{rel_ledger}:1"],
+            anchored_sites=anchored_sites,
             explored_states=trace_res.events_checked,
             detail=(
                 f"Validated {trace_res.events_checked} real Rust ZsLedger trace events across "
-                f"{trace_res.traces_checked} trace(s); coverage={trace_res.witness_coverage}"
+                f"{trace_res.traces_checked} trace(s) ({'+'.join(executed_crates)}); "
+                f"coverage={trace_res.witness_coverage}"
             ),
         )
 
@@ -2159,7 +2218,7 @@ def verify_zs_ledger_trace_conformance(
         enforced=True,
         verdict="VIOLATION" if trace_res.verdict == "VIOLATION" else "INCONCLUSIVE_PARSE_ERROR",
         passed=False,
-        anchored_sites=[f"{rel_ledger}:1"],
+        anchored_sites=anchored_sites,
         explored_states=trace_res.events_checked,
         counterexample=(
             f"{trace_res.violated_invariant}: {trace_res.counterexample}"
@@ -2233,6 +2292,9 @@ def _compute_formal_hashes(
         "crates/zs-server/src/serve/cli.rs",
         "crates/zs-kv/src/lib.rs",
         "crates/zs-kv/src/ledger.rs",
+        "crates/zs-kv/src/prefix_cache.rs",
+        "crates/zs-scheduler/src/serving.rs",
+        "crates/zs-scheduler/src/serving/tests.rs",
     )
     for rel in watched_rels:
         fp = candidate_dir / rel

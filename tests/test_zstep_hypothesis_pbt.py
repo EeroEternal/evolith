@@ -27,6 +27,13 @@ def _write_clean_parity(path: Path) -> Path:
         json.dumps(
             {
                 "triton_recompilations": 0,
+                "chunked_schedule": {
+                    "prefill_steps": 4,
+                    "decode_steps": 64,
+                    "chunked_prefill_steps": 4,
+                    "decode_steps_with_partial_prefill": 3,
+                    "max_active_sequences": 5,
+                },
                 "cases": [
                     {
                         "name": "prime_squares_table",
@@ -661,3 +668,271 @@ class ZStepArchiveStateMachine(RuleBasedStateMachine):
 
 TestZStepArchiveStateful = ZStepArchiveStateMachine.TestCase
 TestZStepArchiveStateful.settings = settings(max_examples=25, stateful_step_count=15, deadline=None)
+
+
+# ---------------------------------------------------------------------------
+# Property 6: RuleBasedStateMachine for ZStepRSILoop orchestration invariants
+# ---------------------------------------------------------------------------
+
+
+class _LoopStubWorkspace:
+    def __init__(self, task: ZStepRSITask) -> None:
+        self.task = task
+        self.counter = 0
+
+    def create_candidate(self, candidate_id: str, accepted_patches: list[bytes]) -> Path:
+        d = self.task.candidates_dir / candidate_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def freeze_source(self, source_dir: Path, archive_path: Path) -> Path:
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        archive_path.write_bytes(f"tar:{source_dir.name}".encode("utf-8"))
+        return archive_path
+
+    def capture_patch(self, candidate_dir: Path) -> bytes:
+        self.counter += 1
+        return (
+            "diff --git a/worker/zstep_worker/models/deepseek_v41.py b/worker/zstep_worker/models/deepseek_v41.py\n"
+            "--- a/worker/zstep_worker/models/deepseek_v41.py\n"
+            "+++ b/worker/zstep_worker/models/deepseek_v41.py\n"
+            "@@ -1,1 +1,2 @@\n"
+            f"+# step-{self.counter}\n"
+        ).encode("utf-8")
+
+
+class _LoopStubProposer:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
+        self.prompts.append(prompt)
+        return (
+            'EVOLITH_PROPOSAL_JSON: {"hypothesis": "Stateful loop hypothesis", '
+            '"niche_key": "(plane=l1_kernel,focus=sm120_dispatch_buckets)", '
+            '"patch_summary": "Targeted scheduler/kernel edit"}'
+        )
+
+
+class _LoopStubRemote:
+    def __init__(self, tmp: Path) -> None:
+        self.tmp = tmp
+        self.mode: str = "accept"
+        self.screen_calls = 0
+        self.verify_calls = 0
+
+    def preflight(self) -> None:
+        return None
+
+    def _write_metrics(self, path: Path, tp: float, labels: tuple[str, ...], repeats: int) -> Path:
+        rows = [
+            {
+                "label": lbl,
+                "repeat": r,
+                "output_throughput_tok_s": tp + r * 0.2,
+                "median_ttft_ms": 100.0,
+                "mean_tpot_ms": 10.0,
+                "p99_itl_ms": 20.0,
+            }
+            for lbl in labels
+            for r in range(repeats)
+        ]
+        path.write_text(json.dumps({"tiers": rows}), encoding="utf-8")
+        return path
+
+    def screen_baseline(self, baseline_hash: str, baseline_archive: Path) -> Path:
+        p = self.tmp / f"base-screen-{baseline_hash[:8]}.json"
+        return self._write_metrics(p, 100.0, ("in512_c1", "in512_c32"), 1)
+
+    def screen(self, candidate_id: str, source: Path, evidence_dir: Path) -> Path:
+        from evolith.zstep.remote import RemoteInfraError
+
+        self.screen_calls += 1
+        if self.mode == "infra_fail":
+            raise RemoteInfraError("Transient SSH disconnect")
+        _write_clean_parity(evidence_dir / "screen-parity.json")
+        tp = 94.0 if self.mode == "screen_reject" else 108.0
+        return self._write_metrics(
+            evidence_dir / "screen-metrics.json", tp, ("in512_c1", "in512_c32"), 1
+        )
+
+    def verify(
+        self, candidate_id: str, baseline_archive: Path, candidate_archive: Path, evidence_dir: Path
+    ) -> tuple[Path, Path, Path]:
+        self.verify_calls += 1
+        labels = ("in512_c16", "in512_c128", "in1024_c32", "in1024_c128")
+        parity = _write_clean_parity(evidence_dir / "verify-parity.json")
+        base = self._write_metrics(evidence_dir / "baseline-metrics.json", 100.0, labels, 4)
+        tp = 100.5 if self.mode == "verify_reject" else 108.0
+        cand = self._write_metrics(evidence_dir / "candidate-metrics.json", tp, labels, 4)
+        return cand, base, parity
+
+
+class ZStepRSILoopStateMachine(RuleBasedStateMachine):
+    """End-to-end stateful orchestration fuzzer for ZStepRSILoop + ZStepArchive."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from evolith.zstep.loop import ZStepRSILoop
+
+        self._td = tempfile.TemporaryDirectory(prefix="pbt_loop_sm_")
+        self.tmp = Path(self._td.name)
+        self.niche = "(plane=l1_kernel,focus=sm120_dispatch_buckets)"
+        self.task = ZStepRSITask(
+            project_root=self.tmp,
+            source_repo=self.tmp / "source",
+            campaign="t1-2",
+            max_generations=1,
+            min_geomean_gain=0.03,
+            min_paired_se_z=0.0,
+        )
+        self.archive = ZStepArchive(self.task.state_dir / "archive.sqlite3")
+        self.proposer = _LoopStubProposer()
+        self.remote = _LoopStubRemote(self.tmp)
+        self.workspace = _LoopStubWorkspace(self.task)
+        self.formal_error: str | None = None
+
+        self.loop = ZStepRSILoop(
+            self.task,
+            workspace=self.workspace,  # type: ignore[arg-type]
+            archive=self.archive,
+            proposer=self.proposer,  # type: ignore[arg-type]
+            remote=self.remote,  # type: ignore[arg-type]
+        )
+        self.loop._upstream_sha = lambda: "deadbeef"  # type: ignore[method-assign]
+
+        # Patch module-level local gates cleanly for the lifetime of this state machine instance.
+        import evolith.zstep.loop as loop_mod
+
+        self._loop_mod = loop_mod
+        self._orig_local = loop_mod.run_local_gates
+        self._orig_redteam = loop_mod.run_redteam_gate
+        self._orig_dispatch = loop_mod.run_dispatch_verification
+        self._orig_formal = loop_mod.run_formal_verification
+
+        loop_mod.run_local_gates = lambda *a, **kw: None  # type: ignore[assignment]
+        loop_mod.run_redteam_gate = lambda *a, **kw: None  # type: ignore[assignment]
+        loop_mod.run_dispatch_verification = lambda *a, **kw: None  # type: ignore[assignment]
+
+        def _fake_formal(*args: object, **kwargs: object) -> None:
+            if self.formal_error is not None:
+                raise RuntimeError(self.formal_error)
+
+        loop_mod.run_formal_verification = _fake_formal  # type: ignore[assignment]
+
+        # Reference model of expected streaks & incumbent parent.
+        self.expected_parent: str | None = None
+        self.emp_strikes: int = 0
+        self.local_clause_strikes: dict[str, int] = {}
+        self.prev_cand_count: int = 0
+
+    def teardown(self) -> None:
+        self._loop_mod.run_local_gates = self._orig_local
+        self._loop_mod.run_redteam_gate = self._orig_redteam
+        self._loop_mod.run_dispatch_verification = self._orig_dispatch
+        self._loop_mod.run_formal_verification = self._orig_formal
+        self.archive.close()
+        self._td.cleanup()
+
+    def _is_expected_blocked(self) -> bool:
+        return self.emp_strikes >= 2 or any(c >= 2 for c in self.local_clause_strikes.values())
+
+    @rule(
+        clause=st.sampled_from(
+            (
+                "Z3_FUSED_AR_3WAY_SOUNDNESS",
+                "Z3_DSPARK_BT_CACHE_HORIZON",
+                "Z3_CROSS_LANG_SWA_POOL_SAFETY",
+                "DIFF_CUDA_GUARD_EQUIVALENCE",
+            )
+        )
+    )
+    def run_formal_rejection(self, clause: str) -> None:
+        was_blocked = self._is_expected_blocked()
+        self.formal_error = f"Formal verification REJECTED: {clause} [VIOLATION]: minimal witness"
+        self.remote.mode = "accept"
+        prev_screens = self.remote.screen_calls
+        statuses = self.loop.run()
+        assert statuses == [CandidateStatus.LOCAL_REJECTED]
+        # Never wastes GPU time on formal or breaker rejection.
+        assert self.remote.screen_calls == prev_screens
+        if not was_blocked:
+            self.local_clause_strikes[clause] = self.local_clause_strikes.get(clause, 0) + 1
+
+    @rule(kind=st.sampled_from(("screen_reject", "verify_reject")))
+    def run_empirical_gpu_rejection(self, kind: str) -> None:
+        was_blocked = self._is_expected_blocked()
+        self.formal_error = None
+        self.remote.mode = kind
+        prev_screens = self.remote.screen_calls
+        statuses = self.loop.run()
+        if was_blocked:
+            assert statuses == [CandidateStatus.LOCAL_REJECTED]
+            assert self.remote.screen_calls == prev_screens
+        else:
+            expected_st = (
+                CandidateStatus.SCREEN_REJECTED
+                if kind == "screen_reject"
+                else CandidateStatus.VERIFY_REJECTED
+            )
+            assert statuses == [expected_st]
+            assert self.remote.screen_calls == prev_screens + 1
+            self.emp_strikes += 1
+
+    @rule()
+    def run_accepted_candidate(self) -> None:
+        was_blocked = self._is_expected_blocked()
+        self.formal_error = None
+        self.remote.mode = "accept"
+        statuses = self.loop.run()
+        if was_blocked:
+            assert statuses == [CandidateStatus.LOCAL_REJECTED]
+        else:
+            assert statuses == [CandidateStatus.ACCEPTED]
+            self.expected_parent = str(self.archive.list_candidates()[-1]["candidate_id"])
+            self.emp_strikes = 0
+            self.local_clause_strikes = {}
+
+    @rule()
+    def run_infra_failure_and_resume(self) -> None:
+        was_blocked = self._is_expected_blocked()
+        self.formal_error = None
+        self.remote.mode = "infra_fail"
+        statuses = self.loop.run()
+        if was_blocked:
+            assert statuses == [CandidateStatus.LOCAL_REJECTED]
+            return
+        # Infra error records FAILED with 0 strikes; resuming on healthy remote promotes candidate.
+        assert statuses == [CandidateStatus.FAILED]
+        cid = str(self.archive.list_candidates()[-1]["candidate_id"])
+        assert (self.niche in self.archive.blocked_niches(strike_limit=2, parent_id=self.expected_parent)) == was_blocked
+        self.remote.mode = "accept"
+        resumed = self.loop.resume(cid)
+        assert resumed == CandidateStatus.ACCEPTED
+        self.expected_parent = cid
+        self.emp_strikes = 0
+        self.local_clause_strikes = {}
+
+    @invariant()
+    def loop_orchestration_invariants(self) -> None:
+        # 1. Append-only archive count.
+        cands = self.archive.list_candidates()
+        assert len(cands) >= self.prev_cand_count
+        self.prev_cand_count = len(cands)
+
+        # 2. Current parent strictly tracks the latest accepted candidate.
+        assert self.archive.current_parent(upstream_sha="deadbeef") == self.expected_parent
+
+        # 3. 2-strike breaker matches empirical + repeated-same-clause reference model.
+        blocked = self.archive.blocked_niches(strike_limit=2, parent_id=self.expected_parent)
+        assert (self.niche in blocked) == self._is_expected_blocked()
+
+        # 4. No prompt ever leaks an in-flight self-placeholder row.
+        for prompt in self.proposer.prompts:
+            assert "legacy candidate" not in prompt
+            assert "unannotated patch" not in prompt
+
+
+TestZStepRSILoopStateful = ZStepRSILoopStateMachine.TestCase
+TestZStepRSILoopStateful.settings = settings(max_examples=20, stateful_step_count=12, deadline=None)
+
