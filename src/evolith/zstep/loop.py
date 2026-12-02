@@ -161,6 +161,7 @@ class ZStepRSILoop:
         active_task: ZStepRSITask | None = None,
         active_campaign: CampaignSpec | None = None,
         scout_telemetry: str | None = None,
+        exclude_candidate_id: str | None = None,
     ) -> str:
         task = active_task or self.task
         hw = task.resolved_hardware_profile()
@@ -175,6 +176,7 @@ class ZStepRSILoop:
         compressed_history = self.archive.compressed_lineage_memory(
             limit=8,
             hidden_tier_labels=hidden_labels,
+            exclude_candidate_id=exclude_candidate_id,
         )
         allowed_list = "\n".join(f"  - {root}" for root in task.allowed_roots)
         reflection_card = build_hardware_reflection_card(
@@ -710,6 +712,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         blocked,
                         active_task=active_task,
                         active_campaign=active_campaign,
+                        exclude_candidate_id=candidate_id,
                     )
                     scout_out = self.proposer.propose(candidate_dir, scout_prompt, evidence_dir)
                     scout_script = extract_and_validate_scout_probe(scout_out)
@@ -738,6 +741,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         active_task=active_task,
                         active_campaign=active_campaign,
                         scout_telemetry=scout_telemetry,
+                        exclude_candidate_id=candidate_id,
                     ),
                     evidence_dir,
                     active_task=active_task,

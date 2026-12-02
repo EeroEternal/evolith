@@ -259,6 +259,16 @@ class ZStepRSITask(BaseModel):
                 "screen_cv_threshold requires screen_repeats >= 2 "
                 "(a single screen repeat yields CV=0 and would make the early-stop a no-op)"
             )
+        # When P4 multi-repeat low-noise screening is active (CV <= 5%, calibrated <1% on
+        # idle 8xGPU), tighten the default per-tier screen regression floor from 2% to 1%
+        # unless the caller explicitly configured `max_screen_throughput_regression`.
+        if (
+            self.screen_repeats >= 2
+            and self.screen_cv_threshold is not None
+            and self.screen_cv_threshold <= 0.05
+            and "max_screen_throughput_regression" not in self.model_fields_set
+        ):
+            self.max_screen_throughput_regression = 0.01
         bprof = self.benchmark_profile.strip().lower()
         if bprof and bprof != "custom":
             from evolith.zstep.hardware import resolve_benchmark_profile

@@ -334,3 +334,90 @@ def test_archive_screening_calibration_stats_and_gain_per_gpu_hour(tmp_path: Pat
         assert cal["mean_screen_to_verify_decay"] == pytest.approx(0.025)
         assert cal["total_gpu_hours"] == pytest.approx(5.0)
         assert cal["verified_gain_per_gpu_hour"] == pytest.approx(0.035 / 5.0)
+
+
+def test_blocked_niches_allows_distinct_formal_rejections_and_blocks_repeated_clause(
+    tmp_path: Path,
+) -> None:
+    niche = "(plane=l1_kernel,focus=sm120_dispatch_buckets)"
+    with ZStepArchive(tmp_path / "formal-strikes.sqlite3") as archive:
+        # Two DISTINCT formal clause rejections must NOT prematurely lock out the campaign niche.
+        archive.start_candidate("g0001", 1, None, b"diff-1", "s1", niche_key=niche)
+        archive.finish_candidate(
+            "g0001",
+            CandidateStatus.LOCAL_REJECTED,
+            "ev1",
+            "Formal verification REJECTED: Z3_FUSED_AR_3WAY_SOUNDNESS [VIOLATION] (Integrity): rows=65",
+        )
+        archive.start_candidate("g0002", 2, None, b"diff-2", "s2", niche_key=niche)
+        archive.finish_candidate(
+            "g0002",
+            CandidateStatus.LOCAL_REJECTED,
+            "ev2",
+            "Formal verification REJECTED: Z3_DSPARK_BT_CACHE_HORIZON [VIOLATION] (CacheCoherence): col=1",
+        )
+        assert archive.blocked_niches(strike_limit=2, parent_id=None) == {}
+
+        # Repeating the SAME formal clause a second time MUST trip the 2-strike breaker.
+        archive.start_candidate("g0003", 3, None, b"diff-3", "s3", niche_key=niche)
+        archive.finish_candidate(
+            "g0003",
+            CandidateStatus.LOCAL_REJECTED,
+            "ev3",
+            "Formal verification REJECTED: Z3_FUSED_AR_3WAY_SOUNDNESS [VIOLATION] (Integrity): rows=66",
+        )
+        blocked = archive.blocked_niches(strike_limit=2, parent_id=None)
+        assert niche in blocked
+        assert len(blocked[niche]) == 2
+
+
+def test_compressed_lineage_memory_excludes_inflight_placeholder_and_excluded_id(
+    tmp_path: Path,
+) -> None:
+    with ZStepArchive(tmp_path / "lineage-filter.sqlite3") as archive:
+        # Completed Gen 1 rejection
+        archive.start_candidate(
+            "g0001-done",
+            1,
+            None,
+            b"diff-1",
+            "s1",
+            hypothesis="Real gen1 hyp",
+            patch_summary="Real gen1 patch",
+        )
+        archive.finish_candidate(
+            "g0001-done",
+            CandidateStatus.LOCAL_REJECTED,
+            "ev1",
+            "Formal verification REJECTED: Z3_FUSED_AR_3WAY_SOUNDNESS",
+        )
+        # In-flight Gen 2 placeholder created by register_attempt before prompt generation
+        archive.register_attempt("g0002-inflight", 2, None, "ev2")
+
+        rendered = archive.compressed_lineage_memory(
+            limit=8, exclude_candidate_id="g0002-inflight"
+        )
+        assert "g0001-done" in rendered
+        assert "g0002-inflight" not in rendered
+        assert "legacy candidate" not in rendered
+        assert "unannotated patch" not in rendered
+
+        # Even without explicit exclude_candidate_id, empty in-flight placeholders are suppressed
+        rendered_default = archive.compressed_lineage_memory(limit=8)
+        assert "g0002-inflight" not in rendered_default
+        assert "g0001-done" in rendered_default
+
+        # A real propose_only PROPOSED candidate (non-empty patch/hypothesis) IS still shown
+        archive.start_candidate(
+            "g0003-proposed",
+            3,
+            None,
+            b"diff-3",
+            "s3",
+            hypothesis="Real proposed hyp",
+            patch_summary="Real proposed patch",
+        )
+        rendered_with_prop = archive.compressed_lineage_memory(limit=8)
+        assert "g0003-proposed" in rendered_with_prop
+        assert "Real proposed hyp" in rendered_with_prop
+

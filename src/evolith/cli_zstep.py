@@ -132,6 +132,18 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             envvar="EVOLITH_GDRIVE_FOLDER_ID",
             help="Optional Google Drive folder ID to automatically archive statistical benchmark artifacts.",
         ),
+        screen_repeats: int | None = typer.Option(
+            None,
+            "--screen-repeats",
+            min=1,
+            help="Screen-stage benchmark repeats (>=2 required when --screen-cv-threshold is set).",
+        ),
+        screen_cv_threshold: float | None = typer.Option(
+            None,
+            "--screen-cv-threshold",
+            min=0.0,
+            help="Optional P4 screen-stage throughput CV early-stop threshold (e.g. 0.05 for 5%).",
+        ),
     ) -> None:
         """Run isolated zstep source evolution; no deployment or upstream commit occurs."""
         from evolith.zstep.archive import ZStepArchive
@@ -158,6 +170,8 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 "remote_sudo": sudo,
                 "enable_scout_probe": scout_probe,
                 "gdrive_folder_id": gdrive_folder_id,
+                "screen_repeats": screen_repeats,
+                "screen_cv_threshold": screen_cv_threshold,
             },
         )
         with ZStepArchive(task.state_dir / "archive.sqlite3") as archive:

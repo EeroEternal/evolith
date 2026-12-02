@@ -793,3 +793,63 @@ def test_loop_fails_fast_on_unrecorded_upstream_sha_jump(
     finally:
         archive.close()
 
+
+def test_loop_prompt_excludes_inflight_placeholder_and_allows_third_gen_after_distinct_formal_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.zstep.loop.run_local_gates", lambda *args: None)
+    monkeypatch.setattr("evolith.zstep.loop.run_redteam_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr("evolith.zstep.loop.run_dispatch_verification", lambda *args, **kwargs: None)
+
+    formal_calls = {"n": 0}
+
+    def fake_formal(candidate_dir: Path, evidence_dir: Path, **kwargs: object) -> None:
+        formal_calls["n"] += 1
+        if formal_calls["n"] == 1:
+            raise RuntimeError(
+                "Formal verification REJECTED: Z3_FUSED_AR_3WAY_SOUNDNESS [VIOLATION] (Integrity): rows=65"
+            )
+        if formal_calls["n"] == 2:
+            raise RuntimeError(
+                "Formal verification REJECTED: Z3_DSPARK_BT_CACHE_HORIZON [VIOLATION] (CacheCoherence): col=1"
+            )
+
+    monkeypatch.setattr("evolith.zstep.loop.run_formal_verification", fake_formal)
+
+    task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "source",
+        campaign="t1-2",
+        max_generations=3,
+    )
+    proposer = FakeProposer()
+    remote = FakeRemote(candidate_throughputs=[108.0])
+    archive = ZStepArchive(task.state_dir / "archive.sqlite3")
+    try:
+        loop = ZStepRSILoop(
+            task,
+            workspace=FakeWorkspace(task),
+            archive=archive,
+            proposer=proposer,
+            remote=remote,
+        )
+        statuses = loop.run()
+        # Gen 1 & Gen 2 fail two distinct formal clauses; Gen 3 is NOT blocked by 2-strike and is accepted!
+        assert statuses == [
+            CandidateStatus.LOCAL_REJECTED,
+            CandidateStatus.LOCAL_REJECTED,
+            CandidateStatus.ACCEPTED,
+        ]
+        assert remote.screen_calls == 1
+        assert remote.verify_calls == 1
+        # None of the prompts should contain an unannotated in-flight self-placeholder row.
+        for prompt in proposer.prompts:
+            assert "legacy candidate" not in prompt
+            assert "unannotated patch" not in prompt
+        # Gen 2 & Gen 3 prompts still receive prior formal rejection feedback.
+        assert "Z3_FUSED_AR_3WAY_SOUNDNESS" in proposer.prompts[1]
+        assert "Z3_DSPARK_BT_CACHE_HORIZON" in proposer.prompts[2]
+    finally:
+        archive.close()
+
+
