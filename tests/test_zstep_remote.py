@@ -607,3 +607,71 @@ def test_verify_invalidates_stale_order_checkpoints(tmp_path: Path) -> None:
     assert executed_outputs == ["baseline-r1.json", "candidate-r1.json"]
     r1_cand = json.loads((evidence / "candidate-r1.json").read_text(encoding="utf-8"))
     assert r1_cand["round_order"] == ["baseline", "candidate"]
+
+
+def _sample_ppu_smi_output(used_by_idx: dict[int, int]) -> str:
+    lines = ["+-------------------------------+"]
+    for idx, mib in sorted(used_by_idx.items()):
+        lines.append(f"| {idx}  PPU-ZW810E        N/A        | 00000000:A{idx}:00.0     | 0 |")
+        lines.append(f"| N/A  31C   N/A       84W / 400W | {mib}MiB / 98304MiB      | 0% Default |")
+    return "\n".join(lines) + "\n"
+
+
+def test_ppu_zw810e_preflight_uses_ppu_smi_and_rejects_busy_ppu(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def idle_exec(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        joined = " ".join(args)
+        if "ppu-smi" in joined:
+            return subprocess.CompletedProcess(
+                args, 0, _sample_ppu_smi_output({i: 3 for i in range(16)}), ""
+            )
+        if "config.json" in joined:
+            return subprocess.CompletedProcess(args, 0, "deepseek_v41\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    task = make_task(
+        tmp_path,
+        hardware_profile="ppu-8xzw810e-tp8",
+        gpu_devices="8,9,10,11,12,13,14,15",
+    )
+    ZStepRemoteRunner(task, executor=idle_exec).preflight()
+    assert any("ppu-smi" in " ".join(c) for c in calls)
+    assert all("nvidia-smi" not in " ".join(c) for c in calls)
+
+    def busy_exec(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            _sample_ppu_smi_output({i: (84000 if i == 10 else 3) for i in range(16)}),
+            "",
+        )
+
+    with pytest.raises(RemotePreflightError, match="GPU 10 is occupied"):
+        ZStepRemoteRunner(task, executor=busy_exec).preflight()
+
+
+def test_ppu_zw810e_benchmark_script_uses_alixpu_devices_and_sail_env(tmp_path: Path) -> None:
+    task = make_task(
+        tmp_path,
+        hardware_profile="ppu-8xzw810e-tp8",
+        gpu_devices="8,9,10,11,12,13,14,15",
+    )
+    script = ZStepRemoteRunner(task).benchmark_script(
+        "evolith-rsi/runs/g0001/screen/src",
+        "evolith-rsi/runs/g0001/screen/metrics.json",
+        task.screen_tiers,
+        1,
+        None,
+    )
+    assert "--device=/dev/alixpu " in script
+    assert "--device=/dev/alixpu_ctl " in script
+    assert "--device=/dev/alixpu_ppu8" in script
+    assert "--device=/dev/alixpu_ppu15" in script
+    assert "--gpus " not in script
+    assert "ZSTEP_BACKEND=sail" in script
+    assert "/usr/local/bin/python3" in script
+    assert "bash -lc" in script
+    assert "--entrypoint bash" not in script
+    assert "command -v cargo" in script
