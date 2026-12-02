@@ -102,8 +102,19 @@ run_ci_steps() {
   echo "--- ruff check src/ tests/"
   .venv/bin/ruff check src/ tests/
 
-  echo "--- pytest -q"
-  .venv/bin/pytest -q
+  local workers="${EVOLITH_CI_PYTEST_WORKERS:-}"
+  if [ -z "$workers" ]; then
+    local ncpu
+    ncpu="$(nproc 2>/dev/null || echo 4)"
+    workers=$(( ncpu > 8 ? 8 : ncpu ))
+  fi
+  if [ "$workers" != "0" ] && .venv/bin/python -c "import xdist" >/dev/null 2>&1; then
+    echo "--- pytest -q -n $workers --dist worksteal"
+    .venv/bin/pytest -q -n "$workers" --dist worksteal
+  else
+    echo "--- pytest -q"
+    .venv/bin/pytest -q
+  fi
 }
 
 HOST_OS="$(uname -s)"
@@ -144,13 +155,18 @@ rsync -az --delete \
 
 echo "==> Running Linux ruff + pytest CI on $REMOTE_HOST"
 # shellcheck disable=SC2086
-ssh -p "$REMOTE_PORT" $SSH_OPTS "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" <<'EOF'
+ssh -p "$REMOTE_PORT" $SSH_OPTS "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "${EVOLITH_CI_PYTEST_WORKERS:-}" <<'EOF'
 set -euo pipefail
 if [ "$(uname -s)" != "Linux" ]; then
   echo "Error: Target CI host must be Linux, got $(uname -s)" >&2
   exit 2
 fi
 REMOTE_DIR="${1/#\~/$HOME}"
+WORKERS="${2:-}"
+if [ -z "$WORKERS" ]; then
+  NCPU="$(nproc 2>/dev/null || echo 4)"
+  WORKERS=$(( NCPU > 8 ? 8 : NCPU ))
+fi
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 cd "$REMOTE_DIR"
 
@@ -164,6 +180,11 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 echo "--- ruff check src/ tests/"
 .venv/bin/ruff check src/ tests/
 
-echo "--- pytest -q"
-.venv/bin/pytest -q
+if [ "$WORKERS" != "0" ] && .venv/bin/python -c "import xdist" >/dev/null 2>&1; then
+  echo "--- pytest -q -n $WORKERS --dist worksteal"
+  .venv/bin/pytest -q -n "$WORKERS" --dist worksteal
+else
+  echo "--- pytest -q"
+  .venv/bin/pytest -q
+fi
 EOF
