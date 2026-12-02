@@ -457,6 +457,56 @@ def verify_trace_conformance(
             )
         )
 
+    # 8. Metamorphic sampling-vs-greedy decode-graph invariance & zero redundant argmax gather
+    sampling_audit: dict[str, object] | None = None
+    if isinstance(payload, dict) and isinstance(payload.get("sampling_exec_audit"), dict):
+        sampling_audit = payload["sampling_exec_audit"]
+    elif isinstance(m_payload, dict) and isinstance(m_payload.get("sampling_exec_audit"), dict):
+        sampling_audit = m_payload["sampling_exec_audit"]
+    if sampling_audit is None:
+        clauses.append(
+            TraceCheckClause(
+                clause_id="TRACE_SAMPLING_GRAPH_METAMORPHIC",
+                pillar="MetamorphicInvariance",
+                verdict="NOT_APPLICABLE",
+                passed=True,
+                detail="Optional `sampling_exec_audit` telemetry not present (greedy-only trace)",
+            )
+        )
+    else:
+        samp_err: str | None = None
+        greedy_rate = float(sampling_audit.get("greedy_decode_graph_hit_rate", 1.0))  # type: ignore[arg-type]
+        samp_rate = float(sampling_audit.get("sampling_decode_graph_hit_rate", 1.0))  # type: ignore[arg-type]
+        redundant_argmax = int(sampling_audit.get("redundant_argmax_calls_on_sampling", 0))  # type: ignore[arg-type]
+        if not (math.isfinite(greedy_rate) and math.isfinite(samp_rate)):
+            samp_err = (
+                f"Non-finite decode graph hit rates: greedy={greedy_rate!r}, sampling={samp_rate!r}"
+            )
+        elif samp_rate + 1e-6 < greedy_rate:
+            samp_err = (
+                f"Metamorphic sampling decode-graph regression: temp>0 graph hit rate "
+                f"{samp_rate:.1%} < temp=0 hit rate {greedy_rate:.1%} (silent Eager fallback)"
+            )
+        elif redundant_argmax > 0:
+            samp_err = (
+                f"Redundant argmax collective calls ({redundant_argmax}) executed on "
+                "stochastic sampling steps before overwrite"
+            )
+        clauses.append(
+            TraceCheckClause(
+                clause_id="TRACE_SAMPLING_GRAPH_METAMORPHIC",
+                pillar="MetamorphicInvariance",
+                verdict="VIOLATION" if samp_err else "CONFORMANT",
+                passed=(samp_err is None),
+                detail=(
+                    f"greedy_decode_graph_hit_rate={greedy_rate:.1%}, "
+                    f"sampling_decode_graph_hit_rate={samp_rate:.1%}, "
+                    f"redundant_argmax_calls={redundant_argmax}"
+                ),
+                witness=samp_err,
+            )
+        )
+
     has_violation = any(c.verdict == "VIOLATION" for c in clauses)
     has_incomplete = any(c.verdict == "INCONCLUSIVE_INCOMPLETE_TRACE" for c in clauses)
     if has_violation:
