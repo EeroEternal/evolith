@@ -268,6 +268,51 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
         extra_pinned_files=("crates/zs-kv/src/lib.rs", "crates/zs-kv/src/ledger.rs"),
         target_bottlenecks=("prefix_cache_miss", "longctx_itl", "chunked_prefill"),
     ),
+    CampaignSpec(
+        campaign_id="t2-5-qwen4-sail-longctx-prefill",
+        aliases=("t2-5", "qwen4-sail", "sail-longctx"),
+        priority_rank="T2-5",
+        title="Qwen4-Exp SAIL Long-Context Prefill, Radix Sparse Decode & Sharded Gumbel-Max Sampling",
+        plane=EvolutionPlane.L1_KERNEL,
+        expected_gain="1.6x ~ 3.3x long-context throughput & 23x ~ 83x temp>0 sampling speedup on 8x PPU-ZW810E",
+        primary_niche_key="(plane=l1_kernel,focus=qwen4_sail_longctx_prefill_and_sampling)",
+        allowed_roots=(
+            "worker/zstep_worker/models/qwen4_exp_sail.py",
+            "worker/zstep_worker/kernels_sail/qwen4_exp_ops.py",
+            "worker/zstep_worker/kernels_sail/ppu_collectives.py",
+            "worker/zstep_worker/sampler.py",
+            "worker/zstep_worker/models/_deepseek_v41_common.py",
+        ),
+        complexity_free_lines=180,
+        max_changed_lines=380,
+        blueprint=(
+            "[Active Campaign T2-5 Blueprint — Qwen4-Exp SAIL Long-Context & Sampling Evolution]\n"
+            "  - Verified Invariants from 8x PPU-ZW810E (`TP=8`, `SAIL 1.7`) Whole-Engine Audits:\n"
+            "    1. Sequence-Parallel Hyper-Connection (`SP=world_size`): after PLE, shard row-wise HC "
+            "via `reduce_scatter_bf16 -> local 1/TP HC -> all_gather_bf16(dim=0)` (same collective byte "
+            "volume as AllReduce, 8x less HC compute/HBM).\n"
+            "    2. GDN Prefill Parallelism: tile 4-tap causal conv1d in 2D `(seq, token_tile, c_blk)` "
+            "with race-free tail state commit, and use `BLOCK_V=32` in chunk recurrence.\n"
+            "    3. QSA Long-Context Sparsity: use tiled Block-4 Top-512 sparse prefill (`pos >= budget`) "
+            "and fused 4096-bin radix histogram + early-exit gather in decode CUDA/PPU Graphs.\n"
+            "    4. Prefill MoE Tiling: avoid padding waste on non-power-of-2 `inter_local` (e.g. exact "
+            "64+16 split for `inter_local=80`), wide-tile Down (`BN=256`), and wide Combine (`BC=512`).\n"
+            "    5. Sampling Orthogonality & Sharded Gumbel-Max: keep decode graphs active for `temp > 0`; "
+            "guard full-vocab `torch.sort` behind `no_truncation_hint` / `max_top_k_hint` and use local "
+            "shard Gumbel-Max + 8-byte Top-2 gather when `top_k <= 0, top_p >= 1.0`.\n"
+            "  - Archived PPU-ZW810E Anti-Patterns (DO NOT REPEAT):\n"
+            "    * Uncoalesced global FP32 `tl.atomic_add` in MoE Down (4.3x regression).\n"
+            "    * `tl.dot(..., allow_tf32=False)` on FP32 matrices (2.9x scalar emulation regression).\n"
+            "    * Materializing GDN `attn_intra` to HBM across V-blocks (+4.6 ms HBM traffic regression)."
+        ),
+        target_bottlenecks=(
+            "sp_hyper_connection",
+            "gdn_prefill_parallelism",
+            "longctx_sparse_qsa",
+            "prefill_moe_tiling",
+            "stochastic_sampling",
+        ),
+    ),
 )
 
 # Opt-in safety-locked campaigns resolved explicitly by name/alias (kept separate

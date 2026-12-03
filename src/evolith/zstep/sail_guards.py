@@ -204,3 +204,120 @@ def verify_decode_graph_sampling_orthogonality(
             "replay orthogonal to STEP_FLAG_SAMPLING / STEP_FLAG_LOGIT_MASK"
         ),
     )
+
+
+_SAMPLER_FASTPATH_HINTS: frozenset[str] = frozenset(
+    {
+        "no_truncation_hint",
+        "max_top_k_hint",
+        "skip_sort",
+        "use_gumbel_max",
+    }
+)
+
+
+def _is_torch_sort_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "sort"
+    )
+
+
+def scan_sampler_unconditional_full_sort(
+    source: str, rel_path: str
+) -> list[tuple[str, str]]:
+    """Verify `torch.sort` in `sample_tp8_logits` is guarded by a fast-path hint.
+
+    Prevents silent regressions where `temperature > 0, top_p = 1.0, top_k <= 0`
+    unconditionally sorts the entire 248K vocabulary on every decode step.
+    """
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[tuple[str, str]] = []
+
+    def _visit_stmts(stmts: list[ast.stmt], guarded: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                test_names = _referenced_names(stmt.test)
+                branch_guarded = guarded or bool(test_names & _SAMPLER_FASTPATH_HINTS)
+                _visit_stmts(stmt.body, branch_guarded)
+                _visit_stmts(stmt.orelse, branch_guarded)
+                continue
+            for sub in ast.walk(stmt):
+                if _is_torch_sort_call(sub) and not guarded:
+                    lineno = getattr(sub, "lineno", getattr(stmt, "lineno", 1))
+                    violations.append(
+                        (
+                            f"{rel_path}:{lineno}",
+                            "unconditional `.sort(...)` in sampler without `no_truncation_hint` "
+                            "or `max_top_k_hint` fast-path guard",
+                        )
+                    )
+
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) and fn.name == "sample_tp8_logits":
+            _visit_stmts(fn.body, guarded=False)
+    return violations
+
+
+def verify_sampler_unconditional_full_sort(
+    candidate_dir: Path,
+    *,
+    clause_cls: type[Any],
+) -> Any:
+    """Formal AST clause preventing unconditional full-vocabulary `torch.sort` in `sampler.py`."""
+    sampler_path = candidate_dir / "worker/zstep_worker/sampler.py"
+    if not sampler_path.is_file():
+        return clause_cls(
+            clause_id="STATIC_SAMPLER_NO_UNCONDITIONAL_FULL_SORT",
+            pillar="PerformanceInvariance",
+            method="python_ast_guard",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            detail="Candidate tree has no worker/zstep_worker/sampler.py",
+        )
+
+    rel = sampler_path.relative_to(candidate_dir).as_posix()
+    try:
+        src = sampler_path.read_text(encoding="utf-8")
+        violations = scan_sampler_unconditional_full_sort(src, rel)
+    except (SyntaxError, OSError) as exc:
+        return clause_cls(
+            clause_id="STATIC_SAMPLER_NO_UNCONDITIONAL_FULL_SORT",
+            pillar="PerformanceInvariance",
+            method="python_ast_guard",
+            enforced=True,
+            verdict="INCONCLUSIVE_PARSE_ERROR",
+            passed=False,
+            anchored_sites=[f"{rel}:1"],
+            counterexample=str(exc),
+        )
+
+    if violations:
+        return clause_cls(
+            clause_id="STATIC_SAMPLER_NO_UNCONDITIONAL_FULL_SORT",
+            pillar="PerformanceInvariance",
+            method="python_ast_guard",
+            enforced=True,
+            verdict="VIOLATION",
+            passed=False,
+            anchored_sites=[a for a, _ in violations[:4]],
+            explored_states=1,
+            counterexample="; ".join(f"{a}: {msg}" for a, msg in violations[:4]),
+        )
+
+    return clause_cls(
+        clause_id="STATIC_SAMPLER_NO_UNCONDITIONAL_FULL_SORT",
+        pillar="PerformanceInvariance",
+        method="python_ast_guard",
+        enforced=True,
+        verdict="PASS",
+        passed=True,
+        anchored_sites=[f"{rel}:1"],
+        explored_states=1,
+        detail=(
+            "Verified worker/zstep_worker/sampler.py guards full-vocabulary `.sort(...)` "
+            "behind a host-known fast-path hint (`no_truncation_hint` / `max_top_k_hint`)"
+        ),
+    )

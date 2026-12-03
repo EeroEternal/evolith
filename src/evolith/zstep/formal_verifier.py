@@ -58,7 +58,10 @@ from evolith.zstep.formal_cross_lang import (
     verify_z3_dspark_bt_cache_horizon,
 )
 from evolith.zstep.cuda_diff import verify_cuda_guard_differential
-from evolith.zstep.sail_guards import verify_decode_graph_sampling_orthogonality
+from evolith.zstep.sail_guards import (
+    verify_decode_graph_sampling_orthogonality,
+    verify_sampler_unconditional_full_sort,
+)
 
 MAX_SAFE_PXB_HBM_BYTES: int = 180 * 1024 * 1024  # 180 MiB static PXB IPC ring ceiling
 
@@ -2483,9 +2486,15 @@ def run_formal_verification(
         )
     )
 
-    # Cross-backend (SM120 + 810E SAIL) decode-graph / sampling orthogonality AST guard
+    # Cross-backend (SM120 + 810E SAIL) decode-graph / sampling orthogonality & no-full-sort AST guards
     clauses.append(
         verify_decode_graph_sampling_orthogonality(
+            candidate_dir,
+            clause_cls=ClauseResult,
+        )
+    )
+    clauses.append(
+        verify_sampler_unconditional_full_sort(
             candidate_dir,
             clause_cls=ClauseResult,
         )

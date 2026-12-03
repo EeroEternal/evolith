@@ -57,7 +57,150 @@ _OP_FAMILY_TO_BOTTLENECK: dict[str, str] = {
     "qwen4_gdn_decode": "kernel_fusion",
     "qwen4_full_attn_paged": "dispatch_buckets",
     "qwen4_bf16_moe": "dispatch_buckets",
+    "qwen4_hc_prefill": "sp_hyper_connection",
+    "qwen4_gdn_conv1d": "gdn_prefill_parallelism",
+    "qwen4_gdn_prefill": "gdn_prefill_parallelism",
+    "qwen4_qsa_prefill": "longctx_sparse_qsa",
+    "qwen4_qsa_topk": "longctx_sparse_qsa",
+    "qwen4_moe_prefill": "prefill_moe_tiling",
+    "stochastic_sampler": "stochastic_sampling",
+    "vocab_sort": "stochastic_sampling",
 }
+
+
+class HardwareAntiPattern(BaseModel):
+    """Archived failed-trial anti-pattern scoped to a hardware arch and operator family."""
+
+    anti_pattern_id: str
+    arch_tag: str
+    op_families: list[str]
+    observed_regression: str
+    reason: str
+
+
+class CapabilityGapDiagnosis(BaseModel):
+    """Explicit capability gap emitted when a whole-engine bottleneck needs source evolution."""
+
+    op_family: str
+    bottleneck_key: str
+    measured_share: float
+    capability_gap: str
+    recommended_paradigm: str
+    applicable_anti_patterns: list[HardwareAntiPattern] = Field(default_factory=list)
+
+
+# Measured PPU-ZW810E failed trials preserved so autonomous search avoids known dead ends.
+SAIL_810E_ANTI_PATTERNS: tuple[HardwareAntiPattern, ...] = (
+    HardwareAntiPattern(
+        anti_pattern_id="sail_810e_uncoalesced_fp32_atomic_moe_down",
+        arch_tag="sail_810e",
+        op_families=["qwen4_moe_prefill", "qwen4_bf16_moe", "mxfp4_moe_prefill"],
+        observed_regression="4.3x slower (172.8 ms -> 751.9 ms across 48L at M=16384)",
+        reason="Uncoalesced global FP32 tl.atomic_add into output buffer stalls PPU memory controllers; keep coalesced pair_out + wide-vectorized combine.",
+    ),
+    HardwareAntiPattern(
+        anti_pattern_id="sail_810e_fp32_dot_allow_tf32_false",
+        arch_tag="sail_810e",
+        op_families=["qwen4_gdn_prefill", "qwen4_gdn_conv1d"],
+        observed_regression="2.9x slower (50.8 ms -> 148.9 ms across 36L at M=16384)",
+        reason="Triton tl.dot(..., allow_tf32=False) on FP32 matrices falls back to scalar emulation on PPU-ZW810E instead of BF16/TF32 tensor cores.",
+    ),
+    HardwareAntiPattern(
+        anti_pattern_id="sail_810e_hbm_heavy_gdn_attn_intra_hoist",
+        arch_tag="sail_810e",
+        op_families=["qwen4_gdn_prefill"],
+        observed_regression="+4.6 ms slower (130.6 ms -> 135.2 ms across 36L at M=16384)",
+        reason="Materializing [chunks, 6, 64, 64] intra-chunk attention to HBM and reading it 4x across V-blocks adds 48 MB/layer traffic exceeding register recompute.",
+    ),
+    HardwareAntiPattern(
+        anti_pattern_id="sail_810e_small_m_ptr_array_acblas_moe",
+        arch_tag="sail_810e",
+        op_families=["qwen4_moe_prefill", "qwen4_bf16_moe"],
+        observed_regression="1.04x-1.12x slower at M<=2048 (63.5 ms -> 66.2 ms)",
+        reason="Gather/scatter HBM traffic (~700 MB/layer) outweighs acBLAS GEMM gains at small-to-medium M; keep fused Triton wide-tile grouped GEMM.",
+    ),
+)
+
+_CAPABILITY_GAP_SPECS: dict[str, tuple[str, str]] = {
+    "qwen4_hc_prefill": (
+        "replicated_rowwise_hc_across_tp_ranks",
+        "Shard row-wise Hyper-Connection across TP ranks via ReduceScatter -> local 1/TP HC -> AllGather (SP=world_size).",
+    ),
+    "qwen4_gdn_conv1d": (
+        "low_cta_sequential_conv1d_loop",
+        "Replace sequential per-sequence token loop with 2D-tiled parallel conv1d + race-free tail state commit.",
+    ),
+    "qwen4_gdn_prefill": (
+        "underutilized_gdn_recurrence_sm_grid",
+        "Split V-dimension (BLOCK_V=32) to raise SM occupancy on single/low-concurrency long-context chunks.",
+    ),
+    "qwen4_qsa_prefill": (
+        "quadratic_dense_longctx_prefill",
+        "Use tiled Block-4 Top-512 sparse prefill for pos >= budget with exact dense fallback for short prompts.",
+    ),
+    "qwen4_qsa_topk": (
+        "full_width_torch_topk_in_decode_graph",
+        "Replace torch.topk(..., k=512) with fused 4096-bin radix histogram + early-exit gather inside decode CUDA/PPU Graph.",
+    ),
+    "qwen4_moe_prefill": (
+        "padded_non_pow2_moe_inter_local",
+        "Use exact split-N Gate/Up (e.g. 64+16 for inter_local=80), wide-tile Down (BN=256), and wide-vectorized Combine (BC=512).",
+    ),
+    "stochastic_sampler": (
+        "full_vocab_allgather_and_sort_on_temp_gt_0",
+        "Use sharded distributed Gumbel-Max Top-2 + host-known no_truncation_hint fast path when top_k<=0 and top_p>=1.0.",
+    ),
+    "vocab_sort": (
+        "unconditional_full_vocab_sort",
+        "Guard full-vocab torch.sort behind no_truncation_hint and max_top_k_hint so unconstrained sampling never sorts 248K logits.",
+    ),
+}
+
+
+def diagnose_whole_engine_capability_gaps(
+    entries: Sequence[RegimeOperatorShare],
+    *,
+    arch_tag: str = "sail_810e",
+    min_share: float = 0.12,
+) -> list[CapabilityGapDiagnosis]:
+    """Identify whole-engine bottlenecks requiring source evolution and attach known anti-patterns.
+
+    Keeps capability boundaries explicit: an operator family consuming >= `min_share`
+    of measured wall time with a known structural bottleneck is emitted as a
+    `CapabilityGapDiagnosis` rather than masked behind parameter search.
+    """
+    max_share_by_op: dict[str, float] = {}
+    for entry in entries:
+        op = entry.op_name
+        entry_share = (
+            float(entry.step_us) / float(entry.total_regime_step_us)
+            if entry.total_regime_step_us > 0.0
+            else 0.0
+        )
+        if op not in max_share_by_op or entry_share > max_share_by_op[op]:
+            max_share_by_op[op] = entry_share
+
+    diagnoses: list[CapabilityGapDiagnosis] = []
+    for op, share in sorted(max_share_by_op.items(), key=lambda kv: (-kv[1], kv[0])):
+        if share < min_share or op not in _CAPABILITY_GAP_SPECS:
+            continue
+        gap_id, paradigm = _CAPABILITY_GAP_SPECS[op]
+        anti_patterns = [
+            ap
+            for ap in SAIL_810E_ANTI_PATTERNS
+            if ap.arch_tag == arch_tag and op in ap.op_families
+        ]
+        diagnoses.append(
+            CapabilityGapDiagnosis(
+                op_family=op,
+                bottleneck_key=_OP_FAMILY_TO_BOTTLENECK.get(op, "kernel_fusion"),
+                measured_share=round(share, 4),
+                capability_gap=gap_id,
+                recommended_paradigm=paradigm,
+                applicable_anti_patterns=anti_patterns,
+            )
+        )
+    return diagnoses
 
 
 class ExecutionAuditSummary(BaseModel):
@@ -198,7 +341,13 @@ def audit_zstep_execution_path(
 
     if eager_fallbacks > 0 and graph_hit_rate < 0.90:
         for reason, cnt in eager_reasons.items():
-            if "longctx" in reason or "bucket" in reason:
+            if "sampling" in reason or "stochastic" in reason or "logit_mask" in reason:
+                _add_signal(
+                    "stochastic_sampling",
+                    0.45 * (1.0 - graph_hit_rate),
+                    f"graph_eager_fallback:{reason}x{cnt}",
+                )
+            elif "longctx" in reason or "bucket" in reason:
                 _add_signal(
                     "dispatch_buckets",
                     0.35 * (1.0 - graph_hit_rate),
