@@ -119,6 +119,20 @@ SAIL_810E_ANTI_PATTERNS: tuple[HardwareAntiPattern, ...] = (
         observed_regression="1.04x-1.12x slower at M<=2048 (63.5 ms -> 66.2 ms)",
         reason="Gather/scatter HBM traffic (~700 MB/layer) outweighs acBLAS GEMM gains at small-to-medium M; keep fused Triton wide-tile grouped GEMM.",
     ),
+    HardwareAntiPattern(
+        anti_pattern_id="sail_810e_triton_persistent_while_breaks_pipelining",
+        arch_tag="sail_810e",
+        op_families=["qwen4_moe_prefill", "qwen4_bf16_moe"],
+        observed_regression="+35.8 ms slower (198.2 ms -> 234.0 ms across 48L at M=16384)",
+        reason="Wrapping a software-pipelined Triton K-loop (num_stages=3) inside an outer persistent while tile_id < num_valid loop breaks pipelining on PPU-ZW810E; prefer non-persistent grid with early return.",
+    ),
+    HardwareAntiPattern(
+        anti_pattern_id="sail_810e_static_ep8_moe_without_eplb",
+        arch_tag="sail_810e",
+        op_families=["qwen4_moe_prefill", "qwen4_bf16_moe"],
+        observed_regression="8-rank straggler skew 1.90x contiguous / 1.83x cyclic (775 ms -> 786 ms p99_itl despite -112 ms single-PPU win)",
+        reason="Intrinsic hot experts in 512-expert MoE cause severe rank stragglers under static contiguous or cyclic EP=8; pair Zero-AllToAll EP=8 with startup LPT EPLB weight migration (1.92x -> 1.00x skew, -93 ms/step).",
+    ),
 )
 
 _CAPABILITY_GAP_SPECS: dict[str, tuple[str, str]] = {
@@ -144,7 +158,7 @@ _CAPABILITY_GAP_SPECS: dict[str, tuple[str, str]] = {
     ),
     "qwen4_moe_prefill": (
         "padded_non_pow2_moe_inter_local",
-        "Use exact split-N Gate/Up (e.g. 64+16 for inter_local=80), wide-tile Down (BN=256), and wide-vectorized Combine (BC=512).",
+        "Use Zero-AllToAll EP=8 (full inter_size per rank, BN=256/W=8 Down) with startup LPT EPLB rebalancing, or exact split-N Gate/Up when TP-sharded.",
     ),
     "stochastic_sampler": (
         "full_vocab_allgather_and_sort_on_temp_gt_0",
