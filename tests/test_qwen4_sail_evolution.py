@@ -120,20 +120,36 @@ def sample_tp8_logits(logits, temperatures, top_p, top_k, no_truncation_hint=Fal
 """
     assert scan_sampler_unconditional_full_sort(good_src, "worker/zstep_worker/sampler.py") == []
 
+    from evolith.zstep.formal_verifier import (
+        MAX_SAFE_PP1_TOTAL_PXB_BYTES,
+        MAX_SAFE_PP2_TOTAL_PXB_BYTES,
+        MAX_SAFE_PXB_HBM_BYTES,
+        _compute_formal_hashes,
+    )
+
+    hash_kw = dict(
+        max_single_pxb_bytes=MAX_SAFE_PXB_HBM_BYTES,
+        max_pp1_pxb_bytes=MAX_SAFE_PP1_TOTAL_PXB_BYTES,
+        max_pp2_pxb_bytes=MAX_SAFE_PP2_TOTAL_PXB_BYTES,
+        shm_rel_dir="worker/zstep_worker/kernels_sm120",
+    )
     sampler_file = tmp_path / "worker/zstep_worker/sampler.py"
     sampler_file.parent.mkdir(parents=True)
     sampler_file.write_text(bad_src, encoding="utf-8")
+    _, bad_tree_sha = _compute_formal_hashes(tmp_path, **hash_kw)
     clause_bad = verify_sampler_unconditional_full_sort(tmp_path, clause_cls=ClauseResult)
     assert clause_bad.verdict == "VIOLATION"
     assert not clause_bad.passed
 
     sampler_file.write_text(good_src, encoding="utf-8")
+    _, good_tree_sha = _compute_formal_hashes(tmp_path, **hash_kw)
+    assert bad_tree_sha != good_tree_sha
     clause_good = verify_sampler_unconditional_full_sort(tmp_path, clause_cls=ClauseResult)
     assert clause_good.verdict == "PASS"
     assert clause_good.passed
 
-    # Verify against the live zstep repo if present in workspace.
-    zstep_root = Path("/home/lipi/github/zstep")
+    # Verify against the sibling zstep repo if present in the parent workspace.
+    zstep_root = Path(__file__).resolve().parents[2] / "zstep"
     if (zstep_root / "worker/zstep_worker/sampler.py").is_file():
         live_clause = verify_sampler_unconditional_full_sort(zstep_root, clause_cls=ClauseResult)
         assert live_clause.verdict == "PASS"
