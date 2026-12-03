@@ -24,6 +24,7 @@ def test_campaigns_are_ordered_by_roi_priority_and_resolve_aliases() -> None:
         "T2-2",
         "T2-3",
         "T2-4",
+        "T2-5",
     ]
     assert resolve_campaign("none") is None
     assert resolve_campaign("t1-1") == campaigns[0]
