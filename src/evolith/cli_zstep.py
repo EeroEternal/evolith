@@ -144,6 +144,25 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             min=0.0,
             help="Optional P4 screen-stage throughput CV early-stop threshold (e.g. 0.05 for 5%).",
         ),
+        divide_and_conquer: bool = typer.Option(
+            False,
+            "--divide-and-conquer",
+            help="Enable Phase-Map divide-and-conquer mode with parallel fresh-context workers and orthogonal composition.",
+        ),
+        fanout: int | None = typer.Option(
+            None,
+            "--fanout",
+            min=1,
+            max=8,
+            help="Number of parallel phase workers per generation (defaults to 3 with --divide-and-conquer).",
+        ),
+        fanout_fix_attempts: int | None = typer.Option(
+            None,
+            "--fanout-fix-attempts",
+            min=0,
+            max=2,
+            help="Lightweight fresh-context Fixer retries per failing phase worker (default: 1).",
+        ),
     ) -> None:
         """Run isolated zstep source evolution; no deployment or upstream commit occurs."""
         from evolith.zstep.archive import ZStepArchive
@@ -172,6 +191,9 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 "gdrive_folder_id": gdrive_folder_id,
                 "screen_repeats": screen_repeats,
                 "screen_cv_threshold": screen_cv_threshold,
+                "divide_and_conquer": divide_and_conquer,
+                "fanout": fanout,
+                "fanout_max_fix_attempts": fanout_fix_attempts,
             },
         )
         with ZStepArchive(task.state_dir / "archive.sqlite3") as archive:
@@ -893,10 +915,16 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         output_patch: str | None = typer.Option(
             None, "--output-patch", "-o", help="Optional output path to write the top composed diff."
         ),
+        ablation_dir: str | None = typer.Option(
+            None,
+            "--ablation-dir",
+            help="Optional directory to emit a Baseline / A / B / A+B four-arm ablation bundle for the top orthogonal pair.",
+        ),
     ) -> None:
         """Discover orthogonal near-miss stepping-stone pairs & failure clusters in archive.sqlite3."""
         from evolith.zstep.archive import ZStepArchive
         from evolith.zstep.composer import (
+            build_four_arm_ablation_plan,
             cluster_remote_failures,
             compose_patch_pair,
             find_orthogonal_stepping_stone_pairs,
@@ -918,16 +946,37 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 max_gain=max_gain,
             )
             clusters = cluster_remote_failures(archive)
-            if output_patch and pairs:
+            if (output_patch or ablation_dir) and pairs:
                 top = pairs[0]
                 left_p = bytes(archive.get_candidate(top.left_id)["patch"] or b"")
                 right_p = bytes(archive.get_candidate(top.right_id)["patch"] or b"")
                 base_tree = Path.cwd() / "targets/zstep/upstream"
-                combined = compose_patch_pair(base_tree, left_p, right_p)
-                out_file = Path(output_patch).expanduser().resolve()
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                out_file.write_bytes(combined)
-                console.print(f"[green]Wrote composed patch ({len(combined)} bytes): {markup_escape(str(out_file))}[/green]")
+                if output_patch:
+                    combined = compose_patch_pair(base_tree, left_p, right_p)
+                    out_file = Path(output_patch).expanduser().resolve()
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(combined)
+                    console.print(
+                        f"[green]Wrote composed patch ({len(combined)} bytes): {markup_escape(str(out_file))}[/green]"
+                    )
+                if ablation_dir:
+                    ab_out = Path(ablation_dir).expanduser().resolve()
+                    ab_plan = build_four_arm_ablation_plan(
+                        base_tree,
+                        left_id=top.left_id,
+                        left_patch=left_p,
+                        left_files=top.left_files,
+                        right_id=top.right_id,
+                        right_patch=right_p,
+                        right_files=top.right_files,
+                        output_dir=ab_out,
+                        upstream_sha=upstream_sha,
+                        parent_id=parent,
+                    )
+                    console.print(
+                        f"[green]Wrote 4-arm ablation bundle ({len(ab_plan.arms)} arms): "
+                        f"{markup_escape(str(ab_out / 'four-arm-ablation-plan.json'))}[/green]"
+                    )
 
         table = Table(title="Orthogonal Stepping-Stone Composition Queue", show_lines=True)
         table.add_column("Left Candidate", style="cyan", no_wrap=True)
@@ -1141,6 +1190,50 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             f"[green]Synthesized fingerprinted policy[/green] `{artifact['policy_id']}` -> {written} "
             f"(ops={len(plans)}, piecewise_rules={len(artifact['piecewise_rules'])})"
         )
+
+    @app.command("zstep-skill-packs")
+    def zstep_skill_packs_cmd(
+        show: str | None = typer.Option(
+            None,
+            "--show",
+            help="Show full APC prompt digest for a specific Hardware Skill Pack or arch alias.",
+        ),
+        project_root: Path = typer.Option(
+            Path("."),
+            "--project-root",
+            help="Project root searched for optional drop-in `hardware_packs/*/pack.json` plugins.",
+        ),
+    ) -> None:
+        """List built-in and drop-in multi-hardware Skill Packs (P2)."""
+        from evolith.hardware import (
+            format_skill_pack_prompt,
+            list_skill_packs,
+            resolve_skill_pack,
+        )
+
+        root = project_root.expanduser().resolve()
+        if show:
+            pack = resolve_skill_pack(show, project_root=root)
+            if pack is None:
+                raise typer.BadParameter(f"Unknown hardware skill pack or alias: {show}")
+            console.print(Panel(format_skill_pack_prompt(pack), title=pack.pack_id))
+            return
+
+        table = Table(title="Evolith Hardware Skill Packs")
+        table.add_column("Pack ID", style="cyan")
+        table.add_column("Vendor")
+        table.add_column("Kernel Dir")
+        table.add_column("Guards")
+        table.add_column("Source")
+        for pack in list_skill_packs(project_root=root):
+            table.add_row(
+                pack.pack_id,
+                pack.vendor,
+                pack.kernel_backend_dir,
+                ", ".join(pack.extra_guard_rules) or "-",
+                pack.source,
+            )
+        console.print(table)
 
 
 

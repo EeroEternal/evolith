@@ -212,3 +212,90 @@ register_hardware(
     ),
     aliases=("sail", "ppu001", "zw810e"),
 )
+
+register_hardware(
+    HardwareProfile(
+        name="amd_rocm_gfx950",
+        vendor="amd",
+        arch="gfx950",
+        runtime="rocm-7.1+aiter+hipgraph",
+        interconnect="xgmi",
+        default_world_size=8,
+        docker_backend="rocm",
+        cache_env_vars=(
+            "TRITON_CACHE_DIR",
+            "TORCHINDUCTOR_CACHE_DIR",
+            "MIOPEN_USER_DB_PATH",
+        ),
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=65536,
+            max_regs_per_thread=256,
+            warpgroup_setmaxnreg_cap=None,
+            has_tensor_memory=False,
+            mma_execution_model="cdna_mfma_wave64",
+            spill_audit_tool="rocprofv3",
+            pipeline_priors=(
+                "mfma_wave64_lds_swizzle",
+                "hip_graph_max_autotune",
+                "aiter_ck_fused_moe",
+            ),
+        ),
+    ),
+    aliases=("rocm", "mi350x", "gfx942", "mi300x"),
+)
+
+register_hardware(
+    HardwareProfile(
+        name="apple_metal_m4",
+        vendor="apple",
+        arch="apple_m4",
+        runtime="mlx+metal",
+        interconnect="unified_memory",
+        default_world_size=1,
+        docker_backend="native_metal",
+        cache_env_vars=(),
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=32768,
+            max_regs_per_thread=128,
+            warpgroup_setmaxnreg_cap=None,
+            has_tensor_memory=False,
+            mma_execution_model="simdgroup_matrix_8x8",
+            spill_audit_tool="metal_profiler",
+            pipeline_priors=(
+                "single_dispatch_residual_fusion",
+                "threadgroup_32kb_tile_budget",
+            ),
+        ),
+    ),
+    aliases=("metal", "mlx", "m4_max", "apple_silicon"),
+)
+
+register_hardware(
+    HardwareProfile(
+        name="huawei_ascend_910c",
+        vendor="huawei",
+        arch="ascend_910c",
+        runtime="cann-8.x+hccl+ascendc",
+        interconnect="hccs_16die",
+        default_world_size=16,
+        docker_backend="ascend",
+        cache_env_vars=(
+            "ASCEND_CACHE_PATH",
+            "TORCH_EXTENSIONS_DIR",
+        ),
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=65536,
+            max_regs_per_thread=256,
+            warpgroup_setmaxnreg_cap=None,
+            has_tensor_memory=False,
+            mma_execution_model="ascend_cube_fractal_nz",
+            spill_audit_tool="msprof",
+            pipeline_priors=(
+                "cube_16x16_fractal_nz_tiling",
+                "hccs_16die_sio_ring_hierarchy",
+                "acl_graph_zero_host_sync",
+            ),
+        ),
+    ),
+    aliases=("910c", "ascend910c", "npu_910c", "cann"),
+)

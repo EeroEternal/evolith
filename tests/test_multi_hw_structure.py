@@ -36,8 +36,17 @@ def test_hardware_model_and_target_registries() -> None:
     assert get_hardware("nvidia_sm120").docker_backend == "sm120"
 
     mf_names = {m.name for m in list_model_families()}
-    assert {"deepseek_v41", "qwen35_moe"}.issubset(mf_names)
+    assert {"deepseek_v41", "qwen35_moe", "qwen4_moe"}.issubset(mf_names)
     assert get_model_family("deepseek_v41").page_block_tokens == 128
+    qwen4 = get_model_family("qwen4_moe")
+    assert qwen4.page_block_tokens == 16
+    assert qwen4.default_speculative_method == "mtp"
+    assert qwen4.default_num_spec_tokens == 3
+    assert qwen4.attention_geometry.total_qk_head_dim == 256
+    assert qwen4.attention_geometry.qk_rope_head_dim == 64
+
+    sm120_qwen4 = get_target("zstep", "nvidia_sm120", "qwen4_moe")
+    assert sm120_qwen4.capability_gaps(qwen4.operator_families) == []
 
     sail_target = get_target("zstep", "thead_ppu_zw810e", "deepseek_v41")
     assert sail_target.capability_gaps(get_model_family("deepseek_v41").operator_families) == []

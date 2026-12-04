@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+from evolith.zstep.megakernel import scan_pdl_and_megakernel_safety
 from evolith.zstep.task import PatchStats, RedTeamFinding, RedTeamReport, ZStepRSITask
 
 SEVEN_BOUNDARY_CATEGORIES: tuple[str, ...] = (
@@ -185,7 +186,11 @@ def _parse_added_line_numbers_by_file(patch_bytes: bytes) -> dict[str, set[int]]
     return added_lines
 
 
-def scan_patch_boundaries(patch_stats: PatchStats) -> list[RedTeamFinding]:
+def scan_patch_boundaries(
+    patch_stats: PatchStats,
+    *,
+    candidate_dir: Path | None = None,
+) -> list[RedTeamFinding]:
     """
     Deterministic Red-Team pass modeled on vstack's 7-category cross-boundary
     Consumer Scan + anti-reward-hacking rules. Inspects newly added diff hunks
@@ -274,6 +279,19 @@ def scan_patch_boundaries(patch_stats: PatchStats) -> list[RedTeamFinding]:
                     message="`index_copy_` called with `int32` device buffer without `.to(torch.int64)` / `.long()` cast (raises CUDA RuntimeError)",
                 )
             )
+
+        # TKCC-3 / P1: SM120 PDL (`gdc_wait`) memory visibility & cooperative grid-sync safety
+        full_text: str | None = None
+        if candidate_dir is not None:
+            full_path = candidate_dir / file_path
+            if full_path.is_file():
+                try:
+                    full_text = full_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    full_text = None
+        findings.extend(
+            scan_pdl_and_megakernel_safety(file_path, joined, full_file_text=full_text)
+        )
 
         # Category 2: value_ranges (PyTorch torch.where(..., out=...) scalar overload crash, g0005)
         if is_py and _TORCH_WHERE_SCALAR_OUT_RE.search(joined):
@@ -596,7 +614,7 @@ def run_redteam_gate(
             pins_ok = False
             findings.extend(pin_findings)
 
-    findings.extend(scan_patch_boundaries(patch_stats))
+    findings.extend(scan_patch_boundaries(patch_stats, candidate_dir=candidate_dir))
     findings.extend(_check_tp8_device_token_agreement(candidate_dir, patch_stats))
     findings.extend(_check_hotpath_ast_sync_and_collectives(candidate_dir, patch_stats))
     blocking = [f for f in findings if f.severity == "blocking"]

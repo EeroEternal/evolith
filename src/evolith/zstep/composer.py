@@ -19,13 +19,16 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
-from typing import Callable
+from typing import Callable, Literal
+
+from pydantic import BaseModel, Field
 
 from evolith.core.surface import (
     TargetSurface,
@@ -203,8 +206,13 @@ def find_orthogonal_stepping_stone_pairs(
     return pairs
 
 
-def compose_patch_pair(base_dir: Path, patch_a: bytes, patch_b: bytes) -> bytes:
-    """Apply two unified diffs in an isolated temporary git tree and return the combined diff."""
+def compose_patch_sequence(
+    base_dir: Path,
+    labeled_patches: list[tuple[str, bytes]],
+) -> bytes:
+    """Apply an ordered sequence of 2+ unified diffs in an isolated temporary git tree."""
+    if not labeled_patches:
+        raise ValueError("Cannot compose an empty patch sequence")
     git_env = {
         "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -225,7 +233,7 @@ def compose_patch_pair(base_dir: Path, patch_a: bytes, patch_b: bytes) -> bytes:
         subprocess.run(["git", "add", "-A"], cwd=work, env=git_env, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=work, env=git_env, check=True)
 
-        for label, p_bytes in (("left", patch_a), ("right", patch_b)):
+        for label, p_bytes in labeled_patches:
             chk = subprocess.run(
                 ["git", "apply", "--check", "-"],
                 input=p_bytes,
@@ -241,7 +249,16 @@ def compose_patch_pair(base_dir: Path, patch_a: bytes, patch_b: bytes) -> bytes:
 
         subprocess.run(["git", "add", "-N", "."], cwd=work, env=git_env, check=True)
         diff_res = subprocess.run(
-            ["git", "diff", "--binary", "HEAD"],
+            [
+                "git",
+                "diff",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--binary",
+                "--full-index",
+                "HEAD",
+            ],
             cwd=work,
             env=git_env,
             capture_output=True,
@@ -250,6 +267,70 @@ def compose_patch_pair(base_dir: Path, patch_a: bytes, patch_b: bytes) -> bytes:
         if not diff_res.stdout.strip():
             raise ValueError("Composed patch produced an empty diff")
         return diff_res.stdout
+
+
+def compose_patch_pair(base_dir: Path, patch_a: bytes, patch_b: bytes) -> bytes:
+    """Apply two unified diffs in an isolated temporary git tree and return the combined diff."""
+    return compose_patch_sequence(base_dir, [("left", patch_a), ("right", patch_b)])
+
+
+@dataclass(frozen=True)
+class PatchCandidateItem:
+    """Lightweight descriptor of a locally-verified worker patch for N-way composition."""
+
+    item_id: str
+    changed_files: tuple[str, ...]
+    changed_lines: int
+    patch_bytes: bytes
+    priority_score: float = 0.0
+
+
+def select_orthogonal_patch_subset(
+    items: list[PatchCandidateItem],
+    *,
+    max_changed_lines: int,
+    surface: TargetSurface | None = None,
+    enforce_resource_closure: bool = True,
+) -> tuple[list[PatchCandidateItem], dict[str, str]]:
+    """Greedily select the highest-priority pairwise closure-orthogonal subset within LOC budget."""
+    active_surface = surface or default_zstep_surface()
+    ordered = sorted(items, key=lambda x: x.priority_score, reverse=True)
+    selected: list[PatchCandidateItem] = []
+    skipped: dict[str, str] = {}
+    used_loc = 0
+
+    for cand in ordered:
+        if used_loc + cand.changed_lines > max_changed_lines:
+            skipped[cand.item_id] = (
+                f"exceeds combined LOC budget ({used_loc + cand.changed_lines} > {max_changed_lines})"
+            )
+            continue
+        cand_files = set(cand.changed_files)
+        cand_text = cand.patch_bytes.decode("utf-8", errors="replace")
+        conflict_reason: str | None = None
+        for prev in selected:
+            prev_files = set(prev.changed_files)
+            if not cand_files.isdisjoint(prev_files):
+                overlap = sorted(cand_files & prev_files)
+                conflict_reason = f"overlapping changed files with {prev.item_id}: {', '.join(overlap)}"
+                break
+            if enforce_resource_closure:
+                ok_orth, why = are_patches_closure_orthogonal(
+                    active_surface,
+                    left_files=prev.changed_files,
+                    right_files=cand.changed_files,
+                    left_patch_text=prev.patch_bytes.decode("utf-8", errors="replace"),
+                    right_patch_text=cand_text,
+                )
+                if not ok_orth:
+                    conflict_reason = f"closure conflict with {prev.item_id}: {why}"
+                    break
+        if conflict_reason is not None:
+            skipped[cand.item_id] = conflict_reason
+            continue
+        selected.append(cand)
+        used_loc += cand.changed_lines
+    return selected, skipped
 
 
 _SCOUT_BLOCK_RE = re.compile(
@@ -407,3 +488,285 @@ def validate_monotonic_gate(
             return False, f"False negative: gate failed to reject targeted bad candidate {bad_id}"
 
     return True, "Monotonic gate verified (0% accepted false-positives, 100% targeted kills)"
+
+
+# ---------------------------------------------------------------------------
+# Four-Arm Orthogonal Ablation Planner & Anti-Masking Gate (Issue #52 / #51)
+# ---------------------------------------------------------------------------
+
+
+class AblationArmSpec(BaseModel):
+    """One arm inside a controlled Baseline / A / B / A+B serial ablation study."""
+
+    arm_id: Literal["baseline", "arm_a", "arm_b", "arm_ab"]
+    label: str
+    source_ids: tuple[str, ...] = ()
+    changed_files: tuple[str, ...] = ()
+    changed_lines: int = 0
+    patch_path: str | None = None
+    patch_sha256: str = ""
+
+
+class FourArmAblationPlan(BaseModel):
+    """Frozen 4-arm ablation manifest ensuring A and B are measured independently alongside A+B."""
+
+    upstream_sha: str = ""
+    parent_id: str | None = None
+    left_id: str
+    right_id: str
+    closure_orthogonal: bool = True
+    orthogonality_detail: str = ""
+    arms: tuple[AblationArmSpec, ...] = ()
+    serial_execution_order: tuple[str, ...] = ("baseline", "arm_a", "arm_b", "arm_ab")
+
+
+class AblationArmMeasurement(BaseModel):
+    """Measured end-to-end result for one ablation arm relative to the frozen baseline."""
+
+    arm_id: Literal["arm_a", "arm_b", "arm_ab"]
+    geomean_gain_vs_baseline: float
+    parity_ok: bool = True
+    tail_latency_ok: bool = True
+    hbm_ok: bool = True
+    metric_delta: str = ""
+
+    @property
+    def safety_passed(self) -> bool:
+        return self.parity_ok and self.tail_latency_ok and self.hbm_ok
+
+
+class FourArmAblationVerdict(BaseModel):
+    """Anti-masking promotion verdict across Baseline / A / B / A+B."""
+
+    recommended_arm: Literal["arm_ab", "arm_a", "arm_b", "baseline"]
+    promote_combined: bool
+    masked_regression_detected: bool
+    interaction_delta: float = 0.0
+    reasons: list[str] = Field(default_factory=list)
+
+
+def _count_diff_changed_lines(patch_bytes: bytes) -> int:
+    count = 0
+    for line in patch_bytes.decode("utf-8", errors="replace").splitlines():
+        if line.startswith(("+++", "---", "@@")):
+            continue
+        if line.startswith(("+", "-")):
+            count += 1
+    return count
+
+
+def build_four_arm_ablation_plan(
+    base_dir: Path,
+    *,
+    left_id: str,
+    left_patch: bytes,
+    right_id: str,
+    right_patch: bytes,
+    left_files: tuple[str, ...] | None = None,
+    right_files: tuple[str, ...] | None = None,
+    output_dir: Path | None = None,
+    upstream_sha: str = "",
+    parent_id: str | None = None,
+    surface: TargetSurface | None = None,
+    enforce_resource_closure: bool = True,
+) -> FourArmAblationPlan:
+    """Build and optionally persist a Baseline / A / B / A+B orthogonal ablation bundle."""
+    l_files = left_files if left_files is not None else _parse_changed_files(None, left_patch)
+    r_files = right_files if right_files is not None else _parse_changed_files(None, right_patch)
+    if not l_files or not r_files:
+        raise ValueError("Both left and right patches must modify at least one file")
+
+    active_surface = surface or default_zstep_surface()
+    if enforce_resource_closure:
+        ok_orth, detail = are_patches_closure_orthogonal(
+            active_surface,
+            left_files=l_files,
+            right_files=r_files,
+            left_patch_text=left_patch.decode("utf-8", errors="replace"),
+            right_patch_text=right_patch.decode("utf-8", errors="replace"),
+        )
+        if not ok_orth:
+            raise ValueError(f"Four-arm ablation rejected non-orthogonal pair: {detail}")
+    else:
+        overlap = sorted(set(l_files) & set(r_files))
+        if overlap:
+            raise ValueError(f"Overlapping files in ablation pair: {overlap}")
+        detail = "File-disjoint pair (resource closure check disabled)"
+
+    combined_patch = compose_patch_pair(base_dir, left_patch, right_patch)
+    ab_files = tuple(sorted(set(l_files) | set(r_files)))
+
+    arm_a_path: str | None = None
+    arm_b_path: str | None = None
+    arm_ab_path: str | None = None
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        pa = output_dir / "arm_a.patch"
+        pb = output_dir / "arm_b.patch"
+        pab = output_dir / "arm_ab.patch"
+        pa.write_bytes(left_patch)
+        pb.write_bytes(right_patch)
+        pab.write_bytes(combined_patch)
+        arm_a_path = str(pa)
+        arm_b_path = str(pb)
+        arm_ab_path = str(pab)
+
+    plan = FourArmAblationPlan(
+        upstream_sha=upstream_sha,
+        parent_id=parent_id,
+        left_id=left_id,
+        right_id=right_id,
+        closure_orthogonal=True,
+        orthogonality_detail=detail,
+        arms=(
+            AblationArmSpec(
+                arm_id="baseline",
+                label="Frozen Approved Incumbent (Baseline)",
+            ),
+            AblationArmSpec(
+                arm_id="arm_a",
+                label=f"Arm A ({left_id})",
+                source_ids=(left_id,),
+                changed_files=l_files,
+                changed_lines=_count_diff_changed_lines(left_patch),
+                patch_path=arm_a_path,
+                patch_sha256=hashlib.sha256(left_patch).hexdigest(),
+            ),
+            AblationArmSpec(
+                arm_id="arm_b",
+                label=f"Arm B ({right_id})",
+                source_ids=(right_id,),
+                changed_files=r_files,
+                changed_lines=_count_diff_changed_lines(right_patch),
+                patch_path=arm_b_path,
+                patch_sha256=hashlib.sha256(right_patch).hexdigest(),
+            ),
+            AblationArmSpec(
+                arm_id="arm_ab",
+                label=f"Arm A+B ({left_id} + {right_id})",
+                source_ids=(left_id, right_id),
+                changed_files=ab_files,
+                changed_lines=_count_diff_changed_lines(combined_patch),
+                patch_path=arm_ab_path,
+                patch_sha256=hashlib.sha256(combined_patch).hexdigest(),
+            ),
+        ),
+    )
+    if output_dir is not None:
+        (output_dir / "four-arm-ablation-plan.json").write_text(
+            plan.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return plan
+
+
+def evaluate_four_arm_ablation(
+    arm_a: AblationArmMeasurement,
+    arm_b: AblationArmMeasurement,
+    arm_ab: AblationArmMeasurement,
+    *,
+    min_geomean_gain: float = 0.03,
+    max_arm_regression: float = 0.005,
+    min_composition_margin: float = 0.003,
+) -> FourArmAblationVerdict:
+    """Evaluate Baseline / A / B / A+B measurements and block masked-regression compositions.
+
+    Prevents a positive branch (`A = +6%`) from masking a regressive or unsafe peer (`B = -2%`)
+    inside `A+B = +3.9%`. Combined promotion requires:
+      1. `arm_ab` passes all safety gates and meets `min_geomean_gain`;
+      2. Neither `arm_a` nor `arm_b` fails safety gates or regresses beyond `-max_arm_regression`;
+      3. `arm_ab` strictly beats `max(arm_a, arm_b) + min_composition_margin` (justifying
+         combined complexity under Occam's razor).
+    """
+    reasons: list[str] = []
+    expected_additive = (
+        (1.0 + arm_a.geomean_gain_vs_baseline) * (1.0 + arm_b.geomean_gain_vs_baseline) - 1.0
+    )
+    interaction_delta = round(arm_ab.geomean_gain_vs_baseline - expected_additive, 6)
+
+    single_eligible: list[AblationArmMeasurement] = [
+        m
+        for m in (arm_a, arm_b)
+        if m.safety_passed and m.geomean_gain_vs_baseline >= min_geomean_gain
+    ]
+    best_single = (
+        max(single_eligible, key=lambda m: m.geomean_gain_vs_baseline)
+        if single_eligible
+        else None
+    )
+
+    masked = False
+    if not arm_a.safety_passed:
+        masked = True
+        reasons.append(
+            f"Arm A failed safety gates (parity={arm_a.parity_ok}, tail={arm_a.tail_latency_ok}, hbm={arm_a.hbm_ok})"
+        )
+    elif arm_a.geomean_gain_vs_baseline < -max_arm_regression:
+        masked = True
+        reasons.append(
+            f"Arm A regressed standalone ({arm_a.geomean_gain_vs_baseline:+.2%} < {-max_arm_regression:+.2%}); "
+            "rejecting A+B to prevent masking regression"
+        )
+
+    if not arm_b.safety_passed:
+        masked = True
+        reasons.append(
+            f"Arm B failed safety gates (parity={arm_b.parity_ok}, tail={arm_b.tail_latency_ok}, hbm={arm_b.hbm_ok})"
+        )
+    elif arm_b.geomean_gain_vs_baseline < -max_arm_regression:
+        masked = True
+        reasons.append(
+            f"Arm B regressed standalone ({arm_b.geomean_gain_vs_baseline:+.2%} < {-max_arm_regression:+.2%}); "
+            "rejecting A+B to prevent masking regression"
+        )
+
+    best_single_raw = max(arm_a.geomean_gain_vs_baseline, arm_b.geomean_gain_vs_baseline)
+    if not arm_ab.safety_passed:
+        reasons.append(
+            f"Arm A+B failed safety gates (parity={arm_ab.parity_ok}, tail={arm_ab.tail_latency_ok}, hbm={arm_ab.hbm_ok})"
+        )
+    elif arm_ab.geomean_gain_vs_baseline < min_geomean_gain:
+        reasons.append(
+            f"Arm A+B geomean gain {arm_ab.geomean_gain_vs_baseline:+.2%} below gate {min_geomean_gain:+.2%}"
+        )
+    elif arm_ab.geomean_gain_vs_baseline < best_single_raw + min_composition_margin:
+        masked = True
+        reasons.append(
+            f"Arm A+B ({arm_ab.geomean_gain_vs_baseline:+.2%}) does not beat best single arm "
+            f"({best_single_raw:+.2%}) by >= {min_composition_margin:+.2%} (interaction={interaction_delta:+.2%}); "
+            "prefer simpler single arm"
+        )
+
+    if not masked and arm_ab.safety_passed and arm_ab.geomean_gain_vs_baseline >= min_geomean_gain:
+        reasons.append(
+            f"Arm A+B ({arm_ab.geomean_gain_vs_baseline:+.2%}) beats both A ({arm_a.geomean_gain_vs_baseline:+.2%}) "
+            f"and B ({arm_b.geomean_gain_vs_baseline:+.2%}) with zero masked regression (interaction={interaction_delta:+.2%})"
+        )
+        return FourArmAblationVerdict(
+            recommended_arm="arm_ab",
+            promote_combined=True,
+            masked_regression_detected=False,
+            interaction_delta=interaction_delta,
+            reasons=reasons,
+        )
+
+    if best_single is not None:
+        reasons.append(
+            f"Falling back to best standalone arm `{best_single.arm_id}` ({best_single.geomean_gain_vs_baseline:+.2%})"
+        )
+        return FourArmAblationVerdict(
+            recommended_arm=best_single.arm_id,
+            promote_combined=False,
+            masked_regression_detected=masked,
+            interaction_delta=interaction_delta,
+            reasons=reasons,
+        )
+
+    reasons.append("No arm cleared safety and geomean gain gates; retaining frozen baseline")
+    return FourArmAblationVerdict(
+        recommended_arm="baseline",
+        promote_combined=False,
+        masked_regression_detected=masked,
+        interaction_delta=interaction_delta,
+        reasons=reasons,
+    )

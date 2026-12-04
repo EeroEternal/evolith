@@ -245,6 +245,62 @@ def test_openai_compatible_proposer_sends_apc_prefix_and_applies_diff(
     assert extract_unified_diff(out).startswith(b"diff --git ")
 
 
+def test_openai_compatible_proposer_strips_think_and_applies_search_replace(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "candidate-sr"
+    repo.mkdir()
+    target = repo / "worker/zstep_worker/runtime_loop.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("MAX_STEPS = 4\n", encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        completion = (
+            "<think>\nLet me consider changing MAX_STEPS from 4 to 8.\n</think>\n"
+            "FILE: worker/zstep_worker/runtime_loop.py\n"
+            "<<<<<<< SEARCH\n"
+            "MAX_STEPS = 4\n"
+            "=======\n"
+            "MAX_STEPS = 8\n"
+            ">>>>>>> REPLACE\n"
+            'EVOLITH_PROPOSAL_JSON: {"hypothesis": "Double step window", '
+            '"niche_key": "(plane=l2_scheduler,focus=phase_launch_gap)", '
+            '"patch_summary": "MAX_STEPS 4->8"}\n'
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": completion}}]})
+
+    task = make_task(
+        tmp_path,
+        proposer_backend="openai",
+        proposer_api_base="http://127.0.0.1:8299/v1",
+        proposer_model="qwen35b-a3b",
+    )
+    proposer = OpenAICompatibleProposer(task, transport=httpx.MockTransport(handler))
+    out = proposer.propose(repo, "Optimize runtime_loop", tmp_path / "ev-sr")
+    assert target.read_text(encoding="utf-8") == "MAX_STEPS = 8\n"
+    assert "<think>" not in out
+    assert parse_proposal_metadata(out).hypothesis == "Double step window"
+
+
+def test_apc_snapshot_prioritizes_explicit_files_over_large_sibling_dirs(
+    tmp_path: Path,
+) -> None:
+    from evolith.zstep.proposer import _collect_apc_aligned_context
+
+    big_dir = tmp_path / "a_big_dir"
+    big_dir.mkdir()
+    for i in range(4):
+        (big_dir / f"filler_{i}.cpp").write_text("// filler\n" * 6000, encoding="utf-8")
+    primary = tmp_path / "z_primary.py"
+    primary.write_text("PRIMARY_KEY = 42\n", encoding="utf-8")
+
+    snap = _collect_apc_aligned_context(
+        tmp_path, ("a_big_dir", "z_primary.py"), max_total_chars=80_000
+    )
+    assert "=== FILE: z_primary.py ===" in snap
+    assert "PRIMARY_KEY = 42" in snap
+
+
 def test_extract_unified_diff_concatenates_multiple_blocks_and_preserves_inner_fences() -> None:
     response = (
         "Updating two files:\n"

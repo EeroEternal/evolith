@@ -14,8 +14,8 @@
   - 从 `archive.sqlite3` 自动筛选同一 `upstream_sha`/父节点下修改范围正交、Verify 净增益处于 `+1.5% ~ +2.99%` 且 `100%` 贪婪对齐的候选对（如通信重叠 + 压缩 MLA Graph），自动叠加补丁送检。
 - [ ] **AV-4：单调收紧型元进化（Evening Gate Promoter）**
   - 每隔 $N$ 代自动聚类远端 `Screen`/`Verify` 失败根因，合成 `< 1s` 本地静态守卫或 CPU/Smoke 回归单测（要求拦截历史失败补丁且对历史 `accepted` 补丁 100% 放行），只严不松地前移失败检测。
-- [ ] **AV-5：多角色沙箱预选赛（Explorer + Fixer Pre-Tournament）**
-  - 单代并行派生多个隔离 Worktree 沙箱探索不同未冻结战役；对探针收益显著但仅因对齐/类型边界报错的候选允许 1 次轻量 Fixer 修复，不立即消耗 2-Strike 熔断配额。
+- [x] **AV-5：多角色沙箱预选赛（Explorer + Fixer Pre-Tournament / VibeSys Divide-and-Conquer）**
+  - 已落地 [divide_conquer.py](src/evolith/zstep/divide_conquer.py) 与 `zstep-evolve --divide-and-conquer --fanout <N>`：基于 `StepPhaseMap` 按正交逻辑单元切片，并行派生隔离沙箱与独立干净上下文 Worker；对可恢复本地门控错误允许 1 轮轻量 Fixer 修复而不提前触发 2-Strike 熔断；经独立边界 Judge 审核与 `composer.py` N 路闭包正交合体后统一走整步门控验收（合体冲突自动回退至最优单阶段补丁）。
 
 ---
 
@@ -25,10 +25,10 @@
   - 导出并 `spec_pins` 锁死 `DeepSeek-V4.1-Flash` 在真实请求下的每层 `topk_ids / topk_weights` 与激活分布，杜绝随机张量多激活 `13%–38%` MoE 专家导致的微基准失真。
 - [ ] **TKCC-2：分层常驻快筛引擎（Tiered Persistent Pre-Screen）**
   - 在全量 475 GiB 冷容器前增加少层数真实权重快筛层（Tier-0 Mini-Stack）或纯 `worker/zstep_worker/` 进程级热重载预筛；**最终 `Verify` 仍强制使用全新离线冷容器执行 3 轮交错测量**。
-- [ ] **TKCC-3：SM120 单流 `PDL`（Programmatic Dependent Launch）重叠战役**
-  - 在 `CUDAGraph` 同一主流内利用 SM120 硬件 PDL 实现 `shm_v5_allreduce` 收尾与下游 Norm/Quant/Router 前置启动重叠，并在 `redteam.py` 审计 `gdc_wait` 内存可见性边界。
-- [ ] **TKCC-4：Kineto / CUPTI 全引擎算子耗时与 Launch Gap 自动归因**
-  - 在 `profiling.py` 自动拆解 `Collectives`、`MoE GEMM`、`MLA/SWA`、`Epilogue` 与 `CPU/GPU Launch Gap` 五类占比注入反射卡。
+- [x] **TKCC-3：SM120 单流 `PDL`（Programmatic Dependent Launch）重叠战役与子图 Mini-Megakernel 支撑**
+  - 已落地 [megakernel.py](src/evolith/zstep/megakernel.py)、`redteam.py` 的 `TKCC-3` `gdc_wait` 内存可见性/生产者 Fence/持久核死锁静态审计（含防注释绕过），以及 `t3-1-pdl-subgraph-fusion` / `t3-2-dspark-draft-megakernel` 战役蓝图与 Kineto Launch-Budget 门控；已在 RTX 5090 真机通过 `nvcc -arch=sm_120` 硬件 PDL 零误差执行与 8 层融合 Epilogue `4.69×` / `-93.3%` 发射次数实测。
+- [x] **TKCC-4：Kineto / CUPTI 全引擎算子耗时与 Launch Gap 自动归因**
+  - 已在 [profiling.py](src/evolith/zstep/profiling.py) 实现 `StepPhaseMap` / `parse_kineto_phase_profile` / `build_step_phase_map`，自动拆解 `collectives`、`moe_gemm`、`mla_swa_attn`、`epilogue_norm` 与 `launch_gap` 五类占比并按 Amdahl `>= 5%` 门控注入反射卡及分治调度器。
 
 ---
 

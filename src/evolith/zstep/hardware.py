@@ -140,6 +140,7 @@ class HardwareProfile(BaseModel):
         "nvswitch",
         "pcie_sys",
         "icnlink_p2p",
+        "hccs_16die",
     ] = "pcie_pxb_dual_numa"
     kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120"
     overlay_script: str = "scripts/prepare_sm120_overlay.sh"
@@ -255,6 +256,23 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         vram_per_gpu_mib=98304,
         interconnect="icnlink_p2p",
         kernel_backend_dir="worker/zstep_worker/kernels_sail",
+        overlay_script="",
+        max_single_pxb_bytes=256 * 1024 * 1024,
+        max_pp1_pxb_bytes=384 * 1024 * 1024,
+        max_pp2_pxb_bytes=512 * 1024 * 1024,
+    ),
+    "ascend-16x910c-tp16": HardwareProfile(
+        profile_id="ascend-16x910c-tp16",
+        gpu_name="Huawei Ascend 910C (16-Die)",
+        gpu_arch="ascend_910c",
+        compute_capability="910c",
+        world_size=16,
+        tp_size=16,
+        pp_size=1,
+        numa_nodes=2,
+        vram_per_gpu_mib=65536,
+        interconnect="hccs_16die",
+        kernel_backend_dir="worker/zstep_worker/kernels_ascend",
         overlay_script="",
         max_single_pxb_bytes=256 * 1024 * 1024,
         max_pp1_pxb_bytes=384 * 1024 * 1024,

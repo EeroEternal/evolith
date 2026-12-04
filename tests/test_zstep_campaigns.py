@@ -25,6 +25,9 @@ def test_campaigns_are_ordered_by_roi_priority_and_resolve_aliases() -> None:
         "T2-3",
         "T2-4",
         "T2-5",
+        "T2-6",
+        "T3-1",
+        "T3-2",
     ]
     assert resolve_campaign("none") is None
     assert resolve_campaign("t1-1") == campaigns[0]
@@ -33,6 +36,8 @@ def test_campaigns_are_ordered_by_roi_priority_and_resolve_aliases() -> None:
     assert resolve_campaign("chunked-prefill") == campaigns[2]
     assert resolve_campaign("spec-decode") == campaigns[5]
     assert resolve_campaign("agent-adaptive") == campaigns[6]
+    assert resolve_campaign("qwen4-sm120") == campaigns[8]
+    assert resolve_campaign("qwen4-6000d") == campaigns[8]
 
     with pytest.raises(ValueError, match="Unknown campaign"):
         resolve_campaign("t9-unknown")

@@ -123,6 +123,10 @@ class ZStepRSITask(BaseModel):
     )
     isolate_hw_state: bool = False
     enable_scout_probe: bool = False
+    divide_and_conquer: bool = False
+    fanout: int = Field(default=1, ge=1, le=8)
+    fanout_max_fix_attempts: int = Field(default=1, ge=0, le=2)
+    fanout_min_phase_share: float = Field(default=0.05, ge=0.0, le=1.0)
     model_dir: str = Field(
         default_factory=lambda: os.environ.get(
             "EVOLITH_ZSTEP_MODEL_DIR", "/models/DeepSeek-V4.1-Flash"
@@ -252,6 +256,17 @@ class ZStepRSITask(BaseModel):
 
     @model_validator(mode="after")
     def validate_tiers(self) -> ZStepRSITask:
+        # Divide-and-Conquer (AV-5 × TKCC-4): enabling divide_and_conquer without an
+        # explicit fanout defaults to 3 parallel phase workers; passing fanout > 1
+        # automatically enables divide_and_conquer.
+        if self.divide_and_conquer and "fanout" not in self.model_fields_set:
+            self.fanout = 3
+        if self.divide_and_conquer and self.fanout < 2:
+            raise ValueError(
+                "divide_and_conquer requires fanout >= 2 (use fanout=1 without divide_and_conquer for single-branch mode)"
+            )
+        if self.fanout > 1:
+            self.divide_and_conquer = True
         # P4: screen CV early-stop needs >= 2 repeats to have a sample to measure.
         # Fail fast rather than silently no-op on real hardware (screen repeats=1 -> CV=0).
         if self.screen_cv_threshold is not None and self.screen_repeats < 2:

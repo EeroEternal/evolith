@@ -12,6 +12,7 @@ from evolith.targets.zstep.sail import SAIL_DSV41_TARGET, SailPolicy
 from evolith.targets.zstep.sm120 import (
     SM120_DSV41_TARGET,
     SM120_QWEN35_TARGET,
+    SM120_QWEN4_TARGET,
     Sm120Policy,
 )
 
@@ -20,6 +21,7 @@ __all__ = [
     "SAIL_DSV41_TARGET",
     "SM120_DSV41_TARGET",
     "SM120_QWEN35_TARGET",
+    "SM120_QWEN4_TARGET",
     "SailPolicy",
     "Sm120Policy",
     "TargetRegistration",
