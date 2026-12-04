@@ -249,7 +249,16 @@ def compose_patch_sequence(
 
         subprocess.run(["git", "add", "-N", "."], cwd=work, env=git_env, check=True)
         diff_res = subprocess.run(
-            ["git", "diff", "--binary", "--full-index", "HEAD"],
+            [
+                "git",
+                "diff",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--binary",
+                "--full-index",
+                "HEAD",
+            ],
             cwd=work,
             env=git_env,
             capture_output=True,

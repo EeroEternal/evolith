@@ -231,7 +231,18 @@ class ZStepWorkspace:
             )
 
         patch = _run(
-            ["git", "diff", "--binary", "--full-index", base_ref, "--"], candidate_dir
+            [
+                "git",
+                "diff",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--binary",
+                "--full-index",
+                base_ref,
+                "--",
+            ],
+            candidate_dir,
         ).stdout
         if not patch.strip():
             raise ValueError("Candidate produced no source diff")
