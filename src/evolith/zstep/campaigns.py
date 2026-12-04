@@ -313,6 +313,104 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "stochastic_sampling",
         ),
     ),
+    CampaignSpec(
+        campaign_id="t2-6-qwen4-sm120-mtp-qsa",
+        aliases=("t2-6", "qwen4-sm120", "qwen4-6000d"),
+        priority_rank="T2-6",
+        title="Qwen4-35B-A3B SM120 TP=8 HC/PLE Fusion, QSA Sparse Decode & MTP Verify Graph",
+        plane=EvolutionPlane.L1_KERNEL,
+        expected_gain="1.8x ~ 3.2x MTP speculative decode & long-context QSA throughput on 8x RTX 6000D",
+        primary_niche_key="(plane=l1_kernel,focus=qwen4_sm120_mtp_qsa_and_hc)",
+        allowed_roots=(
+            "worker/zstep_worker/models/qwen4_sm120.py",
+            "worker/zstep_worker/models/qwen4_mtp.py",
+            "worker/zstep_worker/kernels_sm120/qwen4_ops.py",
+            "worker/zstep_worker/kernels_sm120/qwen35_ops.py",
+            "worker/zstep_worker/kernels_sm120/csrc",
+            "worker/zstep_worker/sampler.py",
+        ),
+        complexity_free_lines=180,
+        max_changed_lines=380,
+        blueprint=(
+            "[Active Campaign T2-6 Blueprint — Qwen4-35B-A3B SM120 TP=8 & MTP Evolution]\n"
+            "  - Verified Invariants on 8x NVIDIA RTX 6000D (SM120, TP=8 BF16 + 1-Layer QSA MTP):\n"
+            "    1. 4-Stream Hyper-Connection Rounding: fuse `combine_and_mix_norm` across layers 1..38 "
+            "(never across layer 0 -> layer 1 PLE!), rounding post-combine `hyper` to BF16 BEFORE "
+            "computing `GroupedGemmaRMSNorm` variance.\n"
+            "    2. PLE Layer 1 (`16` n-gram heads, `9`-frame dilated conv1d): clamp `t2` to `eos_id` "
+            "iff `prev1 == eos_id` (never on current `t0`), keep TP=8 vocab-sharded lookup + `shm_v5_pxb` "
+            "AllReduce inside decode/verify CUDA Graphs, and commit intermediate verify snapshots in O(1).\n"
+            "    3. GDN Sigmoid Output Gate: use `output_gate_type='sigmoid'` (`normed * sigmoid(z)`) in "
+            "SM120 cluster-2 / vhead512 / prefill CUDA kernels with FP32 `[4, 128, 128]` `[V, K]` state.\n"
+            "    4. QSA Block-4 Sparse Attention & MTP (`K=3 -> W=4`): dense exact fast-path for `L <= 2051`, "
+            "Block-4 mean -> BF16 -> GemmaRMSNorm(128) -> RoPE(4*b) + ReLU Top-512 + open tail for `L > 2051`, "
+            "ungrouped full-8192 `GemmaRMSNorm` on `mtp.pre_fc_norm_hidden`, and GPU-only verify rollback.\n"
+            "    5. Sampling Orthogonality: keep decode & verify CUDA Graphs active when `temperature > 0` "
+            "or structured/tool constraints are active; run `sample_tp8_logits` post-replay."
+        ),
+        target_bottlenecks=(
+            "qwen4_sm120_hc_ple",
+            "qwen4_sm120_mtp_verify",
+            "longctx_sparse_qsa",
+            "spec_decode",
+        ),
+    ),
+    CampaignSpec(
+        campaign_id="t3-1-pdl-subgraph-fusion",
+        aliases=("t3-1", "pdl-fusion", "tkcc-3"),
+        priority_rank="T3-1",
+        title="Single-Stream SM120 PDL Tail-to-Head Overlap & Epilogue Sub-Graph Fusion",
+        plane=EvolutionPlane.L1_KERNEL,
+        expected_gain="+3% ~ +8% decode TPOT & multi-tier throughput without SM oversubscription",
+        primary_niche_key="(plane=l1_kernel,focus=sm120_pdl_subgraph_fusion)",
+        allowed_roots=(
+            "worker/zstep_worker/kernels_sm120/shm_allreduce.py",
+            "worker/zstep_worker/kernels_sm120/csrc",
+            "worker/zstep_worker/kernels_sm120/b12x_dsv41.py",
+            "worker/zstep_worker/models/deepseek_v41.py",
+        ),
+        complexity_free_lines=140,
+        max_changed_lines=260,
+        blueprint=(
+            "[Active Campaign T3-1 Blueprint — Single-Stream PDL & Local Sub-Graph Fusion (TKCC-3)]\n"
+            "  - Strategy: Instead of fragile full-model multi-GPU megakernels (0.25x failure mode), "
+            "fuse local high-fragmentation epilogue chains (`RMSNorm + Quant + Router` / `QKV + RoPE`) "
+            "into stage-level mini-megakernels and overlap `shm_v5_allreduce` tail with downstream "
+            "epilogue prologue inside the SAME `CUDAGraph` stream via hardware PDL.\n"
+            "  - Mandatory TKCC-3 RedTeam Safety Invariants:\n"
+            "    1. Producer kernel MUST issue `__threadfence()` / `__threadfence_system()` (or "
+            "`st.release`) before `cudaTriggerProgrammaticLaunchCompletion()` on SHM/PXB paths.\n"
+            "    2. Dependent kernel launched with `cudaLaunchAttributeProgrammaticStreamSerialization` "
+            "MUST call `cudaGridDependencySynchronize()` / `griddepcontrol.wait` (`gdc_wait`) "
+            "before reading upstream global buffers.\n"
+            "    3. Stay on the single main stream (never oversubscribe SM120 156 SMs with aux streams)."
+        ),
+        target_bottlenecks=("pdl_overlap", "epilogue_fragmentation"),
+    ),
+    CampaignSpec(
+        campaign_id="t3-2-dspark-draft-megakernel",
+        aliases=("t3-2", "draft-megakernel", "dspark-mega"),
+        priority_rank="T3-2",
+        title="Multi-Step Speculative Draft Sub-Graph Mini-Megakernel (DSpark / MTP)",
+        plane=EvolutionPlane.L1_KERNEL,
+        expected_gain="+8% ~ +20% c1-c8 speculative decode throughput via draft launch collapse",
+        primary_niche_key="(plane=l1_kernel,focus=dspark_draft_megakernel)",
+        allowed_roots=(
+            "worker/zstep_worker/models/deepseek_v41_dspark.py",
+            "worker/zstep_worker/spec_decode.py",
+        ),
+        complexity_free_lines=140,
+        max_changed_lines=260,
+        blueprint=(
+            "[Active Campaign T3-2 Blueprint — Persistent Multi-Step Draft Sub-Graph Megakernel]\n"
+            "  - Strategy: Multi-step sequential draft chains (`DSpark K=5` / `MTP K=3`, batch=1..8) "
+            "share the exact latency-bound profile of CSM-1B depth steps and pi0.5 Euler steps.\n"
+            "  - Focus: Collapse per-step draft head launches, KV/token staging, and activation "
+            "round-trips into fused sub-graph dispatches / segmented CUDAGraph capture with zero "
+            "host `.item()`/`.cpu()` syncs and 100% lossless greedy parity."
+        ),
+        target_bottlenecks=("draft_launch_overhead", "spec_draft_bubble"),
+    ),
 )
 
 # Opt-in safety-locked campaigns resolved explicitly by name/alias (kept separate

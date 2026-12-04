@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+from pydantic import BaseModel, Field
 
 from evolith.core.register_wall import (
     KernelRegisterAudit,
@@ -11,9 +13,799 @@ from evolith.core.register_wall import (
     recommend_attention_register_strategy,
 )
 from evolith.core.topology import PrecisionTrack
-from evolith.hardware import resolve_hardware_by_arch
+from evolith.hardware import HardwareSkillPack, resolve_hardware_by_arch, resolve_skill_pack
 from evolith.model_families import get_model_family
 from evolith.zstep.hardware import HardwareProfile as ZStepHardwareProfile
+
+CANONICAL_PHASE_IDS: tuple[str, ...] = (
+    "collectives",
+    "moe_gemm",
+    "mla_swa_attn",
+    "epilogue_norm",
+    "launch_gap",
+)
+
+_PHASE_KERNEL_PATTERNS: dict[str, tuple[str, ...]] = {
+    "collectives": (
+        "nccl",
+        "allreduce",
+        "all_reduce",
+        "allgather",
+        "all_gather",
+        "reduce_scatter",
+        "shm_v5",
+        "pxb",
+        "p2p",
+        "collective",
+    ),
+    "moe_gemm": (
+        "moe",
+        "expert",
+        "router",
+        "megagate",
+        "grouped_gemm",
+        "grouped_mm",
+        "cutlass",
+        "b12x",
+        "gemm",
+        "gemv",
+        "cublas",
+        "matmul",
+    ),
+    "mla_swa_attn": (
+        "mla",
+        "swa",
+        "attn",
+        "attention",
+        "flash",
+        "sdpa",
+        "indexer",
+        "topk",
+        "radix",
+        "kv_cache",
+    ),
+    "epilogue_norm": (
+        "rmsnorm",
+        "layernorm",
+        "norm",
+        "rope",
+        "silu",
+        "swiglu",
+        "quant",
+        "dequant",
+        "fp8",
+        "mxfp4",
+        "mhc",
+        "engram",
+        "epilogue",
+        "residual",
+    ),
+    "launch_gap": (
+        "launch_gap",
+        "launch",
+        "cuda_launch",
+        "cudalaunch",
+        "streamsync",
+        "host_staging",
+        "scheduler",
+        "graph_bubble",
+        "idle",
+    ),
+}
+
+
+def _default_phase_roots(
+    phase_id: str,
+    kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120",
+    *,
+    skill_pack: HardwareSkillPack | None = None,
+) -> tuple[str, ...]:
+    if skill_pack is not None and phase_id in skill_pack.phase_roots_override:
+        return skill_pack.phase_roots_override[phase_id]
+    kdir = (
+        skill_pack.kernel_backend_dir.rstrip("/")
+        if skill_pack is not None and skill_pack.kernel_backend_dir
+        else kernel_backend_dir.rstrip("/")
+    )
+    mapping: dict[str, tuple[str, ...]] = {
+        "collectives": (
+            f"{kdir}/shm_allreduce.py",
+            f"{kdir}/csrc/shm_allreduce.cpp",
+            f"{kdir}/csrc/shm_allreduce_kernels.cu",
+        ),
+        "moe_gemm": (
+            f"{kdir}/b12x_dsv41.py",
+            f"{kdir}/moe_router.py",
+            f"{kdir}/moe_kernels.py",
+        ),
+        "mla_swa_attn": (
+            "worker/zstep_worker/models/deepseek_v41.py",
+            "worker/zstep_worker/models/deepseek_v41_dspark.py",
+            "worker/zstep_worker/spec_decode.py",
+        ),
+        "epilogue_norm": (
+            "worker/zstep_worker/kv_dram_tier.py",
+            "worker/zstep_worker/env_config.py",
+            "worker/zstep_worker/runtime_loop.py",
+            "worker/zstep_worker/cuda_driver.py",
+            "worker/zstep_worker/p2p_probe.py",
+        ),
+        "launch_gap": (
+            "crates/zs-scheduler/src",
+            "crates/zs-kv/src",
+            "crates/zs-server/src/serve.rs",
+            "crates/zs-server/src/serve",
+        ),
+    }
+    return mapping.get(phase_id, ())
+
+
+def _default_phase_niche(phase_id: str) -> str:
+    plane = "l2_scheduler" if phase_id == "launch_gap" else "l1_kernel"
+    return f"(plane={plane},focus=phase_{phase_id})"
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    pa = PurePosixPath(path_a)
+    pb = PurePosixPath(path_b)
+    return pa == pb or pa in pb.parents or pb in pa.parents
+
+
+def _intersect_roots_with_allowed(
+    candidate_roots: tuple[str, ...],
+    allowed_roots: tuple[str, ...],
+) -> tuple[str, ...]:
+    if not allowed_roots:
+        return candidate_roots
+    matched: list[str] = []
+    for cand in candidate_roots:
+        pc = PurePosixPath(cand)
+        for allow in allowed_roots:
+            pa = PurePosixPath(allow)
+            if pc == pa or pa in pc.parents:
+                # Candidate root is equal to or narrower than an allowed root.
+                if cand not in matched:
+                    matched.append(cand)
+            elif pc in pa.parents:
+                # Allowed root is narrower than the candidate root; stay inside allowlist.
+                if allow not in matched:
+                    matched.append(allow)
+    return tuple(matched)
+
+
+class PhaseSlice(BaseModel):
+    """Single profiled phase inside an inference step (TKCC-4 / Divide-and-Conquer)."""
+
+    phase_id: str
+    duration_ms: float = Field(ge=0.0)
+    cost_share: float = Field(ge=0.0, le=1.0)
+    niche_key: str
+    suggested_roots: tuple[str, ...] = ()
+    evidence: str = ""
+    amdahl_eligible: bool = True
+
+
+class StepPhaseMap(BaseModel):
+    """Whole-step latency attribution across inference phases."""
+
+    source: str
+    total_step_ms: float = Field(ge=0.0)
+    gpu_active_ms: float | None = None
+    cpu_wall_ms: float | None = None
+    launch_gap_share: float | None = None
+    phases: tuple[PhaseSlice, ...] = ()
+
+    def select_orthogonal_fanout_phases(
+        self,
+        *,
+        fanout: int,
+        allowed_roots: tuple[str, ...],
+        blocked_niches: dict[str, list[str]] | set[str] | None = None,
+        min_cost_share: float = 0.05,
+    ) -> list[PhaseSlice]:
+        """Select up to `fanout` Amdahl-eligible phases with strictly disjoint source roots."""
+        if fanout <= 0:
+            return []
+        blocked_set: set[str] = (
+            set(blocked_niches.keys())
+            if isinstance(blocked_niches, dict)
+            else set(blocked_niches or ())
+        )
+        selected: list[PhaseSlice] = []
+        claimed_roots: list[str] = []
+        for phase in sorted(self.phases, key=lambda p: p.cost_share, reverse=True):
+            if len(selected) >= fanout:
+                break
+            if phase.cost_share < min_cost_share:
+                continue
+            if phase.niche_key in blocked_set:
+                continue
+            scoped_roots = _intersect_roots_with_allowed(phase.suggested_roots, allowed_roots)
+            disjoint_roots = tuple(
+                root
+                for root in scoped_roots
+                if not any(_paths_overlap(root, claimed) for claimed in claimed_roots)
+            )
+            if not disjoint_roots:
+                continue
+            claimed_roots.extend(disjoint_roots)
+            selected.append(
+                phase.model_copy(
+                    update={
+                        "suggested_roots": disjoint_roots,
+                        "amdahl_eligible": phase.cost_share >= min_cost_share,
+                    }
+                )
+            )
+        return selected
+
+
+# Classification precedence: specific semantic phases (`collectives`, `mla_swa_attn`) MUST be checked
+# before generic GEMM/CUTLASS patterns because FlashAttention/MLA C++ template instantiations
+# frequently embed `cutlass::` or `gemm` inside their template arguments.
+_CLASSIFICATION_ORDER: tuple[str, ...] = (
+    "collectives",
+    "mla_swa_attn",
+    "moe_gemm",
+    "epilogue_norm",
+    "launch_gap",
+)
+
+
+def _classify_op_name(
+    name: str,
+    *,
+    skill_pack: HardwareSkillPack | None = None,
+) -> str:
+    low = name.lower()
+    if skill_pack is not None and skill_pack.phase_kernel_patterns:
+        for phase_id in _CLASSIFICATION_ORDER:
+            extra = skill_pack.phase_kernel_patterns.get(phase_id, ())
+            if extra and any(tok.lower() in low for tok in extra):
+                return phase_id
+    for phase_id in _CLASSIFICATION_ORDER:
+        if any(tok in low for tok in _PHASE_KERNEL_PATTERNS[phase_id]):
+            return phase_id
+    return "epilogue_norm"
+
+
+def _merge_interval_union_us(intervals: list[tuple[float, float]]) -> float:
+    """Compute total union duration across possibly overlapping GPU kernel intervals."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals, key=lambda pair: pair[0])
+    cur_s, cur_e = ordered[0]
+    total = 0.0
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
+def _normalize_phase_slices(
+    raw_items: list[dict[str, Any]],
+    *,
+    source: str,
+    cpu_wall_ms: float | None = None,
+    gpu_active_ms: float | None = None,
+    kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120",
+    skill_pack: HardwareSkillPack | None = None,
+    amdahl_floor: float = 0.05,
+) -> StepPhaseMap | None:
+    if not raw_items:
+        return None
+    merged: dict[str, dict[str, Any]] = {}
+    for item in raw_items:
+        pid = str(item.get("phase_id") or "").strip()
+        if not pid:
+            continue
+        dur = max(0.0, float(item.get("duration_ms") or 0.0))
+        share = item.get("cost_share")
+        roots = tuple(
+            str(r).strip() for r in (item.get("roots") or ()) if str(r).strip()
+        )
+        ev = str(item.get("evidence") or "").strip()
+        niche = str(item.get("niche_key") or "").strip()
+        if pid in merged:
+            merged[pid]["duration_ms"] += dur
+            if roots:
+                merged[pid]["roots"] = tuple(dict.fromkeys([*merged[pid]["roots"], *roots]))
+            if ev and ev not in merged[pid]["evidence"]:
+                merged[pid]["evidence"] = (
+                    f"{merged[pid]['evidence']}; {ev}" if merged[pid]["evidence"] else ev
+                )
+        else:
+            merged[pid] = {
+                "phase_id": pid,
+                "duration_ms": dur,
+                "explicit_share": float(share) if isinstance(share, (int, float)) else None,
+                "roots": roots
+                or _default_phase_roots(
+                    pid, kernel_backend_dir=kernel_backend_dir, skill_pack=skill_pack
+                ),
+                "niche_key": niche or _default_phase_niche(pid),
+                "evidence": ev,
+            }
+
+    if (
+        cpu_wall_ms is not None
+        and gpu_active_ms is not None
+        and cpu_wall_ms > gpu_active_ms
+        and "launch_gap" not in merged
+    ):
+        gap_ms = max(0.0, cpu_wall_ms - gpu_active_ms)
+        merged["launch_gap"] = {
+            "phase_id": "launch_gap",
+            "duration_ms": gap_ms,
+            "explicit_share": None,
+            "roots": _default_phase_roots("launch_gap", kernel_backend_dir=kernel_backend_dir),
+            "niche_key": _default_phase_niche("launch_gap"),
+            "evidence": f"cpu_wall({cpu_wall_ms:.2f}ms) - gpu_active({gpu_active_ms:.2f}ms)",
+        }
+
+    total_ms = sum(float(v["duration_ms"]) for v in merged.values())
+    if total_ms <= 0.0:
+        total_explicit = sum(
+            max(0.0, float(v["explicit_share"]))
+            for v in merged.values()
+            if v["explicit_share"] is not None
+        )
+        if total_explicit <= 0.0:
+            return None
+        for v in merged.values():
+            exp_share = max(0.0, float(v["explicit_share"] or 0.0))
+            v["cost_share"] = exp_share / total_explicit
+        total_ms = float(cpu_wall_ms or gpu_active_ms or 0.0)
+    else:
+        for v in merged.values():
+            v["cost_share"] = float(v["duration_ms"]) / total_ms
+
+    slices = tuple(
+        sorted(
+            (
+                PhaseSlice(
+                    phase_id=str(v["phase_id"]),
+                    duration_ms=round(float(v["duration_ms"]), 4),
+                    cost_share=round(min(1.0, max(0.0, float(v["cost_share"]))), 4),
+                    niche_key=str(v["niche_key"]),
+                    suggested_roots=tuple(v["roots"]),
+                    evidence=str(v["evidence"]),
+                    amdahl_eligible=float(v["cost_share"]) >= amdahl_floor,
+                )
+                for v in merged.values()
+                if float(v["cost_share"]) > 0.0
+            ),
+            key=lambda s: s.cost_share,
+            reverse=True,
+        )
+    )
+    if not slices:
+        return None
+    launch_slice = next((s for s in slices if s.phase_id == "launch_gap"), None)
+    return StepPhaseMap(
+        source=source,
+        total_step_ms=round(total_ms, 4),
+        gpu_active_ms=round(gpu_active_ms, 4) if gpu_active_ms is not None else None,
+        cpu_wall_ms=round(cpu_wall_ms, 4) if cpu_wall_ms is not None else None,
+        launch_gap_share=launch_slice.cost_share if launch_slice is not None else None,
+        phases=slices,
+    )
+
+
+def parse_kineto_phase_profile(
+    payload: dict[str, Any],
+    *,
+    kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120",
+    source: str = "kineto_profile",
+    skill_pack: HardwareSkillPack | None = None,
+) -> StepPhaseMap | None:
+    """Parse Kineto/CUPTI Chrome trace events or pre-aggregated step phase JSON into `StepPhaseMap`."""
+    if not isinstance(payload, dict):
+        return None
+    eff_kdir = (
+        skill_pack.kernel_backend_dir
+        if skill_pack is not None and skill_pack.kernel_backend_dir
+        else kernel_backend_dir
+    )
+
+    cpu_wall_ms = (
+        float(payload["cpu_wall_ms"])
+        if isinstance(payload.get("cpu_wall_ms"), (int, float))
+        else None
+    )
+    gpu_active_ms = (
+        float(payload["gpu_active_ms"])
+        if isinstance(payload.get("gpu_active_ms"), (int, float))
+        else None
+    )
+
+    phases_raw = payload.get("phases")
+    if isinstance(phases_raw, dict) and phases_raw:
+        items: list[dict[str, Any]] = []
+        for pid, val in phases_raw.items():
+            if isinstance(val, (int, float)):
+                items.append(
+                    {
+                        "phase_id": str(pid),
+                        "duration_ms": float(val),
+                        "evidence": f"{source}:{pid}={float(val):.3f}ms",
+                    }
+                )
+            elif isinstance(val, dict):
+                items.append(
+                    {
+                        "phase_id": str(pid),
+                        "duration_ms": float(val.get("duration_ms") or val.get("ms") or 0.0),
+                        "cost_share": val.get("cost_share", val.get("share")),
+                        "roots": val.get("roots") or val.get("suggested_roots") or (),
+                        "niche_key": val.get("niche_key", ""),
+                        "evidence": str(val.get("evidence") or f"{source}:{pid}"),
+                    }
+                )
+        return _normalize_phase_slices(
+            items,
+            source=source,
+            cpu_wall_ms=cpu_wall_ms,
+            gpu_active_ms=gpu_active_ms,
+            kernel_backend_dir=eff_kdir,
+            skill_pack=skill_pack,
+        )
+
+    if isinstance(phases_raw, list) and phases_raw:
+        items = []
+        for entry in phases_raw:
+            if not isinstance(entry, dict):
+                continue
+            pid = str(entry.get("phase_id") or entry.get("name") or "").strip()
+            if not pid:
+                continue
+            items.append(
+                {
+                    "phase_id": pid,
+                    "duration_ms": float(entry.get("duration_ms") or entry.get("ms") or 0.0),
+                    "cost_share": entry.get("cost_share", entry.get("share")),
+                    "roots": entry.get("roots") or entry.get("suggested_roots") or (),
+                    "niche_key": entry.get("niche_key", ""),
+                    "evidence": str(entry.get("evidence") or f"{source}:{pid}"),
+                }
+            )
+        return _normalize_phase_slices(
+            items,
+            source=source,
+            cpu_wall_ms=cpu_wall_ms,
+            gpu_active_ms=gpu_active_ms,
+            kernel_backend_dir=eff_kdir,
+            skill_pack=skill_pack,
+        )
+
+    trace_events = payload.get("traceEvents")
+    if isinstance(trace_events, list) and trace_events:
+        bucket_us: dict[str, float] = {}
+        gpu_intervals: list[tuple[float, float]] = []
+        gpu_min_ts: float | None = None
+        gpu_max_end: float | None = None
+        gpu_total_us = 0.0
+        runtime_launch_us = 0.0
+        for ev in trace_events:
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("ph", "X")) != "X":
+                continue
+            dur_us = float(ev.get("dur") or 0.0)
+            if dur_us <= 0.0:
+                continue
+            cat = str(ev.get("cat") or "").lower()
+            name = str(ev.get("name") or "")
+            if cat in ("kernel", "gpu_memcpy", "gpu_memset", "cuda_kernel", "hip_kernel", "metal_kernel"):
+                pid = _classify_op_name(name, skill_pack=skill_pack)
+                bucket_us[pid] = bucket_us.get(pid, 0.0) + dur_us
+                gpu_total_us += dur_us
+                ts = ev.get("ts")
+                if isinstance(ts, (int, float)):
+                    ts_f = float(ts)
+                    end_f = ts_f + dur_us
+                    gpu_intervals.append((ts_f, end_f))
+                    gpu_min_ts = ts_f if gpu_min_ts is None else min(gpu_min_ts, ts_f)
+                    gpu_max_end = end_f if gpu_max_end is None else max(gpu_max_end, end_f)
+            elif "launch" in name.lower() or "sync" in name.lower():
+                runtime_launch_us += dur_us
+
+        union_gpu_us = _merge_interval_union_us(gpu_intervals) if gpu_intervals else gpu_total_us
+        if gpu_active_ms is None and union_gpu_us > 0.0:
+            gpu_active_ms = union_gpu_us / 1000.0
+        if (
+            cpu_wall_ms is None
+            and gpu_min_ts is not None
+            and gpu_max_end is not None
+            and gpu_max_end > gpu_min_ts
+        ):
+            cpu_wall_ms = (gpu_max_end - gpu_min_ts) / 1000.0
+
+        # Prefer measured GPU-idle wall-clock bubble (`cpu_wall_ms - gpu_active_ms`) over partial
+        # `cudaLaunchKernel` runtime durations so Python eager dispatch gaps are attributed accurately.
+        if cpu_wall_ms is not None and gpu_active_ms is not None and cpu_wall_ms > gpu_active_ms:
+            gap_us = (cpu_wall_ms - gpu_active_ms) * 1000.0
+            if gap_us > 0.0:
+                bucket_us["launch_gap"] = gap_us
+        elif runtime_launch_us > 0.0:
+            bucket_us["launch_gap"] = runtime_launch_us
+
+        items = [
+            {
+                "phase_id": pid,
+                "duration_ms": us / 1000.0,
+                "evidence": f"kineto:{pid}={us / 1000.0:.3f}ms",
+            }
+            for pid, us in bucket_us.items()
+        ]
+        return _normalize_phase_slices(
+            items,
+            source="kineto_trace",
+            cpu_wall_ms=cpu_wall_ms,
+            gpu_active_ms=gpu_active_ms,
+            kernel_backend_dir=eff_kdir,
+            skill_pack=skill_pack,
+        )
+    return None
+
+
+def _build_phase_map_from_subsystem_audits(
+    candidate_dir: Path,
+    baseline_screen_metrics: Path | None = None,
+    *,
+    kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120",
+) -> StepPhaseMap | None:
+    items: list[dict[str, Any]] = []
+
+    step_5b = _safe_load_json(candidate_dir / "docs/benchmarks/step_05b_pcie_allreduce_8gpu.json")
+    if step_5b:
+        shm = step_5b.get("host_mapped_shm", {}).get("results", {})
+        if isinstance(shm, dict):
+            for tok in ("48", "6", "192", "4096"):
+                row = shm.get(tok)
+                if isinstance(row, dict) and isinstance(row.get("80_call_budget_ms"), (int, float)):
+                    items.append(
+                        {
+                            "phase_id": "collectives",
+                            "duration_ms": float(row["80_call_budget_ms"]),
+                            "evidence": f"step_05b T{tok} 80-call shm={float(row['80_call_budget_ms']):.2f}ms",
+                        }
+                    )
+                    break
+
+    step_03 = _safe_load_json(candidate_dir / "docs/benchmarks/step_03_moe_mxfp4_sm120.json")
+    if step_03:
+        tp8 = step_03.get("moe", {}).get("tp8_local_rank", {}).get("results", {})
+        if isinstance(tp8, dict):
+            for tok in ("48", "6", "192", "4096"):
+                row = tp8.get(tok)
+                if isinstance(row, dict) and isinstance(row.get("latency_us"), (int, float)):
+                    # Approximate 40 MoE layers budget in ms for relative phase attribution.
+                    est_ms = (float(row["latency_us"]) * 40.0) / 1000.0
+                    items.append(
+                        {
+                            "phase_id": "moe_gemm",
+                            "duration_ms": est_ms,
+                            "evidence": f"step_03 T{tok} MoE={float(row['latency_us']):.1f}us/layer",
+                        }
+                    )
+                    break
+
+    step_04 = _safe_load_json(candidate_dir / "docs/benchmarks/step_04_dsv41_attention_sm120.json")
+    if step_04 and isinstance(step_04.get("cases"), list):
+        for case in step_04["cases"]:
+            if (
+                isinstance(case, dict)
+                and case.get("mode") == "decode"
+                and isinstance(case.get("latency_us"), (int, float))
+            ):
+                est_ms = (float(case["latency_us"]) * 40.0) / 1000.0
+                items.append(
+                    {
+                        "phase_id": "mla_swa_attn",
+                        "duration_ms": est_ms,
+                        "evidence": f"step_04 decode B{case.get('batch')}={float(case['latency_us']):.1f}us/layer",
+                    }
+                )
+                break
+
+    step_5a = _safe_load_json(candidate_dir / "docs/benchmarks/step_05a_mhc_engram_sm120.json")
+    if step_5a:
+        mhc_rows = step_5a.get("mhc", {}).get("results", [])
+        if isinstance(mhc_rows, list):
+            for row in mhc_rows:
+                if isinstance(row, dict) and isinstance(row.get("latency_us"), (int, float)):
+                    est_ms = (float(row["latency_us"]) * 40.0) / 1000.0
+                    items.append(
+                        {
+                            "phase_id": "epilogue_norm",
+                            "duration_ms": est_ms,
+                            "evidence": f"step_05a mHC T{row.get('tokens')}={float(row['latency_us']):.1f}us/layer",
+                        }
+                    )
+                    break
+
+    if baseline_screen_metrics is not None:
+        base_screen = _safe_load_json(baseline_screen_metrics)
+        if base_screen and isinstance(base_screen.get("tiers"), list):
+            non_overlap_ratios: list[float] = []
+            tpot_samples: list[float] = []
+            for row in base_screen["tiers"]:
+                if not isinstance(row, dict):
+                    continue
+                tpot = row.get("mean_tpot_ms")
+                if isinstance(tpot, (int, float)) and float(tpot) > 0.0:
+                    tpot_samples.append(float(tpot))
+                steps = row.get("steps")
+                overlapped = row.get("overlapped_decode_steps")
+                if isinstance(steps, int) and steps > 0 and isinstance(overlapped, int):
+                    non_overlap_ratios.append(max(0.0, 1.0 - (overlapped / steps)))
+            if non_overlap_ratios and tpot_samples:
+                mean_non_overlap = sum(non_overlap_ratios) / len(non_overlap_ratios)
+                if mean_non_overlap >= 0.05:
+                    base_sum = sum(float(i["duration_ms"]) for i in items)
+                    ref_ms = base_sum if base_sum > 0.0 else (sum(tpot_samples) / len(tpot_samples))
+                    gap_ms = ref_ms * min(0.35, mean_non_overlap * 0.35)
+                    items.append(
+                        {
+                            "phase_id": "launch_gap",
+                            "duration_ms": gap_ms,
+                            "evidence": f"baseline_screen non_overlapped_steps={mean_non_overlap:.0%}",
+                        }
+                    )
+
+    return _normalize_phase_slices(
+        items,
+        source="subsystem_audits",
+        kernel_backend_dir=kernel_backend_dir,
+    )
+
+
+def build_step_phase_map(
+    candidate_dir: Path,
+    *,
+    baseline_cache_dir: Path | None = None,
+    baseline_screen_metrics: Path | None = None,
+    allowed_roots: tuple[str, ...] = (),
+    kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120",
+    skill_pack: HardwareSkillPack | None = None,
+) -> StepPhaseMap | None:
+    """
+    Build a measured whole-step Phase Map (TKCC-4) from (in priority order):
+      1. Kineto / CUPTI phase profile JSON in `baseline_cache_dir` or `candidate_dir/docs/benchmarks/`.
+      2. Cached `multi-regime-profile.json` in `baseline_cache_dir`.
+      3. Audited subsystem microbenches + baseline screen overlap telemetry.
+    """
+    eff_kdir = (
+        skill_pack.kernel_backend_dir
+        if skill_pack is not None and skill_pack.kernel_backend_dir
+        else kernel_backend_dir
+    )
+    search_files: list[Path] = []
+    if baseline_cache_dir is not None and baseline_cache_dir.is_dir():
+        for pattern in ("*phase-map*.json", "*kineto*.json", "*cupti*.json"):
+            search_files.extend(
+                sorted(
+                    baseline_cache_dir.glob(pattern),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+            )
+    for rel in (
+        "docs/benchmarks/step_phase_map.json",
+        "docs/benchmarks/kineto_phase_profile.json",
+    ):
+        cand_file = candidate_dir / rel
+        if cand_file.is_file():
+            search_files.append(cand_file)
+
+    for prof_path in search_files:
+        payload = _safe_load_json(prof_path)
+        if payload is not None:
+            parsed = parse_kineto_phase_profile(
+                payload,
+                kernel_backend_dir=eff_kdir,
+                source=f"kineto:{prof_path.name}",
+                skill_pack=skill_pack,
+            )
+            if parsed is not None:
+                return parsed
+
+    if baseline_cache_dir is not None:
+        regime_file = baseline_cache_dir / "multi-regime-profile.json"
+        raw_reg = _safe_load_json(regime_file)
+        if raw_reg and isinstance(raw_reg.get("entries"), list):
+            regime_weights = {
+                str(r.get("regime_id")): float(r.get("weight", 1.0))
+                for r in raw_reg.get("regimes", ())
+                if isinstance(r, dict) and r.get("regime_id")
+            }
+            items: list[dict[str, Any]] = []
+            for entry in raw_reg["entries"]:
+                if not isinstance(entry, dict):
+                    continue
+                op_name = str(entry.get("operator_name") or entry.get("bottleneck_key") or "")
+                share = float(entry.get("cost_share") or 0.0)
+                if not op_name or share <= 0.0:
+                    continue
+                w = regime_weights.get(str(entry.get("regime_id") or ""), 1.0)
+                pid = _classify_op_name(op_name, skill_pack=skill_pack)
+                items.append(
+                    {
+                        "phase_id": pid,
+                        "duration_ms": share * w,
+                        "evidence": f"multi_regime:{op_name}({share:.0%})",
+                    }
+                )
+            parsed_mr = _normalize_phase_slices(
+                items,
+                source="multi_regime_profile",
+                kernel_backend_dir=eff_kdir,
+                skill_pack=skill_pack,
+            )
+            if parsed_mr is not None:
+                return parsed_mr
+
+    phase_map = _build_phase_map_from_subsystem_audits(
+        candidate_dir,
+        baseline_screen_metrics=baseline_screen_metrics,
+        kernel_backend_dir=eff_kdir,
+    )
+    if phase_map is not None:
+        return phase_map
+
+    # Explicit surface fallback only when caller supplied allowed_roots and zero telemetry exists:
+    # map allowed_roots to canonical phases with uniform weight so divide-and-conquer can still
+    # partition disjoint subsystems transparently (marked source="fallback_surface").
+    if allowed_roots:
+        fallback_items: list[dict[str, Any]] = []
+        for pid in CANONICAL_PHASE_IDS:
+            roots = _intersect_roots_with_allowed(
+                _default_phase_roots(pid, kernel_backend_dir=eff_kdir, skill_pack=skill_pack),
+                allowed_roots,
+            )
+            if roots:
+                fallback_items.append(
+                    {
+                        "phase_id": pid,
+                        "duration_ms": 1.0,
+                        "roots": roots,
+                        "evidence": "unprofiled_surface_partition",
+                    }
+                )
+        return _normalize_phase_slices(
+            fallback_items,
+            source="fallback_surface",
+            kernel_backend_dir=eff_kdir,
+            skill_pack=skill_pack,
+        )
+    return None
+
+
+def format_phase_map_card(phase_map: StepPhaseMap) -> str:
+    """Format a compact multi-line Phase Map summary for reflection cards & Lead logs."""
+    header_parts = [f"source={phase_map.source}"]
+    if phase_map.total_step_ms > 0.0:
+        header_parts.append(f"total={phase_map.total_step_ms:.2f}ms")
+    if phase_map.cpu_wall_ms is not None and phase_map.gpu_active_ms is not None:
+        header_parts.append(
+            f"cpu_wall={phase_map.cpu_wall_ms:.2f}ms vs gpu_active={phase_map.gpu_active_ms:.2f}ms"
+        )
+    if phase_map.launch_gap_share is not None:
+        header_parts.append(f"launch_gap={phase_map.launch_gap_share:.1%}")
+    lines = [f"  - [Step Phase Map Attribution ({', '.join(header_parts)})]:"]
+    for sl in phase_map.phases:
+        elig = "Amdahl>=5%" if sl.amdahl_eligible else "LOW-ROI(<5%)"
+        ev_str = f" [{sl.evidence}]" if sl.evidence else ""
+        lines.append(
+            f"    * {sl.phase_id}: {sl.cost_share:.1%} ({sl.duration_ms:.2f}ms, {elig}){ev_str}"
+        )
+    return "\n".join(lines)
 
 
 def _safe_load_json(path: Path) -> dict[str, Any] | None:
@@ -179,6 +971,8 @@ def build_hardware_reflection_card(
     hardware_profile: ZStepHardwareProfile | None = None,
     model_type: str = "deepseek_v41",
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
+    phase_map: StepPhaseMap | None = None,
+    baseline_cache_dir: Path | None = None,
 ) -> str:
     """
     Extracts hardware & per-subsystem operator profiling evidence from zstep's
@@ -393,6 +1187,24 @@ def build_hardware_reflection_card(
                     + " shows high draft acceptance (tau>=2.2) while wall-clock speedup <1.05x -> "
                     "eliminate Python `.item()`/`.cpu()` syncs & `dist.broadcast`, and capture segmented draft/verify CUDAGraphs instead of tuning K."
                 )
+
+    effective_phase_map = phase_map
+    if effective_phase_map is None:
+        kdir = (
+            hardware_profile.kernel_backend_dir
+            if hardware_profile is not None
+            else "worker/zstep_worker/kernels_sm120"
+        )
+        resolved_pack = resolve_skill_pack(arch_tag)
+        effective_phase_map = build_step_phase_map(
+            candidate_dir,
+            baseline_cache_dir=baseline_cache_dir,
+            baseline_screen_metrics=baseline_screen_metrics,
+            kernel_backend_dir=kdir,
+            skill_pack=resolved_pack,
+        )
+    if effective_phase_map is not None and effective_phase_map.phases:
+        lines.append(format_phase_map_card(effective_phase_map))
 
     if blocked_niches:
         lines.append(

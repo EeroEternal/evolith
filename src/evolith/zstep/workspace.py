@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 
 from evolith.models import EvolutionPlane
 from evolith.zstep.task import PatchStats, ZStepRSITask
@@ -38,6 +39,7 @@ class ZStepWorkspace:
     def __init__(self, task: ZStepRSITask) -> None:
         self.task = task
         self._sandbox_base_heads: dict[Path, str] = {}
+        self._sandbox_lock = threading.Lock()
 
     def prepare_upstream(self) -> None:
         if self.task.upstream_dir.exists():
@@ -159,22 +161,38 @@ class ZStepWorkspace:
                 .strip()
             )
             resolved_sandbox = sandbox_dir.resolve()
-            self._sandbox_base_heads[resolved_sandbox] = base_head
+            with self._sandbox_lock:
+                self._sandbox_base_heads[resolved_sandbox] = base_head
             try:
                 yield sandbox_dir
             finally:
-                self._sandbox_base_heads.pop(resolved_sandbox, None)
+                with self._sandbox_lock:
+                    self._sandbox_base_heads.pop(resolved_sandbox, None)
 
-    def _is_allowed(self, path: str) -> bool:
+    def _is_allowed(
+        self,
+        path: str,
+        *,
+        allowed_roots: tuple[str, ...] | None = None,
+    ) -> bool:
+        roots = allowed_roots if allowed_roots is not None else self.task.allowed_roots
         candidate = PurePosixPath(path)
-        for root in self.task.allowed_roots:
+        for root in roots:
             allowed = PurePosixPath(root)
             if candidate == allowed or allowed in candidate.parents:
                 return True
         return False
 
-    def capture_patch_stats(self, candidate_dir: Path) -> PatchStats:
-        base_ref = self._sandbox_base_heads.get(candidate_dir.resolve(), "HEAD")
+    def capture_patch_stats(
+        self,
+        candidate_dir: Path,
+        *,
+        allowed_roots: tuple[str, ...] | None = None,
+        max_changed_lines: int | None = None,
+        kernel_backend_dir: str | None = None,
+    ) -> PatchStats:
+        with self._sandbox_lock:
+            base_ref = self._sandbox_base_heads.get(candidate_dir.resolve(), "HEAD")
         if base_ref != "HEAD" and not re.fullmatch(r"[0-9a-f]{40}", base_ref):
             raise ValueError(f"Invalid sandbox base commit SHA: {base_ref!r}")
         changed = set(
@@ -189,7 +207,7 @@ class ZStepWorkspace:
         )
         all_files = tuple(sorted(changed | untracked))
         for path in all_files:
-            if not self._is_allowed(path):
+            if not self._is_allowed(path, allowed_roots=allowed_roots):
                 raise ValueError(f"Candidate modifies forbidden path: {path}")
         if untracked:
             _run(["git", "add", "-N", "--", *sorted(untracked)], candidate_dir)
@@ -205,10 +223,11 @@ class ZStepWorkspace:
             changed_lines += (0 if added == "-" else int(added)) + (
                 0 if deleted == "-" else int(deleted)
             )
-        if changed_lines > self.task.max_changed_lines:
+        loc_limit = max_changed_lines if max_changed_lines is not None else self.task.max_changed_lines
+        if changed_lines > loc_limit:
             raise ValueError(
                 f"Candidate has {changed_lines} changed lines; "
-                f"limit is {self.task.max_changed_lines}"
+                f"limit is {loc_limit}"
             )
 
         patch = _run(
@@ -220,7 +239,7 @@ class ZStepWorkspace:
             patch=patch,
             changed_lines=changed_lines,
             changed_files=all_files,
-            plane=classify_plane(all_files),
+            plane=classify_plane(all_files, kernel_backend_dir=kernel_backend_dir),
         )
 
     def capture_patch(self, candidate_dir: Path) -> bytes:

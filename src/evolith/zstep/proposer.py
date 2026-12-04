@@ -287,19 +287,23 @@ def _collect_apc_aligned_context(
     """
     chunks: list[str] = ["[Parent Source Snapshot — Deterministic APC Prefix]"]
     used = 0
-    files: list[Path] = []
+    explicit_files: list[Path] = []
+    dir_files: list[Path] = []
     for rel in sorted(allowed_roots):
         target = candidate_dir / rel
         if target.is_file():
-            files.append(target)
+            explicit_files.append(target)
         elif target.is_dir():
-            files.extend(
+            dir_files.extend(
                 sorted(
                     p
                     for p in target.rglob("*")
                     if p.is_file() and p.suffix in {".py", ".rs", ".cu", ".cuh", ".cpp", ".h"}
                 )
             )
+    # Include explicit allowlisted files before expanding directories so primary
+    # files (e.g. `shm_allreduce.py`) are never starved by large sibling dirs.
+    files: list[Path] = [*explicit_files, *dir_files]
     seen: set[str] = set()
     for path in files:
         rel_str = path.relative_to(candidate_dir).as_posix()
@@ -325,6 +329,18 @@ def _collect_apc_aligned_context(
     return "\n".join(chunks)
 
 
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+
+
+def _strip_reasoning_tags(text: str) -> str:
+    """Strip inline `<think>...</think>` reasoning blocks emitted by reasoning LLMs."""
+    cleaned = _THINK_TAG_RE.sub("", text)
+    # Handle truncated unclosed `<think>` prefix if closing tag appears later or not at all
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>", 1)[-1]
+    return cleaned.strip()
+
+
 class OpenAICompatibleProposer:
     """
     Self-Referential Ignition proposer targeting a live OpenAI-compatible endpoint
@@ -339,7 +355,11 @@ class OpenAICompatibleProposer:
         api_base: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
-        max_tokens: int = 4096,
+        max_tokens: int = 8192,
+        temperature: float = 0.2,
+        top_p: float = 0.95,
+        presence_penalty: float = 0.6,
+        enable_thinking: bool | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.task = task
@@ -351,6 +371,16 @@ class OpenAICompatibleProposer:
             else os.environ.get("EVOLITH_PROPOSER_API_KEY", "")
         )
         self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.top_p = top_p
+        self.presence_penalty = presence_penalty
+        if enable_thinking is not None:
+            self.enable_thinking: bool | None = enable_thinking
+        else:
+            raw_think = os.environ.get("EVOLITH_PROPOSER_ENABLE_THINKING", "").strip().lower()
+            self.enable_thinking = (
+                False if raw_think in {"0", "false", "no", "off"} else None
+            )
         self.transport = transport
 
     def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
@@ -364,15 +394,19 @@ class OpenAICompatibleProposer:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        payload = {
+        payload: dict[str, object] = {
             "model": self.model,
-            "temperature": 0.0,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "presence_penalty": self.presence_penalty,
             "max_tokens": self.max_tokens,
             "messages": [
                 {"role": "system", "content": _SELF_HOSTED_SYSTEM_PROMPT},
                 {"role": "user", "content": f"{static_snapshot}\n\n{prompt}"},
             ],
         }
+        if self.enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
         url = f"{self.api_base}/chat/completions"
         with httpx.Client(
             timeout=float(self.task.local_timeout_sec),
@@ -387,8 +421,14 @@ class OpenAICompatibleProposer:
             raise RuntimeError("OpenAI proposer response missing `choices[0]`")
         content = str((choices[0].get("message") or {}).get("content") or "")
         (evidence_dir / "proposer.log").write_text(content, encoding="utf-8")
+        visible = _strip_reasoning_tags(content)
+        if not visible:
+            raise RuntimeError("OpenAI proposer returned empty visible completion")
 
-        patch_bytes = extract_unified_diff(content)
+        if apply_search_replace_blocks(candidate_dir, visible) > 0:
+            return visible
+
+        patch_bytes = extract_unified_diff(visible)
         check = subprocess.run(
             ["git", "apply", "--check", "-"],
             input=patch_bytes,
@@ -409,7 +449,7 @@ class OpenAICompatibleProposer:
             err = applied.stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"OpenAI proposer diff failed `git apply`: {err}")
 
-        return content
+        return visible
 
 
 class GeminiProposer:

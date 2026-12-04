@@ -102,6 +102,11 @@ def test_sampling_graph_fallback_selects_t2_5_qwen4_sail_campaign() -> None:
     assert decision.selected is not None
     assert decision.selected.campaign_id == "t2-5-qwen4-sail-longctx-prefill"
     assert resolve_campaign("qwen4-sail") is not None
+    sm120_spec = resolve_campaign("qwen4-sm120")
+    assert sm120_spec is not None
+    assert sm120_spec.campaign_id == "t2-6-qwen4-sm120-mtp-qsa"
+    assert "worker/zstep_worker/models/qwen4_sm120.py" in sm120_spec.allowed_roots
+    assert "worker/zstep_worker/models/qwen4_mtp.py" in sm120_spec.allowed_roots
 
 
 def test_sampler_unconditional_full_sort_ast_guard(tmp_path: Path) -> None:

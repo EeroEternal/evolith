@@ -157,8 +157,31 @@ SM120_QWEN35_TARGET = register_target(
     )
 )
 
+SM120_QWEN4_TARGET = register_target(
+    TargetRegistration(
+        engine="zstep",
+        hardware="nvidia_sm120",
+        model_family="qwen4_moe",
+        supported_operator_families=(
+            "moe_experts",
+            "gdn_recurrent",
+            "qsa_sparse_attn",
+            "hyper_connections",
+            "ple_ngram_embedding",
+            "attn_qkv_o_proj",
+            "allreduce",
+            "lm_head",
+        ),
+        evolution_mode="hybrid",
+        entrypoint="evolith.zstep.loop",
+        supported_precision_tracks=("lossless", "calibrated_lossy"),
+        policy_schema="Sm120Policy",
+    )
+)
+
 __all__ = [
     "SM120_DSV41_TARGET",
     "SM120_QWEN35_TARGET",
+    "SM120_QWEN4_TARGET",
     "Sm120Policy",
 ]

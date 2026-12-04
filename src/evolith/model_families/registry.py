@@ -100,3 +100,32 @@ register_model_family(
         ),
     )
 )
+
+register_model_family(
+    ModelFamilySpec(
+        name="qwen4_moe",
+        architecture="Qwen4-35B-A3B MoE (GatedDeltaNet + QSA + 4-Stream HC + PLE + MoE + MTP)",
+        operator_families=(
+            "moe_experts",
+            "gdn_recurrent",
+            "qsa_sparse_attn",
+            "hyper_connections",
+            "ple_ngram_embedding",
+            "attn_qkv_o_proj",
+            "allreduce",
+            "lm_head",
+        ),
+        default_speculative_method="mtp",
+        default_num_spec_tokens=3,
+        page_block_tokens=16,
+        parity_prompt_ids=(248045, 8678, 198, 24342, 286),
+        attention_geometry=AttentionGeometrySpec(
+            attention_kind="hybrid_gdn_gqa",
+            qk_nope_head_dim=192,
+            qk_rope_head_dim=64,
+            v_head_dim=256,
+            has_compressed_kv_latent=False,
+        ),
+    )
+)
+

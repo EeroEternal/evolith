@@ -63,6 +63,8 @@ _OP_FAMILY_TO_BOTTLENECK: dict[str, str] = {
     "qwen4_qsa_prefill": "longctx_sparse_qsa",
     "qwen4_qsa_topk": "longctx_sparse_qsa",
     "qwen4_moe_prefill": "prefill_moe_tiling",
+    "qwen4_sm120_hc_ple": "qwen4_sm120_hc_ple",
+    "qwen4_sm120_mtp": "qwen4_sm120_mtp_verify",
     "stochastic_sampler": "stochastic_sampling",
     "vocab_sort": "stochastic_sampling",
 }

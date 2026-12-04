@@ -8,6 +8,7 @@ import time
 from typing import Any
 import uuid
 
+from evolith.hardware import resolve_skill_pack
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.campaigns import (
     CampaignSpec,
@@ -19,6 +20,11 @@ from evolith.zstep.campaigns import (
 )
 from evolith.zstep.composer import extract_and_validate_scout_probe
 from evolith.zstep.dispatch_verifier import run_dispatch_verification
+from evolith.zstep.divide_conquer import (
+    JudgeCallback,
+    ProposerFactory,
+    run_divide_and_conquer_round,
+)
 from evolith.zstep.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
@@ -40,7 +46,11 @@ from evolith.zstep.policy_pipeline import (
     audit_zstep_execution_path,
     rank_multi_regime_workload,
 )
-from evolith.zstep.profiling import build_hardware_reflection_card
+from evolith.zstep.profiling import (
+    StepPhaseMap,
+    build_hardware_reflection_card,
+    build_step_phase_map,
+)
 from evolith.zstep.proposer import build_proposer, parse_proposal_metadata
 from evolith.zstep.redteam import (
     PremiseStrikeError,
@@ -74,12 +84,67 @@ class ZStepRSILoop:
         archive: ZStepArchive | None = None,
         proposer: Any | None = None,
         remote: Any | None = None,
+        proposer_factory: ProposerFactory | None = None,
+        judge_callback: JudgeCallback | None = None,
     ) -> None:
         self.task = task
         self.workspace = workspace or ZStepWorkspace(task)
         self.archive = archive or ZStepArchive(task.state_dir / "archive.sqlite3")
+        self._proposer_explicit = proposer is not None
         self.proposer = proposer or build_proposer(task)
         self.remote = remote or ZStepRemoteRunner(task)
+        self.proposer_factory = proposer_factory
+        self.judge_callback = judge_callback
+
+    def _make_worker_proposer(self, worker_task: ZStepRSITask) -> Any:
+        if self.proposer_factory is not None:
+            return self.proposer_factory(worker_task)
+        if not self._proposer_explicit:
+            return build_proposer(worker_task)
+        return self.proposer
+
+    def _run_local_gate_stack(
+        self,
+        target_dir: Path,
+        patch_stats: PatchStats,
+        active_task: ZStepRSITask,
+        evidence_dir: Path,
+        *,
+        spec_pins: dict[str, str],
+        had_shm_allreduce: bool,
+        active_campaign: CampaignSpec | None,
+    ) -> None:
+        hw = active_task.resolved_hardware_profile()
+        run_redteam_gate(
+            target_dir,
+            patch_stats,
+            active_task,
+            evidence_dir,
+            expected_pins=spec_pins,
+        )
+        run_dispatch_verification(target_dir, evidence_dir)
+        has_shm_now = (target_dir / f"{hw.kernel_backend_dir}/shm_allreduce.py").is_file()
+        enforce_vs1_ledger = bool(
+            active_campaign is not None
+            and active_campaign.campaign_id
+            in {"zs-ledger-locked", "t2-1-step-overlap", "t2-4-agent-adaptive-kv-sched"}
+            and (target_dir / "crates/zs-kv/src/ledger.rs").is_file()
+        ) or (
+            active_campaign is not None
+            and active_campaign.campaign_id == "zs-ledger-locked"
+        )
+        run_formal_verification(
+            target_dir,
+            evidence_dir,
+            require_z3=(had_shm_allreduce or has_shm_now),
+            expect_shm_allreduce=had_shm_allreduce,
+            enforce_protocol_models=enforce_vs1_ledger,
+            max_single_pxb_bytes=hw.max_single_pxb_bytes,
+            max_pp1_pxb_bytes=hw.max_pp1_pxb_bytes,
+            max_pp2_pxb_bytes=hw.max_pp2_pxb_bytes,
+            shm_rel_dir=hw.kernel_backend_dir,
+        )
+        run_local_gates(target_dir, active_task, evidence_dir)
 
     def _upstream_sha(self) -> str:
         if hasattr(self.workspace, "upstream_head_sha"):
@@ -162,6 +227,7 @@ class ZStepRSILoop:
         active_campaign: CampaignSpec | None = None,
         scout_telemetry: str | None = None,
         exclude_candidate_id: str | None = None,
+        phase_map: StepPhaseMap | None = None,
     ) -> str:
         task = active_task or self.task
         hw = task.resolved_hardware_profile()
@@ -187,12 +253,16 @@ class ZStepRSILoop:
             hardware_profile=hw,
             model_type=task.model_type,
             precision_track=task.precision_track,
+            phase_map=phase_map,
+            baseline_cache_dir=task.baseline_cache_dir,
         )
         campaign_section = (
             f"\n{active_campaign.blueprint}\n" if active_campaign is not None else ""
         )
         memory_ring = load_memory_ring(
-            task.project_root, allowed_roots=task.allowed_roots
+            task.project_root,
+            allowed_roots=task.allowed_roots,
+            hardware_arch=hw.gpu_arch,
         )
         memory_section = f"\n{memory_ring}\n" if memory_ring else ""
         scout_section = ""
@@ -731,9 +801,32 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_dir = self.workspace.create_candidate(
                             candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
                         )
-                proposer_out, patch_stats = self._propose_and_capture(
+                skill_pack = resolve_skill_pack(
+                    hw.gpu_arch, project_root=active_task.project_root
+                )
+                step_phase_map = build_step_phase_map(
                     candidate_dir,
-                    self._prompt(
+                    baseline_cache_dir=self.task.baseline_cache_dir,
+                    baseline_screen_metrics=latest_baseline_screen,
+                    allowed_roots=active_task.allowed_roots,
+                    kernel_backend_dir=hw.kernel_backend_dir,
+                    skill_pack=skill_pack,
+                )
+                if step_phase_map is not None:
+                    (evidence_dir / "step-phase-map.json").write_text(
+                        step_phase_map.model_dump_json(indent=2),
+                        encoding="utf-8",
+                    )
+
+                candidate_origin = "proposer"
+                if (
+                    active_task.divide_and_conquer
+                    and active_task.fanout > 1
+                    and step_phase_map is not None
+                    and hasattr(self.workspace, "isolated_proposer_sandbox")
+                    and hasattr(self.workspace, "apply_patch")
+                ):
+                    base_prompt = self._prompt(
                         parent_id,
                         candidate_dir,
                         baseline_hash,
@@ -742,20 +835,68 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         active_campaign=active_campaign,
                         scout_telemetry=scout_telemetry,
                         exclude_candidate_id=candidate_id,
-                    ),
-                    evidence_dir,
-                    active_task=active_task,
-                )
-                proposal_meta = parse_proposal_metadata(
-                    proposer_out,
-                    changed_files=patch_stats.changed_files,
-                    changed_lines=patch_stats.changed_lines,
-                )
-                effective_niche_key = (
-                    active_campaign.primary_niche_key
-                    if active_campaign is not None
-                    else proposal_meta.niche_key
-                )
+                        phase_map=step_phase_map,
+                    )
+                    dc_result = run_divide_and_conquer_round(
+                        base_candidate_dir=candidate_dir,
+                        base_prompt=base_prompt,
+                        phase_map=step_phase_map,
+                        active_task=active_task,
+                        workspace=self.workspace,
+                        proposer_factory=self._make_worker_proposer,
+                        local_gate_fn=lambda wdir, pstats, wtask, wev: self._run_local_gate_stack(
+                            wdir,
+                            pstats,
+                            wtask,
+                            wev,
+                            spec_pins=spec_pins,
+                            had_shm_allreduce=had_shm_allreduce,
+                            active_campaign=active_campaign,
+                        ),
+                        evidence_dir=evidence_dir,
+                        blocked_niches=blocked,
+                        judge_callback=self.judge_callback,
+                        event_recorder=lambda ev_type, st, det: self.archive.record_event(
+                            candidate_id,
+                            ev_type,
+                            stage="divide_conquer",
+                            status=st,
+                            detail=det,
+                        ),
+                    )
+                    assert dc_result.combined_stats is not None
+                    self.workspace.apply_patch(candidate_dir, dc_result.combined_patch)
+                    patch_stats = dc_result.combined_stats
+                    proposal_meta = dc_result.combined_metadata
+                    candidate_origin = dc_result.origin
+                    effective_niche_key = proposal_meta.niche_key
+                else:
+                    proposer_out, patch_stats = self._propose_and_capture(
+                        candidate_dir,
+                        self._prompt(
+                            parent_id,
+                            candidate_dir,
+                            baseline_hash,
+                            blocked,
+                            active_task=active_task,
+                            active_campaign=active_campaign,
+                            scout_telemetry=scout_telemetry,
+                            exclude_candidate_id=candidate_id,
+                            phase_map=step_phase_map,
+                        ),
+                        evidence_dir,
+                        active_task=active_task,
+                    )
+                    proposal_meta = parse_proposal_metadata(
+                        proposer_out,
+                        changed_files=patch_stats.changed_files,
+                        changed_lines=patch_stats.changed_lines,
+                    )
+                    effective_niche_key = (
+                        active_campaign.primary_niche_key
+                        if active_campaign is not None
+                        else proposal_meta.niche_key
+                    )
                 patch_path = self.task.state_dir / "patches" / f"{candidate_id}.patch"
                 patch_path.parent.mkdir(parents=True, exist_ok=True)
                 patch_path.write_bytes(patch_stats.patch)
@@ -778,7 +919,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     evidence_dir=str(evidence_dir),
                     baseline_hash=baseline_hash,
                     upstream_sha=upstream_sha,
-                    origin="proposer",
+                    origin=candidate_origin,
                     gate_contract_sha256=gate_contract_sha,
                 )
 
@@ -789,38 +930,15 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         f"Premise 2-strike circuit breaker tripped on `{effective_niche_key}` "
                         f"after {len(prior)} consecutive rejections (last: {prior[-1]})"
                     )
-                run_redteam_gate(
+                self._run_local_gate_stack(
                     candidate_dir,
                     patch_stats,
                     active_task,
                     evidence_dir,
-                    expected_pins=spec_pins,
+                    spec_pins=spec_pins,
+                    had_shm_allreduce=had_shm_allreduce,
+                    active_campaign=active_campaign,
                 )
-                run_dispatch_verification(candidate_dir, evidence_dir)
-                has_shm_now = (
-                    candidate_dir / f"{hw.kernel_backend_dir}/shm_allreduce.py"
-                ).is_file()
-                enforce_vs1_ledger = bool(
-                    active_campaign is not None
-                    and active_campaign.campaign_id
-                    in {"zs-ledger-locked", "t2-1-step-overlap", "t2-4-agent-adaptive-kv-sched"}
-                    and (candidate_dir / "crates/zs-kv/src/ledger.rs").is_file()
-                ) or (
-                    active_campaign is not None
-                    and active_campaign.campaign_id == "zs-ledger-locked"
-                )
-                run_formal_verification(
-                    candidate_dir,
-                    evidence_dir,
-                    require_z3=(had_shm_allreduce or has_shm_now),
-                    expect_shm_allreduce=had_shm_allreduce,
-                    enforce_protocol_models=enforce_vs1_ledger,
-                    max_single_pxb_bytes=hw.max_single_pxb_bytes,
-                    max_pp1_pxb_bytes=hw.max_pp1_pxb_bytes,
-                    max_pp2_pxb_bytes=hw.max_pp2_pxb_bytes,
-                    shm_rel_dir=hw.kernel_backend_dir,
-                )
-                run_local_gates(candidate_dir, active_task, evidence_dir)
                 if self.task.propose_only:
                     self.archive.update_stage(candidate_id, "preflight")
                     statuses.append(CandidateStatus.PROPOSED)

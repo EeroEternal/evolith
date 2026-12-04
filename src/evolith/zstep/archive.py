@@ -258,6 +258,25 @@ class ZStepArchive:
             (candidate_id, event_type, stage, status, detail[:500]),
         )
 
+    def record_event(
+        self,
+        candidate_id: str,
+        event_type: str,
+        *,
+        stage: str = "",
+        status: str = "",
+        detail: str = "",
+    ) -> None:
+        """Append an immutable lineage event row (e.g. divide-and-conquer worker outcomes)."""
+        self._log_event(
+            candidate_id,
+            event_type,
+            stage=stage,
+            status=status,
+            detail=detail,
+        )
+        self._conn.commit()
+
     def list_events(self, candidate_id: str | None = None) -> list[dict[str, object]]:
         if candidate_id is not None:
             rows = self._conn.execute(
