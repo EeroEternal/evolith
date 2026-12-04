@@ -66,10 +66,18 @@ def test_diagnose_whole_engine_capability_gaps_orders_and_attaches_810e_antipatt
         ap.anti_pattern_id == "sail_810e_uncoalesced_fp32_atomic_moe_down"
         for ap in moe_gap.applicable_anti_patterns
     )
+    assert any(
+        ap.anti_pattern_id == "sail_810e_triton_persistent_while_breaks_pipelining"
+        for ap in moe_gap.applicable_anti_patterns
+    )
+    assert any(
+        ap.anti_pattern_id == "sail_810e_static_ep8_moe_without_eplb"
+        for ap in moe_gap.applicable_anti_patterns
+    )
     # SM120 arch tag should not attach 810E-specific anti-patterns.
     sm120_gaps = diagnose_whole_engine_capability_gaps(entries, arch_tag="sm120", min_share=0.12)
     assert all(len(g.applicable_anti_patterns) == 0 for g in sm120_gaps)
-    assert len(SAIL_810E_ANTI_PATTERNS) >= 4
+    assert len(SAIL_810E_ANTI_PATTERNS) >= 6
 
 
 def test_sampling_graph_fallback_selects_t2_5_qwen4_sail_campaign() -> None:
