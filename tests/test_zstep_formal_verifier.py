@@ -984,3 +984,56 @@ def test_vs2_scheduler_anchored_zs_ledger_trace_conformance_and_cache_invalidati
     assert "[zs-scheduler]" in str(res_bad.counterexample)
     assert "INV_NO_PREMATURE_FREE_WHILE_INFLIGHT" in str(res_bad.counterexample)
 
+
+def test_rust_ledger_writer_census_accepts_valid_and_kills_protocol_mutants(
+    tmp_path: Path,
+) -> None:
+    from evolith.zstep.formal_verifier import ClauseResult, verify_rust_ledger_writer_census
+
+    valid_ledger = (
+        "fn cancel_private_page(&mut self, pid: i32, req: u64) {\n"
+        "    self.pages[pid] = KvPageState::Draining { fence };\n"
+        "}\n"
+        "fn finish_slot(&mut self, tok: SlotToken) {\n"
+        "    if matches!(p, KvPageState::Draining { fence } if fence == tok) { *p = KvPageState::Free; }\n"
+        "}\n"
+    )
+    valid_sched = (
+        "fn rewind_rejected_suffix_pages(seq: &mut ActiveSequence, verified_len: usize, ledger: Option<&mut ZsLedger>, page_table: &mut ShadowPageTableHandle<'_>) -> Result<()> {\n"
+        "    page_table.clear_suffix(slot, needed_pages, seq.page_ids.len());\n"
+        "    let prefix_pages = seq.prefix_lease.as_ref().map_or(0, |l| l.block_ids().len());\n"
+        "    if let Some(l) = ledger { l.cancel_private_page(pid, seq.request_id as u64)?; }\n"
+        "    Ok(())\n"
+        "}\n"
+    )
+
+    tree = tmp_path / "good"
+    (tree / "crates/zs-kv/src").mkdir(parents=True)
+    (tree / "crates/zs-scheduler/src").mkdir(parents=True)
+    (tree / "crates/zs-kv/src/ledger.rs").write_text(valid_ledger, encoding="utf-8")
+    (tree / "crates/zs-scheduler/src/serving.rs").write_text(valid_sched, encoding="utf-8")
+
+    ok = verify_rust_ledger_writer_census(tree, clause_cls=ClauseResult, enforce_protocol_models=True)
+    assert ok.enforced is True and ok.passed is True and ok.verdict == "PROVED"
+
+    # Negative control 1: drop KvPageState::Draining in cancel_private_page
+    (tree / "crates/zs-kv/src/ledger.rs").write_text(
+        valid_ledger.replace("KvPageState::Draining { fence }", "KvPageState::Free"),
+        encoding="utf-8",
+    )
+    bad1 = verify_rust_ledger_writer_census(tree, clause_cls=ClauseResult)
+    assert bad1.enforced is True and not bad1.passed and bad1.verdict == "VIOLATION"
+    assert "[FV-WC-01]" in str(bad1.counterexample)
+    (tree / "crates/zs-kv/src/ledger.rs").write_text(valid_ledger, encoding="utf-8")
+
+    # Negative control 2: drop prefix_lease + cancel_private_page + clear_suffix in serving.rs
+    (tree / "crates/zs-scheduler/src/serving.rs").write_text(
+        "fn rewind_rejected_suffix_pages() { seq.page_ids.truncate(needed_pages); }\n",
+        encoding="utf-8",
+    )
+    bad2 = verify_rust_ledger_writer_census(tree, clause_cls=ClauseResult)
+    assert bad2.enforced is True and not bad2.passed and bad2.verdict == "VIOLATION"
+    assert "[FV-WC-04]" in str(bad2.counterexample)
+    assert "[FV-WC-05]" in str(bad2.counterexample)
+    assert "[FV-WC-06]" in str(bad2.counterexample)
+

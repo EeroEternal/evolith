@@ -2011,6 +2011,164 @@ def model_check_kv_prefix_spec_lifecycle(
     )
 
 
+def _extract_rust_fn_body(source: str, fn_name: str) -> str | None:
+    """Extract the balanced `{...}` body of a Rust function `fn <fn_name>(...)`."""
+    match = re.search(rf"\bfn\s+{re.escape(fn_name)}\s*(?:<[^>]*>)?\s*\(", source)
+    if not match:
+        return None
+    brace_start = source.find("{", match.end())
+    if brace_start < 0:
+        return None
+    depth = 0
+    for idx in range(brace_start, len(source)):
+        ch = source[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace_start : idx + 1]
+    return None
+
+
+def verify_rust_ledger_writer_census(
+    candidate_dir: Path,
+    *,
+    clause_cls: type[ClauseResult],
+    enforce_protocol_models: bool = False,
+) -> ClauseResult:
+    """Fast (<10ms) static writer-census anchoring Rust scheduler & ledger safety invariants.
+
+    Verifies without requiring `cargo`:
+    1. `crates/zs-kv/src/ledger.rs` preserves `KvPageState::Draining` fence handling
+       in `cancel_private_page` and `finish_slot`.
+    2. `crates/zs-scheduler/src/serving.rs` `rewind_rejected_suffix_pages` preserves
+       prefix-lease conservation (`prefix_lease`), ledger cancellation (`cancel_private_page`),
+       and atomic dirty-slot marking (`clear_suffix` / `mark_dirty_pt_slot`).
+    """
+    rel_ledger = "crates/zs-kv/src/ledger.rs"
+    rel_sched = "crates/zs-scheduler/src/serving.rs"
+    ledger_path = candidate_dir / rel_ledger
+    sched_path = candidate_dir / rel_sched
+
+    has_ledger = ledger_path.is_file()
+    has_sched = sched_path.is_file()
+    if not has_ledger and not has_sched:
+        if enforce_protocol_models:
+            return clause_cls(
+                clause_id="STATIC_RUST_LEDGER_WRITER_CENSUS",
+                pillar="Isolation",
+                method="rust_static_writer_census",
+                enforced=True,
+                verdict="INCONCLUSIVE_MISSING_FILE",
+                passed=False,
+                anchored_sites=[f"{rel_ledger}:1", f"{rel_sched}:1"],
+                counterexample=(
+                    "enforce_protocol_models=True requires Rust ledger/scheduler sources for writer-census"
+                ),
+            )
+        return clause_cls(
+            clause_id="STATIC_RUST_LEDGER_WRITER_CENSUS",
+            pillar="Isolation",
+            method="rust_static_writer_census",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            anchored_sites=[],
+            detail="Candidate tree contains neither crates/zs-kv/src/ledger.rs nor crates/zs-scheduler/src/serving.rs",
+        )
+
+    anchored: list[str] = []
+    violations: list[str] = []
+    checked_any_fn = False
+
+    if has_ledger:
+        ledger_src = ledger_path.read_text(encoding="utf-8", errors="replace")
+        cancel_body = _extract_rust_fn_body(ledger_src, "cancel_private_page")
+        finish_body = _extract_rust_fn_body(ledger_src, "finish_slot")
+        if cancel_body is not None or finish_body is not None or enforce_protocol_models:
+            anchored.append(f"{rel_ledger}:1")
+            checked_any_fn = True
+            if cancel_body is None or "KvPageState::Draining" not in cancel_body:
+                violations.append(
+                    "[FV-WC-01] `crates/zs-kv/src/ledger.rs::cancel_private_page` missing `KvPageState::Draining` "
+                    "fence transition | allows premature KV page reuse while GPU/DMA step is in flight "
+                    "| Fix: transition fenced pages to `KvPageState::Draining { fence }` until `finish_slot`."
+                )
+            if finish_body is None or "KvPageState::Draining" not in finish_body:
+                violations.append(
+                    "[FV-WC-02] `crates/zs-kv/src/ledger.rs::finish_slot` missing `KvPageState::Draining` "
+                    "release transition | leaks draining KV pages permanently after GPU completion "
+                    "| Fix: retire `Draining` pages bound to the finished `SlotToken` back to `Free`."
+                )
+
+    if has_sched:
+        sched_src = sched_path.read_text(encoding="utf-8", errors="replace")
+        rewind_body = _extract_rust_fn_body(sched_src, "rewind_rejected_suffix_pages")
+        if rewind_body is not None or enforce_protocol_models:
+            anchored.append(f"{rel_sched}:1")
+            checked_any_fn = True
+            if rewind_body is None:
+                violations.append(
+                    "[FV-WC-03] `crates/zs-scheduler/src/serving.rs` missing `rewind_rejected_suffix_pages` "
+                    "| cannot verify speculative cross-page KV conservation "
+                    "| Fix: preserve `rewind_rejected_suffix_pages` with prefix-lease accounting."
+                )
+            else:
+                if "prefix_lease" not in rewind_body:
+                    violations.append(
+                        "[FV-WC-04] `rewind_rejected_suffix_pages` omits `prefix_lease` accounting "
+                        "| leaks physical KV pages on cross-page speculative rejection after prefix promotion "
+                        "| Fix: compute `keep_private = needed_pages.saturating_sub(prefix_pages)`."
+                    )
+                if "cancel_private_page" not in rewind_body:
+                    violations.append(
+                        "[FV-WC-05] `rewind_rejected_suffix_pages` omits `cancel_private_page` ledger notification "
+                        "| desynchronizes `ZsLedger` ownership counts from truncated `kv_leases` "
+                        "| Fix: call `l.cancel_private_page(pid, seq.request_id as u64)` for every truncated lease."
+                    )
+                if "clear_suffix" not in rewind_body and "mark_dirty_pt_slot" not in rewind_body:
+                    violations.append(
+                        "[FV-WC-06] `rewind_rejected_suffix_pages` mutates page table without dirty-slot sync "
+                        "| leaves stale GPU SHM page table entries after speculative rejection "
+                        "| Fix: clear suffix pages through `ShadowPageTableHandle::clear_suffix(...)`."
+                    )
+
+    if not checked_any_fn:
+        return clause_cls(
+            clause_id="STATIC_RUST_LEDGER_WRITER_CENSUS",
+            pillar="Isolation",
+            method="rust_static_writer_census",
+            enforced=False,
+            verdict="NOT_APPLICABLE",
+            passed=True,
+            anchored_sites=[],
+            detail="Candidate Rust stub does not define ledger/rewind entrypoints",
+        )
+
+    if violations:
+        return clause_cls(
+            clause_id="STATIC_RUST_LEDGER_WRITER_CENSUS",
+            pillar="Isolation",
+            method="rust_static_writer_census",
+            enforced=True,
+            verdict="VIOLATION",
+            passed=False,
+            anchored_sites=anchored,
+            counterexample="\n".join(violations),
+        )
+    return clause_cls(
+        clause_id="STATIC_RUST_LEDGER_WRITER_CENSUS",
+        pillar="Isolation",
+        method="rust_static_writer_census",
+        enforced=True,
+        verdict="PROVED",
+        passed=True,
+        anchored_sites=anchored,
+        detail="Rust ZsLedger Draining fences & scheduler rewind writer-census invariants verified",
+    )
+
+
 def verify_zs_ledger_trace_conformance(
     candidate_dir: Path,
     *,
@@ -2476,6 +2634,15 @@ def run_formal_verification(
             clause_cls=ClauseResult,
             max_pp1_bytes=max_pp1_pxb_bytes,
             max_pp2_bytes=max_pp2_pxb_bytes,
+        )
+    )
+
+    # Fast (<10ms) static writer-census anchoring Rust ZsLedger & scheduler rewind invariants (Issue #60 AN-6a)
+    clauses.append(
+        verify_rust_ledger_writer_census(
+            candidate_dir,
+            clause_cls=ClauseResult,
+            enforce_protocol_models=enforce_protocol_models,
         )
     )
 
