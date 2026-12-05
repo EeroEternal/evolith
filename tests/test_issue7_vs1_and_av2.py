@@ -199,3 +199,14 @@ def test_openai_proposer_reasoning_budget_and_stage1_scout_passthrough(
     with pytest.raises(ValueError, match="diff --git"):
         proposer.propose(cand, "Measured Stage-1 8-GPU Scout Probe Telemetry:\n{}", ev)
 
+
+def test_t26_qwen4_campaign_sets_qwen4_moe_model_type(tmp_path: Path) -> None:
+    """T2-6 Qwen4 SM120 campaign must switch task.model_type to qwen4_moe."""
+    from evolith.zstep.campaigns import apply_campaign_to_task, resolve_campaign
+
+    base = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
+    assert base.model_type == "deepseek_v41"
+    applied = apply_campaign_to_task(base, resolve_campaign("t2-6"))
+    assert applied.model_type == "qwen4_moe"
+
+

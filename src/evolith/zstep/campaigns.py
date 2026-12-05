@@ -44,6 +44,7 @@ class CampaignSpec:
     blueprint: str
     extra_pinned_files: tuple[str, ...] = ()
     target_bottlenecks: tuple[str, ...] = ()
+    model_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -354,6 +355,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "longctx_sparse_qsa",
             "spec_decode",
         ),
+        model_type="qwen4_moe",
     ),
     CampaignSpec(
         campaign_id="t3-1-pdl-subgraph-fusion",
@@ -770,11 +772,12 @@ def apply_campaign_to_task(task: ZStepRSITask, spec: CampaignSpec | None) -> ZSt
     if spec is None:
         return task
     merged_pins = tuple(dict.fromkeys((*task.pinned_spec_files, *spec.extra_pinned_files)))
-    return task.model_copy(
-        update={
-            "allowed_roots": spec.allowed_roots,
-            "complexity_free_lines": spec.complexity_free_lines,
-            "max_changed_lines": spec.max_changed_lines,
-            "pinned_spec_files": merged_pins,
-        }
-    )
+    updates: dict[str, object] = {
+        "allowed_roots": spec.allowed_roots,
+        "complexity_free_lines": spec.complexity_free_lines,
+        "max_changed_lines": spec.max_changed_lines,
+        "pinned_spec_files": merged_pins,
+    }
+    if spec.model_type is not None:
+        updates["model_type"] = spec.model_type
+    return task.model_copy(update=updates)
