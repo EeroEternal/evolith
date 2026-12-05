@@ -28,6 +28,7 @@ from evolith.zstep.campaigns import (
     CampaignSpec,
     apply_campaign_to_task,
     extract_workload_observations,
+    find_campaign_for_niche,
     resolve_campaign,
     select_campaign,
     summarize_archive_outcomes,
@@ -84,7 +85,7 @@ from evolith.zstep.remote import (
 )
 from evolith.zstep.shadow_calibration import evaluate_self_hosting_flywheel
 from evolith.zstep.stage_costs import StageCostLedger
-from evolith.zstep.task import CandidateStatus, PatchStats, ZStepRSITask
+from evolith.zstep.task import CandidateStatus, PatchStats, ProposalMetadata, ZStepRSITask
 from evolith.zstep.tier0_prescreen import (
     HotScreenAgreementEntry,
     HotScreenAgreementLedger,
@@ -93,6 +94,14 @@ from evolith.zstep.tier0_prescreen import (
     run_workbench_tier0_prescreen,
 )
 from evolith.zstep.trace_conformance import verify_trace_conformance
+from evolith.zstep.tree_search import (
+    TreeBranchKind,
+    TreeBranchPlan,
+    build_surgical_repair_prompt_section,
+    compute_patch_stats_from_diff,
+    compute_working_tree_digest,
+    select_next_tree_branch,
+)
 from evolith.zstep.workspace import ZStepWorkspace
 
 
@@ -269,6 +278,7 @@ class ZStepRSILoop:
         allow_scout_probe: bool = False,
         exclude_candidate_id: str | None = None,
         phase_map: StepPhaseMap | None = None,
+        surgical_repair_section: str = "",
     ) -> str:
         task = active_task or self.task
         hw = task.resolved_hardware_profile()
@@ -357,7 +367,7 @@ Strict Modification Contract:
 - Do not modify benchmark semantics, dependency manifests, model files, or verifier rules.
 - Do not access remote hosts, credentials, other workspaces, or hidden verification cases.
 - Run relevant local checks. The public screen tiers are {task.screen_tiers}.
-{scout_section}{campaign_section}
+{scout_section}{campaign_section}{surgical_repair_section}
 {reflection_card}
 {memory_section}{delta_section}
 AIDE^2 Compressed Lineage Memory (Previous Candidates — Do NOT Repeat Rejected Hypotheses):
@@ -380,6 +390,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         prompt: str,
         evidence_dir: Path,
         active_task: ZStepRSITask | None = None,
+        seed_patch: bytes | None = None,
     ) -> tuple[str, PatchStats]:
         task_override = active_task or self.task
         has_prop_task = hasattr(self.proposer, "task")
@@ -397,7 +408,23 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     self.workspace.task = task_override
                 try:
                     with self.workspace.isolated_proposer_sandbox(candidate_dir) as sandbox_dir:
+                        pre_digest = ""
+                        if seed_patch is not None:
+                            self.workspace.apply_patch(sandbox_dir, seed_patch)
+                            pre_digest = compute_working_tree_digest(
+                                sandbox_dir, allowed_roots=task_override.allowed_roots
+                            )
                         proposer_out = self.proposer.propose(sandbox_dir, prompt, evidence_dir)
+                        if seed_patch is not None:
+                            post_digest = compute_working_tree_digest(
+                                sandbox_dir, allowed_roots=task_override.allowed_roots
+                            )
+                            if post_digest == pre_digest:
+                                raise ValueError(
+                                    "[Evolith-Tree-01] Surgical repair proposer produced zero changes over pre-seeded repair target "
+                                    "| Re-evaluating an identical rejected diff wastes GPU hours "
+                                    "| Fix: modify at least one allowlisted file in the pre-populated sandbox to resolve the failure boundary."
+                                )
                         patch_stats = self.workspace.capture_patch_stats(sandbox_dir)
                     self.workspace.apply_patch(candidate_dir, patch_stats.patch)
                     return proposer_out, patch_stats
@@ -405,6 +432,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     if prev_ws_task is not None:
                         self.workspace.task = prev_ws_task
 
+            if seed_patch is not None and hasattr(self.workspace, "apply_patch"):
+                self.workspace.apply_patch(candidate_dir, seed_patch)
             proposer_out = self.proposer.propose(candidate_dir, prompt, evidence_dir)
             raw_patch = self.workspace.capture_patch(candidate_dir)
             return proposer_out, PatchStats(
@@ -753,57 +782,141 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     ):
                         if f_item.subject_key.startswith("low_roi_niche."):
                             falsified_niches.add(f_item.subject_key[len("low_roi_niche.") :])
-                campaign_decision = select_campaign(
-                    self.task.campaign,
-                    blocked,
-                    observations=workload_obs,
-                    archive_outcomes=archive_outcomes,
-                    falsified_niches=falsified_niches,
+
+                campaign_mode = self.task.campaign.strip().lower()
+                explicit_campaign = (
+                    resolve_campaign(self.task.campaign)
+                    if campaign_mode not in ("", "none", "auto")
+                    else None
                 )
-                active_campaign = campaign_decision.selected
-                if campaign_decision.capability_gap is not None:
-                    gap_dict = campaign_decision.capability_gap
-                    self.archive.record_envelope_gap(
-                        EnvelopeGap(
-                            candidate_id=candidate_id,
-                            target_engine="zstep",
-                            plane=EvolutionPlane.L1_KERNEL,
-                            category=EnvelopeGapCategory.UNSUPPORTED_BOTTLENECK_OP,
-                            blocked_by_boundary=str(gap_dict.get("bottleneck_key") or "unknown"),
-                            attempted_optimization=str(gap_dict.get("reason") or campaign_decision.rationale),
-                            observed_bottleneck_share=float(
-                                gap_dict.get("measured_cost_share") or 0.0
-                            ),
-                            required_rung="add_campaign_surface",
-                        )
+                tree_search_enabled = (
+                    self.task.enable_tree_search
+                    and not self.task.propose_only
+                    and hasattr(self.workspace, "isolated_proposer_sandbox")
+                    and hasattr(self.workspace, "apply_patch")
+                    and hasattr(self.workspace, "capture_patch_stats")
+                )
+                if tree_search_enabled:
+                    tree_plan = select_next_tree_branch(
+                        self.archive,
+                        candidate_dir,
+                        upstream_sha=upstream_sha,
+                        parent_id=parent_id,
+                        blocked_niches=set(blocked.keys()),
+                        max_changed_lines=(
+                            explicit_campaign.max_changed_lines
+                            if explicit_campaign is not None
+                            else self.task.max_changed_lines
+                        ),
+                        max_repairs_per_candidate=self.task.max_repairs_per_candidate,
+                        compose_max_gain=max(0.0151, self.task.min_geomean_gain - 0.0001),
+                        allowed_roots_filter=(
+                            explicit_campaign.allowed_roots
+                            if explicit_campaign is not None
+                            else self.task.allowed_roots
+                        ),
+                        exclude_candidate_id=candidate_id,
                     )
-                if (
-                    self.task.campaign.strip().lower() == "auto"
-                    and active_campaign is None
-                ):
-                    if campaign_decision.capability_gap is not None:
-                        (evidence_dir / "capability-gap.json").write_text(
-                            json.dumps(
-                                {
-                                    "rationale": campaign_decision.rationale,
-                                    "capability_gap": campaign_decision.capability_gap,
-                                    "ranked_candidates": list(campaign_decision.ranked_candidates),
-                                },
-                                indent=2,
-                            ),
-                            encoding="utf-8",
-                        )
-                        self.archive.finish_candidate(
+                    (evidence_dir / "tree-branch.json").write_text(
+                        json.dumps(tree_plan.to_evidence_dict(), indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
+                        assert tree_plan.compose_target is not None
+                        self.archive.set_tree_lineage(
                             candidate_id,
-                            CandidateStatus.FAILED,
-                            str(evidence_dir),
-                            campaign_decision.rationale,
+                            origin=TreeBranchKind.AUTO_COMPOSE.value,
+                            composition_key=tree_plan.compose_target.composition_key,
+                            upstream_sha=upstream_sha,
                         )
-                        statuses.append(CandidateStatus.FAILED)
+                    elif tree_plan.kind == TreeBranchKind.SURGICAL_REPAIR:
+                        assert tree_plan.repair_target is not None
+                        self.archive.set_tree_lineage(
+                            candidate_id,
+                            origin=TreeBranchKind.SURGICAL_REPAIR.value,
+                            repair_of=tree_plan.repair_target.candidate_id,
+                            upstream_sha=upstream_sha,
+                        )
+                else:
+                    tree_plan = TreeBranchPlan(
+                        kind=TreeBranchKind.EXPLORE,
+                        rationale="tree search inactive",
+                    )
+
+                campaign_decision = None
+                if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
+                    active_campaign = explicit_campaign
+                elif tree_plan.kind == TreeBranchKind.SURGICAL_REPAIR:
+                    assert tree_plan.repair_target is not None
+                    if explicit_campaign is not None:
+                        active_campaign = explicit_campaign
+                    elif campaign_mode == "auto":
+                        matched_camp = find_campaign_for_niche(tree_plan.repair_target.niche_key)
+                        if (
+                            matched_camp is not None
+                            and tree_plan.repair_target.changed_lines
+                            <= matched_camp.max_changed_lines
+                        ):
+                            active_campaign = matched_camp
+                        else:
+                            active_campaign = None
                     else:
-                        shutil.rmtree(candidate_dir, ignore_errors=True)
-                        shutil.rmtree(evidence_dir, ignore_errors=True)
-                    break
+                        active_campaign = None
+                else:
+                    campaign_decision = select_campaign(
+                        self.task.campaign,
+                        blocked,
+                        observations=workload_obs,
+                        archive_outcomes=archive_outcomes,
+                        falsified_niches=falsified_niches,
+                    )
+                    active_campaign = campaign_decision.selected
+                    if campaign_decision.capability_gap is not None:
+                        gap_dict = campaign_decision.capability_gap
+                        self.archive.record_envelope_gap(
+                            EnvelopeGap(
+                                candidate_id=candidate_id,
+                                target_engine="zstep",
+                                plane=EvolutionPlane.L1_KERNEL,
+                                category=EnvelopeGapCategory.UNSUPPORTED_BOTTLENECK_OP,
+                                blocked_by_boundary=str(
+                                    gap_dict.get("bottleneck_key") or "unknown"
+                                ),
+                                attempted_optimization=str(
+                                    gap_dict.get("reason") or campaign_decision.rationale
+                                ),
+                                observed_bottleneck_share=float(
+                                    gap_dict.get("measured_cost_share") or 0.0
+                                ),
+                                required_rung="add_campaign_surface",
+                            )
+                        )
+                    if campaign_mode == "auto" and active_campaign is None:
+                        if campaign_decision.capability_gap is not None:
+                            (evidence_dir / "capability-gap.json").write_text(
+                                json.dumps(
+                                    {
+                                        "rationale": campaign_decision.rationale,
+                                        "capability_gap": campaign_decision.capability_gap,
+                                        "ranked_candidates": list(
+                                            campaign_decision.ranked_candidates
+                                        ),
+                                    },
+                                    indent=2,
+                                ),
+                                encoding="utf-8",
+                            )
+                            self.archive.finish_candidate(
+                                candidate_id,
+                                CandidateStatus.FAILED,
+                                str(evidence_dir),
+                                campaign_decision.rationale,
+                            )
+                            statuses.append(CandidateStatus.FAILED)
+                        else:
+                            shutil.rmtree(candidate_dir, ignore_errors=True)
+                            shutil.rmtree(evidence_dir, ignore_errors=True)
+                        break
                 active_task = apply_campaign_to_task(self.task, active_campaign)
                 active_gate_contract, gate_contract_sha = build_gate_contract(active_task)
                 active_gate_json = json.dumps(
@@ -852,9 +965,21 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                                 "allowed_roots": list(active_campaign.allowed_roots),
                                 "complexity_free_lines": active_campaign.complexity_free_lines,
                                 "max_changed_lines": active_campaign.max_changed_lines,
-                                "selection_rationale": campaign_decision.rationale,
-                                "ranked_candidates": list(campaign_decision.ranked_candidates),
-                                "capability_gap": campaign_decision.capability_gap,
+                                "selection_rationale": (
+                                    campaign_decision.rationale
+                                    if campaign_decision is not None
+                                    else tree_plan.rationale
+                                ),
+                                "ranked_candidates": (
+                                    list(campaign_decision.ranked_candidates)
+                                    if campaign_decision is not None
+                                    else []
+                                ),
+                                "capability_gap": (
+                                    campaign_decision.capability_gap
+                                    if campaign_decision is not None
+                                    else None
+                                ),
                             },
                             indent=2,
                         ),
@@ -877,6 +1002,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 if (
                     active_task.enable_scout_probe
                     and not self.task.propose_only
+                    and tree_plan.kind != TreeBranchKind.AUTO_COMPOSE
                     and hasattr(self.remote, "run_probe")
                 ):
                     scout_prompt = self._prompt(
@@ -932,7 +1058,61 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     )
 
                 candidate_origin = "proposer"
-                if (
+                repair_of = ""
+                composition_key = ""
+                if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
+                    assert tree_plan.compose_target is not None
+                    ct = tree_plan.compose_target
+                    self.workspace.apply_patch(candidate_dir, ct.composed_patch)
+                    patch_stats = compute_patch_stats_from_diff(
+                        ct.composed_patch,
+                        allowed_roots=active_task.allowed_roots,
+                        max_changed_lines=active_task.max_changed_lines,
+                        kernel_backend_dir=hw.kernel_backend_dir,
+                    )
+                    candidate_origin = TreeBranchKind.AUTO_COMPOSE.value
+                    composition_key = ct.composition_key
+                    effective_niche_key = f"(plane=composite,pair={ct.composition_key})"
+                    proposal_meta = ProposalMetadata(
+                        hypothesis=ct.hypothesis,
+                        niche_key=effective_niche_key,
+                        patch_summary=f"Auto-composed {ct.composition_key}",
+                    )
+                elif tree_plan.kind == TreeBranchKind.SURGICAL_REPAIR:
+                    assert tree_plan.repair_target is not None
+                    rt = tree_plan.repair_target
+                    repair_section = build_surgical_repair_prompt_section(rt)
+                    proposer_out, patch_stats = self._propose_and_capture(
+                        candidate_dir,
+                        self._prompt(
+                            parent_id,
+                            candidate_dir,
+                            baseline_hash,
+                            blocked,
+                            active_task=active_task,
+                            active_campaign=active_campaign,
+                            scout_telemetry=scout_telemetry,
+                            exclude_candidate_id=candidate_id,
+                            phase_map=step_phase_map,
+                            surgical_repair_section=repair_section,
+                        ),
+                        evidence_dir,
+                        active_task=active_task,
+                        seed_patch=rt.patch_bytes,
+                    )
+                    proposal_meta = parse_proposal_metadata(
+                        proposer_out,
+                        changed_files=patch_stats.changed_files,
+                        changed_lines=patch_stats.changed_lines,
+                    )
+                    candidate_origin = TreeBranchKind.SURGICAL_REPAIR.value
+                    repair_of = rt.candidate_id
+                    effective_niche_key = (
+                        active_campaign.primary_niche_key
+                        if active_campaign is not None
+                        else rt.niche_key
+                    )
+                elif (
                     active_task.divide_and_conquer
                     and active_task.fanout > 1
                     and step_phase_map is not None
@@ -1034,6 +1214,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     upstream_sha=upstream_sha,
                     origin=candidate_origin,
                     gate_contract_sha256=gate_contract_sha,
+                    repair_of=repair_of,
+                    composition_key=composition_key,
                 )
 
                 stage = "local"

@@ -27,6 +27,8 @@ _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("origin", "TEXT NOT NULL DEFAULT 'proposer'"),
     ("gate_contract_sha256", "TEXT NOT NULL DEFAULT ''"),
     ("gpu_hours", "REAL NOT NULL DEFAULT 0"),
+    ("repair_of", "TEXT NOT NULL DEFAULT ''"),
+    ("composition_key", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -356,6 +358,8 @@ class ZStepArchive:
         upstream_sha: str = "",
         origin: str = "proposer",
         gate_contract_sha256: str = "",
+        repair_of: str = "",
+        composition_key: str = "",
     ) -> None:
         files_json = json.dumps(list(changed_files))
         self._conn.execute(
@@ -364,8 +368,8 @@ class ZStepArchive:
                 candidate_id, generation, parent_id, patch, source_hash, status,
                 evidence_dir, plane, niche_key, changed_lines, changed_files,
                 hypothesis, patch_summary, stage, baseline_hash, upstream_sha,
-                origin, gate_contract_sha256
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?)
+                origin, gate_contract_sha256, repair_of, composition_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 patch = excluded.patch,
                 source_hash = excluded.source_hash,
@@ -381,7 +385,9 @@ class ZStepArchive:
                 baseline_hash = CASE WHEN excluded.baseline_hash != '' THEN excluded.baseline_hash ELSE candidates.baseline_hash END,
                 upstream_sha = CASE WHEN excluded.upstream_sha != '' THEN excluded.upstream_sha ELSE candidates.upstream_sha END,
                 origin = CASE WHEN excluded.origin != '' THEN excluded.origin ELSE candidates.origin END,
-                gate_contract_sha256 = CASE WHEN excluded.gate_contract_sha256 != '' THEN excluded.gate_contract_sha256 ELSE candidates.gate_contract_sha256 END
+                gate_contract_sha256 = CASE WHEN excluded.gate_contract_sha256 != '' THEN excluded.gate_contract_sha256 ELSE candidates.gate_contract_sha256 END,
+                repair_of = CASE WHEN excluded.repair_of != '' THEN excluded.repair_of ELSE candidates.repair_of END,
+                composition_key = CASE WHEN excluded.composition_key != '' THEN excluded.composition_key ELSE candidates.composition_key END
             """,
             (
                 candidate_id,
@@ -401,6 +407,8 @@ class ZStepArchive:
                 upstream_sha,
                 origin,
                 gate_contract_sha256,
+                repair_of,
+                composition_key,
             ),
         )
         self._log_event(
@@ -670,6 +678,108 @@ class ZStepArchive:
             "SELECT * FROM candidates ORDER BY generation ASC, candidate_id ASC"
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def set_tree_lineage(
+        self,
+        candidate_id: str,
+        *,
+        origin: str,
+        repair_of: str = "",
+        composition_key: str = "",
+        upstream_sha: str = "",
+    ) -> None:
+        """Record tree-search branch provenance prior to proposer execution so failed repairs/compositions never loop."""
+        self._conn.execute(
+            """
+            UPDATE candidates
+            SET origin = ?,
+                repair_of = CASE WHEN ? != '' THEN ? ELSE repair_of END,
+                composition_key = CASE WHEN ? != '' THEN ? ELSE composition_key END,
+                upstream_sha = CASE WHEN ? != '' THEN ? ELSE upstream_sha END
+            WHERE candidate_id = ?
+            """,
+            (
+                origin,
+                repair_of,
+                repair_of,
+                composition_key,
+                composition_key,
+                upstream_sha,
+                upstream_sha,
+                candidate_id,
+            ),
+        )
+        detail_parts = [f"origin={origin}"]
+        if repair_of:
+            detail_parts.append(f"repair_of={repair_of}")
+        if composition_key:
+            detail_parts.append(f"composition_key={composition_key}")
+        self._log_event(
+            candidate_id,
+            "tree_branch_selected",
+            stage="propose",
+            status=origin,
+            detail=", ".join(detail_parts),
+        )
+        self._conn.commit()
+
+    def attempted_composition_keys(
+        self,
+        *,
+        upstream_sha: str = "",
+        parent_id: str | None = None,
+    ) -> set[str]:
+        """Return all stepping-stone `composition_key` pairs already attempted under `(upstream_sha, parent_id)`."""
+        rows = self._conn.execute(
+            """
+            SELECT composition_key, upstream_sha, niche_key
+            FROM candidates
+            WHERE parent_id IS ?
+            """,
+            (parent_id,),
+        ).fetchall()
+        keys: set[str] = set()
+        for row in rows:
+            row_up = str(row["upstream_sha"] or "")
+            if upstream_sha and row_up and row_up != upstream_sha:
+                continue
+            comp_key = str(row["composition_key"] or "").strip()
+            if comp_key:
+                keys.add(comp_key)
+                continue
+            niche = str(row["niche_key"] or "").strip()
+            if niche.startswith("(plane=composite,pair=") and niche.endswith(")"):
+                keys.add(niche[len("(plane=composite,pair=") : -1])
+        return keys
+
+    def repair_attempt_counts(
+        self,
+        *,
+        upstream_sha: str = "",
+        parent_id: str | None = None,
+        exclude_candidate_id: str | None = None,
+    ) -> dict[str, int]:
+        """Return how many surgical repair attempts have been spawned per target candidate under `(upstream_sha, parent_id)`."""
+        rows = self._conn.execute(
+            """
+            SELECT candidate_id, repair_of, upstream_sha
+            FROM candidates
+            WHERE parent_id IS ? AND repair_of != ''
+            """,
+            (parent_id,),
+        ).fetchall()
+        counts: dict[str, int] = {}
+        for row in rows:
+            cid = str(row["candidate_id"] or "")
+            if exclude_candidate_id and cid == exclude_candidate_id:
+                continue
+            row_up = str(row["upstream_sha"] or "")
+            if upstream_sha and row_up and row_up != upstream_sha:
+                continue
+            target_id = str(row["repair_of"] or "").strip()
+            if target_id:
+                counts[target_id] = counts.get(target_id, 0) + 1
+        return counts
 
     def evidence_dir(self, candidate_id: str) -> str:
         row = self._conn.execute(

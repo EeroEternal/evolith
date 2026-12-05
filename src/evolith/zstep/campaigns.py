@@ -832,6 +832,15 @@ def resolve_campaign(
     ).selected
 
 
+def find_campaign_for_niche(niche_key: str) -> CampaignSpec | None:
+    """Return the `CampaignSpec` matching `primary_niche_key`, if any."""
+    cleaned = niche_key.strip()
+    for spec in CAMPAIGNS:
+        if spec.primary_niche_key == cleaned:
+            return spec
+    return None
+
+
 def apply_campaign_to_task(task: ZStepRSITask, spec: CampaignSpec | None) -> ZStepRSITask:
     if spec is None:
         return task
