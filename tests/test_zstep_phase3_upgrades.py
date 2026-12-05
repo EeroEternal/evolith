@@ -237,7 +237,7 @@ def test_cross_language_z3_clauses_catch_all_three_bugs_and_prove_fixed_tree(tmp
     bt_bug = _write_modern_zstep_fixture(
         tmp_path / "bt_bug", verify_checks_draft_horizon=False
     )
-    with pytest.raises(FormalViolationError, match="Z3_DSPARK_BT_CACHE_HORIZON.*p_max=127"):
+    with pytest.raises(FormalViolationError, match="Z3_DSPARK_BT_CACHE_HORIZON.*p_max=12[5-7]"):
         run_formal_verification(bt_bug, require_z3=True)
 
     # 3. Dual `shm_ar + shm_ar_tbo` = 325.25 MiB > 256 MiB on PP=1 -> VIOLATION

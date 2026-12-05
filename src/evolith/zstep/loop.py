@@ -227,6 +227,7 @@ class ZStepRSILoop:
         active_task: ZStepRSITask | None = None,
         active_campaign: CampaignSpec | None = None,
         scout_telemetry: str | None = None,
+        allow_scout_probe: bool = False,
         exclude_candidate_id: str | None = None,
         phase_map: StepPhaseMap | None = None,
     ) -> str:
@@ -272,7 +273,7 @@ class ZStepRSILoop:
                 "\nMeasured Stage-1 8-GPU Scout Probe Telemetry (use these real measurements to write your final patch):\n"
                 f"{scout_telemetry}\n"
             )
-        elif task.enable_scout_probe and not task.propose_only:
+        elif allow_scout_probe and task.enable_scout_probe and not task.propose_only:
             scout_section = (
                 "\nOptional Stage-1 Scout Probe Protocol:\n"
                 "- Before editing source files, you MAY emit a read-only GPU microbenchmark script wrapped in "
@@ -791,6 +792,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         blocked,
                         active_task=active_task,
                         active_campaign=active_campaign,
+                        allow_scout_probe=True,
                         exclude_candidate_id=candidate_id,
                     )
                     scout_out = self.proposer.propose(candidate_dir, scout_prompt, evidence_dir)
