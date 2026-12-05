@@ -275,6 +275,79 @@ def compose_patch_pair(base_dir: Path, patch_a: bytes, patch_b: bytes) -> bytes:
 
 
 @dataclass(frozen=True)
+class ComposedSteppingStoneCandidate:
+    """Ready-to-verify orthogonal stepping-stone pair composed in an isolated worktree (AV-3)."""
+
+    pair: SteppingStonePair
+    composed_patch: bytes
+    composition_key: str
+    hypothesis: str
+
+
+def select_and_compose_best_stepping_stone_pair(
+    archive: ZStepArchive,
+    base_dir: Path,
+    *,
+    upstream_sha: str | None = None,
+    parent_id: str | None = None,
+    min_gain: float = 0.015,
+    max_gain: float = 0.0299,
+    max_combined_loc: int = 300,
+    attempted_keys: set[str] | None = None,
+    surface: TargetSurface | None = None,
+) -> ComposedSteppingStoneCandidate | None:
+    """Select the highest-gain unattempted orthogonal stepping-stone pair and compose it cleanly.
+
+    Skips pairs already in `attempted_keys` or pairs whose git diffs conflict on `base_dir`,
+    returning the first cleanly composed candidate ready for full cold Verify.
+    """
+    skip = attempted_keys or set()
+    pairs = find_orthogonal_stepping_stone_pairs(
+        archive,
+        upstream_sha=upstream_sha or "",
+        parent_id=parent_id,
+        min_gain=min_gain,
+        max_gain=max_gain,
+        surface=surface,
+    )
+    if not pairs:
+        return None
+
+    patch_by_id: dict[str, bytes] = {}
+    for row in archive.list_candidates():
+        cid = str(row.get("candidate_id") or "")
+        raw_patch = row.get("patch")
+        if cid and isinstance(raw_patch, (bytes, bytearray)) and raw_patch:
+            patch_by_id[cid] = bytes(raw_patch)
+
+    for pair in pairs:
+        if pair.combined_loc > max_combined_loc:
+            continue
+        comp_key = "+".join(sorted((pair.left_id, pair.right_id)))
+        if comp_key in skip:
+            continue
+        left_patch = patch_by_id.get(pair.left_id)
+        right_patch = patch_by_id.get(pair.right_id)
+        if not left_patch or not right_patch:
+            continue
+        try:
+            combined = compose_patch_pair(base_dir, left_patch, right_patch)
+        except ValueError:
+            continue
+        hypothesis = (
+            f"Orthogonal stepping-stone composition ({pair.left_id} +{pair.left_gain * 100:.2f}% "
+            f"+ {pair.right_id} +{pair.right_gain * 100:.2f}%, est +{pair.additive_gain_estimate * 100:.2f}%)"
+        )
+        return ComposedSteppingStoneCandidate(
+            pair=pair,
+            composed_patch=combined,
+            composition_key=comp_key,
+            hypothesis=hypothesis,
+        )
+    return None
+
+
+@dataclass(frozen=True)
 class PatchCandidateItem:
     """Lightweight descriptor of a locally-verified worker patch for N-way composition."""
 

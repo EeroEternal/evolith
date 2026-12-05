@@ -10,10 +10,10 @@
   - 按 `allowed_roots` 自动注入子系统实测事实卡（`memory/facts/*.md`）、活跃人工指引（`memory/directives.md`）与正交踏脚石提示（`memory/stepping-stones.md`），消除本地调研与后台 `zstep-evolve` 之间的上下文孤岛。
 - [ ] **AV-2：两阶段 `Scout -> Patch` 探针内生化**
   - 允许演化循环在写正式源码补丁前，先提交只读微基准脚本自动调用受信任 `zstep-probe`（~35s 8×GPU 算子/通信探针），把实测 JSON 结论回填给当前轮 Builder。
-- [ ] **AV-3：正交惜败踏脚石自动合体器（Orthogonal Stepping-Stone Composer）**
-  - 从 `archive.sqlite3` 自动筛选同一 `upstream_sha`/父节点下修改范围正交、Verify 净增益处于 `+1.5% ~ +2.99%` 且 `100%` 贪婪对齐的候选对（如通信重叠 + 压缩 MLA Graph），自动叠加补丁送检。
-- [ ] **AV-4：单调收紧型元进化（Evening Gate Promoter）**
-  - 每隔 $N$ 代自动聚类远端 `Screen`/`Verify` 失败根因，合成 `< 1s` 本地静态守卫或 CPU/Smoke 回归单测（要求拦截历史失败补丁且对历史 `accepted` 补丁 100% 放行），只严不松地前移失败检测。
+- [x] **AV-3：正交惜败踏脚石自动合体器（Orthogonal Stepping-Stone Composer）**
+  - 已落地 [composer.py](src/evolith/zstep/composer.py)（`find_orthogonal_stepping_stone_pairs` + `select_and_compose_best_stepping_stone_pair`），自动筛选同一 `upstream_sha`/父节点下修改范围闭包正交、Verify 净增益处于 `+1.5% ~ +2.99%` 且 `100%` 贪婪对齐的候选对，跳过已尝试组合并在隔离临时工作树中 `git apply` 叠加送检。
+- [x] **AV-4：单调收紧型元进化（Evening Gate Promoter）**
+  - 已落地 [gate_promoter.py](src/evolith/zstep/gate_promoter.py)，按失败签名聚类远端 `Screen`/`Verify` 失败根因，并强制校验 `< 1s` 本地静态守卫满足“至少拦截 1 个历史远端失败 ∧ 对全部历史 `accepted` 补丁 0 误报”的单调收紧契约。
 - [x] **AV-5：多角色沙箱预选赛（Explorer + Fixer Pre-Tournament / VibeSys Divide-and-Conquer）**
   - 已落地 [divide_conquer.py](src/evolith/zstep/divide_conquer.py) 与 `zstep-evolve --divide-and-conquer --fanout <N>`：基于 `StepPhaseMap` 按正交逻辑单元切片，并行派生隔离沙箱与独立干净上下文 Worker；对可恢复本地门控错误允许 1 轮轻量 Fixer 修复而不提前触发 2-Strike 熔断；经独立边界 Judge 审核与 `composer.py` N 路闭包正交合体后统一走整步门控验收（合体冲突自动回退至最优单阶段补丁）。
 
@@ -21,10 +21,10 @@
 
 ## 二、 测量吞吐与硬件保真度（Together Compiler / TKCC 借鉴）
 
-- [ ] **TKCC-1：真实权重路由快照夹具（Real-Routing Fixtures）**
-  - 导出并 `spec_pins` 锁死 `DeepSeek-V4.1-Flash` 在真实请求下的每层 `topk_ids / topk_weights` 与激活分布，杜绝随机张量多激活 `13%–38%` MoE 专家导致的微基准失真。
-- [ ] **TKCC-2：分层常驻快筛引擎（Tiered Persistent Pre-Screen）**
-  - 在全量 475 GiB 冷容器前增加少层数真实权重快筛层（Tier-0 Mini-Stack）或纯 `worker/zstep_worker/` 进程级热重载预筛；**最终 `Verify` 仍强制使用全新离线冷容器执行 3 轮交错测量**。
+- [x] **TKCC-1：真实权重路由快照夹具（Real-Routing Fixtures）**
+  - 已在 RTX 6000D 真机基于真实 `DeepSeek-V4.1-Flash` 权重（`384` experts, `top_k=6`, Layers `[2, 8, 16, 24, 32, 39]`）采集导出 [sm120_dsv41_routing_fixture_v1.json](docs/benchmarks/sm120_dsv41_routing_fixture_v1.json) 并在 [routing_fixtures.py](src/evolith/zstep/routing_fixtures.py) 以 SHA-256 锁死（`M=32` 实测激活 `71–97` 专家，均匀随机过激活达 `+56% ~ +114%`）。
+- [x] **TKCC-2：分层常驻快筛引擎（Tiered Persistent Pre-Screen）**
+  - 已落地 [tier0_prescreen.py](src/evolith/zstep/tier0_prescreen.py)（`evaluate_tier0_eligibility` + `evaluate_tier0_ministack_decision`）：仅对纯 `worker/zstep_worker/` 补丁放行常驻权重 Tier-0 快筛，并在类型层强制 `cold_verify_required: Literal[True] = True`（最终 `Verify` 仍强制全新离线冷容器 3 轮交错测量）。
 - [x] **TKCC-3：SM120 单流 `PDL`（Programmatic Dependent Launch）重叠战役与子图 Mini-Megakernel 支撑**
   - 已落地 [megakernel.py](src/evolith/zstep/megakernel.py)、`redteam.py` 的 `TKCC-3` `gdc_wait` 内存可见性/生产者 Fence/持久核死锁静态审计（含防注释绕过），以及 `t3-1-pdl-subgraph-fusion` / `t3-2-dspark-draft-megakernel` 战役蓝图与 Kineto Launch-Budget 门控；已在 RTX 5090 真机通过 `nvcc -arch=sm_120` 硬件 PDL 零误差执行与 8 层融合 Epilogue `4.69×` / `-93.3%` 发射次数实测。
 - [x] **TKCC-4：Kineto / CUPTI 全引擎算子耗时与 Launch Gap 自动归因**

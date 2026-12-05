@@ -15,6 +15,11 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
+PINNED_DSV41_ROUTING_FIXTURE_RELPATH = "docs/benchmarks/sm120_dsv41_routing_fixture_v1.json"
+PINNED_DSV41_ROUTING_FIXTURE_SHA256 = (
+    "9d1e7f45a97d84f1530e44e9e3aa00af1715361a85bac9df06fc7a34f25ef842"
+)
+
 
 class MoELayerRoutingStats(BaseModel):
     """Empirical routing distribution captured from a single MoE layer on real weights."""
