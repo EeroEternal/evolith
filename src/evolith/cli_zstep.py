@@ -163,6 +163,18 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             max=2,
             help="Lightweight fresh-context Fixer retries per failing phase worker (default: 1).",
         ),
+        no_tree_search: bool = typer.Option(
+            False,
+            "--no-tree-search",
+            help="Disable 3-branch tree search (Auto-Compose + Surgical Repair + Explore) and run linear exploration only.",
+        ),
+        max_repairs: int | None = typer.Option(
+            None,
+            "--max-repairs",
+            min=0,
+            max=3,
+            help="Maximum surgical repair child attempts per promising single-boundary failure (default: 1).",
+        ),
     ) -> None:
         """Run isolated zstep source evolution; no deployment or upstream commit occurs."""
         from evolith.zstep.archive import ZStepArchive
@@ -194,6 +206,8 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 "divide_and_conquer": divide_and_conquer,
                 "fanout": fanout,
                 "fanout_max_fix_attempts": fanout_fix_attempts,
+                "enable_tree_search": not no_tree_search,
+                "max_repairs_per_candidate": max_repairs,
             },
         )
         with ZStepArchive(task.state_dir / "archive.sqlite3") as archive:
