@@ -4,7 +4,14 @@ Envelope Failure Log, and Declarative Surface / Action Ladder analysis.
 
 from __future__ import annotations
 
-from evolith.core.envelope import EnvelopeFailureLog, EnvelopeGap, EnvelopeGapCategory
+from evolith.core.envelope import (
+    CapabilityUnlockRFC,
+    EnvelopeFailureLog,
+    EnvelopeGap,
+    EnvelopeGapCategory,
+    save_capability_unlock_rfcs,
+    synthesize_capability_unlock_rfcs,
+)
 from evolith.core.guard_dsl import (
     DeclarativeGuardSpec,
     DistilledGuardRegistry,
@@ -92,6 +99,7 @@ __all__ = [
     "ActionRung",
     "BackendCellMeasurement",
     "BlastRadiusPlan",
+    "CapabilityUnlockRFC",
     "CausalEvidenceKind",
     "ConfigBindingMode",
     "ConfigKeyDecl",
@@ -156,6 +164,8 @@ __all__ = [
     "parse_ptxas_verbose_log",
     "recommend_attention_register_strategy",
     "run_protocol_verification_suite",
+    "save_capability_unlock_rfcs",
     "save_distilled_guards",
+    "synthesize_capability_unlock_rfcs",
     "verify_guard_self_test",
 ]

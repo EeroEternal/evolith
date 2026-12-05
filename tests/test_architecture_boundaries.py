@@ -192,7 +192,6 @@ LEGACY_ESCAPE_HATCH_BUDGET: dict[str, int] = {
     "cli_zstep.py": 1,
     "lab/zstep_sail_bench.py": 2,
     "workbench/gpu_daemon.py": 2,
-    "zstep/campaigns.py": 1,
     "zstep/composer.py": 8,
     "zstep/dispatch_verifier.py": 1,
     "zstep/gates.py": 6,

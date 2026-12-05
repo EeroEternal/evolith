@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -19,7 +20,7 @@ class WorkloadBottleneckObservation:
 
 @dataclass(frozen=True)
 class ArchivedNicheOutcome:
-    """Aggregated historical archive outcomes for a campaign niche."""
+    """Aggregated historical archive outcomes & GPU-hour economics for a campaign niche."""
 
     niche_key: str
     attempts: int
@@ -27,6 +28,10 @@ class ArchivedNicheOutcome:
     rejected: int
     best_gain: float
     mean_gain: float
+    near_misses: int = 0
+    empirical_trials: int = 0
+    total_gpu_hours: float = 0.0
+    mean_gpu_hours: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -482,13 +487,34 @@ def summarize_archive_outcomes(
             if str(item.get("status", ""))
             in ("local_rejected", "screen_rejected", "verify_rejected", "failed")
         )
+        empirical_trials = sum(
+            1
+            for item in items
+            if str(item.get("status", ""))
+            in ("accepted", "screen_rejected", "verify_rejected")
+        )
+        near_misses = sum(
+            1
+            for item in items
+            if str(item.get("status", "")) == "verify_rejected"
+            and isinstance(item.get("geomean_gain"), (int, float))
+            and float(item["geomean_gain"]) >= 0.015
+        )
         gains = [
             float(item["geomean_gain"])
             for item in items
             if isinstance(item.get("geomean_gain"), (int, float))
         ]
+        gpu_h_vals = [
+            max(0.0, float(item["gpu_hours"]))
+            for item in items
+            if isinstance(item.get("gpu_hours"), (int, float))
+        ]
         best_gain = max(gains) if gains else 0.0
         mean_gain = (sum(gains) / len(gains)) if gains else 0.0
+        total_gpu_h = round(sum(gpu_h_vals), 6)
+        denom_trials = max(1, empirical_trials) if total_gpu_h > 0.0 else 0
+        mean_gpu_h = round(total_gpu_h / float(denom_trials), 6) if denom_trials > 0 else 0.0
         summaries[niche] = ArchivedNicheOutcome(
             niche_key=niche,
             attempts=len(items),
@@ -496,6 +522,10 @@ def summarize_archive_outcomes(
             rejected=rejected,
             best_gain=best_gain,
             mean_gain=mean_gain,
+            near_misses=near_misses,
+            empirical_trials=empirical_trials,
+            total_gpu_hours=total_gpu_h,
+            mean_gpu_hours=mean_gpu_h,
         )
     return summaries
 
@@ -609,12 +639,41 @@ def extract_workload_observations(
     return observations
 
 
+def _compute_empirical_roi_adjustment(
+    hist: ArchivedNicheOutcome | None,
+    *,
+    is_falsified_niche: bool = False,
+) -> tuple[float, float]:
+    """Compute `(archive_adjustment, gpu_hour_efficiency_scale)` from second-order archive telemetry."""
+    eff_scale = 1.0
+    if hist is not None and hist.mean_gpu_hours > 0.0:
+        eff_scale = max(0.5, min(2.0, 2.0 / max(0.5, hist.mean_gpu_hours)))
+
+    adj = 0.0
+    if hist is not None and hist.attempts > 0:
+        if hist.accepted > 0 and hist.best_gain > 0.0:
+            denom = max(1, hist.empirical_trials or hist.attempts)
+            accept_rate = hist.accepted / float(denom)
+            adj = min(0.35, hist.best_gain * 2.0 * eff_scale) * accept_rate
+        elif hist.near_misses > 0 and hist.best_gain > 0.0:
+            # Preserve positive stepping-stone momentum (`+1.5%..+2.99%`) for surgical polish
+            adj = min(0.15, max(0.02, hist.best_gain * 3.0)) * min(1.25, eff_scale)
+        elif hist.rejected >= 2 and hist.accepted == 0:
+            burn_scale = 1.0 + min(1.0, hist.total_gpu_hours / 8.0)
+            adj = -min(0.55, 0.15 * hist.rejected * burn_scale)
+
+    if is_falsified_niche:
+        adj -= 0.35
+    return adj, round(eff_scale, 4)
+
+
 def select_campaign(
     campaign_selector: str,
     blocked_niches: dict[str, list[str]] | None = None,
     *,
     observations: list[WorkloadBottleneckObservation] | None = None,
     archive_outcomes: dict[str, ArchivedNicheOutcome] | None = None,
+    falsified_niches: Collection[str] = (),
 ) -> CampaignSelectionDecision:
     """
     Selects a campaign and records why it won (or reports an explicit capability gap
@@ -646,8 +705,9 @@ def select_campaign(
 
     obs_list = [o for o in (observations or []) if o.measured_cost_share > 0.0]
     outcomes = archive_outcomes or {}
+    falsified_set = {n.strip() for n in falsified_niches if n.strip()}
 
-    if not obs_list and not outcomes:
+    if not obs_list and not outcomes and not falsified_set:
         winner = available[0]
         return CampaignSelectionDecision(
             selected=winner,
@@ -660,6 +720,7 @@ def select_campaign(
                     "campaign_id": spec.campaign_id,
                     "workload_score": 0.0,
                     "archive_adjustment": 0.0,
+                    "gpu_efficiency_scale": 1.0,
                     "total_score": 0.0,
                     "matched_bottlenecks": [],
                 }
@@ -695,31 +756,30 @@ def select_campaign(
                 "reason": gap_reason,
             }
 
-    scored: list[tuple[float, float, int, CampaignSpec, dict[str, object]]] = []
+    scored: list[tuple[float, float, int, CampaignSpec, dict[str, object], list[str]]] = []
     for idx, spec in enumerate(available):
         matched = [o for o in obs_list if o.bottleneck_key in spec.target_bottlenecks]
+        matched_keys = [o.bottleneck_key for o in matched]
         workload_score = sum(o.measured_cost_share for o in matched)
         hist = outcomes.get(spec.primary_niche_key)
-        archive_adj = 0.0
-        if hist is not None and hist.attempts > 0:
-            if hist.accepted > 0 and hist.best_gain > 0.0:
-                accept_rate = hist.accepted / hist.attempts
-                archive_adj = min(0.25, hist.best_gain * 2.0) * accept_rate
-            elif hist.rejected >= 2 and hist.accepted == 0:
-                archive_adj = -min(0.45, 0.15 * hist.rejected)
+        archive_adj, eff_scale = _compute_empirical_roi_adjustment(
+            hist,
+            is_falsified_niche=(spec.primary_niche_key in falsified_set),
+        )
         total_score = workload_score + archive_adj
         entry: dict[str, object] = {
             "campaign_id": spec.campaign_id,
             "workload_score": round(workload_score, 4),
             "archive_adjustment": round(archive_adj, 4),
+            "gpu_efficiency_scale": eff_scale,
             "total_score": round(total_score, 4),
-            "matched_bottlenecks": [o.bottleneck_key for o in matched],
+            "matched_bottlenecks": matched_keys,
         }
-        scored.append((total_score, workload_score, -idx, spec, entry))
+        scored.append((total_score, workload_score, -idx, spec, entry, matched_keys))
 
     scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     ranked_entries = tuple(item[4] for item in scored)
-    best_total, best_workload, _, winner, winner_entry = scored[0]
+    best_total, best_workload, _, winner, winner_entry, winner_matched = scored[0]
 
     # If workload observations exist and NO unblocked campaign matches ANY measured bottleneck,
     # report the capability gap explicitly instead of fabricating an unrelated campaign target.
@@ -734,7 +794,7 @@ def select_campaign(
             capability_gap=capability_gap,
         )
 
-    matched_str = ", ".join(winner_entry["matched_bottlenecks"]) or "archive_outcomes"  # type: ignore[arg-type]
+    matched_str = ", ".join(winner_matched) or "archive_outcomes"
     rationale = (
         f"selected `{winner.campaign_id}` (total_score={best_total:+.4f}, "
         f"workload_score={best_workload:.4f}, archive_adjustment={winner_entry['archive_adjustment']:+.4f}, "
@@ -756,6 +816,7 @@ def resolve_campaign(
     *,
     observations: list[WorkloadBottleneckObservation] | None = None,
     archive_outcomes: dict[str, ArchivedNicheOutcome] | None = None,
+    falsified_niches: Collection[str] = (),
 ) -> CampaignSpec | None:
     """
     Resolves a campaign selector (`'none'`, `'auto'`, or a campaign ID/alias like `'t1-1'`).
@@ -767,6 +828,7 @@ def resolve_campaign(
         blocked_niches,
         observations=observations,
         archive_outcomes=archive_outcomes,
+        falsified_niches=falsified_niches,
     ).selected
 
 

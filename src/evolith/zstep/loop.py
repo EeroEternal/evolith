@@ -8,6 +8,12 @@ import time
 from typing import Any
 import uuid
 
+from evolith.core.envelope import (
+    EnvelopeGap,
+    EnvelopeGapCategory,
+    save_capability_unlock_rfcs,
+    synthesize_capability_unlock_rfcs,
+)
 from evolith.core.knowledge import (
     FactLedger,
     distill_fact_from_regime_seesaw,
@@ -15,6 +21,7 @@ from evolith.core.knowledge import (
     distill_facts_from_two_strike_niches,
 )
 from evolith.hardware import resolve_skill_pack
+from evolith.models import EvolutionPlane
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.campaigns import (
     CampaignSpec,
@@ -65,6 +72,7 @@ from evolith.zstep.profiling import (
 from evolith.zstep.proposer import build_proposer, parse_proposal_metadata
 from evolith.zstep.redteam import (
     PremiseStrikeError,
+    RedTeamRejectedError,
     compute_spec_pins,
     run_redteam_gate,
 )
@@ -716,13 +724,39 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         encoding="utf-8",
                     )
                 archive_outcomes = summarize_archive_outcomes(self.archive.list_candidates())
+                falsified_niches: set[str] = set()
+                if self.task.enable_second_order_distillation:
+                    k_ledger = FactLedger(self.task.knowledge_dir)
+                    for f_item in (
+                        *k_ledger.load_frozen_snapshot().facts,
+                        *k_ledger.load_session_deltas(),
+                    ):
+                        if f_item.subject_key.startswith("low_roi_niche."):
+                            falsified_niches.add(f_item.subject_key[len("low_roi_niche.") :])
                 campaign_decision = select_campaign(
                     self.task.campaign,
                     blocked,
                     observations=workload_obs,
                     archive_outcomes=archive_outcomes,
+                    falsified_niches=falsified_niches,
                 )
                 active_campaign = campaign_decision.selected
+                if campaign_decision.capability_gap is not None:
+                    gap_dict = campaign_decision.capability_gap
+                    self.archive.record_envelope_gap(
+                        EnvelopeGap(
+                            candidate_id=candidate_id,
+                            target_engine="zstep",
+                            plane=EvolutionPlane.L1_KERNEL,
+                            category=EnvelopeGapCategory.UNSUPPORTED_BOTTLENECK_OP,
+                            blocked_by_boundary=str(gap_dict.get("bottleneck_key") or "unknown"),
+                            attempted_optimization=str(gap_dict.get("reason") or campaign_decision.rationale),
+                            observed_bottleneck_share=float(
+                                gap_dict.get("measured_cost_share") or 0.0
+                            ),
+                            required_rung="add_campaign_surface",
+                        )
+                    )
                 if (
                     self.task.campaign.strip().lower() == "auto"
                     and active_campaign is None
@@ -1068,6 +1102,33 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         "screen": CandidateStatus.SCREEN_REJECTED,
                     }.get(stage, CandidateStatus.FAILED)
                 costs.finish(status.value, error=str(error))
+                if isinstance(error, RedTeamRejectedError) and (
+                    "Coordinator-pinned spec file" in str(error)
+                    or "outside allowed_roots" in str(error)
+                ):
+                    top_share = (
+                        max((o.measured_cost_share for o in workload_obs), default=0.10)
+                        if "workload_obs" in locals()
+                        else 0.10
+                    )
+                    touched = (
+                        patch_stats.changed_files if "patch_stats" in locals() else ()
+                    )
+                    self.archive.record_envelope_gap(
+                        EnvelopeGap(
+                            candidate_id=candidate_id,
+                            target_engine="zstep",
+                            plane=EvolutionPlane.L2_SCHEDULER,
+                            category=EnvelopeGapCategory.PINNED_CONTRACT_BOUNDARY,
+                            blocked_by_boundary=(
+                                touched[0] if touched else "pinned_spec_contract"
+                            ),
+                            attempted_optimization=str(error)[:240],
+                            observed_bottleneck_share=min(1.0, max(0.0, top_share)),
+                            required_rung="human_contract_extension",
+                            files_involved=touched,
+                        )
+                    )
                 self._write_failure(evidence_dir, error)
                 self.archive.finish_candidate(
                     candidate_id, status, str(evidence_dir), str(error)
@@ -1193,6 +1254,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             compaction.model_dump_json(indent=2) + "\n",
             encoding="utf-8",
         )
+        rfcs = synthesize_capability_unlock_rfcs(self.archive.list_envelope_gaps())
+        if rfcs:
+            save_capability_unlock_rfcs(
+                rfcs,
+                self.task.state_dir / "capability-unlock-rfcs.json",
+            )
 
     def resume(self, candidate_id: str) -> CandidateStatus:
         """

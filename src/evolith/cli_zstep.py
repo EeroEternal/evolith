@@ -1336,6 +1336,10 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         import hashlib
         import json
 
+        from evolith.core.envelope import (
+            save_capability_unlock_rfcs,
+            synthesize_capability_unlock_rfcs,
+        )
         from evolith.core.guard_dsl import DeclarativeGuardSpec
         from evolith.core.knowledge import (
             FactLedger,
@@ -1373,6 +1377,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         db_path = sdir / "archive.sqlite3"
         promo_dict: dict[str, object] | None = None
         promoted_ids: tuple[str, ...] = ()
+        rfc_dicts: list[dict[str, object]] = []
         if db_path.is_file() or extra_specs:
             with ZStepArchive(db_path) as archive:
                 upstream_dir = Path.cwd() / "targets/zstep/upstream"
@@ -1385,6 +1390,12 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 )
                 promo_dict = promo.model_dump(mode="json")
                 promoted_ids = promo.promoted_rule_ids
+                rfcs = synthesize_capability_unlock_rfcs(archive.list_envelope_gaps())
+                if rfcs:
+                    save_capability_unlock_rfcs(
+                        rfcs, sdir / "capability-unlock-rfcs.json"
+                    )
+                    rfc_dicts = [r.model_dump(mode="json") for r in rfcs]
 
         compaction_dict: dict[str, object] | None = None
         if compact_epoch:
@@ -1402,6 +1413,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "session_delta_count": len(ledger.load_session_deltas()),
             "guard_promotion": promo_dict,
             "epoch_compaction": compaction_dict,
+            "capability_unlock_rfcs": rfc_dicts,
         }
         if out_json is not None:
             out_json.parent.mkdir(parents=True, exist_ok=True)
