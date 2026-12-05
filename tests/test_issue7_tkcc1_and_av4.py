@@ -75,6 +75,26 @@ def test_tkcc1_routing_fixture_pin_and_skew_fidelity(tmp_path: Path) -> None:
         load_and_verify_routing_fixture(out_path, expected_sha256=pinned_sha)
 
 
+def test_tkcc1_pinned_real_dsv41_routing_fixture_integrity_and_skew() -> None:
+    from evolith.zstep.routing_fixtures import (
+        PINNED_DSV41_ROUTING_FIXTURE_RELPATH,
+        PINNED_DSV41_ROUTING_FIXTURE_SHA256,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    fixture_path = repo_root / PINNED_DSV41_ROUTING_FIXTURE_RELPATH
+    fixture = load_and_verify_routing_fixture(
+        fixture_path,
+        expected_sha256=PINNED_DSV41_ROUTING_FIXTURE_SHA256,
+    )
+    assert fixture.model_family == "deepseek_v41"
+    assert fixture.num_experts == 384
+    assert fixture.top_k == 6
+    assert [layer.layer_idx for layer in fixture.layers] == [2, 8, 16, 24, 32, 39]
+    distortion = measure_uniform_overactivation_ratio(fixture.layer(2), num_tokens=32, seed=2026, trials=8)
+    assert distortion["uniform_overactivation_pct"] >= 40.0
+
+
 def test_av4_evening_gate_promoter_enforces_monotonic_hardening() -> None:
     samples = [
         HistoricalPatchSample(
