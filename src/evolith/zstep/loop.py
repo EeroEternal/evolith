@@ -62,6 +62,7 @@ from evolith.zstep.remote import (
     RemotePreflightError,
     ZStepRemoteRunner,
 )
+from evolith.zstep.stage_costs import StageCostLedger
 from evolith.zstep.task import CandidateStatus, PatchStats, ZStepRSITask
 from evolith.zstep.trace_conformance import verify_trace_conformance
 from evolith.zstep.workspace import ZStepWorkspace
@@ -597,6 +598,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             )
             stage = "propose"
             try:
+                _ws = int(self.task.resolved_hardware_profile().world_size)
+            except Exception:  # noqa: BLE001 - bookkeeping must never block a candidate
+                _ws = 1
+            costs = StageCostLedger(evidence_dir, candidate_id, _ws)
+            costs.begin("propose")
+            try:
                 blocked = self.archive.blocked_niches(
                     strike_limit=self.task.premise_strike_limit,
                     parent_id=parent_id,
@@ -924,6 +931,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 )
 
                 stage = "local"
+                costs.begin("build_local_gates")
                 if effective_niche_key in blocked:
                     prior = blocked[effective_niche_key]
                     raise PremiseStrikeError(
@@ -941,15 +949,19 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 )
                 if self.task.propose_only:
                     self.archive.update_stage(candidate_id, "preflight")
+                    costs.finish(CandidateStatus.PROPOSED.value)
                     statuses.append(CandidateStatus.PROPOSED)
                     continue
                 stage = "preflight"
+                costs.begin("preflight")
                 self.remote.preflight()
                 if active_task.enable_gpu_smoke and hasattr(self.remote, "gpu_smoke"):
                     stage = "screen"
+                    costs.begin("gpu_smoke")
                     self.remote.gpu_smoke(candidate_id, candidate_archive)
                 if active_task.hot_prescreen_script is not None and hasattr(self.remote, "run_probe"):
                     stage = "screen"
+                    costs.begin("hot_prescreen")
                     self._run_hot_prescreen_and_gate(
                         candidate_id,
                         candidate_archive,
@@ -959,10 +971,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 baseline_screen: Path | None = None
                 if hasattr(self.remote, "screen_baseline"):
                     stage = "baseline_screen"
+                    costs.begin("baseline_screen")
                     baseline_screen = self.remote.screen_baseline(
                         baseline_hash, baseline_archive
                     )
                 stage = "screen"
+                costs.begin("screen")
                 self.archive.update_stage(candidate_id, "screen")
                 self._run_screen_and_gate(
                     candidate_id,
@@ -972,6 +986,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     active_task=active_task,
                 )
                 stage = "verify"
+                costs.begin("cold_verify")
                 self.archive.update_stage(candidate_id, "verify")
                 final_status = self._finalize_verification(
                     candidate_id,
@@ -983,6 +998,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     active_task=active_task,
                     expected_baseline_hash=baseline_hash,
                 )
+                costs.finish(final_status.value)
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(final_status)
             except Exception as error:
@@ -999,6 +1015,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         "local": CandidateStatus.LOCAL_REJECTED,
                         "screen": CandidateStatus.SCREEN_REJECTED,
                     }.get(stage, CandidateStatus.FAILED)
+                costs.finish(status.value, error=str(error))
                 self._write_failure(evidence_dir, error)
                 self.archive.finish_candidate(
                     candidate_id, status, str(evidence_dir), str(error)

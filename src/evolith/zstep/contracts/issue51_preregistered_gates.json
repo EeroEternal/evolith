@@ -1,0 +1,50 @@
+{
+  "contract": {
+    "frozen_before": "any incumbent-vs-candidate measurement for issue #51",
+    "hot_screen_agreement": {
+      "max_correctness_disagreements": 0,
+      "min_paired_candidates": 10,
+      "min_winner_agreement": 0.8,
+      "schema_version": "evolith.hot_screen_agreement.v1"
+    },
+    "issue": "EeroEternal/evolith#51",
+    "measurement_protocol": {
+      "arm_order": "alternating ABAB... per round, incumbent = current approved zstep main",
+      "client_gap_is_not_device_token_time": true,
+      "no_winner_policy": "archive negative result; thresholds are never lowered",
+      "same_host_serial": true,
+      "workload": "frozen JSONL trace (tools/issue51/make_mixed_trace.py), sha256 recorded per run"
+    },
+    "policy_execution_evidence": {
+      "negative_controls_fail_closed": [
+        "zero_target_requests",
+        "missing_participating_rank",
+        "baseline_audit_only"
+      ],
+      "require_full_rank_coverage": true,
+      "require_merged_schema": "zstep.exec_audit.merged.v2",
+      "serving_stage_only": true
+    },
+    "retained_historical_gates": {
+      "goodput": "ttft:2000 tpot:50 (docs/16), reported and still required",
+      "matrix": "zstep docs/17 39-cell matrix",
+      "max_p99_itl_regression": 0.05,
+      "max_tpot_regression": 0.05,
+      "max_ttft_regression": 0.05
+    },
+    "schema_version": "evolith.issue51.preregistration.v1",
+    "stall_gate": {
+      "max_failed_requests": 0,
+      "max_p99_itl_regression": 0.05,
+      "max_stalled_short_ratio_increase_pp": 1.0,
+      "min_long_requests_per_round": 10,
+      "min_rounds_per_arm": 3,
+      "min_short_gaps_per_round": 5000,
+      "min_short_requests_per_round": 100,
+      "schema_version": "evolith.stall_gate.v1",
+      "short_max_input_tokens": 4096,
+      "stall_gap_ms": 1000.0
+    }
+  },
+  "sha256": "d20e1b38f4e661a3a2bdb17e7f66c9895f9d45cebf98eebe2859f9604c726f76"
+}
