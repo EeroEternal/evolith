@@ -18,7 +18,7 @@ from evolith.zstep.campaigns import (
     select_campaign,
     summarize_archive_outcomes,
 )
-from evolith.zstep.composer import extract_and_validate_scout_probe
+from evolith.zstep.composer import execute_stage1_scout_probe
 from evolith.zstep.dispatch_verifier import run_dispatch_verification
 from evolith.zstep.divide_conquer import (
     JudgeCallback,
@@ -792,22 +792,18 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         exclude_candidate_id=candidate_id,
                     )
                     scout_out = self.proposer.propose(candidate_dir, scout_prompt, evidence_dir)
-                    scout_script = extract_and_validate_scout_probe(scout_out)
-                    if scout_script is not None:
-                        scout_py = evidence_dir / "scout_probe.py"
-                        scout_json = evidence_dir / "scout-probe.json"
-                        scout_py.write_text(scout_script, encoding="utf-8")
-                        self.remote.run_probe(
-                            f"{candidate_id}-scout",
-                            baseline_archive,
-                            scout_py,
-                            scout_json,
-                        )
-                        scout_telemetry = scout_json.read_text(encoding="utf-8")[:6000]
-                        shutil.rmtree(candidate_dir, ignore_errors=True)
-                        candidate_dir = self.workspace.create_candidate(
-                            candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
-                        )
+                    scout_outcome = execute_stage1_scout_probe(
+                        candidate_id=candidate_id,
+                        proposer_output=scout_out,
+                        baseline_archive=baseline_archive,
+                        evidence_dir=evidence_dir,
+                        run_probe_fn=self.remote.run_probe,
+                    )
+                    scout_telemetry = scout_outcome.telemetry
+                    shutil.rmtree(candidate_dir, ignore_errors=True)
+                    candidate_dir = self.workspace.create_candidate(
+                        candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
+                    )
                 skill_pack = resolve_skill_pack(
                     hw.gpu_arch, project_root=active_task.project_root
                 )
