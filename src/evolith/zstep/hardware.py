@@ -11,9 +11,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from evolith.core.topology import PrecisionTrack
+from evolith.core.topology import PrecisionTrack, TopologySpec
+from evolith.hardware import AcceleratorSpec, resolve_accelerator_by_arch
 
 
 class BenchmarkProfile(BaseModel):
@@ -123,7 +124,9 @@ BUILTIN_BENCHMARK_PROFILES: dict[str, BenchmarkProfile] = {
 }
 
 
-class HardwareProfile(BaseModel):
+class ZStepDeploymentProfile(BaseModel):
+    """Composes chip microarchitecture (`AcceleratorSpec`) with deployment topology (`TopologySpec`)."""
+
     profile_id: str = "sm120-8x6000d-tp8"
     gpu_name: str = "NVIDIA RTX 6000D"
     gpu_arch: str = "sm120"
@@ -132,6 +135,7 @@ class HardwareProfile(BaseModel):
     dp_size: int = Field(default=1, ge=1)
     tp_size: int = Field(default=8, ge=1)
     pp_size: int = Field(default=1, ge=1)
+    ep_size: int = Field(default=1, ge=1)
     numa_nodes: int = Field(default=2, ge=1)
     vram_per_gpu_mib: int = Field(default=85651, ge=1024)
     interconnect: Literal[
@@ -149,11 +153,38 @@ class HardwareProfile(BaseModel):
     max_pp1_pxb_bytes: int = 256 * 1024 * 1024
     max_pp2_pxb_bytes: int = 384 * 1024 * 1024
 
-    def canonical_hardware_spec(self):
-        """Bridge zstep's topology preset to the orthogonal `evolith.hardware` registry."""
-        from evolith.hardware import resolve_hardware_by_arch
+    @model_validator(mode="after")
+    def _validate_parallel_product(self) -> ZStepDeploymentProfile:
+        expected_world = self.dp_size * self.tp_size * self.pp_size
+        if self.world_size != expected_world:
+            raise ValueError(
+                f"ZStepDeploymentProfile `{self.profile_id}` world_size={self.world_size} "
+                f"must equal dp_size*tp_size*pp_size ({self.dp_size}*{self.tp_size}*{self.pp_size}={expected_world})"
+            )
+        return self
 
-        return resolve_hardware_by_arch(self.gpu_arch)
+    def topology_spec(self) -> TopologySpec:
+        """Return the engine-agnostic `TopologySpec` for this deployment profile."""
+        return TopologySpec(
+            dp_size=self.dp_size,
+            tp_size=self.tp_size,
+            pp_size=self.pp_size,
+            ep_size=self.ep_size,
+            numa_nodes=self.numa_nodes,
+            interconnect=self.interconnect,
+            decode_pipeline_1f1b=self.decode_pipeline_1f1b,
+        )
+
+    def canonical_accelerator_spec(self) -> AcceleratorSpec:
+        """Resolve the canonical `AcceleratorSpec` from `evolith.hardware`."""
+        return resolve_accelerator_by_arch(self.gpu_arch)
+
+    def canonical_hardware_spec(self) -> AcceleratorSpec:
+        """Bridge zstep's deployment preset to the orthogonal `evolith.hardware` registry."""
+        return self.canonical_accelerator_spec()
+
+
+HardwareProfile = ZStepDeploymentProfile
 
 
 BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {

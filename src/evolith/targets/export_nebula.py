@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from evolith.lab.zstep_sail import SailPolicy
+from evolith.targets.zstep.sail import SailPolicy
 from evolith.targets.registry import EvolutionProfile, load_profile
 from evolith.targets.zstep.sm120 import Sm120Policy
 

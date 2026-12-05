@@ -94,6 +94,85 @@ class InterconnectTier(StrEnum):
     HOST_MAPPED_ONLY = "host_mapped_only"  # Zero peer BAR1 P2P (`CNS` / IOMMU isolated)
 
 
+class IslandTopologySpec(BaseModel):
+    """Parallelism layout for a colocated pool or a disaggregated Prefill/Decode island."""
+
+    island_id: str
+    role: str = "colocated"  # "colocated" | "prefill" | "decode"
+    dp_size: int = Field(default=1, ge=1)
+    tp_size: int = Field(default=8, ge=1)
+    pp_size: int = Field(default=1, ge=1)
+    ep_size: int = Field(default=1, ge=1)
+    numa_nodes: int = Field(default=1, ge=1)
+    interconnect: str = "pcie_pxb_dual_numa"
+
+    @property
+    def world_size(self) -> int:
+        return self.dp_size * self.tp_size * self.pp_size
+
+
+class TopologySpec(BaseModel):
+    """Deployment parallelism & interconnect specification decoupled from chip microarchitecture."""
+
+    dp_size: int = Field(default=1, ge=1)
+    tp_size: int = Field(default=8, ge=1)
+    pp_size: int = Field(default=1, ge=1)
+    ep_size: int = Field(default=1, ge=1)
+    numa_nodes: int = Field(default=2, ge=1)
+    interconnect: str = "pcie_pxb_dual_numa"
+    decode_pipeline_1f1b: bool = False
+    prefill_island: IslandTopologySpec | None = None
+    decode_island: IslandTopologySpec | None = None
+    kv_transfer_transport: str = "colocated"  # "colocated" | "rdma_rc" | "pcie_p2p" | "host_dram_ring"
+    kv_transfer_gbps: float = Field(default=0.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_disaggregated_pair(self) -> TopologySpec:
+        if (self.prefill_island is None) != (self.decode_island is None):
+            raise ValueError(
+                "Disaggregated TopologySpec requires both `prefill_island` and `decode_island` to be set together"
+            )
+        if self.prefill_island is not None and self.kv_transfer_transport == "colocated":
+            raise ValueError(
+                "Disaggregated TopologySpec must specify a non-'colocated' `kv_transfer_transport`"
+            )
+        return self
+
+    @property
+    def is_disaggregated(self) -> bool:
+        return self.prefill_island is not None and self.decode_island is not None
+
+    @property
+    def world_size(self) -> int:
+        return self.dp_size * self.tp_size * self.pp_size
+
+    @property
+    def total_devices(self) -> int:
+        if self.is_disaggregated:
+            assert self.prefill_island is not None and self.decode_island is not None
+            return self.prefill_island.world_size + self.decode_island.world_size
+        return self.world_size
+
+    def summary_tag(self) -> str:
+        if self.is_disaggregated:
+            assert self.prefill_island is not None and self.decode_island is not None
+            p = self.prefill_island
+            d = self.decode_island
+            return (
+                f"disagg[P:dp{p.dp_size}tp{p.tp_size}pp{p.pp_size}"
+                f"+D:dp{d.dp_size}tp{d.tp_size}pp{d.pp_size}@{self.kv_transfer_transport}]"
+            )
+        parts: list[str] = []
+        if self.dp_size > 1:
+            parts.append(f"dp{self.dp_size}")
+        if self.pp_size > 1:
+            parts.append(f"pp{self.pp_size}")
+        parts.append(f"tp{self.tp_size}")
+        if self.ep_size > 1:
+            parts.append(f"ep{self.ep_size}")
+        return "".join(parts)
+
+
 class HardwareTopologySnapshot(BaseModel):
     """Runtime-probed accelerator & interconnect facts for any GPU cluster node."""
 

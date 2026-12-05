@@ -93,11 +93,21 @@ from evolith.core.surface import (
     are_patches_closure_orthogonal,
     default_zstep_surface,
 )
+from evolith.core.patch_safety import (
+    SEVEN_BOUNDARY_CATEGORIES,
+    PatchStats,
+    RedTeamFinding,
+    RedTeamReport,
+    scan_patch_boundaries,
+    scan_pdl_and_megakernel_safety,
+)
 from evolith.core.topology import (
     HardwareTopologySnapshot,
     InterconnectTier,
+    IslandTopologySpec,
     LossyQualityGateSpec,
     PrecisionTrack,
+    TopologySpec,
 )
 
 __all__ = [
@@ -129,11 +139,13 @@ __all__ = [
     "IdentityDiff",
     "InterconnectTier",
     "InvalidationFingerprint",
+    "IslandTopologySpec",
     "KernelRegisterAudit",
     "KvPrefixSpecLedger",
     "LossyQualityGateSpec",
     "MultiRegimeLedger",
     "MultiRegimeTargetScore",
+    "PatchStats",
     "PiecewiseDispatchPlan",
     "PiecewisePolicySynthesizer",
     "PiecewiseRule",
@@ -141,11 +153,15 @@ __all__ = [
     "ProtocolSuiteReport",
     "ProtocolTrace",
     "REGISTER_RECYCLING_PRIORS_CATALOG",
+    "RedTeamFinding",
+    "RedTeamReport",
     "RegimeOperatorShare",
+    "SEVEN_BOUNDARY_CATEGORIES",
     "SM120_REGISTER_RECYCLING_PRIORS",
     "StateResourceDecl",
     "SystemIdentity",
     "TargetSurface",
+    "TopologySpec",
     "UnitDecl",
     "WorkbenchTxParticipant",
     "WorkloadRegime",
@@ -174,6 +190,8 @@ __all__ = [
     "run_protocol_verification_suite",
     "save_capability_unlock_rfcs",
     "save_distilled_guards",
+    "scan_patch_boundaries",
+    "scan_pdl_and_megakernel_safety",
     "synthesize_capability_unlock_rfcs",
     "verify_guard_self_test",
 ]

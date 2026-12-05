@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from evolith.lab.zstep_sail import (
+from evolith.targets.base import TargetRegistration
+from evolith.targets.registry import register_target
+from evolith.targets.zstep.sail_evolution import (
     DEFAULT_SAIL_CONTAINER_IMAGE,
+    SUPPORTED_SAIL_FAMILIES,
     SailPolicy,
     ZstepSailEvolution,
     ZstepSailEvolutionConfig,
+    compose_sail_proposals,
+    family_candidates,
+    ordered_sail_targets,
 )
-from evolith.targets.base import TargetRegistration
-from evolith.targets.registry import register_target
 
 SAIL_DSV41_TARGET = register_target(
     TargetRegistration(
@@ -24,7 +28,7 @@ SAIL_DSV41_TARGET = register_target(
             "lm_head",
         ),
         evolution_mode="policy_search",
-        entrypoint="evolith.lab.zstep_sail:ZstepSailEvolution",
+        entrypoint="evolith.targets.zstep.sail:ZstepSailEvolution",
         supported_precision_tracks=("lossless",),
         policy_schema="SailPolicy",
     )
@@ -33,7 +37,11 @@ SAIL_DSV41_TARGET = register_target(
 __all__ = [
     "DEFAULT_SAIL_CONTAINER_IMAGE",
     "SAIL_DSV41_TARGET",
+    "SUPPORTED_SAIL_FAMILIES",
     "SailPolicy",
     "ZstepSailEvolution",
     "ZstepSailEvolutionConfig",
+    "compose_sail_proposals",
+    "family_candidates",
+    "ordered_sail_targets",
 ]

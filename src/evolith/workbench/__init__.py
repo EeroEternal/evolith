@@ -38,12 +38,15 @@ from evolith.workbench.gpu_daemon import (
     InnerScreenReport,
     PosixShmStepPublisher,
     WireGeometry,
+    WireLayoutParityError,
+    WireLayoutParityReport,
     WirePlanLayout,
     WorkbenchDaemonConfig,
     WorkbenchGpuDaemon,
     WorkbenchRpcClient,
     inner_screen_consistency_rate,
     top2_margin_consistent_rate,
+    verify_wire_shm_source_parity,
 )
 from evolith.workbench.native_hotswap import (
     CompiledNativeOp,
@@ -88,6 +91,8 @@ __all__ = [
     "StepOperatorSample",
     "StepProfileReport",
     "WireGeometry",
+    "WireLayoutParityError",
+    "WireLayoutParityReport",
     "WirePlanLayout",
     "WorkbenchDaemonConfig",
     "WorkbenchGpuDaemon",
@@ -97,4 +102,5 @@ __all__ = [
     "resolve_ctype_spec",
     "run_shadow_differential",
     "top2_margin_consistent_rate",
+    "verify_wire_shm_source_parity",
 ]

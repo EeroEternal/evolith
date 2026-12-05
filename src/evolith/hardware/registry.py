@@ -17,8 +17,8 @@ class RegisterMicroarchSpec:
 
 
 @dataclass(frozen=True)
-class HardwareProfile:
-    """Immutable description of an accelerator family supported by Evolith."""
+class AcceleratorSpec:
+    """Immutable chip-family & microarchitectural specification supported by Evolith."""
 
     name: str
     vendor: str
@@ -34,15 +34,18 @@ class HardwareProfile:
     microarch: RegisterMicroarchSpec = RegisterMicroarchSpec()
 
 
-_HARDWARE_REGISTRY: dict[str, HardwareProfile] = {}
+# Backward-compatible alias for legacy callers importing `HardwareProfile` from `evolith.hardware`
+HardwareProfile = AcceleratorSpec
+
+_HARDWARE_REGISTRY: dict[str, AcceleratorSpec] = {}
 _ARCH_ALIASES: dict[str, str] = {}
 
 
-def register_hardware(
-    profile: HardwareProfile,
+def register_accelerator(
+    profile: AcceleratorSpec,
     *,
     aliases: tuple[str, ...] = (),
-) -> HardwareProfile:
+) -> AcceleratorSpec:
     _HARDWARE_REGISTRY[profile.name] = profile
     _ARCH_ALIASES[profile.name.lower()] = profile.name
     _ARCH_ALIASES[profile.arch.lower()] = profile.name
@@ -52,15 +55,21 @@ def register_hardware(
     return profile
 
 
-def get_hardware(name: str) -> HardwareProfile:
+register_hardware = register_accelerator
+
+
+def get_accelerator(name: str) -> AcceleratorSpec:
     if name not in _HARDWARE_REGISTRY:
         available = sorted(_HARDWARE_REGISTRY)
         raise KeyError(f"Unknown hardware profile {name!r}; available: {available}")
     return _HARDWARE_REGISTRY[name]
 
 
-def resolve_hardware_by_arch(arch_or_name: str) -> HardwareProfile:
-    """Resolve a canonical `HardwareProfile` from a profile name or compiler arch tag."""
+get_hardware = get_accelerator
+
+
+def resolve_accelerator_by_arch(arch_or_name: str) -> AcceleratorSpec:
+    """Resolve a canonical `AcceleratorSpec` from a profile name or compiler arch tag."""
     raw = arch_or_name.strip()
     if raw in _HARDWARE_REGISTRY:
         return _HARDWARE_REGISTRY[raw]
@@ -80,8 +89,14 @@ def resolve_hardware_by_arch(arch_or_name: str) -> HardwareProfile:
     )
 
 
-def list_hardware() -> list[HardwareProfile]:
+resolve_hardware_by_arch = resolve_accelerator_by_arch
+
+
+def list_accelerators() -> list[AcceleratorSpec]:
     return [_HARDWARE_REGISTRY[k] for k in sorted(_HARDWARE_REGISTRY)]
+
+
+list_hardware = list_accelerators
 
 
 register_hardware(

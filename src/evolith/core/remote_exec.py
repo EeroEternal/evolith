@@ -1,6 +1,6 @@
 """Shared SSH command building, ControlMaster multiplexing, and transient-drop detection.
 
-Used by both SM120 (`evolith.zstep.remote`) and PPU-ZW810E SAIL (`evolith.lab.zstep_sail`)
+Used by both SM120 (`evolith.zstep.remote`) and PPU-ZW810E SAIL (`evolith.targets.zstep.sail`)
 remote runners to keep SSH transport behavior consistent across hardware backends.
 """
 

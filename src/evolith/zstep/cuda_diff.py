@@ -32,9 +32,15 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
+
+from evolith.formal import (
+    find_cpp_compiler,
+    shrink_failing_input,
+    strip_cpp_comments as _strip_cpp_comments,
+)
 
 
 class CudaLaunchSpec(BaseModel):
@@ -134,76 +140,7 @@ _CUDA_HARNESS_CACHE: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
 
 
 def find_host_compiler() -> str | None:
-    for name in ("clang++", "g++", "c++"):
-        path = shutil.which(name)
-        if path is not None:
-            return path
-    return None
-
-
-def shrink_failing_input(
-    sample: tuple[int, ...],
-    is_bad: Callable[[tuple[int, ...]], bool],
-    *,
-    min_vals: tuple[int, ...] | None = None,
-    max_rounds: int = 8,
-) -> tuple[int, ...]:
-    """Monotonic coordinate-descent shrink of a failing integer tuple.
-
-    Only ever moves coordinates strictly downward (``min_v <= cand < original``)
-    while preserving ``is_bad(trial) == True``. Zero cost on passing runs since
-    it is invoked only after a mismatch is already observed.
-    """
-    current = list(sample)
-    if not is_bad(tuple(current)):
-        return tuple(current)
-    floors = list(min_vals) if min_vals is not None else [0] * len(current)
-
-    for _ in range(max_rounds):
-        changed = False
-        for i in range(len(current)):
-            original = current[i]
-            floor = floors[i]
-            if original <= floor:
-                continue
-            raw_cands = (
-                floor,
-                0,
-                1,
-                2,
-                3,
-                7,
-                8,
-                16,
-                32,
-                original // 2,
-                original - 1,
-            )
-            seen: set[int] = set()
-            for cand in raw_cands:
-                if cand < floor or cand >= original or cand in seen:
-                    continue
-                seen.add(cand)
-                trial = list(current)
-                trial[i] = cand
-                if is_bad(tuple(trial)):
-                    current = trial
-                    changed = True
-                    break
-            if changed:
-                break
-        if not changed:
-            break
-    return tuple(current)
-
-
-def _strip_cpp_comments(src: str) -> str:
-    """Strip C/C++ line and block comments while preserving line count."""
-    def _repl(match: re.Match[str]) -> str:
-        text = match.group(0)
-        return "\n" * text.count("\n")
-
-    return re.sub(r"//[^\n]*|/\*.*?\*/", _repl, src, flags=re.S)
+    return find_cpp_compiler(which_fn=shutil.which)
 
 
 def _extract_cuda_launch_decision(

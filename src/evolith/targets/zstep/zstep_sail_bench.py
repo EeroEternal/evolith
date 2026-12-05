@@ -7,19 +7,24 @@ synced alongside this entrypoint by `ZstepSailEvolution.prepare()`.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
-_HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
 
-from sail_bench.micro_runner import _run_micro  # noqa: E402
-from sail_bench.model_runner import (  # noqa: E402
-    _parse_applied_sail_from_log as _parse_applied_sail_from_log,
-    _run_zstep_model,
-)
+def _ensure_local_sail_bench_path() -> None:
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+
+
+def _load_runners() -> tuple[Any, Any]:
+    _ensure_local_sail_bench_path()
+    micro_mod = importlib.import_module("sail_bench.micro_runner")
+    model_mod = importlib.import_module("sail_bench.model_runner")
+    return micro_mod._run_micro, model_mod._run_zstep_model
 
 
 def main() -> None:
@@ -52,10 +57,8 @@ def main() -> None:
     p_model.add_argument("--observe", action="store_true")
 
     args = parser.parse_args()
-    if args.cmd == "micro":
-        res = _run_micro(args)
-    else:
-        res = _run_zstep_model(args)
+    run_micro, run_model = _load_runners()
+    res = run_micro(args) if args.cmd == "micro" else run_model(args)
     print(json.dumps(res, allow_nan=False))
 
 
