@@ -21,7 +21,7 @@ class EngineStepState:
 # Baseline (Workload-Blind) L2 Scheduler & Speculative Policy Code
 # ============================================================================
 
-BASELINE_L2_POLICY_CODE = '''from evolith.planes.l2_policies import EngineStepState
+BASELINE_L2_POLICY_CODE = '''from evolith.demo.planes.l2_policies import EngineStepState
 
 def propose_speculative_config(
     state: EngineStepState,
@@ -57,7 +57,7 @@ L2_POLICY_MUTATIONS: list[tuple[str, str, str, str]] = [
         "(spec=adaptive,kv=lru)",
         "Make speculative draft length batch-aware and enable 16-token Context Lookup when prefix N-gram matches",
         "Add batch-size phase transition gating + 12-token Context Lookup fill",
-        '''from evolith.planes.l2_policies import EngineStepState
+        '''from evolith.demo.planes.l2_policies import EngineStepState
 
 def propose_speculative_config(
     state: EngineStepState,
@@ -91,7 +91,7 @@ def score_kv_block_retention(
         "(spec=static,kv=continuum_ttl)",
         "Introduce Continuum-style Tool-Pause TTL KV Pinning and TriAttention Pre-RoPE geometric retention",
         "Pin KV blocks during short agent tool calls when recompute_cost_ms is high",
-        '''from evolith.planes.l2_policies import EngineStepState
+        '''from evolith.demo.planes.l2_policies import EngineStepState
 
 def propose_speculative_config(
     state: EngineStepState,
@@ -128,7 +128,7 @@ def score_kv_block_retention(
         "(spec=adaptive_lookup,kv=continuum_tri_coopt)",
         "GEPA Pareto Crossover: Combine batch-aware DFlash2+ContextLookup with SLO-aware Chunked Prefill and Continuum TTL + TriAttention KV scoring",
         "Full co-optimization of speculative lookup, dynamic chunked prefill, and tool-pause KV pinning",
-        '''from evolith.planes.l2_policies import EngineStepState
+        '''from evolith.demo.planes.l2_policies import EngineStepState
 
 def propose_speculative_config(
     state: EngineStepState,

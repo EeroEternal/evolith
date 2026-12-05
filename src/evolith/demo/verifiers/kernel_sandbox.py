@@ -436,7 +436,7 @@ class HardenedKernelVerifier:
                 rejection_reason=reason,
             )
 
-        src_root = str(Path(__file__).resolve().parents[2])
+        src_root = str(Path(__file__).resolve().parents[3])
         payload = json.dumps(
             {
                 "op_name": op_name,
@@ -449,7 +449,7 @@ class HardenedKernelVerifier:
         runner_script = (
             "import json, sys\n"
             f"sys.path.insert(0, {src_root!r})\n"
-            "from evolith.verifiers.kernel_sandbox import HardenedKernelVerifier\n"
+            "from evolith.demo.verifiers.kernel_sandbox import HardenedKernelVerifier\n"
             "cfg = json.loads(sys.stdin.read())\n"
             "v = HardenedKernelVerifier(ring_buffer_slots=cfg['ring_buffer_slots'], timed_iters=cfg['timed_iters'])\n"
             "res = v._evaluate_in_process(cfg['op_name'], cfg['candidate_code'], cfg['baseline_code'])\n"

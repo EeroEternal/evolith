@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from evolith.controller.archive import SteppingStonesArchive
-from evolith.controller.engine import EvolithRSIEngine
-from evolith.planes.l1_kernels import L1_KERNEL_TARGETS
-from evolith.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
-from evolith.verifiers.dream_simulator import DreamTraceSimulator
-from evolith.verifiers.kernel_sandbox import HardenedKernelVerifier
+from evolith.demo.controller.archive import SteppingStonesArchive
+from evolith.demo.controller.engine import EvolithRSIEngine
+from evolith.demo.planes.l1_kernels import L1_KERNEL_TARGETS
+from evolith.demo.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
+from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator
+from evolith.demo.verifiers.kernel_sandbox import HardenedKernelVerifier
 
 
 def test_stage1_static_ast_blocks_memoization_reward_hack() -> None:
@@ -92,7 +92,7 @@ def test_gepa_ast_crossover_and_subtractive_gc() -> None:
     sim_res = engine.dream_simulator.simulate(crossed)
     assert sim_res.goodput_qps > 0
 
-    with_docstring = '''from evolith.planes.l2_policies import EngineStepState
+    with_docstring = '''from evolith.demo.planes.l2_policies import EngineStepState
 
 def propose_speculative_config(state: EngineStepState) -> tuple[str, int]:
     """Redundant docstring that should be stripped by subtractive GC."""

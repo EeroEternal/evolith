@@ -5,12 +5,12 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from evolith.controller.archive import SteppingStonesArchive
-from evolith.controller.engine import EvolithRSIEngine
-from evolith.planes.l1_kernels import L1_KERNEL_TARGETS
-from evolith.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
-from evolith.verifiers.dream_simulator import DreamTraceSimulator
-from evolith.verifiers.kernel_sandbox import HardenedKernelVerifier
+from evolith.demo.controller.archive import SteppingStonesArchive
+from evolith.demo.controller.engine import EvolithRSIEngine
+from evolith.demo.planes.l1_kernels import L1_KERNEL_TARGETS
+from evolith.demo.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
+from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator
+from evolith.demo.verifiers.kernel_sandbox import HardenedKernelVerifier
 
 
 def register_demo(app: typer.Typer, console: Console) -> None:
