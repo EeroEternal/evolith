@@ -14,6 +14,7 @@ from evolith.core.envelope import (
     save_capability_unlock_rfcs,
     synthesize_capability_unlock_rfcs,
 )
+from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
 from evolith.core.knowledge import (
     FactLedger,
     distill_fact_from_regime_seesaw,
@@ -81,8 +82,16 @@ from evolith.zstep.remote import (
     RemotePreflightError,
     ZStepRemoteRunner,
 )
+from evolith.zstep.shadow_calibration import evaluate_self_hosting_flywheel
 from evolith.zstep.stage_costs import StageCostLedger
 from evolith.zstep.task import CandidateStatus, PatchStats, ZStepRSITask
+from evolith.zstep.tier0_prescreen import (
+    HotScreenAgreementEntry,
+    HotScreenAgreementLedger,
+    Tier0MiniStackSpec,
+    evaluate_tier0_eligibility,
+    run_workbench_tier0_prescreen,
+)
 from evolith.zstep.trace_conformance import verify_trace_conformance
 from evolith.zstep.workspace import ZStepWorkspace
 
@@ -106,6 +115,7 @@ class ZStepRSILoop:
         remote: Any | None = None,
         proposer_factory: ProposerFactory | None = None,
         judge_callback: JudgeCallback | None = None,
+        hot_screen_client: HotScreenClientProtocol | None = None,
     ) -> None:
         self.task = task
         self.workspace = workspace or ZStepWorkspace(task)
@@ -115,6 +125,16 @@ class ZStepRSILoop:
         self.remote = remote or ZStepRemoteRunner(task)
         self.proposer_factory = proposer_factory
         self.judge_callback = judge_callback
+        self.hot_screen_client = hot_screen_client
+
+    def _resolve_hot_screen_client(
+        self, active_task: ZStepRSITask
+    ) -> HotScreenClientProtocol | None:
+        if self.hot_screen_client is not None:
+            return self.hot_screen_client
+        if active_task.workbench_rpc_endpoint.strip():
+            return HotScreenRpcClient.from_endpoint(active_task.workbench_rpc_endpoint)
+        return None
 
     def _make_worker_proposer(self, worker_task: ZStepRSITask) -> Any:
         if self.proposer_factory is not None:
@@ -1054,36 +1074,115 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         evidence_dir,
                         active_task,
                     )
-                baseline_screen: Path | None = None
-                if hasattr(self.remote, "screen_baseline"):
-                    stage = "baseline_screen"
-                    costs.begin("baseline_screen")
-                    baseline_screen = self.remote.screen_baseline(
-                        baseline_hash, baseline_archive
+                tier0_client = (
+                    self._resolve_hot_screen_client(active_task)
+                    if active_task.enable_tier0_prescreen
+                    else None
+                )
+                tier0_passed_hot = False
+                tier0_hot_parity_ok = True
+                if tier0_client is not None:
+                    agreement_ledger = HotScreenAgreementLedger(
+                        active_task.hot_screen_agreement_path
                     )
-                stage = "screen"
-                costs.begin("screen")
-                self.archive.update_stage(candidate_id, "screen")
-                self._run_screen_and_gate(
-                    candidate_id,
-                    baseline_screen,
-                    candidate_archive,
-                    evidence_dir,
-                    active_task=active_task,
-                )
-                stage = "verify"
-                costs.begin("cold_verify")
-                self.archive.update_stage(candidate_id, "verify")
-                final_status = self._finalize_verification(
-                    candidate_id,
-                    baseline_archive,
-                    candidate_archive,
-                    source_hash,
-                    patch_stats.changed_lines,
-                    evidence_dir,
-                    active_task=active_task,
-                    expected_baseline_hash=baseline_hash,
-                )
+                    ag_status = agreement_ledger.status()
+                    elig = evaluate_tier0_eligibility(patch_stats)
+                    (evidence_dir / "tier0-eligibility.json").write_text(
+                        json.dumps(
+                            {
+                                "eligibility": elig.model_dump(mode="json"),
+                                "agreement_status": ag_status.model_dump(mode="json"),
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    if elig.eligible and not ag_status.circuit_broken:
+                        stage = "screen"
+                        costs.begin("tier0_prescreen")
+                        t0_metrics, t0_decision = run_workbench_tier0_prescreen(
+                            candidate_id,
+                            patch_stats,
+                            rpc_client=tier0_client,
+                            spec=Tier0MiniStackSpec(
+                                min_speedup_ratio=active_task.tier0_min_speedup
+                            ),
+                            evidence_dir=evidence_dir,
+                        )
+                        tier0_hot_parity_ok = t0_metrics.greedy_exact_match_rate >= 1.0
+                        if not t0_decision.passed_prescreen:
+                            self.archive.update_stage(
+                                candidate_id,
+                                "screen",
+                                screen_gain=t0_decision.speedup_ratio - 1.0,
+                                metric_delta=f"tier0[{t0_decision.speedup_ratio:.4f}x]",
+                            )
+                            raise ScreenRejectedError("; ".join(t0_decision.reasons))
+                        tier0_passed_hot = True
+
+                slept_daemon = False
+                if tier0_passed_hot and tier0_client is not None:
+                    try:
+                        sleep_resp = tier0_client.call("sleep")
+                        slept_daemon = bool(sleep_resp.get("ok", False))
+                    except Exception:
+                        slept_daemon = False
+                try:
+                    baseline_screen: Path | None = None
+                    if hasattr(self.remote, "screen_baseline"):
+                        stage = "baseline_screen"
+                        costs.begin("baseline_screen")
+                        baseline_screen = self.remote.screen_baseline(
+                            baseline_hash, baseline_archive
+                        )
+                    stage = "screen"
+                    costs.begin("screen")
+                    self.archive.update_stage(candidate_id, "screen")
+                    self._run_screen_and_gate(
+                        candidate_id,
+                        baseline_screen,
+                        candidate_archive,
+                        evidence_dir,
+                        active_task=active_task,
+                    )
+                    stage = "verify"
+                    costs.begin("cold_verify")
+                    self.archive.update_stage(candidate_id, "verify")
+                    final_status = self._finalize_verification(
+                        candidate_id,
+                        baseline_archive,
+                        candidate_archive,
+                        source_hash,
+                        patch_stats.changed_lines,
+                        evidence_dir,
+                        active_task=active_task,
+                        expected_baseline_hash=baseline_hash,
+                    )
+                finally:
+                    if slept_daemon and tier0_client is not None:
+                        try:
+                            tier0_client.call("wake")
+                        except Exception:
+                            pass
+
+                if tier0_passed_hot:
+                    cold_parity_ok = True
+                    dec_file = evidence_dir / "decision.json"
+                    if dec_file.is_file():
+                        dec_text = dec_file.read_text(encoding="utf-8", errors="replace").lower()
+                        if "exact_token_match_rate" in dec_text or "mismatch" in dec_text or "logit drift" in dec_text:
+                            cold_parity_ok = False
+                    HotScreenAgreementLedger(
+                        active_task.hot_screen_agreement_path
+                    ).record(
+                        HotScreenAgreementEntry(
+                            candidate_id=candidate_id,
+                            hot_screen_winner=True,
+                            cold_validation_winner=(final_status == CandidateStatus.ACCEPTED),
+                            correctness_agreed=(tier0_hot_parity_ok == cold_parity_ok),
+                        )
+                    )
                 costs.finish(final_status.value)
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(final_status)
@@ -1260,6 +1359,24 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 rfcs,
                 self.task.state_dir / "capability-unlock-rfcs.json",
             )
+        cand_count = len(self.archive.list_candidates())
+        flywheel = evaluate_self_hosting_flywheel(
+            [self.task.proposer_backend] * cand_count
+        )
+        (self.task.state_dir / "self-hosting-flywheel.json").write_text(
+            json.dumps(
+                {
+                    "total_sessions": flywheel.total_sessions,
+                    "self_hosted_sessions": flywheel.self_hosted_sessions,
+                    "self_hosted_ratio": round(flywheel.self_hosted_ratio, 4),
+                    "target_ratio": flywheel.target_ratio,
+                    "meets_target": flywheel.meets_target,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     def resume(self, candidate_id: str) -> CandidateStatus:
         """

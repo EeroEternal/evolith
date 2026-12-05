@@ -24,7 +24,14 @@ import time
 from typing import Any
 
 GPU_STAGES = frozenset(
-    {"gpu_smoke", "hot_prescreen", "baseline_screen", "screen", "cold_verify"}
+    {
+        "gpu_smoke",
+        "tier0_prescreen",
+        "hot_prescreen",
+        "baseline_screen",
+        "screen",
+        "cold_verify",
+    }
 )
 REMOTE_SUBSTAGES = ("load", "graph_capture", "replay")
 VALID_VERIFICATION_STATUSES = frozenset({"accepted", "verify_rejected"})

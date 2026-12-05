@@ -1420,6 +1420,91 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             out_json.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         console.print_json(json.dumps(receipt))
 
+    @app.command("zstep-calibrate-shadow")
+    def zstep_calibrate_shadow_cmd(
+        shadow_jsonl: Path = typer.Option(
+            ...,
+            "--shadow-jsonl",
+            exists=True,
+            dir_okay=False,
+            help="Sanitized Nebula shadow request shape JSONL (`cached_len`, `uncached_len`, `output_len`, `concurrency`).",
+        ),
+        backport_kernel: str = typer.Option(
+            "",
+            "--backport-kernel",
+            help="Optional verified kernel name to emit a fail-closed `vllm` backport manifest.",
+        ),
+        source_relpath: str = typer.Option(
+            "",
+            "--source-relpath",
+            help="Source relative path for `--backport-kernel`.",
+        ),
+        verified_speedup_pct: float = typer.Option(
+            0.0,
+            "--verified-speedup-pct",
+            help="Verified percentage speedup vs incumbent for `--backport-kernel`.",
+        ),
+    ) -> None:
+        """Synthesize dynamic 32K-128K `verify_tiers` from sanitized shadow traffic (`INF-4`)."""
+        from dataclasses import asdict
+        import json
+
+        from evolith.zstep.shadow_calibration import (
+            ShadowRequestSample,
+            build_vllm_backport_manifest,
+            synthesize_agent_verify_tiers,
+        )
+
+        samples: list[ShadowRequestSample] = []
+        for raw_line in shadow_jsonl.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            samples.append(
+                ShadowRequestSample(
+                    cached_len=int(obj["cached_len"]),
+                    uncached_len=int(obj["uncached_len"]),
+                    output_len=int(obj["output_len"]),
+                    concurrency=int(obj["concurrency"]),
+                )
+            )
+        tiers, summary = synthesize_agent_verify_tiers(samples)
+        out: dict[str, object] = {
+            "verify_tiers": tiers,
+            "summary": asdict(summary),
+        }
+        if backport_kernel.strip():
+            out["vllm_backport_manifest"] = build_vllm_backport_manifest(
+                kernel_name=backport_kernel.strip(),
+                source_relpath=source_relpath.strip(),
+                verified_speedup_pct=verified_speedup_pct,
+            )
+        console.print_json(json.dumps(out))
+
+    @app.command("zstep-rank-topologies")
+    def zstep_rank_topologies_cmd(
+        phase: str = typer.Option("prefill", "--phase", help="`prefill` or `decode`."),
+        batch_tokens: int = typer.Option(8192, "--batch-tokens", help="Total batch tokens."),
+        microbatches: int = typer.Option(4, "--microbatches", help="Pipeline microbatches."),
+    ) -> None:
+        """Rank SM120 parallel topology seeds (`TP=8`, `EP=2xTP=4`, `PP=2xTP=4`) (`INF-1`)."""
+        from dataclasses import asdict
+        import json
+        from typing import cast, Literal
+
+        from evolith.zstep.perf_model import rank_parallel_topology_seeds
+
+        norm_phase = phase.strip().lower()
+        if norm_phase not in {"prefill", "decode"}:
+            raise typer.BadParameter("`--phase` must be `prefill` or `decode`")
+        ranked = rank_parallel_topology_seeds(
+            phase=cast(Literal["prefill", "decode"], norm_phase),
+            batch_tokens=batch_tokens,
+            microbatches=microbatches,
+        )
+        console.print_json(json.dumps([asdict(r) for r in ranked]))
+
 
 
 
