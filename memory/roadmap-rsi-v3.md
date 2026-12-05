@@ -34,10 +34,10 @@
 
 ## 三、 在线自适应调度、拓扑与正确性（EvolvingInfra & Inferact AIS 借鉴）
 
-- [ ] **INF-1：并行拓扑种子评估与 Prefill `PP × TP` 探索**
-  - 在 `perf_model.py` 建模 PCIe/PXB 8 卡上的 `TP=8` vs `EP=2×TP=4` vs **Prefill `PP=2×TP=4`（Copy-Engine 异步交接，规避 80 层同步 AllReduce 并加倍 MoE 宽度 `I=288->576`）**。
-- [ ] **INF-2：异构混合 Batch 不变性金丝雀（Batch-Composition Invariance Gate）**
-  - 在 `parity` 门控中构造极端异构混合步（长缓存 APC 分块 + 短 Decode + 投机验证同批），拦截依赖 Batch 构成的算子路由精度退化；支持 `zstep-debug-parity` 精度排障模式。
+- [x] **INF-1：并行拓扑种子评估与 Prefill `PP × TP` 探索**
+  - 已在 [perf_model.py](src/evolith/zstep/perf_model.py) 落地 `TopologySpec`、`HardwareTopologyParams`、`evaluate_parallel_topology` 与 `rank_parallel_topology_seeds`，建模 PCIe/PXB 8 卡上的 `TP=8` vs `EP=2×TP=4` vs **Prefill `PP=2×TP=4`**（Copy-Engine 异步交接，单阶段同步 AllReduce 减半 `80→40` 并加倍 MoE 宽度 `I=288→576`）。
+- [x] **INF-2：异构混合 Batch 不变性金丝雀（Batch-Composition Invariance Gate）**
+  - 已在 [gates.py](src/evolith/zstep/gates.py) 落地 `evaluate_heterogeneous_batch_invariance`（`[Evolith-INF2-01]` 校验同批长缓存 APC 分块 + 短 Decode + 投机验证的零 Token 偏差与 Logit 漂移上限）及 `diagnose_parity_report`，并在 [cli_zstep.py](src/evolith/cli_zstep.py) 新增 `zstep-debug-parity` 精度排障命令。
 - [ ] **INF-3：`zs-kv` 锁步时钟（`LockstepClock`）+ 剩余空闲时间期望 $-m(\tau)$ 淘汰 + `TP=8` Host KV 单副本去重**
   - 推进 `Campaign T2-4` 与多轮因果 Agent 轨迹重放（`actual_output` 上下文模式 + `stationary` 稳态切入）。
 - [x] **VS-1（`veriserve` 设计先行扼流点）：在启动 `T2-1 / T2-3 / T2-4` 前落地锁死版 `ZsLedger`**

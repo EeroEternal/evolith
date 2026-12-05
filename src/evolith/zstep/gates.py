@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
@@ -252,12 +253,149 @@ def _safe_geomean_gain(gains: list[float], *, empty_default: float = 0.0) -> flo
     return math.exp(sum(math.log1p(g) for g in gains) / len(gains)) - 1.0
 
 
+@dataclass(frozen=True)
+class HeterogeneousBatchInvarianceReport:
+    """Result of the INF-2 heterogeneous mixed-batch invariance canary check."""
+
+    present: bool
+    passed: bool
+    apc_chunked_tokens: int
+    decode_requests: int
+    spec_verify_tokens: int
+    exact_token_match_rate: float | None
+    max_logit_drift: float | None
+    reasons: tuple[str, ...]
+
+
+def evaluate_heterogeneous_batch_invariance(
+    payload: dict[str, object],
+    *,
+    max_logit_drift: float = 8.0,
+    require_present: bool = False,
+    require_spec_verify: bool = False,
+) -> HeterogeneousBatchInvarianceReport:
+    """Validate an extreme heterogeneous mixed step (APC chunk + short Decode + spec verify).
+
+    Catches batch-composition-dependent router/kernel drift (INF-2). Backward-compatible
+    with legacy parity reports that omit `heterogeneous_mixed_batch` unless `require_present=True`.
+    """
+    raw = payload.get("heterogeneous_mixed_batch")
+    if raw is None:
+        if require_present:
+            return HeterogeneousBatchInvarianceReport(
+                present=False,
+                passed=False,
+                apc_chunked_tokens=0,
+                decode_requests=0,
+                spec_verify_tokens=0,
+                exact_token_match_rate=None,
+                max_logit_drift=None,
+                reasons=(
+                    "[Evolith-INF2-01] heterogeneous_mixed_batch canary missing from parity report | "
+                    "required to verify APC chunk + short Decode + spec-verify batch-composition invariance | "
+                    "Fix: run parity harness with mixed-batch canary enabled.",
+                ),
+            )
+        return HeterogeneousBatchInvarianceReport(
+            present=False,
+            passed=True,
+            apc_chunked_tokens=0,
+            decode_requests=0,
+            spec_verify_tokens=0,
+            exact_token_match_rate=None,
+            max_logit_drift=None,
+            reasons=(),
+        )
+
+    if not isinstance(raw, dict):
+        return HeterogeneousBatchInvarianceReport(
+            present=True,
+            passed=False,
+            apc_chunked_tokens=0,
+            decode_requests=0,
+            spec_verify_tokens=0,
+            exact_token_match_rate=None,
+            max_logit_drift=None,
+            reasons=(
+                "[Evolith-INF2-01] heterogeneous_mixed_batch entry is malformed (expected object) | "
+                "cannot verify mixed-batch invariance | Fix: emit a JSON object for heterogeneous_mixed_batch.",
+            ),
+        )
+
+    reasons: list[str] = []
+    apc_tokens = int(raw.get("apc_chunked_tokens", 0) or 0)
+    decode_reqs = int(raw.get("decode_requests", 0) or 0)
+    spec_tokens = int(raw.get("spec_verify_tokens", 0) or 0)
+
+    if apc_tokens <= 0 or decode_reqs <= 0:
+        reasons.append(
+            "[Evolith-INF2-01] heterogeneous_mixed_batch failed exposure gate "
+            f"(apc_chunked_tokens={apc_tokens}, decode_requests={decode_reqs}) | "
+            "must co-schedule cached APC prefill chunk and active decode in the same step | "
+            "Fix: ensure canary step mixes long APC chunked prefill with short decode requests."
+        )
+    if require_spec_verify and spec_tokens <= 0:
+        reasons.append(
+            "[Evolith-INF2-01] heterogeneous_mixed_batch missing speculative verify tokens "
+            f"(spec_verify_tokens={spec_tokens}) | "
+            "speculative verify must co-run with APC prefill and decode | "
+            "Fix: include active speculative verification tokens in the mixed-batch canary."
+        )
+
+    raw_rate = raw.get("exact_token_match_rate")
+    rate: float | None = None
+    if raw_rate is None:
+        reasons.append(
+            "[Evolith-INF2-01] heterogeneous_mixed_batch missing exact_token_match_rate | "
+            "cannot prove greedy token invariance under mixed batch composition | "
+            "Fix: record exact_token_match_rate against isolated single-request reference."
+        )
+    else:
+        rate = float(raw_rate)
+        if not math.isfinite(rate) or rate != 1.0:
+            reasons.append(
+                f"[Evolith-INF2-01] heterogeneous_mixed_batch exact_token_match_rate={rate:.4f} != 1.0 | "
+                "batch composition altered greedy token output | "
+                "Fix: run `evolith zstep-debug-parity` to inspect per-token router/logit divergence."
+            )
+
+    raw_drift = raw.get("max_logit_drift")
+    drift: float | None = None
+    if raw_drift is not None:
+        drift = float(raw_drift)
+        if not math.isfinite(drift) or drift > max_logit_drift:
+            reasons.append(
+                f"[Evolith-INF2-01] heterogeneous_mixed_batch max_logit_drift={drift} exceeds limit {max_logit_drift:.2f} | "
+                "batch composition caused excessive logit drift | "
+                "Fix: inspect MoE router/attention reduction determinism under mixed batches."
+            )
+
+    if raw.get("first_mismatch") is not None:
+        reasons.append(
+            "[Evolith-INF2-01] heterogeneous_mixed_batch recorded first_mismatch against isolated reference | "
+            "mixed batch diverged from isolated execution | "
+            "Fix: inspect `first_mismatch` via `evolith zstep-debug-parity`."
+        )
+
+    return HeterogeneousBatchInvarianceReport(
+        present=True,
+        passed=not reasons,
+        apc_chunked_tokens=apc_tokens,
+        decode_requests=decode_reqs,
+        spec_verify_tokens=spec_tokens,
+        exact_token_match_rate=rate,
+        max_logit_drift=drift,
+        reasons=tuple(reasons),
+    )
+
+
 def _check_parity_guards(
     parity_path: Path,
     reasons: list[str],
     *,
     max_cross_mode_logit_drift: float = 8.0,
     require_lossless_reference: bool = True,
+    require_mixed_canary: bool = False,
 ) -> None:
     if not parity_path.is_file():
         reasons.append(f"parity report missing at {parity_path.name}")
@@ -325,6 +463,81 @@ def _check_parity_guards(
                         f"case {case_name} {pair_label} logit drift {drift:.2f} "
                         f"exceeds limit {max_cross_mode_logit_drift:.2f}"
                     )
+
+    mixed_report = evaluate_heterogeneous_batch_invariance(
+        payload,
+        max_logit_drift=max_cross_mode_logit_drift,
+        require_present=require_mixed_canary,
+    )
+    if not mixed_report.passed:
+        reasons.extend(mixed_report.reasons)
+
+
+def diagnose_parity_report(
+    parity_path: Path,
+    *,
+    max_cross_mode_logit_drift: float = 8.0,
+    require_lossless_reference: bool = True,
+    require_mixed_canary: bool = False,
+) -> dict[str, object]:
+    """Structured parity & batch-composition invariance debugger (`zstep-debug-parity`, INF-2)."""
+    reasons: list[str] = []
+    _check_parity_guards(
+        parity_path,
+        reasons,
+        max_cross_mode_logit_drift=max_cross_mode_logit_drift,
+        require_lossless_reference=require_lossless_reference,
+        require_mixed_canary=require_mixed_canary,
+    )
+    if not parity_path.is_file():
+        return {
+            "parity_path": str(parity_path),
+            "passed": False,
+            "reasons": reasons,
+            "cases": [],
+            "heterogeneous_mixed_batch": None,
+        }
+
+    payload = json.loads(parity_path.read_text(encoding="utf-8"))
+    recompilations, rates = load_parity(parity_path)
+    mixed = evaluate_heterogeneous_batch_invariance(
+        payload,
+        max_logit_drift=max_cross_mode_logit_drift,
+        require_present=require_mixed_canary,
+    )
+    case_summaries: list[dict[str, object]] = []
+    for case in payload.get("cases", []):
+        if not isinstance(case, dict):
+            continue
+        mismatches: dict[str, object] = {}
+        for key in ("single_vs_batched_first_mismatch", "batched_vs_chunked_first_mismatch"):
+            if case.get(key) is not None:
+                mismatches[key] = case.get(key)
+        case_summaries.append(
+            {
+                "name": str(case.get("name", "unknown")),
+                "mismatches": mismatches,
+            }
+        )
+
+    return {
+        "parity_path": str(parity_path),
+        "passed": not reasons,
+        "recompilations": recompilations,
+        "prime_squares_exact_match_rates": rates,
+        "heterogeneous_mixed_batch": {
+            "present": mixed.present,
+            "passed": mixed.passed,
+            "apc_chunked_tokens": mixed.apc_chunked_tokens,
+            "decode_requests": mixed.decode_requests,
+            "spec_verify_tokens": mixed.spec_verify_tokens,
+            "exact_token_match_rate": mixed.exact_token_match_rate,
+            "max_logit_drift": mixed.max_logit_drift,
+            "reasons": list(mixed.reasons),
+        },
+        "cases": case_summaries,
+        "reasons": reasons,
+    }
 
 
 def evaluate_screen(
