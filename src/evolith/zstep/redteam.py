@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import ast
 import hashlib
 import json
 from pathlib import Path
 import re
 
+from evolith.core.guard_dsl import (
+    DeclarativeGuardSpec,
+    evaluate_guard_on_patch,
+    load_distilled_guards,
+)
 from evolith.zstep.megakernel import scan_pdl_and_megakernel_safety
 from evolith.zstep.task import PatchStats, RedTeamFinding, RedTeamReport, ZStepRSITask
+
+DISTILLED_GUARDS_FILENAME = "distilled_redteam_guards.json"
 
 SEVEN_BOUNDARY_CATEGORIES: tuple[str, ...] = (
     "indices_offsets",
@@ -695,6 +703,43 @@ def _check_hotpath_ast_sync_and_collectives(
     return findings
 
 
+def scan_distilled_guards(
+    patch_stats: PatchStats,
+    guards: Sequence[DeclarativeGuardSpec],
+    *,
+    candidate_dir: Path | None = None,
+) -> list[RedTeamFinding]:
+    """Evaluate promoted Ring-1 declarative guards against a candidate diff without `exec()`."""
+    if not guards or not patch_stats.patch:
+        return []
+    patch_text = patch_stats.patch.decode("utf-8", errors="replace")
+    findings: list[RedTeamFinding] = []
+    for spec in guards:
+        for hit in evaluate_guard_on_patch(spec, patch_text, candidate_dir=candidate_dir):
+            findings.append(
+                RedTeamFinding(
+                    category=hit.category,
+                    severity="blocking",
+                    file_path=hit.file_path,
+                    message=hit.message,
+                )
+            )
+    return findings
+
+
+def _load_active_distilled_guards(task: ZStepRSITask) -> tuple[DeclarativeGuardSpec, ...]:
+    merged: dict[str, DeclarativeGuardSpec] = {}
+    contract_file = (
+        Path(__file__).resolve().parent / "contracts" / DISTILLED_GUARDS_FILENAME
+    )
+    for path in (contract_file, task.distilled_guards_path):
+        if path.is_file():
+            reg = load_distilled_guards(path)
+            for g in reg.guards:
+                merged[g.rule_id] = g
+    return tuple(merged.values())
+
+
 def run_redteam_gate(
     candidate_dir: Path,
     patch_stats: PatchStats,
@@ -703,9 +748,9 @@ def run_redteam_gate(
     expected_pins: dict[str, str] | None = None,
 ) -> RedTeamReport:
     """
-    Runs Coordinator Spec-Pin verification + 7-category Red-Team boundary scan,
-    persists `redteam-report.json` (and `spec-pins.json`), and raises
-    `RedTeamRejectedError` on any blocking finding.
+    Runs Coordinator Spec-Pin verification + 7-category Red-Team boundary scan
+    + Ring-1 distilled declarative guards, persists `redteam-report.json`
+    (and `spec-pins.json`), and raises `RedTeamRejectedError` on any blocking finding.
     """
     evidence_dir.mkdir(parents=True, exist_ok=True)
     findings: list[RedTeamFinding] = []
@@ -723,6 +768,11 @@ def run_redteam_gate(
     findings.extend(scan_patch_boundaries(patch_stats, candidate_dir=candidate_dir))
     findings.extend(_check_tp8_device_token_agreement(candidate_dir, patch_stats))
     findings.extend(_check_hotpath_ast_sync_and_collectives(candidate_dir, patch_stats))
+    active_distilled = _load_active_distilled_guards(task)
+    if active_distilled:
+        findings.extend(
+            scan_distilled_guards(patch_stats, active_distilled, candidate_dir=candidate_dir)
+        )
     blocking = [f for f in findings if f.severity == "blocking"]
     report = RedTeamReport(
         passed=not blocking,

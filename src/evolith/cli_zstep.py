@@ -1290,5 +1290,124 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             )
         console.print(table)
 
+    @app.command("zstep-distill")
+    def zstep_distill_cmd(
+        state_dir: Path = typer.Option(
+            Path(".evolith/zstep-rsi"),
+            "--state-dir",
+            help="State directory containing `archive.sqlite3`, `knowledge/`, and `distilled_redteam_guards.json`.",
+        ),
+        scout_json: Path | None = typer.Option(
+            None,
+            "--scout-json",
+            exists=True,
+            dir_okay=False,
+            help="Optional Stage-1 GPU Scout JSON telemetry to distill into `FactLedger`.",
+        ),
+        guard_spec_json: Path | None = typer.Option(
+            None,
+            "--guard-spec",
+            exists=True,
+            dir_okay=False,
+            help="Optional JSON file containing a `DeclarativeGuardSpec` (or list of specs) to evaluate for promotion.",
+        ),
+        gpu_arch: str = typer.Option(
+            "sm120",
+            "--arch",
+            help="Hardware architecture tag for distilled facts.",
+        ),
+        interconnect: str = typer.Option(
+            "",
+            "--interconnect",
+            help="Optional interconnect tag for invalidation fingerprinting.",
+        ),
+        compact_epoch: bool = typer.Option(
+            False,
+            "--compact-epoch",
+            help="Compact `session_delta.jsonl` into a new `frozen_snapshot.json` APC epoch.",
+        ),
+        out_json: Path | None = typer.Option(
+            None,
+            "--out",
+            help="Optional output path for the structured distillation receipt JSON.",
+        ),
+    ) -> None:
+        """Run controlled second-order knowledge & declarative guard distillation (Ring-1 & Ring-2)."""
+        import hashlib
+        import json
+
+        from evolith.core.guard_dsl import DeclarativeGuardSpec
+        from evolith.core.knowledge import (
+            FactLedger,
+            InvalidationFingerprint,
+            distill_facts_from_scout_telemetry,
+        )
+        from evolith.zstep.archive import ZStepArchive
+        from evolith.zstep.gate_promoter import run_evening_gate_promotion
+
+        sdir = state_dir.expanduser().resolve()
+        sdir.mkdir(parents=True, exist_ok=True)
+        ledger = FactLedger(sdir / "knowledge")
+        fp = InvalidationFingerprint(gpu_arch=gpu_arch, interconnect=interconnect)
+
+        ingested_scout_ids: list[str] = []
+        if scout_json is not None:
+            raw_bytes = scout_json.read_bytes()
+            ev_sha = hashlib.sha256(raw_bytes).hexdigest()
+            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            facts = distill_facts_from_scout_telemetry(
+                payload,
+                evidence_sha256=ev_sha,
+                candidate_id=scout_json.stem,
+                fingerprint=fp,
+            )
+            added = ledger.append_session_facts(facts)
+            ingested_scout_ids = [f.fact_id for f in added]
+
+        extra_specs: list[DeclarativeGuardSpec] = []
+        if guard_spec_json is not None:
+            raw_spec = json.loads(guard_spec_json.read_text(encoding="utf-8"))
+            items = raw_spec if isinstance(raw_spec, list) else [raw_spec]
+            extra_specs = [DeclarativeGuardSpec.model_validate(item) for item in items]
+
+        db_path = sdir / "archive.sqlite3"
+        promo_dict: dict[str, object] | None = None
+        promoted_ids: tuple[str, ...] = ()
+        if db_path.is_file() or extra_specs:
+            with ZStepArchive(db_path) as archive:
+                upstream_dir = Path.cwd() / "targets/zstep/upstream"
+                promo = run_evening_gate_promotion(
+                    archive,
+                    registry_path=sdir / "distilled_redteam_guards.json",
+                    report_path=sdir / "evening-gate-promotion-report.json",
+                    upstream_dir=upstream_dir if upstream_dir.is_dir() else None,
+                    extra_candidates=extra_specs,
+                )
+                promo_dict = promo.model_dump(mode="json")
+                promoted_ids = promo.promoted_rule_ids
+
+        compaction_dict: dict[str, object] | None = None
+        if compact_epoch:
+            comp = ledger.compact_epoch(promoted_guard_ids=promoted_ids)
+            (sdir / "knowledge-compaction-report.json").write_text(
+                comp.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+            compaction_dict = comp.model_dump(mode="json")
+
+        receipt = {
+            "state_dir": str(sdir),
+            "distilled_scout_fact_ids": ingested_scout_ids,
+            "frozen_fact_count": len(ledger.load_frozen_snapshot().facts),
+            "session_delta_count": len(ledger.load_session_deltas()),
+            "guard_promotion": promo_dict,
+            "epoch_compaction": compaction_dict,
+        }
+        if out_json is not None:
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        console.print_json(json.dumps(receipt))
+
+
 
 

@@ -1,19 +1,29 @@
-"""Local Git-versioned Memory Ring loader for Evolith RSI loops.
+"""Local Git-versioned Memory Ring & Dual-Watermark FactLedger loader for Evolith RSI loops.
 
-Reads human/scout directives, scoped subsystem hardware facts, and stepping-stone
-queues directly from ``<project_root>/memory/`` with zero network latency, keeping
-static subsystem knowledge deterministic for Automatic Prefix Caching (APC).
+Reads human/scout directives, scoped subsystem hardware facts, epoch-frozen distilled
+`FactLedger` snapshots, and stepping-stone queues directly from ``<project_root>/memory/``
+and ``<state_dir>/knowledge/`` with zero network latency, keeping static subsystem
+knowledge 100% byte-deterministic for Automatic Prefix Caching (APC) while routing
+intra-session discoveries to the prompt tail delta slot.
 """
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import re
 
+from evolith.core.knowledge import FactLedger, InvalidationFingerprint
 from evolith.hardware.skill_packs import format_skill_pack_prompt, resolve_skill_pack
 
 _ROOTS_COMMENT_RE = re.compile(r"^\s*<!--\s*roots\s*:\s*(.*?)\s*-->\s*$")
 _ARCH_COMMENT_RE = re.compile(r"^\s*<!--\s*arch\s*:\s*(.*?)\s*-->\s*$")
+
+_DEFAULT_WATCHED_STACK_FILES: tuple[str, ...] = (
+    "scripts/prepare_sm120_overlay.sh",
+    "worker/zstep_worker/p2p_probe.py",
+    "worker/zstep_worker/kernels_sm120/shm_allreduce.py",
+)
 
 
 def _normalize_rel(path_str: str) -> str:
@@ -115,14 +125,42 @@ def _extract_markdown_section(path: Path, heading_prefix: str) -> str:
     return "\n".join(captured).strip()
 
 
+def build_zstep_invalidation_fingerprint(
+    target_dir: Path | None,
+    *,
+    gpu_arch: str,
+    interconnect: str = "",
+    watched_files: tuple[str, ...] = _DEFAULT_WATCHED_STACK_FILES,
+    runtime_tags: dict[str, str] | None = None,
+) -> InvalidationFingerprint:
+    """Build an `InvalidationFingerprint` hashing watched overlay/collective files on `target_dir`."""
+    hashes: dict[str, str] = {}
+    if target_dir is not None and target_dir.is_dir():
+        for rel in sorted(set(watched_files)):
+            clean_rel = _normalize_rel(rel)
+            if not clean_rel:
+                continue
+            fp = target_dir / clean_rel
+            if fp.is_file() and not fp.is_symlink():
+                hashes[clean_rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return InvalidationFingerprint(
+        gpu_arch=gpu_arch,
+        interconnect=interconnect,
+        watched_file_hashes=hashes,
+        runtime_tags=dict(runtime_tags or {}),
+    )
+
+
 def load_memory_ring(
     project_root: Path,
     allowed_roots: tuple[str, ...] = (),
     *,
     hardware_arch: str | None = None,
     max_chars: int = 10000,
+    knowledge_dir: Path | None = None,
+    active_fingerprint: InvalidationFingerprint | None = None,
 ) -> str:
-    """Load playbook laws, hardware skill pack, scoped facts, stepping stones, and directives."""
+    """Load playbook laws, hardware skill pack, scoped facts, frozen FactLedger, stepping stones, and directives."""
     if max_chars <= 0:
         return ""
 
@@ -167,6 +205,19 @@ def load_memory_ring(
                     + "\n\n".join(matched_cards)
                 )
 
+    # 1b. Epoch-Frozen Distilled FactLedger Snapshot (100% byte-stable within an epoch for APC prefix hits)
+    if knowledge_dir is not None:
+        eff_fp = active_fingerprint
+        if eff_fp is None and hardware_arch:
+            eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
+        frozen_section = FactLedger(knowledge_dir).render_frozen_prefix_section(
+            allowed_roots=allowed_roots,
+            active_fingerprint=eff_fp,
+        )
+        if frozen_section:
+            sections.append(frozen_section)
+
+    if memory_dir.is_dir():
         # 2. Near-miss positive stepping stones for orthogonal composition
         stepping_body = _extract_markdown_section(
             memory_dir / "stepping-stones.md", "2."
@@ -196,3 +247,24 @@ def load_memory_ring(
     if len(combined) > max_chars:
         combined = combined[: max_chars - 24].rstrip() + "\n...[truncated]"
     return combined
+
+
+def load_session_knowledge_delta(
+    knowledge_dir: Path | None,
+    *,
+    allowed_roots: tuple[str, ...] = (),
+    hardware_arch: str | None = None,
+    active_fingerprint: InvalidationFingerprint | None = None,
+    max_chars: int = 2000,
+) -> str:
+    """Load intra-session newly distilled facts for the dynamic prompt tail (preserving APC prefix)."""
+    if knowledge_dir is None or max_chars <= 0:
+        return ""
+    eff_fp = active_fingerprint
+    if eff_fp is None and hardware_arch:
+        eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
+    return FactLedger(knowledge_dir).render_session_delta_section(
+        allowed_roots=allowed_roots,
+        active_fingerprint=eff_fp,
+        max_chars=max_chars,
+    )
