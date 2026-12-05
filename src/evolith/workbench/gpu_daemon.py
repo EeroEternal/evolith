@@ -36,7 +36,6 @@ import mmap
 import multiprocessing as mp
 import os
 from pathlib import Path
-import socket
 import socketserver
 import statistics
 import struct
@@ -50,6 +49,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from evolith.core.envelope import EnvelopeFailureLog
+from evolith.core.hot_screen_rpc import HotScreenRpcClient
 from evolith.core.surface import analyze_changeset_blast_radius, default_zstep_surface
 from evolith.models import EvolutionPlane
 from evolith.workbench.callsite import (
@@ -3062,26 +3062,5 @@ class WorkbenchGpuDaemon:
             srv.serve_forever()
 
 
-class WorkbenchRpcClient:
+class WorkbenchRpcClient(HotScreenRpcClient):
     """Lightweight JSON-line TCP client for `WorkbenchGpuDaemon`."""
-
-    def __init__(self, host: str = "127.0.0.1", port: int = 18765, timeout_sec: float = 120.0) -> None:
-        self.host = host
-        self.port = port
-        self.timeout_sec = timeout_sec
-
-    def call(self, method: str, **params: Any) -> dict[str, Any]:
-        payload = json.dumps({"method": method, "params": params}) + "\n"
-        with socket.create_connection((self.host, self.port), timeout=self.timeout_sec) as sock:
-            sock.sendall(payload.encode("utf-8"))
-            buf = bytearray()
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if b"\n" in chunk:
-                    break
-        if not buf:
-            raise RuntimeError(f"Empty RPC response for `{method}`")
-        return json.loads(buf.decode("utf-8").splitlines()[0])

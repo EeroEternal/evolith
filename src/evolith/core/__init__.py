@@ -47,6 +47,11 @@ from evolith.core.formal_replay import (
     WorkbenchTxParticipant,
     run_protocol_verification_suite,
 )
+from evolith.core.hot_screen_rpc import (
+    HotScreenClientProtocol,
+    HotScreenRpcClient,
+    parse_rpc_endpoint,
+)
 from evolith.core.identity import (
     IdentityDiff,
     SystemIdentity,
@@ -119,6 +124,8 @@ __all__ = [
     "FrozenFactSnapshot",
     "GuardMatch",
     "HardwareTopologySnapshot",
+    "HotScreenClientProtocol",
+    "HotScreenRpcClient",
     "IdentityDiff",
     "InterconnectTier",
     "InvalidationFingerprint",
@@ -162,6 +169,7 @@ __all__ = [
     "load_distilled_guards",
     "materialize_readonly_snapshot",
     "parse_ptxas_verbose_log",
+    "parse_rpc_endpoint",
     "recommend_attention_register_strategy",
     "run_protocol_verification_suite",
     "save_capability_unlock_rfcs",

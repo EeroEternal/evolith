@@ -174,6 +174,14 @@ class ZStepRSITask(BaseModel):
     screen_cv_threshold: float | None = Field(default=None, ge=0.0)
     hot_prescreen_script: Path | None = None
     min_hot_prescreen_speedup: float = Field(default=1.01, ge=0.0)
+    enable_tier0_prescreen: bool = False
+    workbench_rpc_endpoint: str = ""
+    tier0_min_speedup: float = Field(default=1.005, gt=0.0)
+    stall_gate_contract_path: Path | None = None
+    require_policy_execution_evidence: bool = False
+    policy_target_ops: tuple[str, ...] = ()
+    shadow_traffic_jsonl: Path | None = None
+    agent_replay_receipt_path: Path | None = None
     secondary_benchmark_profiles: tuple[str, ...] = ()
     gdrive_folder_id: str = Field(
         default_factory=lambda: os.environ.get("EVOLITH_GDRIVE_FOLDER_ID", "")
@@ -258,6 +266,10 @@ class ZStepRSITask(BaseModel):
     def knowledge_dir(self) -> Path:
         return self.state_dir / "knowledge"
 
+    @property
+    def hot_screen_agreement_path(self) -> Path:
+        return self.state_dir / "hot_screen_agreement.jsonl"
+
     def resolved_hardware_profile(self):
         from evolith.zstep.hardware import resolve_hardware_profile
 
@@ -321,6 +333,41 @@ class ZStepRSITask(BaseModel):
                 raise ValueError(
                     f"Forbidden or malformed worker_env_overrides key `{env_key}`"
                 )
+        if self.workbench_rpc_endpoint.strip():
+            from evolith.core.hot_screen_rpc import parse_rpc_endpoint
+
+            parse_rpc_endpoint(self.workbench_rpc_endpoint)
+            if "enable_tier0_prescreen" not in self.model_fields_set:
+                self.enable_tier0_prescreen = True
+
+        if (
+            self.shadow_traffic_jsonl is not None
+            and "verify_tiers" not in self.model_fields_set
+        ):
+            import json as _json
+
+            from evolith.zstep.shadow_calibration import (
+                ShadowRequestSample,
+                synthesize_agent_verify_tiers,
+            )
+
+            samples: list[ShadowRequestSample] = []
+            for raw_line in self.shadow_traffic_jsonl.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                obj = _json.loads(line)
+                samples.append(
+                    ShadowRequestSample(
+                        cached_len=int(obj["cached_len"]),
+                        uncached_len=int(obj["uncached_len"]),
+                        output_len=int(obj["output_len"]),
+                        concurrency=int(obj["concurrency"]),
+                    )
+                )
+            dyn_tiers, _ = synthesize_agent_verify_tiers(samples)
+            self.verify_tiers = dyn_tiers
+
         public = {item.split(":", 1)[0] for item in self.screen_tiers.split(";") if item}
         hidden = {item.split(":", 1)[0] for item in self.verify_tiers.split(";") if item}
         if not public or not hidden:

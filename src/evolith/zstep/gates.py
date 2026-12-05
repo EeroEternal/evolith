@@ -21,6 +21,9 @@ from evolith.core.register_wall import (
     parse_ptxas_verbose_log,
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
+from evolith.zstep.agent_replay import validate_agent_replay_run
+from evolith.zstep.execution_evidence import evaluate_policy_execution_evidence
+from evolith.zstep.stall_gate import evaluate_stall_gate, load_preregistered_contract
 from evolith.zstep.task import (
     ScreenDecision,
     TierMetric,
@@ -942,6 +945,13 @@ def build_gate_contract(task: ZStepRSITask) -> tuple[dict[str, object], str]:
         "lossy_quality_gate": (
             task.lossy_quality_gate.model_dump() if task.lossy_quality_gate is not None else None
         ),
+        "stall_gate_contract_sha256": (
+            hashlib.sha256(task.stall_gate_contract_path.read_bytes()).hexdigest()
+            if task.stall_gate_contract_path is not None
+            and task.stall_gate_contract_path.is_file()
+            else None
+        ),
+        "require_policy_execution_evidence": task.require_policy_execution_evidence,
     }
     canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -1045,7 +1055,114 @@ def validate_monotonic_gate_contract(
     if prev_track == PrecisionTrack.LOSSLESS.value and next_track == PrecisionTrack.CALIBRATED_LOSSY.value:
         violations.append("gate weakened `precision_track` from lossless to calibrated_lossy")
 
+    prev_stall_sha = previous_contract.get("stall_gate_contract_sha256")
+    next_stall_sha = next_contract.get("stall_gate_contract_sha256")
+    if prev_stall_sha is not None and next_stall_sha != prev_stall_sha:
+        violations.append(
+            f"gate removed or altered locked `stall_gate_contract_sha256` ({prev_stall_sha} -> {next_stall_sha})"
+        )
+    if bool(previous_contract.get("require_policy_execution_evidence")) and not bool(
+        next_contract.get("require_policy_execution_evidence")
+    ):
+        violations.append("gate disabled `require_policy_execution_evidence`")
+
     return not violations, violations
+
+
+def _check_extended_verification_gates(
+    task: ZStepRSITask,
+    evidence_dir: Path,
+    reasons: list[str],
+) -> None:
+    """Enforce pre-registered streaming stall, cross-rank policy execution, and replay validity gates (`P0-3`)."""
+    if task.stall_gate_contract_path is not None:
+        if not task.stall_gate_contract_path.is_file():
+            reasons.append(
+                f"[StallGate] pre-registered stall contract missing at {task.stall_gate_contract_path}"
+            )
+        else:
+            try:
+                stall_spec, _, _ = load_preregistered_contract(task.stall_gate_contract_path)
+            except Exception as exc:
+                reasons.append(f"[StallGate] invalid pre-registered stall contract: {exc}")
+                stall_spec = None
+            inc_file = evidence_dir / "stall-incumbent.json"
+            cand_file = evidence_dir / "stall-candidate.json"
+            if stall_spec is not None:
+                if not inc_file.is_file() or not cand_file.is_file():
+                    reasons.append(
+                        "[StallGate] missing `stall-incumbent.json` or `stall-candidate.json` in evidence_dir (fail-closed)"
+                    )
+                else:
+                    try:
+                        inc_raw = json.loads(inc_file.read_text(encoding="utf-8"))
+                        cand_raw = json.loads(cand_file.read_text(encoding="utf-8"))
+                        inc_rounds = inc_raw if isinstance(inc_raw, list) else inc_raw.get("rounds", [])
+                        cand_rounds = cand_raw if isinstance(cand_raw, list) else cand_raw.get("rounds", [])
+                        stall_dec = evaluate_stall_gate(inc_rounds, cand_rounds, stall_spec)
+                        (evidence_dir / "stall-gate-decision.json").write_text(
+                            stall_dec.model_dump_json(indent=2) + "\n",
+                            encoding="utf-8",
+                        )
+                        if not stall_dec.promotable:
+                            reasons.extend(
+                                f"[StallGate:{stall_dec.verdict}] {r}" for r in stall_dec.reasons
+                            )
+                    except Exception as exc:
+                        reasons.append(f"[StallGate] evaluation failed: {exc}")
+
+    if task.require_policy_execution_evidence:
+        audit_path = evidence_dir / "exec-audit-merged.json"
+        if not audit_path.is_file():
+            reasons.append(
+                "[ExecEvidence] `exec-audit-merged.json` missing in evidence_dir (fail-closed)"
+            )
+        else:
+            try:
+                merged_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+                ws = int(task.resolved_hardware_profile().world_size)
+                pol_verdict = evaluate_policy_execution_evidence(
+                    merged_audit,
+                    expected_world_size=ws,
+                    target_ops=task.policy_target_ops,
+                )
+                (evidence_dir / "policy-execution-verdict.json").write_text(
+                    pol_verdict.model_dump_json(indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                if not pol_verdict.promotable:
+                    reasons.extend(f"[ExecEvidence] {r}" for r in pol_verdict.reasons)
+            except Exception as exc:
+                reasons.append(f"[ExecEvidence] evaluation failed: {exc}")
+
+    replay_path = task.agent_replay_receipt_path or (evidence_dir / "agent-replay-receipt.json")
+    if task.agent_replay_receipt_path is not None or replay_path.is_file():
+        if not replay_path.is_file():
+            reasons.append(
+                f"[AgentReplay] configured replay receipt missing at {replay_path} (fail-closed)"
+            )
+        else:
+            try:
+                rep_data = json.loads(replay_path.read_text(encoding="utf-8"))
+                rep_verdict = validate_agent_replay_run(
+                    workload_sha256=str(rep_data["workload_sha256"]),
+                    expected_workload_sha256=str(rep_data["expected_workload_sha256"]),
+                    tokenizer_sha256=str(rep_data["tokenizer_sha256"]),
+                    expected_tokenizer_sha256=str(rep_data["expected_tokenizer_sha256"]),
+                    pre_run_queue_depths=list(rep_data["pre_run_queue_depths"]),
+                    pre_run_counter_deltas=list(rep_data["pre_run_counter_deltas"]),
+                    completed_requests=int(rep_data["completed_requests"]),
+                    failed_requests=int(rep_data["failed_requests"]),
+                    worker_request_counters=dict(rep_data["worker_request_counters"]),
+                    speculative_enabled=bool(rep_data.get("speculative_enabled", False)),
+                    replay_context_mode=str(rep_data.get("replay_context_mode", "actual_output")),
+                    entry_mode=rep_data.get("entry_mode", "cold"),
+                    warmup_completed_requests=int(rep_data.get("warmup_completed_requests", 0)),
+                )
+                if not rep_verdict.passed:
+                    reasons.extend(f"[AgentReplay] {r}" for r in rep_verdict.reasons)
+            except Exception as exc:
+                reasons.append(f"[AgentReplay] malformed replay receipt: {exc}")
 
 
 def evaluate_candidate(
@@ -1226,6 +1343,11 @@ def evaluate_candidate(
         parity_path.parent,
         reasons,
         parity_path=parity_path,
+    )
+    _check_extended_verification_gates(
+        task,
+        parity_path.parent,
+        reasons,
     )
 
     paired = compute_paired_round_stats(baseline, candidate)
