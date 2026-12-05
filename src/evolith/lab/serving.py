@@ -257,7 +257,7 @@ def verify_model(
         if llm is not None:
             try:
                 llm.collective_rpc("evolith_restore")
-            except Exception as exc:  # noqa: BLE001 - retain reports even if worker cleanup fails
+            except Exception as exc:
                 report["cleanup_error"] = f"{type(exc).__name__}: {str(exc)[:1000]}"
                 report["status"] = "failed"
                 report["deployment_approved"] = False

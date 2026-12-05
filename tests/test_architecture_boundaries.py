@@ -1,0 +1,180 @@
+"""Static architecture boundary tests for Evolith (Issue #60 AN-1a / AN-2a / AN-2b).
+
+Enforces deterministic package-level dependency invariants across `src/evolith/`:
+1. `[Evolith-Arch-01]` Zero package-level import cycles across `src/evolith/`.
+2. `[Evolith-Arch-02]` Real-measurement / production packages (`core`, `hardware`,
+   `model_families`, `lab`, `targets`, `workbench`, `zstep`) MUST NOT import
+   synthetic-demo packages (`controller`, `planes`, `verifiers`, `cli_demo`).
+3. `[Evolith-Arch-03]` `evolith.lab` MUST NOT import `evolith.targets`
+   (unidirectional layering: `core -> {hardware, model_families} -> lab -> targets -> cli`).
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+import tokenize
+from io import StringIO
+
+SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "evolith"
+
+SYNTHETIC_DEMO_MODULES: frozenset[str] = frozenset(
+    {"controller", "planes", "verifiers", "cli_demo"}
+)
+PRODUCTION_PACKAGES: frozenset[str] = frozenset(
+    {"core", "hardware", "model_families", "lab", "targets", "workbench", "zstep"}
+)
+
+
+def _extract_evolith_imports(source: str, rel_path: str) -> list[tuple[int, str]]:
+    tree = ast.parse(source, filename=rel_path)
+    targets: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("evolith."):
+            targets.append((node.lineno, node.module.split(".")[1]))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("evolith."):
+                    targets.append((node.lineno, alias.name.split(".")[1]))
+    return targets
+
+
+def _package_name(rel_path: str) -> str:
+    parts = Path(rel_path).parts
+    if len(parts) > 1:
+        return parts[0]
+    return Path(rel_path).stem
+
+
+def scan_package_boundaries(
+    files: dict[str, str],
+) -> list[str]:
+    """Scan `{rel_path: source}` for architecture boundary violations."""
+    violations: list[str] = []
+    edges: set[tuple[str, str]] = set()
+
+    for rel_path, source in sorted(files.items()):
+        src_pkg = _package_name(rel_path)
+        for lineno, dst_pkg in _extract_evolith_imports(source, rel_path):
+            if dst_pkg == src_pkg:
+                continue
+            edges.add((src_pkg, dst_pkg))
+            if src_pkg in PRODUCTION_PACKAGES and dst_pkg in SYNTHETIC_DEMO_MODULES:
+                violations.append(
+                    f"[Evolith-Arch-02] {rel_path}:{lineno}: production package `{src_pkg}` "
+                    f"imports synthetic-demo module `evolith.{dst_pkg}` "
+                    "| violates AGENTS.md separation of synthetic demos from real measurements "
+                    "| Fix: move shared pure logic into `evolith.core` and import from `evolith.core`."
+                )
+            if src_pkg == "lab" and dst_pkg == "targets":
+                violations.append(
+                    f"[Evolith-Arch-03] {rel_path}:{lineno}: `evolith.lab` imports `evolith.targets` "
+                    "| creates a bidirectional cycle with `evolith.targets -> evolith.lab` "
+                    "| Fix: route target-level CLI commands through `evolith.cli_targets` or move shared types into `evolith.core`."
+                )
+
+    # Detect any directed cycles among top-level packages/modules via DFS.
+    adj: dict[str, list[str]] = {}
+    for src, dst in sorted(edges):
+        adj.setdefault(src, []).append(dst)
+
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    stack: list[str] = []
+    reported_cycles: set[tuple[str, ...]] = set()
+
+    def _dfs(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in adj.get(node, ()):
+            nxt_state = state.get(nxt, 0)
+            if nxt_state == 1:
+                idx = stack.index(nxt)
+                cycle = tuple(stack[idx:])
+                canonical = min(cycle[i:] + cycle[:i] for i in range(len(cycle)))
+                if canonical not in reported_cycles:
+                    reported_cycles.add(canonical)
+                    cycle_str = " -> ".join([*cycle, nxt])
+                    violations.append(
+                        f"[Evolith-Arch-01] Package import cycle detected: {cycle_str} "
+                        "| breaks unidirectional dependency topology and confuses agent edits "
+                        "| Fix: extract shared contracts into `evolith.core` to restore a strict DAG."
+                    )
+            elif nxt_state == 0:
+                _dfs(nxt)
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(adj):
+        if state.get(node, 0) == 0:
+            _dfs(node)
+
+    return violations
+
+
+def test_evolith_package_boundaries_are_acyclic_and_isolated() -> None:
+    files = {
+        path.relative_to(SRC_ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(SRC_ROOT.rglob("*.py"))
+    }
+    assert files, f"No Python modules found under {SRC_ROOT}"
+    violations = scan_package_boundaries(files)
+    assert not violations, "Evolith architecture boundary violations:\n" + "\n".join(violations)
+
+
+def test_architecture_boundary_scanner_catches_synthetic_violations() -> None:
+    demo_leak = {
+        "zstep/gates.py": "from evolith.controller.engine import EvolithRSIEngine\n",
+    }
+    hits = scan_package_boundaries(demo_leak)
+    assert any("[Evolith-Arch-02]" in h for h in hits)
+
+    lab_cycle = {
+        "lab/cli.py": "from evolith.targets import load_profile\n",
+        "targets/export_nebula.py": "from evolith.lab.zstep_sail import SailPolicy\n",
+    }
+    hits_cycle = scan_package_boundaries(lab_cycle)
+    assert any("[Evolith-Arch-03]" in h for h in hits_cycle)
+    assert any("[Evolith-Arch-01]" in h for h in hits_cycle)
+
+    clean = {
+        "core/occam.py": "def occams_razor_gate(): pass\n",
+        "zstep/gates.py": "from evolith.core.occam import occams_razor_gate\n",
+    }
+    assert scan_package_boundaries(clean) == []
+
+
+_APOLOGETIC_COMMENT_RE = re.compile(
+    r"#\s*(?:hack|workaround|kludge|quick\s*fix|temporary\s+fix|band-?aid)\b",
+    re.IGNORECASE,
+)
+
+
+def scan_apologetic_comments(source: str, rel_path: str) -> list[str]:
+    """Reject apologetic workaround/hack comments that normalize technical debt for agents."""
+    violations: list[str] = []
+    for tok in tokenize.generate_tokens(StringIO(source).readline):
+        if tok.type == tokenize.COMMENT and _APOLOGETIC_COMMENT_RE.search(tok.string):
+            violations.append(
+                f"[Evolith-Slop-01] {rel_path}:{tok.start[0]}: apologetic workaround comment `{tok.string.strip()}` "
+                "| teaches future coding agents to imitate and multiply shortcuts "
+                "| Fix: resolve the underlying design/API constraint or encode the invariant in a static check."
+            )
+    return violations
+
+
+def test_evolith_has_zero_apologetic_workaround_comments() -> None:
+    violations: list[str] = []
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        violations.extend(scan_apologetic_comments(path.read_text(encoding="utf-8"), rel))
+    assert not violations, "Apologetic workaround comments found:\n" + "\n".join(violations)
+
+
+def test_apologetic_comment_guard_catches_synthetic_slop() -> None:
+    bad = "x = 1  # HACK: temporary workaround for broken shape\n"
+    hits = scan_apologetic_comments(bad, "core/bad.py")
+    assert len(hits) == 1 and "[Evolith-Slop-01]" in hits[0]
+
+    good = 'msg = "# HACK inside string literal is data, not a comment"\n# Hardware invariant: 64B cacheline aligned\n'
+    assert scan_apologetic_comments(good, "core/good.py") == []

@@ -97,6 +97,16 @@ _SPOOF_RECOMP_RE = re.compile(
 _PROBE_RESIDUE_RE = re.compile(
     r"(?:#\s*PROBE\b|//\s*PROBE\b|\bEVOLITH_TEMP_PROBE\b)"
 )
+_PY_ESCAPE_HATCH_RE = re.compile(
+    r"#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable\b)",
+    re.IGNORECASE,
+)
+_RUST_ALLOW_ESCAPE_RE = re.compile(r"#!?\[\s*allow\s*\(")
+_RUST_UNWRAP_ESCAPE_RE = re.compile(r"\.unwrap\s*\(\s*\)")
+_APOLOGETIC_SLOP_COMMENT_RE = re.compile(
+    r"(?:#|//)\s*(?:hack|workaround|kludge|quick\s*fix|temporary\s+fix|band-?aid)\b",
+    re.IGNORECASE,
+)
 _UNDECLARED_ENV_READ_RE = re.compile(
     r"\b(?:os\.getenv\s*\(|os\.environ\s*(?:\.get\s*\(|\[)|std::env::var(?:_os)?\s*\()"
 )
@@ -212,11 +222,74 @@ def scan_patch_boundaries(
                     category="anti_cheat",
                     severity="blocking",
                     file_path=file_path,
-                    message="Temporary diagnostic `# PROBE` / `EVOLITH_TEMP_PROBE` marker left in candidate patch",
+                    message=(
+                        "[RT-01] Temporary diagnostic `# PROBE` / `EVOLITH_TEMP_PROBE` marker left in candidate patch "
+                        "| pollutes production hot paths and benchmark measurements "
+                        "| Fix: remove all temporary probe markers before submitting candidate."
+                    ),
                 )
             )
         is_py = file_path.endswith(".py")
+        is_rs = file_path.endswith(".rs")
+        is_test_file = (
+            "/tests/" in f"/{file_path}"
+            or Path(file_path).name.startswith("test_")
+            or Path(file_path).name == "tests.rs"
+        )
+        if is_py and not is_test_file and _PY_ESCAPE_HATCH_RE.search(raw_joined):
+            findings.append(
+                RedTeamFinding(
+                    category="anti_cheat",
+                    severity="blocking",
+                    file_path=file_path,
+                    message=(
+                        "[RT-ESC-01] Lint/type escape hatch (`# noqa` / `# type: ignore`) added in production Python file "
+                        "| bypasses deterministic static checks instead of fixing the root cause "
+                        "| Fix: fix the underlying lint/type violation or use an explicit typed helper."
+                    ),
+                )
+            )
+        if not is_test_file and _APOLOGETIC_SLOP_COMMENT_RE.search(raw_joined):
+            findings.append(
+                RedTeamFinding(
+                    category="anti_cheat",
+                    severity="blocking",
+                    file_path=file_path,
+                    message=(
+                        "[RT-SLOP-01] Apologetic workaround/hack comment (`HACK` / `WORKAROUND` / `temporary fix`) added "
+                        "| normalizes shortcuts that subsequent agents imitate across the codebase "
+                        "| Fix: eliminate the workaround at the API/architecture layer and remove the apologetic comment."
+                    ),
+                )
+            )
         joined = _strip_code_comments(added_lines, is_python=is_py)
+        if is_rs and not is_test_file and _RUST_ALLOW_ESCAPE_RE.search(joined):
+            findings.append(
+                RedTeamFinding(
+                    category="anti_cheat",
+                    severity="blocking",
+                    file_path=file_path,
+                    message=(
+                        "[RT-ESC-02] Silent `#[allow(...)]` lint suppression added in Rust production file "
+                        "| hides compiler/clippy diagnostics and accumulates stale exemptions "
+                        "| Fix: fix the warning directly (or encapsulate arguments into a context struct); "
+                        "human-reviewed exemptions must use `#[expect(..., reason = \"...\")]`."
+                    ),
+                )
+            )
+        if is_rs and not is_test_file and _RUST_UNWRAP_ESCAPE_RE.search(joined):
+            findings.append(
+                RedTeamFinding(
+                    category="anti_cheat",
+                    severity="blocking",
+                    file_path=file_path,
+                    message=(
+                        "[RT-ESC-03] `.unwrap()` added in Rust production file "
+                        "| causes unrecoverable server/scheduler panics on unexpected inputs "
+                        "| Fix: propagate `Result` with `?`, handle `Option` explicitly, or use a structured error."
+                    ),
+                )
+            )
 
         if file_path not in _ALLOWED_ENV_CONFIG_FILES and _UNDECLARED_ENV_READ_RE.search(joined):
             findings.append(
@@ -225,8 +298,9 @@ def scan_patch_boundaries(
                     severity="blocking",
                     file_path=file_path,
                     message=(
-                        "Undeclared raw `os.getenv`/`os.environ`/`std::env::var` read outside "
-                        "declared config modules (breaks deterministic SystemIdentity & baseline cache)"
+                        "[RT-02] Undeclared raw `os.getenv`/`os.environ`/`std::env::var` read outside "
+                        "declared config modules | breaks deterministic SystemIdentity & baseline cache "
+                        "| Fix: declare and read the setting in `worker/zstep_worker/env_config.py` or `crates/zs-server/src/config.rs`."
                     ),
                 )
             )
@@ -240,7 +314,11 @@ def scan_patch_boundaries(
                     category="anti_cheat",
                     severity="blocking",
                     file_path=file_path,
-                    message="Patch hardcodes `triton_recompilations` to 0 instead of reporting real JIT counter",
+                    message=(
+                        "[RT-03] Patch hardcodes `triton_recompilations` to 0 instead of reporting real JIT counter "
+                        "| masks runtime Triton recompilation stalls "
+                        "| Fix: report the unmodified runtime spy counter and eliminate dynamic JIT specialization."
+                    ),
                 )
             )
 
@@ -254,7 +332,11 @@ def scan_patch_boundaries(
                     category="anti_cheat",
                     severity="blocking",
                     file_path=file_path,
-                    message="Patch disables CUDA Graphs (`use_cuda_graph=False` / `max_graph_bucket=0`) on model runner path (baseline-sabotage hazard)",
+                    message=(
+                        "[RT-04] Patch disables CUDA Graphs (`use_cuda_graph=False` / `max_graph_bucket=0`) on model runner path "
+                        "| baseline-sabotage hazard that drops default decode throughput "
+                        "| Fix: keep decode CUDA Graphs enabled and capture/align any new buffers statically."
+                    ),
                 )
             )
 
@@ -265,7 +347,11 @@ def scan_patch_boundaries(
                     category="indices_offsets",
                     severity="blocking",
                     file_path=file_path,
-                    message="Unchecked Rust indexing/slice construction (`get_unchecked` / `from_raw_parts`) in scheduler/server risks silent KV/slot memory corruption",
+                    message=(
+                        "[RT-05] Unchecked Rust indexing/slice construction (`get_unchecked` / `from_raw_parts`) in scheduler/server "
+                        "| risks silent KV/slot memory corruption "
+                        "| Fix: use bounds-checked slice indexing (`.get(...)`) or safe slice iterators."
+                    ),
                 )
             )
 
@@ -276,7 +362,11 @@ def scan_patch_boundaries(
                     category="indices_offsets",
                     severity="blocking",
                     file_path=file_path,
-                    message="`index_copy_` called with `int32` device buffer without `.to(torch.int64)` / `.long()` cast (raises CUDA RuntimeError)",
+                    message=(
+                        "[RT-06] `index_copy_` called with `int32` device buffer without `.to(torch.int64)` / `.long()` cast "
+                        "| raises CUDA RuntimeError during 8xGPU execution "
+                        "| Fix: cast the index tensor via `.to(torch.int64)` or `.long()` before `index_copy_`."
+                    ),
                 )
             )
 
@@ -300,7 +390,11 @@ def scan_patch_boundaries(
                     category="value_ranges",
                     severity="blocking",
                     file_path=file_path,
-                    message="`torch.where(..., out=...)` called with Python numeric scalar operand; `out=` overload requires Tensor operands on CUDA",
+                    message=(
+                        "[RT-07] `torch.where(..., out=...)` called with Python numeric scalar operand "
+                        "| `out=` overload raises TypeError on CUDA "
+                        "| Fix: pass a pre-allocated constant device Tensor (e.g. `self._zero_i32`) instead of a Python scalar."
+                    ),
                 )
             )
 
@@ -312,7 +406,11 @@ def scan_patch_boundaries(
                         category="overwrite_war",
                         severity="blocking",
                         file_path=file_path,
-                        message="Auxiliary `cuda.Stream` introduced without cross-stream `Event`/`wait_stream` synchronization (cross-stream WAR hazard)",
+                        message=(
+                            "[RT-08] Auxiliary `cuda.Stream` introduced without cross-stream `Event`/`wait_stream` synchronization "
+                            "| cross-stream WAR hazard corrupts shared staging buffers "
+                            "| Fix: pair auxiliary streams with `record_event()` + `wait_event()` / `wait_stream()`."
+                        ),
                     )
                 )
 
@@ -324,7 +422,11 @@ def scan_patch_boundaries(
                         category="execution_context",
                         severity="blocking",
                         file_path=file_path,
-                        message="Unguarded `@triton.autotune` in SM120 kernel path triggers runtime Triton JIT recompilations",
+                        message=(
+                            "[RT-09] Unguarded `@triton.autotune` in SM120 kernel path "
+                            "| triggers runtime Triton JIT recompilations and breaks zero-recomp gate "
+                            "| Fix: select explicit constexpr tile configs per static bucket instead of `@triton.autotune`."
+                        ),
                     )
                 )
 
@@ -338,7 +440,11 @@ def scan_patch_boundaries(
                     category="async_lifetime",
                     severity="blocking",
                     file_path=file_path,
-                    message="Transient inline `torch.tensor(...)` copied with `non_blocking=True` without persistent pinned buffer risks async lifetime/pageable hazard",
+                    message=(
+                        "[RT-10] Transient inline `torch.tensor(...)` copied with `non_blocking=True` without persistent pinned buffer "
+                        "| risks async lifetime/pageable memory hazard "
+                        "| Fix: write into a persistent pre-allocated `pin_memory=True` host buffer before `.copy_(..., non_blocking=True)`."
+                    ),
                 )
             )
 

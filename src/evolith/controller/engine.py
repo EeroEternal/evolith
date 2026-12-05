@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass
 
 from evolith.controller.archive import SteppingStonesArchive
+from evolith.core.occam import occams_razor_gate as _core_occams_razor_gate
 from evolith.models import EvolutionPlane, LineageNode
 from evolith.planes.l1_kernels import L1_KERNEL_TARGETS, ShapeBucketDispatchTable
 from evolith.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
@@ -60,10 +61,14 @@ class EvolithRSIEngine:
         HarnessLens Complexity-Penalized Pre-Commit Gate:
         Accept iff RelativeGain - lambda * max(0, LOC - target_LOC) > 1 + min_margin
         """
-        rel_gain = candidate_score / max(1e-6, baseline_score)
-        bloat_penalty = loc_penalty_weight * max(0, candidate_loc - target_loc)
-        net_ratio = rel_gain - bloat_penalty
-        return (net_ratio >= (1.0 + min_margin), round(net_ratio, 4))
+        return _core_occams_razor_gate(
+            candidate_score=candidate_score,
+            baseline_score=baseline_score,
+            candidate_loc=candidate_loc,
+            target_loc=target_loc,
+            loc_penalty_weight=loc_penalty_weight,
+            min_margin=min_margin,
+        )
 
     @staticmethod
     def ast_crossover_l2_policies(parent_a_code: str, parent_b_code: str) -> str:
