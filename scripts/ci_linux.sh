@@ -34,6 +34,8 @@ REMOTE_PORT="${ENV_PORT:-${EVOLITH_CI_PORT:-22}}"
 REMOTE_DIR="${ENV_DIR:-${EVOLITH_CI_DIR:-evolith-ci}}"
 SSH_OPTS="${ENV_SSH_OPTS:-${EVOLITH_CI_SSH_OPTS:--o BatchMode=yes}}"
 FORCE_LOCAL=0
+QUIET_MODE=0
+FORCE_SYNC=0
 
 usage() {
   cat <<'EOF'
@@ -45,6 +47,8 @@ Options:
   --port <port>        SSH port (default: 22, or EVOLITH_CI_PORT)
   --dir <remote_dir>   Remote workspace directory (default: evolith-ci, or EVOLITH_CI_DIR)
   --ssh-opts <opts>    Extra ssh options (default: "-o BatchMode=yes", or EVOLITH_CI_SSH_OPTS)
+  --quiet              Low-token agent mode: hide passing logs, expand full output only on failure
+  --force-sync         Force re-running `uv pip install -e .[dev]` even if lockfile hash matches
   -h, --help           Show this help message
 
 Config files (optional, lowest precedence):
@@ -75,6 +79,14 @@ while [ $# -gt 0 ]; do
       SSH_OPTS="${2:?--ssh-opts requires a value}"
       shift 2
       ;;
+    --quiet)
+      QUIET_MODE=1
+      shift
+      ;;
+    --force-sync)
+      FORCE_SYNC=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -87,20 +99,54 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+run_step() {
+  local label="$1"
+  shift
+  local t0 t1 dt
+  t0="$(date +%s)"
+  if [ "$QUIET_MODE" -eq 1 ]; then
+    local log_file
+    log_file="$(mktemp)"
+    if "$@" >"$log_file" 2>&1; then
+      t1="$(date +%s)"
+      dt=$((t1 - t0))
+      echo "[OK] $label (${dt}s)"
+      rm -f "$log_file"
+    else
+      local rc=$?
+      echo "[FAIL] $label (exit $rc)" >&2
+      cat "$log_file" >&2
+      rm -f "$log_file"
+      return "$rc"
+    fi
+  else
+    echo "--- $label"
+    "$@"
+  fi
+}
+
+sync_venv_if_needed() {
+  local stamp_file=".venv/.deps_sha256"
+  local current_hash
+  current_hash="$(cat pyproject.toml uv.lock 2>/dev/null | sha256sum | awk '{print $1}')"
+  if [ ! -x .venv/bin/python ]; then
+    run_step "uv venv --python 3.12 .venv" uv venv --python 3.12 .venv
+  fi
+  if [ "$FORCE_SYNC" -eq 1 ] || [ ! -f "$stamp_file" ] || [ "$(cat "$stamp_file" 2>/dev/null || true)" != "$current_hash" ]; then
+    run_step "uv pip install -e .[dev]" uv pip install -q --python .venv/bin/python -e ".[dev]"
+    printf '%s\n' "$current_hash" >"$stamp_file"
+  elif [ "$QUIET_MODE" -eq 1 ]; then
+    echo "[SKIP] uv pip install -e .[dev] (lockfile hash unchanged)"
+  fi
+}
+
 run_ci_steps() {
   local work_dir="$1"
   export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
   cd "$work_dir"
 
-  if [ ! -x .venv/bin/python ]; then
-    echo "--- creating Python 3.12 .venv with uv"
-    uv venv --python 3.12 .venv
-  fi
-  echo "--- syncing evolith[dev] into .venv"
-  uv pip install --python .venv/bin/python -e ".[dev]"
-
-  echo "--- ruff check src/ tests/"
-  .venv/bin/ruff check src/ tests/
+  sync_venv_if_needed
+  run_step "ruff check src/ tests/" .venv/bin/ruff check src/ tests/
 
   local workers="${EVOLITH_CI_PYTEST_WORKERS:-}"
   if [ -z "$workers" ]; then
@@ -109,11 +155,9 @@ run_ci_steps() {
     workers=$(( ncpu > 8 ? 8 : ncpu ))
   fi
   if [ "$workers" != "0" ] && .venv/bin/python -c "import xdist" >/dev/null 2>&1; then
-    echo "--- pytest -q -n $workers --dist worksteal"
-    .venv/bin/pytest -q -n "$workers" --dist worksteal
+    run_step "pytest -q -n $workers --dist worksteal" .venv/bin/pytest -q --tb=short -n "$workers" --dist worksteal
   else
-    echo "--- pytest -q"
-    .venv/bin/pytest -q
+    run_step "pytest -q" .venv/bin/pytest -q --tb=short
   fi
 }
 
@@ -130,7 +174,9 @@ if [ "$FORCE_LOCAL" -eq 1 ] || [ -z "$REMOTE_HOST" ]; then
   exit 0
 fi
 
-echo "==> Syncing $ROOT_DIR -> $REMOTE_HOST:$REMOTE_DIR (port $REMOTE_PORT)"
+if [ "$QUIET_MODE" -eq 0 ]; then
+  echo "==> Syncing $ROOT_DIR -> $REMOTE_HOST:$REMOTE_DIR (port $REMOTE_PORT)"
+fi
 rsync -az --delete \
   --exclude '/.git/' \
   --exclude '/.venv/' \
@@ -153,9 +199,11 @@ rsync -az --delete \
   -e "ssh -p $REMOTE_PORT $SSH_OPTS" \
   "$ROOT_DIR/" "$REMOTE_HOST:$REMOTE_DIR/"
 
-echo "==> Running Linux ruff + pytest CI on $REMOTE_HOST"
+if [ "$QUIET_MODE" -eq 0 ]; then
+  echo "==> Running Linux ruff + pytest CI on $REMOTE_HOST"
+fi
 # shellcheck disable=SC2086
-ssh -p "$REMOTE_PORT" $SSH_OPTS "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "${EVOLITH_CI_PYTEST_WORKERS:-}" <<'EOF'
+ssh -p "$REMOTE_PORT" $SSH_OPTS "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "${EVOLITH_CI_PYTEST_WORKERS:-}" "$QUIET_MODE" "$FORCE_SYNC" <<'EOF'
 set -euo pipefail
 if [ "$(uname -s)" != "Linux" ]; then
   echo "Error: Target CI host must be Linux, got $(uname -s)" >&2
@@ -163,6 +211,8 @@ if [ "$(uname -s)" != "Linux" ]; then
 fi
 REMOTE_DIR="${1/#\~/$HOME}"
 WORKERS="${2:-}"
+QUIET_MODE="${3:-0}"
+FORCE_SYNC="${4:-0}"
 if [ -z "$WORKERS" ]; then
   NCPU="$(nproc 2>/dev/null || echo 4)"
   WORKERS=$(( NCPU > 8 ? 8 : NCPU ))
@@ -170,21 +220,49 @@ fi
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 cd "$REMOTE_DIR"
 
-if [ ! -x .venv/bin/python ]; then
-  echo "--- creating Python 3.12 .venv with uv"
-  uv venv --python 3.12 .venv
-fi
-echo "--- syncing evolith[dev] into .venv"
-uv pip install --python .venv/bin/python -e ".[dev]"
+run_step() {
+  local label="$1"
+  shift
+  local t0 t1 dt
+  t0="$(date +%s)"
+  if [ "$QUIET_MODE" -eq 1 ]; then
+    local log_file
+    log_file="$(mktemp)"
+    if "$@" >"$log_file" 2>&1; then
+      t1="$(date +%s)"
+      dt=$((t1 - t0))
+      echo "[OK] $label (${dt}s)"
+      rm -f "$log_file"
+    else
+      local rc=$?
+      echo "[FAIL] $label (exit $rc)" >&2
+      cat "$log_file" >&2
+      rm -f "$log_file"
+      return "$rc"
+    fi
+  else
+    echo "--- $label"
+    "$@"
+  fi
+}
 
-echo "--- ruff check src/ tests/"
-.venv/bin/ruff check src/ tests/
+STAMP_FILE=".venv/.deps_sha256"
+CURRENT_HASH="$(cat pyproject.toml uv.lock 2>/dev/null | sha256sum | awk '{print $1}')"
+if [ ! -x .venv/bin/python ]; then
+  run_step "uv venv --python 3.12 .venv" uv venv --python 3.12 .venv
+fi
+if [ "$FORCE_SYNC" -eq 1 ] || [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$CURRENT_HASH" ]; then
+  run_step "uv pip install -e .[dev]" uv pip install -q --python .venv/bin/python -e ".[dev]"
+  printf '%s\n' "$CURRENT_HASH" >"$STAMP_FILE"
+elif [ "$QUIET_MODE" -eq 1 ]; then
+  echo "[SKIP] uv pip install -e .[dev] (lockfile hash unchanged)"
+fi
+
+run_step "ruff check src/ tests/" .venv/bin/ruff check src/ tests/
 
 if [ "$WORKERS" != "0" ] && .venv/bin/python -c "import xdist" >/dev/null 2>&1; then
-  echo "--- pytest -q -n $WORKERS --dist worksteal"
-  .venv/bin/pytest -q -n "$WORKERS" --dist worksteal
+  run_step "pytest -q -n $WORKERS --dist worksteal" .venv/bin/pytest -q --tb=short -n "$WORKERS" --dist worksteal
 else
-  echo "--- pytest -q"
-  .venv/bin/pytest -q
+  run_step "pytest -q" .venv/bin/pytest -q --tb=short
 fi
 EOF

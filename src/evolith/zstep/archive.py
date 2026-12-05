@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from evolith.controller.archive import SteppingStonesArchive
+from evolith.core.stepping_stones import SteppingStonesArchive
 from evolith.core.envelope import EnvelopeFailureLog, EnvelopeGap
 from evolith.models import EvolutionPlane, LineageNode
 from evolith.zstep.task import CandidateStatus

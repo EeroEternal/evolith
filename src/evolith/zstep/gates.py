@@ -13,7 +13,7 @@ import statistics
 import subprocess
 import sys
 
-from evolith.controller.engine import EvolithRSIEngine
+from evolith.core.occam import occams_razor_gate
 from evolith.core.register_wall import (
     KernelRegisterAudit,
     evaluate_register_spill_gate,
@@ -988,7 +988,7 @@ def evaluate_candidate(
     if geomean_gain < task.min_geomean_gain:
         reasons.append(f"geomean throughput gain {geomean_gain:.2%} below required minimum")
 
-    passed_occam, net_gate_ratio = EvolithRSIEngine.occams_razor_gate(
+    passed_occam, net_gate_ratio = occams_razor_gate(
         candidate_score=max(0.0, 1.0 + geomean_gain),
         baseline_score=1.0,
         candidate_loc=changed_lines,

@@ -27,3 +27,24 @@ not run CI locally on macOS, and never use, create, or enable GitHub Actions CI
 (`.github/workflows/`, `gh workflow run`). GPU validation requires the
 documented offline container and compatible hardware. Follow README measurement
 limits.
+
+## Default Engineering Ratchet (Agent-Native / pstack)
+
+- **Correction → Deterministic Check**: When fixing a recurring bug or review
+  finding, harden in strict priority order: (1) API/type signature making the
+  illegal state unrepresentable → (2) `<1s` static/AST boundary guard with
+  3-part actionable fix guidance (`[Rule-ID] rule | why | Fix: ...`) → (3)
+  property/formal/runtime invariant test → (4) prose in `AGENTS.md` only as a
+  last resort.
+- **Paved Path & Gardening**: Keep one canonical implementation path per
+  concern. Delete superseded tracks instead of leaving dual-track examples for
+  agents to imitate; keep synthetic demos isolated from real-measurement
+  packages (`tests/test_architecture_boundaries.py`).
+- **Zero Escape Hatches & Zero Workaround Comments**: Never silence checks with
+  `# noqa`, `# type: ignore`, `#[allow(...)]`, `.unwrap()`, or apologetic
+  `# HACK` / `# WORKAROUND` comments. Reserve comments strictly for non-obvious
+  hardware, ABI, or mathematical invariants.
+- **Verify by Artifact**: Prove changes with deterministic verification outputs
+  (`./scripts/ci_linux.sh --quiet`, Z3/PBT/execution-evidence receipts), not
+  diff inspection alone. For complex refactors, gardening, or adversarial
+  review, load `.agents/skills/pstack-engineering/SKILL.md`.

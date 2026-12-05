@@ -318,3 +318,64 @@ def test_redteam_ast_blocks_hotpath_host_sync_and_dist_broadcast(
     )
     with pytest.raises(RedTeamRejectedError, match="execute"):
         run_redteam_gate(cand_dir, stats, task, tmp_path / "ev-ast")
+
+
+def test_redteam_blocks_lint_and_type_escape_hatches() -> None:
+    py_noqa = _diff_for(
+        "worker/zstep_worker/models/deepseek_v41.py",
+        ["x = foo()  # noqa: F401"],
+    )
+    findings_noqa = scan_patch_boundaries(py_noqa)
+    assert any("[RT-ESC-01]" in f.message and f.severity == "blocking" for f in findings_noqa)
+
+    py_type_ignore = _diff_for(
+        "worker/zstep_worker/runtime_loop.py",
+        ["val = obj.attr  # type: ignore[attr-defined]"],
+    )
+    assert any(
+        "[RT-ESC-01]" in f.message and f.severity == "blocking"
+        for f in scan_patch_boundaries(py_type_ignore)
+    )
+
+    rs_allow = _diff_for(
+        "crates/zs-scheduler/src/serving.rs",
+        ["#[allow(clippy::too_many_arguments)]", "fn helper() {}"],
+    )
+    assert any(
+        "[RT-ESC-02]" in f.message and f.severity == "blocking"
+        for f in scan_patch_boundaries(rs_allow)
+    )
+
+    rs_unwrap = _diff_for(
+        "crates/zs-scheduler/src/serving.rs",
+        ["let v = opt.unwrap();"],
+    )
+    assert any(
+        "[RT-ESC-03]" in f.message and f.severity == "blocking"
+        for f in scan_patch_boundaries(rs_unwrap)
+    )
+
+    # Reasoned `#[expect(...)]` and test files must not be falsely rejected.
+    rs_expect = _diff_for(
+        "crates/zs-scheduler/src/serving.rs",
+        ['#[expect(clippy::too_many_arguments, reason = "tracked in #60")]', "fn helper() {}"],
+    )
+    assert not any(
+        "[RT-ESC-" in f.message for f in scan_patch_boundaries(rs_expect)
+    )
+    rs_test_unwrap = _diff_for(
+        "crates/zs-scheduler/src/serving/tests.rs",
+        ["let v = opt.unwrap();"],
+    )
+    assert not any(
+        "[RT-ESC-" in f.message for f in scan_patch_boundaries(rs_test_unwrap)
+    )
+
+    slop_comment = _diff_for(
+        "worker/zstep_worker/models/deepseek_v41.py",
+        ["# WORKAROUND: skip alignment when batch is odd"],
+    )
+    assert any(
+        "[RT-SLOP-01]" in f.message and f.severity == "blocking"
+        for f in scan_patch_boundaries(slop_comment)
+    )

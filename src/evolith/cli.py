@@ -4,6 +4,7 @@ import typer
 from rich.console import Console
 
 from evolith.cli_demo import register_demo
+from evolith.cli_targets import register_targets
 from evolith.cli_workbench import register_workbench
 from evolith.cli_zstep import register_zstep
 from evolith.lab.cli import register
@@ -16,6 +17,7 @@ app = typer.Typer(
 console = Console()
 
 register_demo(app, console)
+register_targets(app)
 register_zstep(app, console)
 register_workbench(app, console)
 register(app)

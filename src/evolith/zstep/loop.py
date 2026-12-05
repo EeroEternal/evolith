@@ -599,7 +599,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             stage = "propose"
             try:
                 _ws = int(self.task.resolved_hardware_profile().world_size)
-            except Exception:  # noqa: BLE001 - bookkeeping must never block a candidate
+            except Exception:
                 _ws = 1
             costs = StageCostLedger(evidence_dir, candidate_id, _ws)
             costs.begin("propose")
