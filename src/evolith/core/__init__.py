@@ -4,6 +4,20 @@ Envelope Failure Log, and Declarative Surface / Action Ladder analysis.
 
 from __future__ import annotations
 
+from evolith.core.disaggregated_pd import (
+    DisaggregatedRegimeOutcome,
+    DisaggregatedRegimeSample,
+    DisaggregatedTopologyVerdict,
+    KvTransferChannelSpec,
+    NebulaRoutingPolicySpec,
+    evaluate_disaggregated_pd_topology,
+)
+from evolith.core.dsl_templates import (
+    BUILTIN_KERNEL_DSL_TEMPLATES,
+    KernelDslBackend,
+    KernelDslTemplate,
+    validate_candidate_against_dsl_template,
+)
 from evolith.core.envelope import (
     CapabilityUnlockRFC,
     EnvelopeFailureLog,
@@ -47,6 +61,13 @@ from evolith.core.formal_replay import (
     WorkbenchTxParticipant,
     run_protocol_verification_suite,
 )
+from evolith.core.graph_coverage import (
+    GraphBreakCause,
+    GraphBreakEvent,
+    GraphCoverageReport,
+    analyze_kineto_graph_coverage,
+    scan_source_graph_breaks,
+)
 from evolith.core.hot_screen_rpc import (
     HotScreenClientProtocol,
     HotScreenRpcClient,
@@ -58,6 +79,11 @@ from evolith.core.identity import (
     compute_system_identity,
     diff_identities,
     materialize_readonly_snapshot,
+)
+from evolith.core.lossy_sensitivity import (
+    LayerKlMeasurement,
+    MixedPrecisionPlan,
+    synthesize_mixed_precision_plan,
 )
 from evolith.core.regime import (
     BackendCellMeasurement,
@@ -112,6 +138,7 @@ from evolith.core.topology import (
 
 __all__ = [
     "ActionRung",
+    "BUILTIN_KERNEL_DSL_TEMPLATES",
     "BackendCellMeasurement",
     "BlastRadiusPlan",
     "CapabilityUnlockRFC",
@@ -119,6 +146,9 @@ __all__ = [
     "ConfigBindingMode",
     "ConfigKeyDecl",
     "DeclarativeGuardSpec",
+    "DisaggregatedRegimeOutcome",
+    "DisaggregatedRegimeSample",
+    "DisaggregatedTopologyVerdict",
     "DispatchAuditIssue",
     "DispatchAuditReport",
     "DistilledFact",
@@ -132,6 +162,9 @@ __all__ = [
     "FactKind",
     "FactLedger",
     "FrozenFactSnapshot",
+    "GraphBreakCause",
+    "GraphBreakEvent",
+    "GraphCoverageReport",
     "GuardMatch",
     "HardwareTopologySnapshot",
     "HotScreenClientProtocol",
@@ -140,11 +173,17 @@ __all__ = [
     "InterconnectTier",
     "InvalidationFingerprint",
     "IslandTopologySpec",
+    "KernelDslBackend",
+    "KernelDslTemplate",
     "KernelRegisterAudit",
     "KvPrefixSpecLedger",
+    "KvTransferChannelSpec",
+    "LayerKlMeasurement",
     "LossyQualityGateSpec",
+    "MixedPrecisionPlan",
     "MultiRegimeLedger",
     "MultiRegimeTargetScore",
+    "NebulaRoutingPolicySpec",
     "PatchStats",
     "PiecewiseDispatchPlan",
     "PiecewisePolicySynthesizer",
@@ -166,6 +205,7 @@ __all__ = [
     "WorkbenchTxParticipant",
     "WorkloadRegime",
     "analyze_changeset_blast_radius",
+    "analyze_kineto_graph_coverage",
     "are_patches_closure_orthogonal",
     "audit_operator_dispatch",
     "canonical_guard_registry_sha256",
@@ -176,6 +216,7 @@ __all__ = [
     "distill_fact_from_regime_seesaw",
     "distill_facts_from_scout_telemetry",
     "distill_facts_from_two_strike_niches",
+    "evaluate_disaggregated_pd_topology",
     "evaluate_fact_freshness",
     "evaluate_guard_on_patch",
     "evaluate_guard_on_source_tree",
@@ -192,6 +233,9 @@ __all__ = [
     "save_distilled_guards",
     "scan_patch_boundaries",
     "scan_pdl_and_megakernel_safety",
+    "scan_source_graph_breaks",
     "synthesize_capability_unlock_rfcs",
+    "synthesize_mixed_precision_plan",
+    "validate_candidate_against_dsl_template",
     "verify_guard_self_test",
 ]

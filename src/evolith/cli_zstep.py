@@ -1519,6 +1519,82 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         )
         console.print_json(json.dumps([asdict(r) for r in ranked]))
 
+    @app.command("zstep-audit-graph")
+    def zstep_audit_graph_cmd(
+        trace_json: Path | None = typer.Option(
+            None, "--trace-json", help="Optional Kineto Chrome trace JSON file."
+        ),
+        source_py: Path | None = typer.Option(
+            None, "--source-py", help="Optional Python source file to AST-scan for graph breaks."
+        ),
+        min_coverage: float = typer.Option(
+            0.85, "--min-coverage", min=0.0, max=1.0, help="Minimum required CUDA Graph coverage."
+        ),
+    ) -> None:
+        """Audit Kineto CUDA Graph coverage and/or Python AST graph-break culprits (`P2-2`)."""
+        import json
+
+        from evolith.core.graph_coverage import (
+            analyze_kineto_graph_coverage,
+            scan_source_graph_breaks,
+        )
+
+        if trace_json is None and source_py is None:
+            raise typer.BadParameter("Provide `--trace-json` and/or `--source-py`")
+        payload: dict[str, object] = {}
+        if trace_json is not None:
+            raw_trace = json.loads(trace_json.read_text(encoding="utf-8"))
+            payload["trace_coverage"] = analyze_kineto_graph_coverage(
+                raw_trace, min_required_coverage=min_coverage
+            ).model_dump(mode="json")
+        if source_py is not None:
+            src_events = scan_source_graph_breaks(
+                source_py.read_text(encoding="utf-8"), file_path=str(source_py)
+            )
+            payload["source_breaks"] = [e.model_dump(mode="json") for e in src_events]
+        console.print_json(json.dumps(payload))
+
+    @app.command("zstep-export-backport")
+    def zstep_export_backport_cmd(
+        candidate_id: str = typer.Argument(..., help="Accepted lossless kernel candidate ID."),
+        target_engine: str = typer.Option(
+            "vllm", "--target", help="Target engine (`vllm` or `sglang`)."
+        ),
+        gpu_arch: str = typer.Option("sm120", "--gpu-arch", help="Target GPU arch tag."),
+        output_dir: Path | None = typer.Option(
+            None, "--output", help="Optional directory to write manifest, patch, and adapter stub."
+        ),
+        hw_profile: str | None = typer.Option(None, "--hw-profile"),
+    ) -> None:
+        """Export an accepted lossless zstep kernel candidate into a vLLM/SGLang backport bundle (`P2-3`)."""
+        from evolith.zstep.archive import ZStepArchive
+        from evolith.zstep.backport import (
+            BackportTargetEngine,
+            export_verified_kernel_backport,
+        )
+
+        task = _build_zstep_task(
+            source=None,
+            host=None,
+            user=None,
+            model_dir=None,
+            rustup_root=None,
+            baseline_sha=None,
+            propose_only=True,
+            extra_fields={"hardware_profile": hw_profile},
+        )
+        engine_enum = BackportTargetEngine(target_engine.strip().lower())
+        with ZStepArchive(task.state_dir / "archive.sqlite3") as archive:
+            bundle = export_verified_kernel_backport(
+                archive,
+                candidate_id,
+                target_engine=engine_enum,
+                gpu_arch=gpu_arch,
+                output_dir=output_dir,
+            )
+        console.print_json(bundle.model_dump_json())
+
+
 
 
 
