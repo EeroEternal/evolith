@@ -45,6 +45,7 @@ class CampaignSpec:
     extra_pinned_files: tuple[str, ...] = ()
     target_bottlenecks: tuple[str, ...] = ()
     model_type: str | None = None
+    parity_reference_json: str | None = None
 
 
 @dataclass(frozen=True)
@@ -356,6 +357,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
             "spec_decode",
         ),
         model_type="qwen4_moe",
+        parity_reference_json="docs/benchmarks/qwen4_35b_a3b_greedy_reference.json",
     ),
     CampaignSpec(
         campaign_id="t3-1-pdl-subgraph-fusion",
@@ -780,4 +782,6 @@ def apply_campaign_to_task(task: ZStepRSITask, spec: CampaignSpec | None) -> ZSt
     }
     if spec.model_type is not None:
         updates["model_type"] = spec.model_type
+    if spec.parity_reference_json is not None:
+        updates["parity_reference_json"] = spec.parity_reference_json
     return task.model_copy(update=updates)

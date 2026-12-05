@@ -208,5 +208,6 @@ def test_t26_qwen4_campaign_sets_qwen4_moe_model_type(tmp_path: Path) -> None:
     assert base.model_type == "deepseek_v41"
     applied = apply_campaign_to_task(base, resolve_campaign("t2-6"))
     assert applied.model_type == "qwen4_moe"
+    assert applied.parity_reference_json == "docs/benchmarks/qwen4_35b_a3b_greedy_reference.json"
 
 

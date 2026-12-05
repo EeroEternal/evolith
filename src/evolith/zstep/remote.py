@@ -399,7 +399,7 @@ fi"""
             greedy_env = "CUDA_VISIBLE_DEVICES=0,1,2,3 " if hw.dp_size == 2 else ""
             greedy = (
                 f"{greedy_env}{common} --max-seqs 16 --max-prefill-chunk {self.task.parity_prefill_chunk} "
-                "--verify-greedy-json docs/benchmarks/phase3_vllm_greedy_reference.json "
+                f"--verify-greedy-json {shlex.quote(self.task.parity_reference_json)} "
                 f"--verify-output-json /workspace/results/{parity_name}{exact_flag}\n"
             )
             if is_lossy:

@@ -134,6 +134,7 @@ class ZStepRSITask(BaseModel):
     )
     model_id: str = "DeepSeek-V4.1-Flash"
     model_type: str = "deepseek_v41"
+    parity_reference_json: str = "docs/benchmarks/phase3_vllm_greedy_reference.json"
     image: str = "vllm/vllm-openai:v0.31.0"
     max_generations: int = Field(default=1, ge=1, le=100)
     max_changed_lines: int = Field(default=300, ge=1)
