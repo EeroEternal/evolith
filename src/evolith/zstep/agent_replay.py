@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
-from typing import Sequence
+from typing import Literal, Sequence
 
 BlockKey = tuple[int, ...]
 BlockPath = tuple[BlockKey, ...]
@@ -91,8 +91,102 @@ class CacheComparisonReport:
         return 1.0 - (self.branch_aware_hit_blocks / self.ideal_hit_blocks)
 
 
+class LockstepClock:
+    """Deterministic logical step clock shared across TP ranks (INF-3).
+
+    Eliminates wall-clock skew between TP ranks so cache eviction decisions are
+    bit-identical on every rank.
+    """
+
+    def __init__(self, initial_tick: int = 0) -> None:
+        if initial_tick < 0:
+            raise ValueError("initial_tick must be non-negative")
+        self._tick = initial_tick
+
+    def now(self) -> int:
+        return self._tick
+
+    def tick(self, delta: int = 1) -> int:
+        if delta <= 0:
+            raise ValueError("LockstepClock delta must be positive")
+        self._tick += delta
+        return self._tick
+
+
+def mean_residual_idle_time(
+    idle_age_ticks: int,
+    *,
+    empirical_idle_samples: Sequence[int],
+) -> float:
+    """Estimate expected remaining idle time `m(tau) = E[T - tau | T > tau]` (INF-3).
+
+    Blocks with larger `m(tau)` (smaller `-m(tau)`) are expected to sit idle longest
+    and are evicted first under `-m(tau)` eviction.
+    """
+    if idle_age_ticks < 0:
+        raise ValueError("idle_age_ticks must be non-negative")
+    tail = [t - idle_age_ticks for t in empirical_idle_samples if t > idle_age_ticks]
+    if not tail:
+        return float(idle_age_ticks)
+    return float(sum(tail)) / float(len(tail))
+
+
+class HostKvDedupRegistry:
+    """TP=8 Host DRAM KV single-copy deduplication tracker for replicated MLA/GQA blocks (INF-3)."""
+
+    def __init__(self, *, tp_size: int = 8) -> None:
+        if tp_size <= 0:
+            raise ValueError("tp_size must be positive")
+        self.tp_size = tp_size
+        self._block_bytes: dict[str, int] = {}
+        self._block_ranks: dict[str, set[int]] = {}
+
+    def register_rank_block(self, rank: int, block_hash: str, bytes_size: int) -> bool:
+        """Register `(rank, block_hash)`. Returns True if this created a new physical host copy."""
+        if not (0 <= rank < self.tp_size):
+            raise ValueError(f"rank {rank} out of range [0, {self.tp_size})")
+        if bytes_size <= 0:
+            raise ValueError("bytes_size must be positive")
+        existing_size = self._block_bytes.get(block_hash)
+        if existing_size is not None and existing_size != bytes_size:
+            raise ValueError(
+                f"Block {block_hash} size mismatch: existing {existing_size} != {bytes_size}"
+            )
+        is_new_copy = block_hash not in self._block_ranks
+        self._block_bytes[block_hash] = bytes_size
+        self._block_ranks.setdefault(block_hash, set()).add(rank)
+        return is_new_copy
+
+    def release_rank_block(self, rank: int, block_hash: str) -> bool:
+        """Release `rank`'s reference to `block_hash`. Returns True if the physical copy was freed."""
+        ranks = self._block_ranks.get(block_hash)
+        if ranks is None:
+            return False
+        ranks.discard(rank)
+        if not ranks:
+            del self._block_ranks[block_hash]
+            del self._block_bytes[block_hash]
+            return True
+        return False
+
+    @property
+    def unique_host_bytes(self) -> int:
+        return sum(self._block_bytes.values())
+
+    @property
+    def logical_bytes(self) -> int:
+        return sum(self._block_bytes[k] * len(ranks) for k, ranks in self._block_ranks.items())
+
+    @property
+    def dedup_ratio(self) -> float:
+        unique = self.unique_host_bytes
+        if unique == 0:
+            return 1.0
+        return float(self.logical_bytes) / float(unique)
+
+
 class BranchAwareBlockCache:
-    """Host/GPU block cache implementing Evolving Infra Algorithms E.1 & E.2."""
+    """Host/GPU block cache implementing Evolving Infra Algorithms E.1 & E.2 + INF-3 `-m(tau)`."""
 
     def __init__(
         self,
@@ -100,6 +194,9 @@ class BranchAwareBlockCache:
         *,
         block_tokens: int = 64,
         branch_aware_eviction: bool = True,
+        eviction_policy: Literal["lru", "branch_aware", "mean_residual_idle"] | None = None,
+        clock: LockstepClock | None = None,
+        empirical_idle_samples: Sequence[int] = (),
     ) -> None:
         if capacity_blocks <= 0:
             raise ValueError("capacity_blocks must be positive")
@@ -108,7 +205,15 @@ class BranchAwareBlockCache:
         self.capacity_blocks = capacity_blocks
         self.block_tokens = block_tokens
         self.branch_aware_eviction = branch_aware_eviction
-        self._tick: int = 0
+        self.eviction_policy: Literal["lru", "branch_aware", "mean_residual_idle"] = (
+            eviction_policy
+            if eviction_policy is not None
+            else ("branch_aware" if branch_aware_eviction else "lru")
+        )
+        self._clock = clock if clock is not None else LockstepClock()
+        self._empirical_idle_samples: tuple[int, ...] = tuple(
+            int(s) for s in empirical_idle_samples if int(s) > 0
+        )
         self._blocks: dict[BlockKey, _CachedBlock] = {}
         self._branches: dict[str, _BranchState] = {}
         self.compactions_detected: int = 0
@@ -124,8 +229,7 @@ class BranchAwareBlockCache:
         return blk.ref_count if blk is not None else 0
 
     def _next_tick(self) -> int:
-        self._tick += 1
-        return self._tick
+        return self._clock.tick()
 
     def _set_branch_counts(self, state: _BranchState, target: set[BlockKey]) -> None:
         to_add = target - state.counted_blocks
@@ -147,7 +251,20 @@ class BranchAwareBlockCache:
                 candidates = list(self._blocks.values())
             if not candidates:
                 break
-            if self.branch_aware_eviction:
+            if self.eviction_policy == "mean_residual_idle":
+                now_tick = self._clock.now()
+                victim = min(
+                    candidates,
+                    key=lambda b: (
+                        1 if b.ref_count > 0 else 0,
+                        -mean_residual_idle_time(
+                            max(0, now_tick - b.last_access_tick),
+                            empirical_idle_samples=self._empirical_idle_samples,
+                        ),
+                        b.last_access_tick,
+                    ),
+                )
+            elif self.eviction_policy == "branch_aware":
                 victim = min(
                     candidates,
                     key=lambda b: (1 if b.ref_count > 0 else 0, b.last_access_tick),
@@ -294,6 +411,8 @@ def validate_agent_replay_run(
     worker_request_counters: dict[str, Sequence[int]],
     speculative_enabled: bool = False,
     replay_context_mode: str = "actual_output",
+    entry_mode: Literal["cold", "stationary"] = "cold",
+    warmup_completed_requests: int = 0,
 ) -> ReplayConformanceResult:
     """Enforce Evolving Infra's 4 run-validity gates + speculative context-mode check."""
     reasons: list[str] = []
@@ -324,5 +443,9 @@ def validate_agent_replay_run(
     if speculative_enabled and replay_context_mode != "actual_output":
         reasons.append(
             f"Speculative decoding requires replay_context_mode='actual_output', got {replay_context_mode!r}"
+        )
+    if entry_mode == "stationary" and warmup_completed_requests <= 0:
+        reasons.append(
+            "Stationary entry mode requires warmup_completed_requests > 0 before steady-state measurement"
         )
     return ReplayConformanceResult(passed=not reasons, reasons=tuple(reasons))

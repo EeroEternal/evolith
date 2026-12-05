@@ -38,10 +38,9 @@
   - 已在 [perf_model.py](src/evolith/zstep/perf_model.py) 落地 `TopologySpec`、`HardwareTopologyParams`、`evaluate_parallel_topology` 与 `rank_parallel_topology_seeds`，建模 PCIe/PXB 8 卡上的 `TP=8` vs `EP=2×TP=4` vs **Prefill `PP=2×TP=4`**（Copy-Engine 异步交接，单阶段同步 AllReduce 减半 `80→40` 并加倍 MoE 宽度 `I=288→576`）。
 - [x] **INF-2：异构混合 Batch 不变性金丝雀（Batch-Composition Invariance Gate）**
   - 已在 [gates.py](src/evolith/zstep/gates.py) 落地 `evaluate_heterogeneous_batch_invariance`（`[Evolith-INF2-01]` 校验同批长缓存 APC 分块 + 短 Decode + 投机验证的零 Token 偏差与 Logit 漂移上限）及 `diagnose_parity_report`，并在 [cli_zstep.py](src/evolith/cli_zstep.py) 新增 `zstep-debug-parity` 精度排障命令。
-- [ ] **INF-3：`zs-kv` 锁步时钟（`LockstepClock`）+ 剩余空闲时间期望 $-m(\tau)$ 淘汰 + `TP=8` Host KV 单副本去重**
-  - 推进 `Campaign T2-4` 与多轮因果 Agent 轨迹重放（`actual_output` 上下文模式 + `stationary` 稳态切入）。
+- [x] **INF-3：`zs-kv` 锁步时钟（`LockstepClock`）+ 剩余空闲时间期望 $-m(\tau)$ 淘汰 + `TP=8` Host KV 单副本去重**
+  - 已在 [agent_replay.py](src/evolith/zstep/agent_replay.py) 落地 `LockstepClock`、`mean_residual_idle_time`（`-m(τ)` 淘汰策略集成进 `BranchAwareBlockCache`）、`HostKvDedupRegistry`（`TP=8` Host KV 8× 单副本去重契约）以及 `validate_agent_replay_run` 的 `actual_output` + `stationary` 稳态预热切入校验。
 - [x] **VS-1（`veriserve` 设计先行扼流点）：在启动 `T2-1 / T2-3 / T2-4` 前落地锁死版 `ZsLedger`**
   - 已在 `zstep` `crates/zs-kv/src/ledger.rs` 落地 5 态（`Free / Private / Shared / Draining / Quarantined`）物理页状态机、双缓冲 `(slot, generation)` 栅栏、`restore_slot` 哨兵与生产级 `LedgerViolation` 前置条件检查，并接入 `zs-scheduler` / `zs-server`；在 `evolith` 侧除 `TRACE_ZS_LEDGER_CONFORMANCE` 实时轨迹回放与 `STATIC_RUST_LEDGER_WRITER_CENSUS` 静态审计外，已在 [task.py](src/evolith/zstep/task.py) 将 `crates/zs-kv/src/ledger.rs` 加入默认全局 `pinned_spec_files` 锁死，仅允许演化循环修改账本外围调度与算子。
-- [ ] **INF-4：线上影子流量校准 + `zstep` ↔ `evolith.lab (vLLM)` 双轨回流 + 自托管飞轮（> 70% Sessions）**
-  - 旁路采集 `Nebula` 脱敏请求的 `(cached_len, uncached_len, output_len, concurrency)` 分位数分布动态生成 `32K–128K` Agent 评测档，避免向静态 `in512/in1024` 过拟合；
-  - 将日常 `zstep-evolve` 默认切换至 `--proposer openai` 对接演进后的本地 `zstep / Nebula` 栈，并将验证成熟的 SM120 算子经 `evolith.lab` 适配回流 `vLLM`。
+- [x] **INF-4：线上影子流量校准 + `zstep` ↔ `evolith.lab (vLLM)` 双轨回流 + 自托管飞轮（> 70% Sessions）**
+  - 已在 [shadow_calibration.py](src/evolith/zstep/shadow_calibration.py) 落地脱敏 `ShadowRequestSample` 分位数采样与 `synthesize_agent_verify_tiers`（动态生成 `32K–128K` Agent 评测档避免向静态 `in512/in1024` 过拟合）、`evaluate_self_hosting_flywheel`（`>= 70%` 自托管比例审计）与 fail-closed `build_vllm_backport_manifest`（`[Evolith-INF4-01]`）。
