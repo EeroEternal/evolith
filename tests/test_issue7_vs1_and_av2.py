@@ -183,6 +183,16 @@ def test_openai_proposer_reasoning_budget_and_stage1_scout_passthrough(
     stage1_out = proposer.propose(cand, "Optional Stage-1 Scout Probe Protocol:\nmeasure", ev)
     assert "EVOLITH_SCOUT_PROBE_BEGIN" in stage1_out
     assert seen_payloads[-1]["max_tokens"] == 65536
+    assert seen_payloads[-1]["effort"] == "low"
+
+    # Non-DeepSeek OpenAI endpoints use standard `reasoning_effort`
+    oai_proposer = OpenAICompatibleProposer(
+        task,
+        api_base="https://api.openai.com/v1",
+        model="o3-mini",
+        transport=httpx.MockTransport(_handler),
+    )
+    oai_proposer.propose(cand, "Optional Stage-1 Scout Probe Protocol:\nmeasure", ev)
     assert seen_payloads[-1]["reasoning_effort"] == "low"
 
     # Stage-2 prompt (without Optional Stage-1 header) must reject Scout-only output as missing diff

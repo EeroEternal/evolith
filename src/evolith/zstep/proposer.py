@@ -416,7 +416,10 @@ class OpenAICompatibleProposer:
             ],
         }
         if self.reasoning_effort is not None:
-            payload["reasoning_effort"] = self.reasoning_effort
+            if "deepseek" in self.api_base.lower() or "deepseek" in self.model.lower():
+                payload["effort"] = self.reasoning_effort
+            else:
+                payload["reasoning_effort"] = self.reasoning_effort
         if self.enable_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
         url = f"{self.api_base}/chat/completions"
