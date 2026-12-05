@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Callable
+from typing import Callable, Protocol
 import numpy as np
 
 from evolith.models import SimMetrics, WorstWindowEvent
@@ -15,6 +15,33 @@ from evolith.verifiers.kernel_sandbox import (
     audit_sandboxed_python,
     make_safe_builtins,
 )
+
+
+class CalibratedIterationModel(Protocol):
+    c0_fixed_sec: float
+    c1_per_uncached_tok_sec: float
+    c2_per_attn_pair_sec: float
+    c3_per_restored_tok_sec: float
+    d0_fixed_sec: float
+    d1_routed_experts_sec: float
+    d2_per_request_sec: float
+    experts: int
+    top_k: int
+
+    def predict_prefill_iter_sec(
+        self,
+        uncached_tokens: int,
+        cached_tokens: int,
+        *,
+        restored_tokens: int = 0,
+    ) -> float: ...
+
+    def predict_decode_iter_sec(
+        self,
+        active_requests: int,
+        *,
+        tokens_per_request: float = 1.0,
+    ) -> float: ...
 
 
 @dataclass
@@ -48,7 +75,7 @@ class DreamTraceSimulator:
         num_requests: int = 320,
         seed: int = 2026,
         *,
-        calibrated_model: object | None = None,
+        calibrated_model: CalibratedIterationModel | None = None,
     ) -> None:
         self.num_requests = num_requests
         self.seed = seed
@@ -129,15 +156,15 @@ class DreamTraceSimulator:
                 "seed": self.seed,
                 "calibrated_model": (
                     {
-                        "c0_fixed_sec": self.calibrated_model.c0_fixed_sec,  # type: ignore[attr-defined]
-                        "c1_per_uncached_tok_sec": self.calibrated_model.c1_per_uncached_tok_sec,  # type: ignore[attr-defined]
-                        "c2_per_attn_pair_sec": self.calibrated_model.c2_per_attn_pair_sec,  # type: ignore[attr-defined]
-                        "c3_per_restored_tok_sec": self.calibrated_model.c3_per_restored_tok_sec,  # type: ignore[attr-defined]
-                        "d0_fixed_sec": self.calibrated_model.d0_fixed_sec,  # type: ignore[attr-defined]
-                        "d1_routed_experts_sec": self.calibrated_model.d1_routed_experts_sec,  # type: ignore[attr-defined]
-                        "d2_per_request_sec": self.calibrated_model.d2_per_request_sec,  # type: ignore[attr-defined]
-                        "experts": self.calibrated_model.experts,  # type: ignore[attr-defined]
-                        "top_k": self.calibrated_model.top_k,  # type: ignore[attr-defined]
+                        "c0_fixed_sec": self.calibrated_model.c0_fixed_sec,
+                        "c1_per_uncached_tok_sec": self.calibrated_model.c1_per_uncached_tok_sec,
+                        "c2_per_attn_pair_sec": self.calibrated_model.c2_per_attn_pair_sec,
+                        "c3_per_restored_tok_sec": self.calibrated_model.c3_per_restored_tok_sec,
+                        "d0_fixed_sec": self.calibrated_model.d0_fixed_sec,
+                        "d1_routed_experts_sec": self.calibrated_model.d1_routed_experts_sec,
+                        "d2_per_request_sec": self.calibrated_model.d2_per_request_sec,
+                        "experts": self.calibrated_model.experts,
+                        "top_k": self.calibrated_model.top_k,
                     }
                     if self.calibrated_model is not None
                     else None
@@ -269,7 +296,7 @@ class DreamTraceSimulator:
                 chunk_uc = min(uncached_tokens, prefill_budget)
                 chunk_ms = (
                     float(
-                        self.calibrated_model.predict_prefill_iter_sec(  # type: ignore[attr-defined]
+                        self.calibrated_model.predict_prefill_iter_sec(
                             chunk_uc,
                             cached_tokens,
                             restored_tokens=(0 if pinned_survived else cached_tokens),
@@ -310,7 +337,7 @@ class DreamTraceSimulator:
                 t_fwd = float(1 + total_verify_block)
                 base_step_ms = (
                     float(
-                        self.calibrated_model.predict_decode_iter_sec(  # type: ignore[attr-defined]
+                        self.calibrated_model.predict_decode_iter_sec(
                             running_decodes,
                             tokens_per_request=t_fwd,
                         )
