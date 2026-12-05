@@ -213,6 +213,9 @@ _SELF_HOSTED_SYSTEM_PROMPT = (
     "OR a clean unified git diff (`diff --git a/... b/...`) inside a ```diff``` fenced block, "
     "followed on the final line by:\n"
     'EVOLITH_PROPOSAL_JSON: {"hypothesis": "...", "niche_key": "...", "patch_summary": "..."}\n'
+    "When the prompt offers the Optional Stage-1 Scout Probe Protocol and you want hardware "
+    "measurements first, you may instead emit ONLY a read-only Python script fenced with exact "
+    "markers `EVOLITH_SCOUT_PROBE_BEGIN` and `EVOLITH_SCOUT_PROBE_END` (accepting `--output <path>`).\n"
     "Never modify files outside the allowlisted roots."
 )
 
@@ -277,8 +280,8 @@ def extract_unified_diff(response_text: str) -> bytes:
 def _collect_apc_aligned_context(
     candidate_dir: Path,
     allowed_roots: tuple[str, ...],
-    max_file_chars: int = 64_000,
-    max_total_chars: int = 160_000,
+    max_file_chars: int = 120_000,
+    max_total_chars: int = 400_000,
 ) -> str:
     """
     Serializes allowlisted parent source files in deterministic sorted order so
@@ -355,7 +358,7 @@ class OpenAICompatibleProposer:
         api_base: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
-        max_tokens: int = 8192,
+        max_tokens: int | None = None,
         temperature: float = 0.2,
         top_p: float = 0.95,
         presence_penalty: float = 0.6,
@@ -370,7 +373,14 @@ class OpenAICompatibleProposer:
             if api_key is not None
             else os.environ.get("EVOLITH_PROPOSER_API_KEY", "")
         )
-        self.max_tokens = max_tokens
+        if max_tokens is not None:
+            self.max_tokens = max_tokens
+        else:
+            raw_max = os.environ.get("EVOLITH_PROPOSER_MAX_TOKENS", "").strip()
+            self.max_tokens = int(raw_max) if raw_max.isdigit() and int(raw_max) > 0 else 32768
+        self.reasoning_effort: str | None = (
+            os.environ.get("EVOLITH_PROPOSER_REASONING_EFFORT", "").strip() or None
+        )
         self.temperature = temperature
         self.top_p = top_p
         self.presence_penalty = presence_penalty
@@ -405,6 +415,8 @@ class OpenAICompatibleProposer:
                 {"role": "user", "content": f"{static_snapshot}\n\n{prompt}"},
             ],
         }
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
         if self.enable_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
         url = f"{self.api_base}/chat/completions"
@@ -424,6 +436,13 @@ class OpenAICompatibleProposer:
         visible = _strip_reasoning_tags(content)
         if not visible:
             raise RuntimeError("OpenAI proposer returned empty visible completion")
+
+        if (
+            "Optional Stage-1 Scout Probe Protocol" in prompt
+            and "EVOLITH_SCOUT_PROBE_BEGIN" in visible
+            and "EVOLITH_SCOUT_PROBE_END" in visible
+        ):
+            return visible
 
         if apply_search_replace_blocks(candidate_dir, visible) > 0:
             return visible

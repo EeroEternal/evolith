@@ -142,3 +142,50 @@ def test_av2_execute_stage1_scout_probe_outcomes_and_receipt(tmp_path: Path) -> 
     report = json.loads((ev_ok / "scout-probe-report.json").read_text())
     assert report["status"] == "ok"
     assert report["probe_script_sha256"] == out_ok.probe_script_sha256
+
+
+def test_openai_proposer_reasoning_budget_and_stage1_scout_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ratchet from 6000D live run: reasoning max_tokens, effort, and Stage-1-only scout passthrough."""
+    import httpx
+
+    from evolith.zstep.proposer import OpenAICompatibleProposer
+
+    task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
+    monkeypatch.setenv("EVOLITH_PROPOSER_REASONING_EFFORT", "low")
+    monkeypatch.setenv("EVOLITH_PROPOSER_MAX_TOKENS", "65536")
+
+    seen_payloads: list[dict[str, object]] = []
+    scout_reply = (
+        "EVOLITH_SCOUT_PROBE_BEGIN\n"
+        "import argparse\n"
+        "# --output\n"
+        "EVOLITH_SCOUT_PROBE_END\n"
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": scout_reply}}]},
+        )
+
+    proposer = OpenAICompatibleProposer(task, transport=httpx.MockTransport(_handler))
+    assert proposer.max_tokens == 65536
+    assert proposer.reasoning_effort == "low"
+
+    cand = tmp_path / "cand"
+    cand.mkdir()
+    ev = tmp_path / "ev"
+
+    # Stage-1 prompt allows Scout-only output without requiring a unified diff
+    stage1_out = proposer.propose(cand, "Optional Stage-1 Scout Probe Protocol:\nmeasure", ev)
+    assert "EVOLITH_SCOUT_PROBE_BEGIN" in stage1_out
+    assert seen_payloads[-1]["max_tokens"] == 65536
+    assert seen_payloads[-1]["reasoning_effort"] == "low"
+
+    # Stage-2 prompt (without Optional Stage-1 header) must reject Scout-only output as missing diff
+    with pytest.raises(ValueError, match="diff --git"):
+        proposer.propose(cand, "Measured Stage-1 8-GPU Scout Probe Telemetry:\n{}", ev)
+

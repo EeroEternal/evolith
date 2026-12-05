@@ -776,6 +776,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     candidate_dir, evidence_dir / "baseline.tar.gz"
                 )
                 baseline_hash = hashlib.sha256(baseline_archive.read_bytes()).hexdigest()
+                if hasattr(self.proposer, "task"):
+                    self.proposer.task = active_task
                 scout_telemetry: str | None = None
                 if (
                     active_task.enable_scout_probe
