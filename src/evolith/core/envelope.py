@@ -11,13 +11,17 @@ append-only `EnvelopeFailureLog` rather than silently hacked around.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
+from typing import Literal
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from evolith.models import EvolutionPlane
 
@@ -161,3 +165,144 @@ class EnvelopeFailureLog:
     def close(self) -> None:
         if self._owns_conn:
             self._conn.close()
+
+
+_CATEGORY_HUMAN_GUIDANCE: dict[EnvelopeGapCategory, str] = {
+    EnvelopeGapCategory.PINNED_CONTRACT_BOUNDARY: (
+        "Review and extend reserved wire/contract fields under human supervision, then update "
+        "SHA-256 `spec_pins` before opening a cross-plane campaign."
+    ),
+    EnvelopeGapCategory.RESOURCE_BUDGET_CEILING: (
+        "Audit static HBM/IPC/SM ceilings via hardware scout probes; unlock via weight/KV offload "
+        "or topology sharding rather than relaxing safety budgets."
+    ),
+    EnvelopeGapCategory.NATIVE_EXTENSION_RELOAD_LIMIT: (
+        "Route native ABI / C++ extension changes through isolated cold-container rebuilds or "
+        "`ExternCOpLoader` content-hashed `.so` hot-swap."
+    ),
+    EnvelopeGapCategory.TOPOLOGY_OR_COLLECTIVE_CHANGE: (
+        "Add a dedicated `HardwareProfile` / disaggregated island topology preset and benchmark "
+        "suite before enabling autonomous search."
+    ),
+    EnvelopeGapCategory.UNSUPPORTED_BOTTLENECK_OP: (
+        "Build a trusted reference check, observation hook, and `CampaignSpec` `allowed_roots` "
+        "entry for this operator family before enabling autonomous mutation."
+    ),
+    EnvelopeGapCategory.FORMAL_MODEL_COVERAGE_GAP: (
+        "Extend static writer-census or Z3 SMT invariants to cover the new state transition "
+        "before unpinning the surrounding control module."
+    ),
+}
+
+
+class CapabilityUnlockRFC(BaseModel):
+    """Structured human-reviewable RFC distilled from recurring `EnvelopeGap` boundary blocks."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal["evolith.capability_unlock_rfc.v1"] = (
+        "evolith.capability_unlock_rfc.v1"
+    )
+    rfc_id: str
+    target_engine: str
+    plane: EvolutionPlane
+    category: EnvelopeGapCategory
+    blocked_by_boundary: str
+    hit_count: int = Field(ge=1)
+    blocked_candidate_ids: tuple[str, ...] = ()
+    max_bottleneck_share: float = Field(ge=0.0, le=1.0)
+    mean_bottleneck_share: float = Field(ge=0.0, le=1.0)
+    required_rung: str
+    involved_files: tuple[str, ...] = ()
+    attempted_optimizations: tuple[str, ...] = ()
+    recommended_human_action: str
+    priority_score: float = Field(ge=0.0)
+
+
+def synthesize_capability_unlock_rfcs(
+    gaps: Sequence[EnvelopeGap],
+    *,
+    min_hits: int = 2,
+    min_bottleneck_share: float = 0.08,
+) -> list[CapabilityUnlockRFC]:
+    """Cluster `EnvelopeGap` records into prioritized `CapabilityUnlockRFC` proposals.
+
+    Filters out single one-off hits (`< min_hits`) and low-Amdahl distractions
+    (`< min_bottleneck_share`) so human infrastructure engineering focuses strictly
+    on high-leverage capability walls.
+    """
+    grouped: dict[tuple[str, EnvelopeGapCategory, str], list[EnvelopeGap]] = {}
+    for g in gaps:
+        norm_boundary = g.blocked_by_boundary.strip()
+        if not norm_boundary:
+            continue
+        key = (g.target_engine.strip() or "zstep", g.category, norm_boundary)
+        grouped.setdefault(key, []).append(g)
+
+    rfcs: list[CapabilityUnlockRFC] = []
+    for (engine, category, boundary), items in grouped.items():
+        if len(items) < min_hits:
+            continue
+        shares = [
+            float(i.observed_bottleneck_share)
+            for i in items
+            if i.observed_bottleneck_share is not None
+        ]
+        max_share = max(shares) if shares else 0.0
+        mean_share = (sum(shares) / len(shares)) if shares else 0.0
+        if max_share < min_bottleneck_share:
+            continue
+
+        cids = tuple(dict.fromkeys(i.candidate_id for i in items if i.candidate_id.strip()))
+        files = tuple(sorted({f for i in items for f in i.files_involved if f.strip()}))
+        attempts = tuple(
+            dict.fromkeys(
+                i.attempted_optimization.strip()
+                for i in items
+                if i.attempted_optimization.strip()
+            )
+        )[:5]
+        id_digest = hashlib.sha256(
+            f"{engine}|{category.value}|{boundary}".encode("utf-8")
+        ).hexdigest()[:12]
+        priority = round(max_share * (1.0 + 0.25 * min(len(items), 8)), 4)
+
+        rfcs.append(
+            CapabilityUnlockRFC(
+                rfc_id=f"rfc-{id_digest}",
+                target_engine=engine,
+                plane=items[-1].plane,
+                category=category,
+                blocked_by_boundary=boundary,
+                hit_count=len(items),
+                blocked_candidate_ids=cids,
+                max_bottleneck_share=round(max_share, 4),
+                mean_bottleneck_share=round(mean_share, 4),
+                required_rung=items[-1].required_rung,
+                involved_files=files,
+                attempted_optimizations=attempts,
+                recommended_human_action=_CATEGORY_HUMAN_GUIDANCE[category],
+                priority_score=priority,
+            )
+        )
+
+    rfcs.sort(
+        key=lambda r: (-r.priority_score, -r.hit_count, r.blocked_by_boundary),
+    )
+    return rfcs
+
+
+def save_capability_unlock_rfcs(rfcs: Sequence[CapabilityUnlockRFC], path: Path) -> str:
+    """Atomically persist `CapabilityUnlockRFC` list and return its canonical SHA-256."""
+    payload = {
+        "schema_version": "evolith.capability_unlock_rfc_bundle.v1",
+        "count": len(rfcs),
+        "rfcs": [r.model_dump(mode="json") for r in rfcs],
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sha = hashlib.sha256(canonical).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return sha

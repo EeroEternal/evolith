@@ -586,3 +586,160 @@ def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
     cli_payload = json.loads(res.stdout)
     assert cli_payload["frozen_fact_count"] >= 3
     assert cli_payload["session_delta_count"] == 0
+
+
+def test_slice3_gpu_hour_empirical_roi_campaign_ranking_and_near_miss_bonus() -> None:
+    from evolith.zstep.campaigns import (
+        WorkloadBottleneckObservation,
+        list_campaigns,
+        select_campaign,
+        summarize_archive_outcomes,
+    )
+
+    campaigns = list_campaigns()
+    c_dev = campaigns[0]  # t1-1-device-decode
+    c_bkt = campaigns[1]  # t1-2-dispatch-buckets
+    c_chk = campaigns[2]  # t1-3-chunked-prefill
+
+    tied_obs = [
+        WorkloadBottleneckObservation("device_decode", 0.40, "decode trace"),
+        WorkloadBottleneckObservation("dispatch_buckets", 0.40, "bucket trace"),
+        WorkloadBottleneckObservation("chunked_prefill", 0.40, "prefill trace"),
+    ]
+
+    # 1. GPU-hour efficiency tie-breaker: `c_bkt` achieved +5% at 0.8 GPU-h/trial vs `c_dev` at 6.0 GPU-h/trial
+    rows = [
+        {
+            "niche_key": c_dev.primary_niche_key,
+            "status": "accepted",
+            "geomean_gain": 0.05,
+            "gpu_hours": 6.0,
+        },
+        {
+            "niche_key": c_dev.primary_niche_key,
+            "status": "verify_rejected",
+            "geomean_gain": 0.002,
+            "gpu_hours": 6.0,
+        },
+        {
+            "niche_key": c_bkt.primary_niche_key,
+            "status": "accepted",
+            "geomean_gain": 0.05,
+            "gpu_hours": 0.8,
+        },
+        {
+            "niche_key": c_bkt.primary_niche_key,
+            "status": "verify_rejected",
+            "geomean_gain": 0.002,
+            "gpu_hours": 0.8,
+        },
+    ]
+    outcomes = summarize_archive_outcomes(rows)
+    dec = select_campaign("auto", observations=tied_obs, archive_outcomes=outcomes)
+    assert dec.selected == c_bkt
+
+    # 2. Near-miss stepping-stone preservation: `c_chk` with +2.88% near-miss gets positive boost (> 0)
+    near_miss_rows = [
+        {
+            "niche_key": c_chk.primary_niche_key,
+            "status": "verify_rejected",
+            "geomean_gain": 0.0288,
+            "gpu_hours": 1.5,
+        },
+        {
+            "niche_key": c_chk.primary_niche_key,
+            "status": "screen_rejected",
+            "geomean_gain": 0.0,
+            "gpu_hours": 0.5,
+        },
+    ]
+    nm_outcomes = summarize_archive_outcomes(near_miss_rows)
+    assert nm_outcomes[c_chk.primary_niche_key].near_misses == 1
+    nm_dec = select_campaign("auto", observations=tied_obs, archive_outcomes=nm_outcomes)
+    assert nm_dec.selected == c_chk
+    assert nm_dec.ranked_candidates[0]["archive_adjustment"] > 0.0
+
+    # 3. Ring-2 `falsified_niches` feedback demotes empirically exhausted niche
+    falsified_dec = select_campaign(
+        "auto",
+        observations=tied_obs[:2],
+        falsified_niches={c_dev.primary_niche_key},
+    )
+    assert falsified_dec.selected == c_bkt
+
+
+def test_slice3_envelope_gap_capability_unlock_rfc_synthesis_and_cli(tmp_path: Path) -> None:
+    from evolith.core.envelope import (
+        EnvelopeGap,
+        EnvelopeGapCategory,
+        synthesize_capability_unlock_rfcs,
+    )
+    from evolith.models import EvolutionPlane
+
+    state_dir = tmp_path / "state"
+    archive = ZStepArchive(state_dir / "archive.sqlite3")
+
+    # Negative control 1: single hit (< min_hits=2) ignored
+    archive.record_envelope_gap(
+        EnvelopeGap(
+            candidate_id="g0001",
+            category=EnvelopeGapCategory.NATIVE_EXTENSION_RELOAD_LIMIT,
+            blocked_by_boundary="libevo_abi",
+            attempted_optimization="ABI change",
+            observed_bottleneck_share=0.30,
+        )
+    )
+    # Negative control 2: low-Amdahl distraction (< 8% share) ignored even with 3 hits
+    for i in range(3):
+        archive.record_envelope_gap(
+            EnvelopeGap(
+                candidate_id=f"g-low-{i}",
+                category=EnvelopeGapCategory.PINNED_CONTRACT_BOUNDARY,
+                blocked_by_boundary="minor_header.rs",
+                attempted_optimization="Tiny metadata tweak",
+                observed_bottleneck_share=0.03,
+            )
+        )
+
+    # Positive 1: Pinned wire contract hit twice at 22% share
+    for cid in ("g0010", "g0011"):
+        archive.record_envelope_gap(
+            EnvelopeGap(
+                candidate_id=cid,
+                plane=EvolutionPlane.L2_SCHEDULER,
+                category=EnvelopeGapCategory.PINNED_CONTRACT_BOUNDARY,
+                blocked_by_boundary="crates/zs-wire/src/lib.rs",
+                attempted_optimization="Add draft confidence slot to StepResultSlot",
+                observed_bottleneck_share=0.22,
+                files_involved=("crates/zs-wire/src/lib.rs",),
+            )
+        )
+
+    # Positive 2: Unsupported high-share SM120 operator hit 3 times at 68% share -> top RFC!
+    for cid in ("g0020", "g0021", "g0022"):
+        archive.record_envelope_gap(
+            EnvelopeGap(
+                candidate_id=cid,
+                plane=EvolutionPlane.L1_KERNEL,
+                category=EnvelopeGapCategory.UNSUPPORTED_BOTTLENECK_OP,
+                blocked_by_boundary="sm120_w4a8_nvfp4",
+                attempted_optimization="Small-batch M<=16 NVFP4 decode MoE GEMV",
+                observed_bottleneck_share=0.68,
+            )
+        )
+
+    rfcs = synthesize_capability_unlock_rfcs(archive.list_envelope_gaps())
+    assert len(rfcs) == 2
+    assert rfcs[0].blocked_by_boundary == "sm120_w4a8_nvfp4"
+    assert rfcs[0].hit_count == 3
+    assert rfcs[1].blocked_by_boundary == "crates/zs-wire/src/lib.rs"
+    assert rfcs[1].involved_files == ("crates/zs-wire/src/lib.rs",)
+    archive.close()
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["zstep-distill", "--state-dir", str(state_dir)])
+    assert res.exit_code == 0, res.stdout
+    out = json.loads(res.stdout)
+    assert len(out["capability_unlock_rfcs"]) == 2
+    assert (state_dir / "capability-unlock-rfcs.json").is_file()
+
