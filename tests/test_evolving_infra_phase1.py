@@ -8,8 +8,8 @@ import subprocess
 import numpy as np
 import pytest
 
-from evolith.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
-from evolith.verifiers.dream_simulator import DreamTraceSimulator
+from evolith.demo.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
+from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator
 from evolith.zstep.agent_replay import (
     AgentTraceEvent,
     compare_eviction_policies,

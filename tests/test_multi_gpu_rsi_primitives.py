@@ -996,8 +996,8 @@ def test_sm120_register_wall_audit_spill_gate_and_n64_recycling_target(tmp_path:
         format_register_wall_guidance,
         parse_ptxas_verbose_log,
     )
-    from evolith.planes.l1_kernels import L1_KERNEL_TARGETS
-    from evolith.verifiers.kernel_sandbox import audit_sandboxed_python
+    from evolith.demo.planes.l1_kernels import L1_KERNEL_TARGETS
+    from evolith.demo.verifiers.kernel_sandbox import audit_sandboxed_python
     from evolith.zstep.gates import evaluate_hot_prescreen
     from evolith.zstep.profiling import build_sm120_reflection_card
 

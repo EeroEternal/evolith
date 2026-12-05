@@ -4,9 +4,11 @@ Enforces deterministic package-level dependency invariants across `src/evolith/`
 1. `[Evolith-Arch-01]` Zero package-level import cycles across `src/evolith/`.
 2. `[Evolith-Arch-02]` Real-measurement / production packages (`core`, `hardware`,
    `model_families`, `lab`, `targets`, `workbench`, `zstep`) MUST NOT import
-   synthetic-demo packages (`controller`, `planes`, `verifiers`, `cli_demo`).
+   synthetic-demo packages (`demo`, `cli_demo`).
 3. `[Evolith-Arch-03]` `evolith.lab` MUST NOT import `evolith.targets`
    (unidirectional layering: `core -> {hardware, model_families} -> lab -> targets -> cli`).
+4. `[Evolith-Arch-04]` Legacy top-level synthetic demo directories (`controller`,
+   `planes`, `verifiers`) MUST remain consolidated under `src/evolith/demo/`.
 """
 
 from __future__ import annotations
@@ -19,8 +21,9 @@ from io import StringIO
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "evolith"
 
-SYNTHETIC_DEMO_MODULES: frozenset[str] = frozenset(
-    {"controller", "planes", "verifiers", "cli_demo"}
+SYNTHETIC_DEMO_MODULES: frozenset[str] = frozenset({"demo", "cli_demo"})
+FORBIDDEN_TOP_LEVEL_DEMO_DIRS: frozenset[str] = frozenset(
+    {"controller", "planes", "verifiers"}
 )
 PRODUCTION_PACKAGES: frozenset[str] = frozenset(
     {"core", "hardware", "model_families", "lab", "targets", "workbench", "zstep"}
@@ -113,6 +116,14 @@ def scan_package_boundaries(
 
 
 def test_evolith_package_boundaries_are_acyclic_and_isolated() -> None:
+    stray_top_level = sorted(
+        name for name in FORBIDDEN_TOP_LEVEL_DEMO_DIRS if (SRC_ROOT / name).exists()
+    )
+    assert not stray_top_level, (
+        f"[Evolith-Arch-04] Top-level synthetic demo directories {stray_top_level} exist under {SRC_ROOT} "
+        "| blurs boundary between real GPU measurement packages and pedagogical demos "
+        "| Fix: move synthetic demo modules under `src/evolith/demo/`."
+    )
     files = {
         path.relative_to(SRC_ROOT).as_posix(): path.read_text(encoding="utf-8")
         for path in sorted(SRC_ROOT.rglob("*.py"))
@@ -124,7 +135,7 @@ def test_evolith_package_boundaries_are_acyclic_and_isolated() -> None:
 
 def test_architecture_boundary_scanner_catches_synthetic_violations() -> None:
     demo_leak = {
-        "zstep/gates.py": "from evolith.controller.engine import EvolithRSIEngine\n",
+        "zstep/gates.py": "from evolith.demo.controller.engine import EvolithRSIEngine\n",
     }
     hits = scan_package_boundaries(demo_leak)
     assert any("[Evolith-Arch-02]" in h for h in hits)

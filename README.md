@@ -38,34 +38,74 @@ Correctness and measurement gates are not evolvable rewards. See
 - **Qwen Ultrafast:** `qwen-ultrafast` adds a remote Rust/CUDA adapter with a
   bounded BF16 GEMV block-size space, independent component checks, exact-token
   full-model AB/BA verification and successor-versus-incumbent promotion.
-- **zstep SM120 source adapter (`evolith.zstep`):** an isolated source-patch
-  adapter for [`zstep`](https://github.com/EeroEternal/zstep) (`DeepSeek-V4.1-Flash`
-  `TP=8` on `8× NVIDIA RTX 6000D` SM120) with SHA-256 spec-pinning, Red-Team and
-  isolated-subprocess dispatch checks, deterministic frozen tarballs, 2-tier
-  screen gating, and 3-round interleaved candidate-vs-incumbent verification
-  with per-tier CV (`<= 10%`), latency, and Occam complexity bounds.
-- **History:** unique run IDs, atomic JSON reports, source/environment metadata,
-  and append-only SQLite records (`candidate_events`). No result is silently
+- **zstep multi-GPU RSI engine (`evolith.zstep` & `evolith.workbench`):** an
+  isolated source-evolution loop for [`zstep`](https://github.com/EeroEternal/zstep)
+  across `8× NVIDIA RTX 6000D` / `RTX 5090` (`SM120`, `PP=2×TP=4` and `TP=8`)
+  and `8× PPU-ZW810E` (`SAIL`), featuring:
+  - **Ring-0 Immutable Verification & Cold Court:** SHA-256 spec-pinning, AST +
+    declarative Red-Team guards, cross-language Python/Rust/CUDA Z3 formal
+    verification (`formal_verifier.py`), client-side streaming stall gates
+    (`stall_gate.py`), execution-path counter receipts (`execution_evidence.py`),
+    multi-regime non-regression guards (`MultiRegimeLedger`), strict
+    `LOSSLESS` vs `CALIBRATED_LOSSY` track isolation, `TRITON_RECOMPILATIONS == 0`,
+    and 3-round cold-container interleaved `AB/BA` verification against the
+    Frozen Approved Incumbent.
+  - **Resident Tier-0 Inner Screen (`evolith.workbench` + `tier0_prescreen.py`):**
+    transactional `hot_apply` / `inner_screen` / `rollback` over resident model
+    weights with `sleep`/`wake` handoff around cold court runs and a fail-closed
+    `HotScreenAgreementLedger` (`>= 80%` cold-court agreement, zero parity
+    disagreement).
+  - **Explicit 3-Branch Tree Search (`tree_search.py`) & Phase Fanout:**
+    zero-token closure-orthogonal `Auto-Compose` (`composer.py`), bounded
+    Playbook Law-10 `Surgical Repair` (`[Evolith-Tree-01]`), and `StepPhaseMap`
+    divide-and-conquer exploration (`divide_conquer.py`).
+  - **Controlled Second-Order Knowledge Distillation (Rings 1–2):**
+    schema-validated, zero-`exec()` `DeclarativeGuardSpec` (`guard_dsl.py`),
+    4-gate monotonic `gate_promoter.py` (`0%` false-positive rate over all
+    historical `ACCEPTED` patches), causal `FactLedger` with
+    `InvalidationFingerprint` staleness downgrade (`knowledge.py`), APC-aligned
+    dual-watermark `memory_ring.py`, GPU-hour-normalized campaign ROI scheduling,
+    and `CapabilityUnlockRFC` synthesis (`evolith zstep-distill`).
+- **Package topology (`tests/test_architecture_boundaries.py`):** strict acyclic
+  DAG (`core -> {hardware, model_families} -> lab -> targets`, plus `workbench`
+  and `zstep -> cli_*`), mechanically isolated from the pedagogical NumPy
+  prototype under `evolith.demo` (`[Evolith-Arch-01..04]`).
+- **History:** unique run IDs, atomic JSON reports, per-stage GPU-hour cost
+  ledgers (`stage_costs.py`), source/environment metadata, and append-only
+  SQLite records (`candidate_events`, `incumbents`). No result is silently
   replaced by a later run.
 
-The first supported vLLM target is **Qwen3.5-27B BF16**. Qwen3.8-Flash-Next is
-supported only through the separate Qwen Ultrafast adapter, not the tested vLLM
-0.19 runtime. `DeepSeek-V4.1-Flash` (`TP=8` SM120) is supported through the
-`zstep-*` remote source adapter. Online L2 policy calibration and trace-replay
-benchmarks remain future work.
+Supported real-hardware targets include **Qwen3.5-27B BF16** (vLLM L0/L1
+adapter), **Qwen3.8-Flash-Next** (`qwen-ultrafast` Rust/CUDA adapter), and
+**DeepSeek-V4.1-Flash / Qwen4-35B-A3B / GLM-5.1** through the `zstep-*`
+multi-regime source adapter (`SM120` and `PPU-ZW810E SAIL`). Shadow-traffic
+tier calibration (`zstep-calibrate-shadow`), offline topology ranking
+(`zstep-rank-topologies`), and deterministic KV replay validation
+(`agent_replay.py`) complement — and never replace — live cold-container GPU
+verification.
 
-## CPU tests
+## Intranet Linux CI & CPU tests
+
+All CI runs on intranet Linux via `./scripts/ci_linux.sh` (GitHub Actions is
+intentionally disabled; do not run CI locally on macOS workstations):
+
+```bash
+./scripts/ci_linux.sh --local --quiet
+```
+
+On a Linux dev environment, the underlying checks are:
 
 ```bash
 uv sync --extra dev
-uv run pytest -q
 uv run ruff check src tests
+uv run pytest -q -n 8 --dist worksteal
 ```
 
-GPU tests skip without CUDA/Triton. The old NumPy prototype remains available
-only through `demo-evolve`, `demo-verify-kernel`, `demo-dream-sim` and
-`demo-archive`. Its inferred hardware counters, synthetic goodput and ignition
-estimates are **not measured results** and cannot authorize any GPU adapter.
+GPU tests skip without CUDA/Triton. The pedagogical NumPy prototype is isolated
+under `src/evolith/demo/` and exposed only through `demo-evolve`,
+`demo-verify-kernel`, `demo-dream-sim` and `demo-archive`. Its inferred
+hardware counters, synthetic goodput and ignition estimates are **not measured
+results** and cannot authorize any GPU adapter (`[Evolith-Arch-02]`).
 
 ## GPU runtime
 
@@ -141,9 +181,11 @@ benchmark and observation capability.
 ### zstep remote source adapter
 
 `zstep-submit`, `zstep-evolve`, `zstep-resume`, `zstep-status`,
-`zstep-campaigns`, and `zstep-evidence` evaluate scoped Rust/CUDA/Python patches
-against [`zstep`](https://github.com/EeroEternal/zstep) (`DeepSeek-V4.1-Flash`
-`TP=8` on `8× NVIDIA RTX 6000D` SM120, container `vllm/vllm-openai:v0.31.0` with
+`zstep-campaigns`, `zstep-evidence`, `zstep-distill`, `zstep-calibrate-shadow`,
+and `zstep-rank-topologies` evaluate scoped Rust/CUDA/Python patches against
+[`zstep`](https://github.com/EeroEternal/zstep) (`DeepSeek-V4.1-Flash`,
+`Qwen4-35B-A3B`, and `GLM-5.1` on `8× NVIDIA RTX 6000D` / `RTX 5090` SM120 and
+`8× PPU-ZW810E` SAIL, container `vllm/vllm-openai:v0.31.0` with
 `--network=none --shm-size=32g`). Benchmark harnesses, wire structs, overlays,
 and reference fixtures are SHA-256 pinned (`spec-pins.json`) and excluded from
 `allowed_roots`.
@@ -171,6 +213,13 @@ medians, `max_tier_cv <= 0.10`, `prime_squares_table` `128/128` greedy parity at
   `+3.72%` 4-tier geomean (`net_gate = 1.0372`; `in512_c16 +0.15%`,
   `in1024_c32 +2.05%`, `in512_c128 +6.20%`, `in1024_c128 +6.64%`, `c32`/`c128`
   median TTFT and P99 ITL `-11.4% ~ -11.7%`, per-tier CV `0.14%–1.03%`).
+
+- **Multi-regime SM120 & PPU-ZW810E SAIL campaigns:** see
+  [SM120 multi-regime RSI report](docs/multi-regime-rsi-sm120-2026-11-27.md)
+  (DSpark dual-graph async chaining `+34.57%` / P99 ITL `-90.9%`, THP Engram
+  host offload `-94.3 GiB` VRAM, 8K cold-prefill TBO `+40.26%`),
+  [PPU-ZW810E SAIL Gen-6 RSI report](docs/benchmarks/ppu-zw810e-sail-gen6-rsi-2026-11-30.md),
+  and [Issue #51 streaming stall-gate closeout](docs/issue51-week4-closeout.md).
 
 See [zstep session lessons](docs/zstep-session-lessons.md) for failure modes and
 postmortems.

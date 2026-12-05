@@ -3,13 +3,13 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 
-from evolith.controller.archive import SteppingStonesArchive
+from evolith.demo.controller.archive import SteppingStonesArchive
 from evolith.core.occam import occams_razor_gate as _core_occams_razor_gate
 from evolith.models import EvolutionPlane, LineageNode
-from evolith.planes.l1_kernels import L1_KERNEL_TARGETS, ShapeBucketDispatchTable
-from evolith.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
-from evolith.verifiers.dream_simulator import DreamTraceSimulator
-from evolith.verifiers.kernel_sandbox import HardenedKernelVerifier
+from evolith.demo.planes.l1_kernels import L1_KERNEL_TARGETS, ShapeBucketDispatchTable
+from evolith.demo.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
+from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator
+from evolith.demo.verifiers.kernel_sandbox import HardenedKernelVerifier
 
 
 @dataclass
@@ -92,7 +92,7 @@ class EvolithRSIEngine:
             if isinstance(n, ast.FunctionDef)
         }
 
-        header = "from evolith.planes.l2_policies import EngineStepState\n\n"
+        header = "from evolith.demo.planes.l2_policies import EngineStepState\n\n"
         body_parts = [
             funcs_a.get("propose_speculative_config") or funcs_b["propose_speculative_config"],
             funcs_b.get("compute_chunked_prefill_budget") or funcs_a["compute_chunked_prefill_budget"],

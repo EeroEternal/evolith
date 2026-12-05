@@ -10,8 +10,8 @@ from typing import Callable, Protocol
 import numpy as np
 
 from evolith.models import SimMetrics, WorstWindowEvent
-from evolith.planes.l2_policies import EngineStepState
-from evolith.verifiers.kernel_sandbox import (
+from evolith.demo.planes.l2_policies import EngineStepState
+from evolith.demo.verifiers.kernel_sandbox import (
     audit_sandboxed_python,
     make_safe_builtins,
 )
@@ -67,7 +67,7 @@ class DreamTraceSimulator:
     """
 
     ALLOWED_MODULES: frozenset[str] = frozenset(
-        {"math", "evolith.planes.l2_policies"}
+        {"math", "evolith.demo.planes.l2_policies"}
     )
 
     def __init__(
@@ -148,7 +148,7 @@ class DreamTraceSimulator:
         )
         if not ok_ast:
             raise ValueError(reason)
-        src_root = str(Path(__file__).resolve().parents[2])
+        src_root = str(Path(__file__).resolve().parents[3])
         payload = json.dumps(
             {
                 "source": policy_source_code,
@@ -174,7 +174,7 @@ class DreamTraceSimulator:
         runner_script = (
             "import json, sys\n"
             f"sys.path.insert(0, {src_root!r})\n"
-            "from evolith.verifiers.dream_simulator import DreamTraceSimulator\n"
+            "from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator\n"
             "from evolith.zstep.perf_model import IterationTimeModel\n"
             "cfg = json.loads(sys.stdin.read())\n"
             "cm = IterationTimeModel(**cfg['calibrated_model']) if cfg.get('calibrated_model') else None\n"

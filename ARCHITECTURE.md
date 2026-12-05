@@ -1,9 +1,9 @@
 # 面向大模型推理引擎的递归自我改进系统（Auto-Inference-RSI）架构设计与工程落地蓝图
 
-> **实现状态（2026-11-04）**：本文是原始研究蓝图，不代表已实现或已测得的能力。
-> 当前实测路径见 README：L0 独立验证与测量、Qwen3.5 BF16 零中心 RMSNorm
-> 参数搜索及可选 vLLM 模型回归。L2/L3、自由源码进化、自托管飞轮和本文中的
-> 性能数字尚不是该实现的实测结论。原 NumPy 演示已移至 `demo-*` 命令。
+> **实现状态（2026-12 刷新）**：本文保留早期研究蓝图以供背景对照；**真实已实现架构与实测结论以 [README.md](README.md) 及 `docs/` 实测报告为准**：
+> - **真实测量与自进化主栈**：`evolith.core` $\rightarrow$ `{hardware, model_families}` $\rightarrow$ `{lab, targets, workbench, zstep}` $\rightarrow$ `cli_*`（由 `tests/test_architecture_boundaries.py` `[Evolith-Arch-01..04]` 静态强制无环与隔离）。
+> - **已落地闭环能力**：L0/L1 参数搜索与 vLLM 回归、`qwen-ultrafast` 远端适配器、`evolith.zstep` 多工况源码演化（冻结在位基线 3 轮冷容器交错 `AB/BA`、跨语言 AST+Z3 形式化验证、流式卡顿门控 `stall_gate`、常驻热筛 `evolith.workbench` + `HotScreenAgreementLedger` 熔断器、显式三分支树搜索 `Auto-Compose / Surgical Repair / Explore`、以及 Ring 1–2 受控二阶知识蒸馏 `guard_dsl / FactLedger / zstep-distill`），已在 `8× RTX 6000D`（SM120）与 `8× PPU-ZW810E`（SAIL）取得完整实测归档。
+> - **合成教学演示隔离**：早期基于 NumPy 的教学原型已整体收拢至 `src/evolith/demo/`（仅通过 `evolith demo-*` 命令访问），其推断计数器与合成加速比不构成硬件实测结论，亦不可授权任何真实 GPU 适配器。
 
 > **文档定位**：本文档提供一套**100% 聚焦于大模型推理引擎（如 vLLM / SGLang / Xinference / TensorRT-LLM）** 的递归自我改进（Recursive Self-Improvement, RSI）系统设计方案与工程实施指南。
 > 通过将推理引擎解耦为 **“三大正交可进化平面”**，配以 **“秒级硬化微基准沙箱 + 万倍速轨迹重放梦境模拟器”**，并利用 **自指加速飞轮（用进化后的引擎加速进化 Agent 自身）**，实现从底层 GPU/TPU 算子、单机 KV/投机调度器到分布式路由策略的全自动、防作弊、可持续自进化。
