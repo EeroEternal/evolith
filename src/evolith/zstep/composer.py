@@ -78,6 +78,21 @@ _FORBIDDEN_PROBE_CALLS: frozenset[str] = frozenset(
         "rmtree",
     }
 )
+_FORBIDDEN_PROBE_BUILTINS: frozenset[str] = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -452,7 +467,137 @@ def extract_and_validate_scout_probe(proposer_output: str) -> str | None:
                 raise ValueError(f"Forbidden call `{node.attr}` in scout probe")
             if node.attr.startswith("__") and node.attr not in ("__name__", "__main__", "__init__"):
                 raise ValueError(f"Forbidden dunder attribute `{node.attr}` in scout probe")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _FORBIDDEN_PROBE_BUILTINS:
+                raise ValueError(
+                    f"[Evolith-AV2-01] Forbidden builtin `{node.func.id}` in scout probe | "
+                    "dynamic code execution or reflection bypasses the read-only AST sandbox | "
+                    "Fix: use explicit static imports and direct tensor/timing calls only."
+                )
     return raw_body + "\n"
+
+
+@dataclass(frozen=True)
+class ScoutProbeOutcome:
+    """Auditable outcome of a Stage-1 read-only Scout GPU probe (AV-2)."""
+
+    status: Literal["skipped", "ok", "rejected", "error"]
+    telemetry: str | None
+    reason: str
+    probe_script_sha256: str | None = None
+    report_path: Path | None = None
+
+
+def execute_stage1_scout_probe(
+    *,
+    candidate_id: str,
+    proposer_output: str,
+    baseline_archive: Path,
+    evidence_dir: Path,
+    run_probe_fn: Callable[[str, Path, Path, Path], object],
+    max_telemetry_chars: int = 6000,
+) -> ScoutProbeOutcome:
+    """Extract, AST-audit, execute, and validate a Stage-1 read-only Scout GPU probe (AV-2).
+
+    Never raises on proposer probe-script errors or remote probe failures; always writes
+    `evidence_dir/scout-probe-report.json` so Stage-2 Builder receives either validated
+    JSON measurements or a bounded diagnostic fallback.
+    """
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    report_path = evidence_dir / "scout-probe-report.json"
+
+    def _persist(outcome: ScoutProbeOutcome) -> ScoutProbeOutcome:
+        payload = {
+            "candidate_id": candidate_id,
+            "status": outcome.status,
+            "reason": outcome.reason,
+            "probe_script_sha256": outcome.probe_script_sha256,
+            "telemetry_chars": len(outcome.telemetry) if outcome.telemetry else 0,
+        }
+        report_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return outcome
+
+    try:
+        scout_script = extract_and_validate_scout_probe(proposer_output)
+    except ValueError as exc:
+        reason = str(exc)
+        return _persist(
+            ScoutProbeOutcome(
+                status="rejected",
+                telemetry=f'{{"scout_probe_status": "rejected", "reason": {json.dumps(reason)}}}',
+                reason=reason,
+                report_path=report_path,
+            )
+        )
+
+    if scout_script is None:
+        return _persist(
+            ScoutProbeOutcome(
+                status="skipped",
+                telemetry=None,
+                reason="Proposer did not emit an EVOLITH_SCOUT_PROBE block",
+                report_path=report_path,
+            )
+        )
+
+    script_sha = hashlib.sha256(scout_script.encode("utf-8")).hexdigest()
+    scout_py = evidence_dir / "scout_probe.py"
+    scout_json = evidence_dir / "scout-probe.json"
+    scout_py.write_text(scout_script, encoding="utf-8")
+
+    try:
+        run_probe_fn(f"{candidate_id}-scout", baseline_archive, scout_py, scout_json)
+    except Exception as exc:
+        reason = f"Remote scout probe execution failed: {exc}"
+        return _persist(
+            ScoutProbeOutcome(
+                status="error",
+                telemetry=f'{{"scout_probe_status": "error", "reason": {json.dumps(reason)}}}',
+                reason=reason,
+                probe_script_sha256=script_sha,
+                report_path=report_path,
+            )
+        )
+
+    if not scout_json.exists():
+        reason = "Remote scout probe completed without writing --output JSON"
+        return _persist(
+            ScoutProbeOutcome(
+                status="error",
+                telemetry=f'{{"scout_probe_status": "error", "reason": {json.dumps(reason)}}}',
+                reason=reason,
+                probe_script_sha256=script_sha,
+                report_path=report_path,
+            )
+        )
+
+    raw_text = scout_json.read_text(encoding="utf-8", errors="replace").strip()
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        reason = f"Remote scout probe wrote invalid JSON: {exc}"
+        return _persist(
+            ScoutProbeOutcome(
+                status="error",
+                telemetry=f'{{"scout_probe_status": "error", "reason": {json.dumps(reason)}}}',
+                reason=reason,
+                probe_script_sha256=script_sha,
+                report_path=report_path,
+            )
+        )
+
+    formatted = json.dumps(parsed, indent=2, sort_keys=True)
+    if len(formatted) > max_telemetry_chars:
+        formatted = formatted[:max_telemetry_chars] + "\n... [truncated]"
+    return _persist(
+        ScoutProbeOutcome(
+            status="ok",
+            telemetry=formatted,
+            reason="Stage-1 scout probe completed with valid JSON telemetry",
+            probe_script_sha256=script_sha,
+            report_path=report_path,
+        )
+    )
 
 
 def cluster_remote_failures(archive: ZStepArchive) -> list[FailureCluster]:

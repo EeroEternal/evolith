@@ -203,6 +203,7 @@ class ZStepRSITask(BaseModel):
     pinned_spec_files: tuple[str, ...] = (
         "docs/benchmarks/phase3_vllm_greedy_reference.json",
         "scripts/prepare_sm120_overlay.sh",
+        "crates/zs-kv/src/ledger.rs",
         "crates/zs-wire/src/lib.rs",
         "crates/zs-server/src/lib.rs",
         "worker/zstep_worker/shm_bridge.py",
