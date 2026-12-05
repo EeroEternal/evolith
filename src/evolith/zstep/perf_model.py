@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Sequence
+from typing import Literal, Sequence
 
 import numpy as np
 
@@ -336,3 +336,201 @@ class IterationTimeModel:
         if alignment > 1 and bounded >= alignment:
             bounded = (bounded // alignment) * alignment
         return min(remaining_uncached_tokens, max(1, bounded))
+
+
+@dataclass(frozen=True)
+class TopologySpec:
+    """Parallelism seed specification for multi-GPU topology evaluation (INF-1)."""
+
+    name: str
+    world_size: int = 8
+    tp_size: int = 8
+    pp_size: int = 1
+    ep_size: int = 1
+    async_pp_handoff: bool = False
+
+    def __post_init__(self) -> None:
+        if self.world_size < 1 or self.tp_size < 1 or self.pp_size < 1 or self.ep_size < 1:
+            raise ValueError("All parallelism degrees must be >= 1")
+        if self.pp_size > 1 and self.ep_size > 1:
+            if self.tp_size * self.pp_size * self.ep_size != self.world_size:
+                raise ValueError(
+                    f"Topology {self.name}: tp*pp*ep must equal world_size ({self.world_size})"
+                )
+        elif self.pp_size > 1:
+            if self.tp_size * self.pp_size != self.world_size:
+                raise ValueError(
+                    f"Topology {self.name}: tp*pp must equal world_size ({self.world_size})"
+                )
+        elif self.ep_size > 1:
+            if self.tp_size * self.ep_size != self.world_size:
+                raise ValueError(
+                    f"Topology {self.name}: tp*ep must equal world_size ({self.world_size})"
+                )
+        elif self.tp_size != self.world_size:
+            raise ValueError(
+                f"Topology {self.name}: tp_size ({self.tp_size}) must equal world_size ({self.world_size})"
+            )
+
+
+@dataclass(frozen=True)
+class HardwareTopologyParams:
+    """PCIe/PXB 8-GPU & MoE architecture parameters for INF-1 topology ranking."""
+
+    num_layers: int = 40
+    allreduces_per_layer: int = 2
+    hidden_dim: int = 5120
+    moe_intermediate_full: int = 2304
+    dtype_bytes: int = 2
+    base_compute_us_per_tok: float = 14.0
+    active_weights_gb_per_layer: float = 0.64
+    gpu_hbm_bw_gbps: float = 1600.0
+    tp4_moe_gemm_speedup: float = 1.18
+    pcie_allreduce_lat_us_tp8: float = 24.0
+    pcie_allreduce_lat_us_tp4: float = 12.0
+    pcie_allreduce_bw_gbps_tp8: float = 22.0
+    pcie_allreduce_bw_gbps_tp4: float = 42.0
+    ep_all2all_lat_us: float = 20.0
+    ep_all2all_bw_gbps: float = 24.0
+    copy_engine_lat_us: float = 6.0
+    copy_engine_p2p_bw_gbps: float = 48.0
+
+
+@dataclass(frozen=True)
+class TopologyEvalResult:
+    """Analytical step-time breakdown for one parallel topology seed (INF-1)."""
+
+    topology: TopologySpec
+    phase: Literal["prefill", "decode"]
+    batch_tokens: int
+    microbatches: int
+    compute_ms: float
+    comm_ms: float
+    pp_bubble_ms: float
+    total_step_ms: float
+    sync_allreduce_count: int
+    moe_width_per_gpu: int
+
+
+def default_sm120_topology_seeds(world_size: int = 8) -> tuple[TopologySpec, ...]:
+    """Return canonical 8-GPU PCIe/PXB topology seeds: TP=8, EP=2xTP=4, Prefill PP=2xTP=4."""
+    if world_size != 8:
+        return (TopologySpec(name=f"tp{world_size}", world_size=world_size, tp_size=world_size),)
+    return (
+        TopologySpec(name="tp8", world_size=8, tp_size=8, pp_size=1, ep_size=1),
+        TopologySpec(name="ep2_tp4", world_size=8, tp_size=4, pp_size=1, ep_size=2),
+        TopologySpec(
+            name="pp2_tp4_prefill",
+            world_size=8,
+            tp_size=4,
+            pp_size=2,
+            ep_size=1,
+            async_pp_handoff=True,
+        ),
+    )
+
+
+def evaluate_parallel_topology(
+    spec: TopologySpec,
+    *,
+    phase: Literal["prefill", "decode"],
+    batch_tokens: int,
+    microbatches: int = 4,
+    hw: HardwareTopologyParams | None = None,
+) -> TopologyEvalResult:
+    """Evaluate step latency for `spec` on PCIe/PXB hardware (INF-1)."""
+    if batch_tokens <= 0:
+        raise ValueError("batch_tokens must be positive")
+    if microbatches <= 0:
+        raise ValueError("microbatches must be positive")
+    cfg = hw if hw is not None else HardwareTopologyParams()
+
+    moe_width = max(1, cfg.moe_intermediate_full // spec.tp_size)
+    # Wider per-GPU MoE GEMM (e.g., I=576 at TP=4 vs I=288 at TP=8) raises Tensor Core utilization.
+    gemm_eff = cfg.tp4_moe_gemm_speedup if moe_width >= (cfg.moe_intermediate_full // 4) else 1.0
+    layers_per_stage = cfg.num_layers / float(spec.pp_size)
+    # Total per-stage compute scales with tokens / tp_size and layers / pp_size,
+    # floored by HBM weight-streaming time across `tp_size` GPUs (dominant on low-batch decode).
+    flop_us = (
+        float(batch_tokens)
+        * cfg.base_compute_us_per_tok
+        * (8.0 / float(spec.tp_size))
+        * (layers_per_stage / float(cfg.num_layers))
+        / gemm_eff
+    )
+    stage_weight_gb = layers_per_stage * cfg.active_weights_gb_per_layer
+    hbm_bw_us = (stage_weight_gb / (float(spec.tp_size * spec.ep_size) * cfg.gpu_hbm_bw_gbps)) * 1e6
+    compute_us = max(flop_us, hbm_bw_us)
+
+    payload_bytes = float(batch_tokens) * float(cfg.hidden_dim) * float(cfg.dtype_bytes)
+    is_tp4_or_smaller = spec.tp_size <= 4
+    ar_lat_us = cfg.pcie_allreduce_lat_us_tp4 if is_tp4_or_smaller else cfg.pcie_allreduce_lat_us_tp8
+    ar_bw_gbps = cfg.pcie_allreduce_bw_gbps_tp4 if is_tp4_or_smaller else cfg.pcie_allreduce_bw_gbps_tp8
+    ring_factor = 2.0 * (spec.tp_size - 1) / float(spec.tp_size) if spec.tp_size > 1 else 0.0
+    per_ar_us = ar_lat_us + (ring_factor * payload_bytes) / (ar_bw_gbps * 1e3)
+
+    if spec.ep_size > 1:
+        # Attention layers run TP AllReduce; MoE layers run EP All-to-All dispatch+combine.
+        ar_count = int(round(layers_per_stage))
+        a2a_count = int(round(layers_per_stage)) * 2
+        a2a_bytes = payload_bytes * (1.0 - 1.0 / float(spec.ep_size))
+        per_a2a_us = cfg.ep_all2all_lat_us + a2a_bytes / (cfg.ep_all2all_bw_gbps * 1e3)
+        comm_us = ar_count * per_ar_us + a2a_count * per_a2a_us
+    else:
+        ar_count = int(round(layers_per_stage)) * cfg.allreduces_per_layer
+        comm_us = ar_count * per_ar_us
+
+    pp_handoff_us = 0.0
+    pp_bubble_us = 0.0
+    if spec.pp_size > 1:
+        handoffs = spec.pp_size - 1
+        raw_handoff_us = handoffs * (
+            cfg.copy_engine_lat_us + payload_bytes / (cfg.copy_engine_p2p_bw_gbps * 1e3)
+        )
+        # Copy-Engine async handoff overlaps with pipelined microbatches (residual 1-microbatch tail).
+        if spec.async_pp_handoff and microbatches >= 2:
+            pp_handoff_us = raw_handoff_us / float(microbatches)
+        else:
+            pp_handoff_us = raw_handoff_us
+
+        stage_work_us = compute_us + comm_us
+        effective_mb = 1 if phase == "decode" else microbatches
+        pp_bubble_us = stage_work_us * float(spec.pp_size - 1) / float(effective_mb)
+
+    total_us = compute_us + comm_us + pp_handoff_us + pp_bubble_us
+    return TopologyEvalResult(
+        topology=spec,
+        phase=phase,
+        batch_tokens=batch_tokens,
+        microbatches=microbatches,
+        compute_ms=compute_us / 1000.0,
+        comm_ms=(comm_us + pp_handoff_us) / 1000.0,
+        pp_bubble_ms=pp_bubble_us / 1000.0,
+        total_step_ms=total_us / 1000.0,
+        sync_allreduce_count=ar_count,
+        moe_width_per_gpu=moe_width,
+    )
+
+
+def rank_parallel_topology_seeds(
+    *,
+    phase: Literal["prefill", "decode"],
+    batch_tokens: int,
+    microbatches: int = 4,
+    hw: HardwareTopologyParams | None = None,
+    candidates: Sequence[TopologySpec] | None = None,
+) -> list[TopologyEvalResult]:
+    """Rank candidate parallel topology seeds by predicted `total_step_ms` ascending (INF-1)."""
+    seeds = candidates if candidates is not None else default_sm120_topology_seeds()
+    results = [
+        evaluate_parallel_topology(
+            spec,
+            phase=phase,
+            batch_tokens=batch_tokens,
+            microbatches=microbatches,
+            hw=hw,
+        )
+        for spec in seeds
+    ]
+    results.sort(key=lambda r: r.total_step_ms)
+    return results

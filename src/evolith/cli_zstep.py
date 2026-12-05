@@ -633,6 +633,61 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         console.print(markup_escape(str(out_path)))
 
 
+    @app.command("zstep-debug-parity")
+    def zstep_debug_parity_cmd(
+        parity_json: str = typer.Argument(
+            ...,
+            help="Path to a zstep parity JSON report to diagnose (INF-2).",
+        ),
+        max_logit_drift: float = typer.Option(
+            8.0,
+            "--max-logit-drift",
+            help="Maximum allowed cross-mode / mixed-batch top1 logit drift.",
+        ),
+        require_mixed_canary: bool = typer.Option(
+            False,
+            "--require-mixed-canary",
+            help="Fail if `heterogeneous_mixed_batch` canary section is missing.",
+        ),
+        as_json: bool = typer.Option(
+            False,
+            "--json",
+            help="Emit machine-readable JSON diagnostics.",
+        ),
+    ) -> None:
+        """Diagnose parity drift, Triton recompilations, and heterogeneous mixed-batch invariance (INF-2)."""
+        import json
+
+        from evolith.zstep.gates import diagnose_parity_report
+
+        report = diagnose_parity_report(
+            Path(parity_json).expanduser().resolve(),
+            max_cross_mode_logit_drift=max_logit_drift,
+            require_mixed_canary=require_mixed_canary,
+        )
+        if as_json:
+            typer.echo(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            status = "PASS" if report["passed"] else "FAIL"
+            console.print(markup_escape(f"[{status}] parity diagnostics: {report['parity_path']}"))
+            mixed = report.get("heterogeneous_mixed_batch")
+            if isinstance(mixed, dict) and mixed.get("present"):
+                console.print(
+                    markup_escape(
+                        "  mixed-batch canary: "
+                        f"apc_tokens={mixed['apc_chunked_tokens']}, "
+                        f"decode_reqs={mixed['decode_requests']}, "
+                        f"spec_verify_tokens={mixed['spec_verify_tokens']}, "
+                        f"exact_match={mixed['exact_token_match_rate']}, "
+                        f"max_drift={mixed['max_logit_drift']}"
+                    )
+                )
+            for reason in report.get("reasons", []):
+                console.print(markup_escape(f"  - {reason}"))
+        if not report["passed"]:
+            raise typer.Exit(code=1)
+
+
     @app.command("zstep-memory")
     def zstep_memory_cmd(
         campaign: str = typer.Option(
