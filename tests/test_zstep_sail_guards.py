@@ -162,3 +162,53 @@ def test_trace_sampling_graph_metamorphic_clause(tmp_path: Path) -> None:
     p_red.write_text(json.dumps(d_red), encoding="utf-8")
     with pytest.raises(TraceConformanceError, match="Redundant argmax collective calls"):
         verify_trace_conformance(p_red, raise_on_failure=True)
+
+
+def test_sail_guard_taint_seeds_match_canonical_zstep_contract() -> None:
+    """Guard against cross-repo drift between evolith sail_guards and zstep AST guards (Issue #60 AN-4a)."""
+    import ast
+
+    from evolith.zstep.sail_guards import _DECODE_GRAPH_GATE_VARS, _SAMPLING_TAINT_SEEDS
+
+    expected_seeds = frozenset(
+        {
+            "STEP_FLAG_SAMPLING",
+            "STEP_FLAG_LOGIT_MASK",
+            "is_sampling",
+            "is_logit_mask",
+            "need_stochastic_path",
+            "has_sampling",
+            "use_sampling",
+        }
+    )
+    expected_gates = frozenset(
+        {
+            "use_decode_graph",
+            "use_short_decode_graph",
+            "use_long_decode_graph",
+            "can_use_decode_graph",
+            "decode_graph_ok",
+        }
+    )
+    assert _SAMPLING_TAINT_SEEDS == expected_seeds
+    assert _DECODE_GRAPH_GATE_VARS == expected_gates
+
+    sibling_zstep_guard = (
+        Path(__file__).resolve().parents[2]
+        / "zstep"
+        / "worker"
+        / "tests"
+        / "test_hotpath_ast_guards.py"
+    )
+    if sibling_zstep_guard.is_file():
+        tree = ast.parse(sibling_zstep_guard.read_text(encoding="utf-8"))
+        extracted: dict[str, frozenset[str]] = {}
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id in {"_SAMPLING_TAINT_SEEDS", "_DECODE_GRAPH_GATE_VARS"} and isinstance(
+                    node.value, ast.Call
+                ) and node.value.args:
+                    vals = ast.literal_eval(node.value.args[0])
+                    extracted[node.target.id] = frozenset(vals)
+        assert extracted.get("_SAMPLING_TAINT_SEEDS") == _SAMPLING_TAINT_SEEDS
+        assert extracted.get("_DECODE_GRAPH_GATE_VARS") == _DECODE_GRAPH_GATE_VARS

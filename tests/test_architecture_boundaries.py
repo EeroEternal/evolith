@@ -178,3 +178,73 @@ def test_apologetic_comment_guard_catches_synthetic_slop() -> None:
 
     good = 'msg = "# HACK inside string literal is data, not a comment"\n# Hardware invariant: 64B cacheline aligned\n'
     assert scan_apologetic_comments(good, "core/good.py") == []
+
+
+_ESCAPE_HATCH_COMMENT_RE = re.compile(
+    r"#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable\b)",
+    re.IGNORECASE,
+)
+
+# Exact-count ratchet for legacy `# noqa` / `# type: ignore` directives in `src/evolith/`.
+# Adding a new escape hatch fails immediately; removing an existing one fails until the
+# budget here is tightened downward (monotonic hardening, Issue #60 AN-2c).
+LEGACY_ESCAPE_HATCH_BUDGET: dict[str, int] = {
+    "cli_zstep.py": 1,
+    "lab/zstep_sail_bench.py": 2,
+    "workbench/gpu_daemon.py": 2,
+    "zstep/campaigns.py": 1,
+    "zstep/composer.py": 8,
+    "zstep/dispatch_verifier.py": 1,
+    "zstep/gates.py": 6,
+    "zstep/trace_conformance.py": 3,
+}
+
+
+def scan_escape_hatch_budget(
+    files: dict[str, str],
+    budget: dict[str, int] | None = None,
+) -> list[str]:
+    allowed = LEGACY_ESCAPE_HATCH_BUDGET if budget is None else budget
+    violations: list[str] = []
+    observed: dict[str, list[int]] = {}
+    for rel_path, source in sorted(files.items()):
+        for tok in tokenize.generate_tokens(StringIO(source).readline):
+            if tok.type == tokenize.COMMENT and _ESCAPE_HATCH_COMMENT_RE.search(tok.string):
+                observed.setdefault(rel_path, []).append(tok.start[0])
+
+    for rel_path, lines in sorted(observed.items()):
+        cap = allowed.get(rel_path, 0)
+        if len(lines) > cap:
+            violations.append(
+                f"[Evolith-Esc-01] {rel_path} has {len(lines)} `# noqa`/`# type: ignore` escape hatches "
+                f"(lines {lines}, budget {cap}) | silences static/type checks instead of fixing types "
+                "| Fix: use a typed Protocol/helper and remove the escape hatch."
+            )
+    for rel_path, cap in sorted(allowed.items()):
+        actual = len(observed.get(rel_path, ()))
+        if actual < cap:
+            violations.append(
+                f"[Evolith-Esc-01] {rel_path} has {actual} escape hatches, below legacy budget {cap} "
+                "| ratchet must tighten monotonically "
+                "| Fix: lower or remove the entry in LEGACY_ESCAPE_HATCH_BUDGET."
+            )
+    return violations
+
+
+def test_evolith_escape_hatch_ratchet_is_monotonically_enforced() -> None:
+    files = {
+        path.relative_to(SRC_ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(SRC_ROOT.rglob("*.py"))
+    }
+    violations = scan_escape_hatch_budget(files)
+    assert not violations, "Escape-hatch ratchet violations:\n" + "\n".join(violations)
+
+    # Synthetic negative controls: new escape hatch blocked; stale budget flagged.
+    assert any(
+        "[Evolith-Esc-01]" in h
+        for h in scan_escape_hatch_budget({"core/new.py": "x = 1  # type: ignore\n"}, budget={})
+    )
+    assert any(
+        "below legacy budget" in h
+        for h in scan_escape_hatch_budget({"core/clean.py": "x = 1\n"}, budget={"core/clean.py": 1})
+    )
