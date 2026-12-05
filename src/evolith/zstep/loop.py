@@ -8,6 +8,12 @@ import time
 from typing import Any
 import uuid
 
+from evolith.core.knowledge import (
+    FactLedger,
+    distill_fact_from_regime_seesaw,
+    distill_facts_from_scout_telemetry,
+    distill_facts_from_two_strike_niches,
+)
 from evolith.hardware import resolve_skill_pack
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.campaigns import (
@@ -29,6 +35,7 @@ from evolith.zstep.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
 )
+from evolith.zstep.gate_promoter import run_evening_gate_promotion
 from evolith.zstep.gates import (
     build_gate_contract,
     evaluate_candidate,
@@ -41,7 +48,11 @@ from evolith.zstep.gates import (
     verify_gate_contract,
     write_gate_contract,
 )
-from evolith.zstep.memory_ring import load_memory_ring
+from evolith.zstep.memory_ring import (
+    build_zstep_invalidation_fingerprint,
+    load_memory_ring,
+    load_session_knowledge_delta,
+)
 from evolith.zstep.policy_pipeline import (
     audit_zstep_execution_path,
     rank_multi_regime_workload,
@@ -261,12 +272,30 @@ class ZStepRSILoop:
         campaign_section = (
             f"\n{active_campaign.blueprint}\n" if active_campaign is not None else ""
         )
+        active_fp = build_zstep_invalidation_fingerprint(
+            candidate_dir,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+            watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
+        )
         memory_ring = load_memory_ring(
             task.project_root,
             allowed_roots=task.allowed_roots,
             hardware_arch=hw.gpu_arch,
+            knowledge_dir=task.knowledge_dir if task.enable_second_order_distillation else None,
+            active_fingerprint=active_fp,
         )
         memory_section = f"\n{memory_ring}\n" if memory_ring else ""
+        delta_text = (
+            load_session_knowledge_delta(
+                task.knowledge_dir,
+                allowed_roots=task.allowed_roots,
+                active_fingerprint=active_fp,
+            )
+            if task.enable_second_order_distillation
+            else ""
+        )
+        delta_section = f"\n{delta_text}\n" if delta_text else ""
         scout_section = ""
         if scout_telemetry is not None:
             scout_section = (
@@ -302,7 +331,7 @@ Strict Modification Contract:
 - Run relevant local checks. The public screen tiers are {task.screen_tiers}.
 {scout_section}{campaign_section}
 {reflection_card}
-{memory_section}
+{memory_section}{delta_section}
 AIDE^2 Compressed Lineage Memory (Previous Candidates — Do NOT Repeat Rejected Hypotheses):
 {compressed_history}
 
@@ -532,6 +561,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 raise_on_failure=False,
             )
         if decision.accepted and eff_task.secondary_benchmark_profiles:
+            primary_win_gain = decision.geomean_gain
             sec_reasons = self._run_secondary_profile_guards(
                 candidate_id,
                 baseline_archive,
@@ -547,6 +577,14 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         "reasons": [*decision.reasons, *sec_reasons],
                     }
                 )
+                if eff_task.enable_second_order_distillation:
+                    self._maybe_distill_regime_seesaw(
+                        candidate_id=candidate_id,
+                        cand_row=cand_row,
+                        primary_gain=primary_win_gain,
+                        evidence_dir=evidence_dir,
+                        eff_task=eff_task,
+                    )
         (evidence_dir / "decision.json").write_text(
             decision.model_dump_json(indent=2),
             encoding="utf-8",
@@ -806,6 +844,18 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         run_probe_fn=self.remote.run_probe,
                     )
                     scout_telemetry = scout_outcome.telemetry
+                    if (
+                        active_task.enable_second_order_distillation
+                        and scout_outcome.status == "ok"
+                        and (evidence_dir / "scout-probe.json").is_file()
+                    ):
+                        self._distill_scout_probe_facts(
+                            candidate_id=candidate_id,
+                            scout_json_path=evidence_dir / "scout-probe.json",
+                            candidate_dir=candidate_dir,
+                            evidence_dir=evidence_dir,
+                            active_task=active_task,
+                        )
                     shutil.rmtree(candidate_dir, ignore_errors=True)
                     candidate_dir = self.workspace.create_candidate(
                         candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
@@ -1029,7 +1079,120 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     "baseline_screen",
                 }:
                     break
+        if self.task.enable_second_order_distillation and not self.task.propose_only:
+            self._run_post_campaign_distillation()
         return statuses
+
+    def _distill_scout_probe_facts(
+        self,
+        *,
+        candidate_id: str,
+        scout_json_path: Path,
+        candidate_dir: Path,
+        evidence_dir: Path,
+        active_task: ZStepRSITask,
+    ) -> None:
+        raw_bytes = scout_json_path.read_bytes()
+        ev_sha = hashlib.sha256(raw_bytes).hexdigest()
+        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            return
+        hw = active_task.resolved_hardware_profile()
+        fp = build_zstep_invalidation_fingerprint(
+            candidate_dir,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+            watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
+        )
+        facts = distill_facts_from_scout_telemetry(
+            payload,
+            evidence_sha256=ev_sha,
+            candidate_id=candidate_id,
+            fingerprint=fp,
+            scope_roots=active_task.allowed_roots,
+        )
+        if facts:
+            added = FactLedger(active_task.knowledge_dir).append_session_facts(facts)
+            (evidence_dir / "distilled-scout-facts.json").write_text(
+                json.dumps([f.model_dump(mode="json") for f in added], indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+    def _maybe_distill_regime_seesaw(
+        self,
+        *,
+        candidate_id: str,
+        cand_row: dict[str, object],
+        primary_gain: float,
+        evidence_dir: Path,
+        eff_task: ZStepRSITask,
+    ) -> None:
+        hw = eff_task.resolved_hardware_profile()
+        fp = build_zstep_invalidation_fingerprint(
+            eff_task.upstream_dir if eff_task.upstream_dir.is_dir() else None,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+        )
+        niche = str(cand_row.get("niche_key") or "(plane=auto,target=deepseek_v41)")
+        distilled = []
+        for prof_key in eff_task.secondary_benchmark_profiles:
+            sec_file = evidence_dir / f"secondary-{prof_key}-decision.json"
+            if not sec_file.is_file():
+                continue
+            raw_bytes = sec_file.read_bytes()
+            sec_data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            if not isinstance(sec_data, dict) or sec_data.get("accepted", True):
+                continue
+            sec_gain = float(sec_data.get("geomean_gain") or 0.0)
+            fact = distill_fact_from_regime_seesaw(
+                candidate_id=candidate_id,
+                niche_key=niche,
+                primary_profile=eff_task.benchmark_profile,
+                primary_gain=primary_gain,
+                regressed_profile=prof_key,
+                regressed_gain=sec_gain,
+                evidence_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                fingerprint=fp,
+                scope_roots=eff_task.allowed_roots,
+            )
+            if fact is not None:
+                distilled.append(fact)
+        if distilled:
+            added = FactLedger(eff_task.knowledge_dir).append_session_facts(distilled)
+            (evidence_dir / "distilled-regime-facts.json").write_text(
+                json.dumps([f.model_dump(mode="json") for f in added], indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+    def _run_post_campaign_distillation(self) -> None:
+        hw = self.task.resolved_hardware_profile()
+        fp = build_zstep_invalidation_fingerprint(
+            self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+        )
+        ledger = FactLedger(self.task.knowledge_dir)
+        two_strike_facts = distill_facts_from_two_strike_niches(
+            self.archive.list_candidates(),
+            fingerprint=fp,
+            scope_roots=self.task.allowed_roots,
+        )
+        if two_strike_facts:
+            ledger.append_session_facts(two_strike_facts)
+
+        promo_report = run_evening_gate_promotion(
+            self.archive,
+            registry_path=self.task.distilled_guards_path,
+            report_path=self.task.state_dir / "evening-gate-promotion-report.json",
+            upstream_dir=self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
+        )
+        compaction = ledger.compact_epoch(
+            promoted_guard_ids=promo_report.promoted_rule_ids,
+        )
+        (self.task.state_dir / "knowledge-compaction-report.json").write_text(
+            compaction.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     def resume(self, candidate_id: str) -> CandidateStatus:
         """

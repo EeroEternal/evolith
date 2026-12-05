@@ -123,6 +123,7 @@ class ZStepRSITask(BaseModel):
     )
     isolate_hw_state: bool = False
     enable_scout_probe: bool = False
+    enable_second_order_distillation: bool = True
     divide_and_conquer: bool = False
     fanout: int = Field(default=1, ge=1, le=8)
     fanout_max_fix_attempts: int = Field(default=1, ge=0, le=2)
@@ -248,6 +249,14 @@ class ZStepRSITask(BaseModel):
     @property
     def baseline_cache_dir(self) -> Path:
         return self.state_dir / "baseline-cache"
+
+    @property
+    def distilled_guards_path(self) -> Path:
+        return self.state_dir / "distilled_redteam_guards.json"
+
+    @property
+    def knowledge_dir(self) -> Path:
+        return self.state_dir / "knowledge"
 
     def resolved_hardware_profile(self):
         from evolith.zstep.hardware import resolve_hardware_profile
