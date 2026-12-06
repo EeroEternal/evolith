@@ -7,8 +7,12 @@ import re
 
 from pydantic import BaseModel, Field, model_validator
 
+from evolith.core.patch_safety import (
+    PatchStats as PatchStats,
+    RedTeamFinding as RedTeamFinding,
+    RedTeamReport as RedTeamReport,
+)
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
-from evolith.models import EvolutionPlane
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _FORBIDDEN_ENV_KEYS = frozenset(
@@ -50,31 +54,10 @@ class TierMetric(BaseModel):
     peak_vram_used_mib: float | None = None
 
 
-class RedTeamFinding(BaseModel):
-    category: str
-    severity: str
-    file_path: str
-    message: str
-
-
-class RedTeamReport(BaseModel):
-    passed: bool
-    spec_pins_verified: bool = True
-    checked_categories: tuple[str, ...] = ()
-    findings: list[RedTeamFinding] = Field(default_factory=list)
-
-
 class ProposalMetadata(BaseModel):
     hypothesis: str = "Focused runtime/kernel throughput optimization"
     niche_key: str = "(plane=auto,target=deepseek_v41)"
     patch_summary: str = ""
-
-
-class PatchStats(BaseModel):
-    patch: bytes
-    changed_lines: int
-    changed_files: tuple[str, ...] = ()
-    plane: EvolutionPlane = EvolutionPlane.L2_SCHEDULER
 
 
 class ScreenDecision(BaseModel):

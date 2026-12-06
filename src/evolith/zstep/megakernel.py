@@ -19,13 +19,15 @@ and Evolith SM120/SAIL campaigns:
 
 from __future__ import annotations
 
-import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from evolith.core.patch_safety import (
+    RedTeamFinding,
+    scan_pdl_and_megakernel_safety,
+)
 from evolith.zstep.profiling import StepPhaseMap
-from evolith.zstep.task import RedTeamFinding
 
 MegakernelTrack = Literal[
     "persistent_draft_subgraph",
@@ -235,186 +237,13 @@ def evaluate_launch_budget(
     )
 
 
-# ---------------------------------------------------------------------------
-# TKCC-3 Static PDL (`gdc_wait`) Memory-Visibility & Persistent-Kernel Auditor
-# ---------------------------------------------------------------------------
-
-_PDL_ENABLE_RE = re.compile(
-    r"\b(?:"
-    r"cudaLaunchAttributeProgrammaticStreamSerialization|"
-    r"programmaticStreamSerializationAllowed|"
-    r"programmatic_stream_serialization|"
-    r"CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION|"
-    r"enable_pdl\s*=\s*True|"
-    r"use_pdl\s*=\s*True|"
-    r"pdl_launch\s*=\s*True"
-    r")\b"
-)
-_PDL_TRIGGER_RE = re.compile(
-    r"\b(?:"
-    r"cudaTriggerProgrammaticLaunchCompletion|"
-    r"griddepcontrol\.launch_dependents|"
-    r"pdl_trigger"
-    r")\b"
-)
-_PDL_WAIT_RE = re.compile(
-    r"\b(?:"
-    r"cudaGridDependencySynchronize|"
-    r"griddepcontrol\.wait|"
-    r"gdc_wait|"
-    r"pdl_wait"
-    r")\b"
-)
-_MEM_FENCE_RE = re.compile(
-    r"\b(?:"
-    r"__threadfence_system|"
-    r"__threadfence|"
-    r"st\.release|"
-    r"fence\.acq_rel|"
-    r"atomic_thread_fence|"
-    r"tl\.debug_barrier"
-    r")\b"
-)
-_AUX_STREAM_RE = re.compile(
-    r"\b(?:cudaStreamCreate(?:WithFlags|WithPriority)?|torch\.cuda\.Stream)\s*\("
-)
-_STREAM_EVENT_SYNC_RE = re.compile(
-    r"\b(?:cudaStreamWaitEvent|cudaStreamSynchronize|wait_stream|wait_event|record_event|synchronize)\b"
-)
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-
-
-def _strip_comments_for_audit(code: str, *, is_python: bool) -> str:
-    """Strip C/C++/Python comments so commented-out `// gdc_wait` cannot spoof PDL guards."""
-    text = code if is_python else _BLOCK_COMMENT_RE.sub("", code)
-    cleaned: list[str] = []
-    for line in text.splitlines():
-        if is_python:
-            stripped = line.lstrip()
-            if stripped.startswith("#"):
-                continue
-            line = re.sub(r"\s+#.*$", "", line)
-        else:
-            line = re.sub(r"//.*$", "", line)
-        cleaned.append(line)
-    return "\n".join(cleaned)
-_GRID_SYNC_RE = re.compile(
-    r"(?:\bthis_grid\s*\(\s*\)\s*\.\s*sync\s*\(\s*\)|\bcg::sync\s*\(\s*grid\b|\bcooperative_groups::sync\s*\(\s*grid\b)"
-)
-_COOP_LAUNCH_RE = re.compile(
-    r"\b(?:cudaLaunchCooperativeKernel|cuLaunchCooperativeKernel|launch_cooperative)\b"
-)
-_SHARED_IPC_WRITE_RE = re.compile(
-    r"\b(?:rank_shm_ptrs|pxb_hbm_ptr|my_hbm_ptr|pt_hbm_ptr|shm_ptr|ipc_ptr)\b"
-)
-
-
-def scan_pdl_and_megakernel_safety(
-    file_path: str,
-    added_code: str,
-    full_file_text: str | None = None,
-) -> list[RedTeamFinding]:
-    """Audit SM120 PDL `gdc_wait` memory-visibility boundaries and cooperative grid-sync safety.
-
-    Rules enforced (TKCC-3):
-      1. Enabling PDL serialization without a matching `cudaGridDependencySynchronize` /
-         `griddepcontrol.wait` / `gdc_wait` barrier in the edited file risks reading
-         uncommitted producer memory -> blocking `async_lifetime` finding.
-      2. Triggering `cudaTriggerProgrammaticLaunchCompletion` / `griddepcontrol.launch_dependents`
-         on a kernel touching cross-CTA/SHM/PXB pointers without a preceding memory fence
-         (`__threadfence` / `__threadfence_system` / `st.release` / `fence.acq_rel`) ->
-         blocking `overwrite_war` finding.
-      3. Enabling PDL alongside new auxiliary stream creation without explicit event/stream
-         sync (PDL only serializes kernels within a single stream) -> blocking
-         `execution_context` finding.
-      4. Using cooperative grid-wide `.sync()` without `cudaLaunchCooperativeKernel` (risks
-         guaranteed SM oversubscription deadlock) -> blocking `execution_context` finding.
-    """
-    findings: list[RedTeamFinding] = []
-    if not added_code.strip():
-        return findings
-
-    is_cuda_or_py = file_path.endswith((".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp", ".py"))
-    if not is_cuda_or_py:
-        return findings
-
-    is_py = file_path.endswith(".py")
-    raw_context = full_file_text if full_file_text is not None else added_code
-    added_clean = _strip_comments_for_audit(added_code, is_python=is_py)
-    context = _strip_comments_for_audit(raw_context, is_python=is_py)
-    if not added_clean.strip():
-        return findings
-
-    pdl_enabled = bool(_PDL_ENABLE_RE.search(added_clean))
-    pdl_triggered = bool(_PDL_TRIGGER_RE.search(added_clean))
-    has_gdc_wait = bool(_PDL_WAIT_RE.search(context))
-
-    # Rule 1: Dependent kernel / PDL launch enable must pair with gdc_wait visibility barrier.
-    # For C++/CUDA source files where launch + kernel live together (or Python Triton kernels
-    # with inline PTX/PDL), require an explicit gdc_wait barrier unless the file is purely a
-    # producer-only trigger helper that never enables programmatic stream serialization on
-    # a consumer launch.
-    if pdl_enabled and not has_gdc_wait:
-        findings.append(
-            RedTeamFinding(
-                category="async_lifetime",
-                severity="blocking",
-                file_path=file_path,
-                message=(
-                    "TKCC-3 PDL memory-visibility violation: programmatic stream serialization "
-                    "(PDL) enabled without a corresponding `cudaGridDependencySynchronize()` / "
-                    "`griddepcontrol.wait` (`gdc_wait`) barrier before dependent global-memory reads"
-                ),
-            )
-        )
-
-    # Rule 2: Producer trigger touching shared/SHM/PXB buffers must fence prior to trigger.
-    if pdl_triggered and _SHARED_IPC_WRITE_RE.search(context):
-        trigger_match = _PDL_TRIGGER_RE.search(context)
-        prefix = context[: trigger_match.start()] if trigger_match else ""
-        if not _MEM_FENCE_RE.search(prefix):
-            findings.append(
-                RedTeamFinding(
-                    category="overwrite_war",
-                    severity="blocking",
-                    file_path=file_path,
-                    message=(
-                        "TKCC-3 PDL producer ordering violation: "
-                        "`cudaTriggerProgrammaticLaunchCompletion` / `griddepcontrol.launch_dependents` "
-                        "invoked on SHM/PXB/IPC path without a preceding memory fence "
-                        "(`__threadfence[_system]` / `st.release` / `fence.acq_rel`)"
-                    ),
-                )
-            )
-
-    # Rule 3: PDL is single-stream; pairing PDL with unsynchronized aux stream breaks ordering.
-    if (pdl_enabled or pdl_triggered) and _AUX_STREAM_RE.search(added_clean):
-        if not _STREAM_EVENT_SYNC_RE.search(context):
-            findings.append(
-                RedTeamFinding(
-                    category="execution_context",
-                    severity="blocking",
-                    file_path=file_path,
-                    message=(
-                        "TKCC-3 PDL stream violation: PDL only serializes kernels within the same "
-                        "CUDA stream; auxiliary stream created alongside PDL without explicit "
-                        "Event/wait_stream synchronization"
-                    ),
-                )
-            )
-
-    # Rule 4: Persistent/megakernel cooperative grid sync requires cooperative launch API.
-    if _GRID_SYNC_RE.search(added_clean) and not _COOP_LAUNCH_RE.search(context):
-        findings.append(
-            RedTeamFinding(
-                category="execution_context",
-                severity="blocking",
-                file_path=file_path,
-                message=(
-                    "Megakernel deadlock risk: `this_grid().sync()` used without "
-                    "`cudaLaunchCooperativeKernel` (exceeding resident SM CTA capacity will deadlock)"
-                ),
-            )
-        )
-
-    return findings
+__all__ = [
+    "LaunchBudgetVerdict",
+    "MegakernelTrack",
+    "RedTeamFinding",
+    "SubgraphMegakernelEligibility",
+    "assess_megakernel_eligibility",
+    "count_kineto_gpu_launches",
+    "evaluate_launch_budget",
+    "scan_pdl_and_megakernel_safety",
+]

@@ -47,8 +47,25 @@ import sys
 import tempfile
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
-
+from evolith.formal import (
+    ClauseResult,
+    FormalInconclusiveError,
+    FormalVerificationError,
+    FormalVerificationReport,
+    FormalViolationError,
+    HistoricalCandidateRow,
+    MutantCalibrationRow,
+    MutationCalibrationReport,
+    TargetFormalManifest,
+    TargetInvariantClauseSpec,
+    detect_z3_version as _formal_detect_z3_version,
+    eval_python_int_ast as _eval_int_expr,
+    extract_c_fn_body as _extract_c_fn_body,
+    find_z3_binary as _formal_find_z3_binary,
+    run_z3_smt2 as _formal_run_z3_smt2,
+    shrink_failing_input,
+    tree_sha256 as _tree_sha256,
+)
 from evolith.zstep.formal_cross_lang import (
     MAX_SAFE_PP1_TOTAL_PXB_BYTES,
     MAX_SAFE_PP2_TOTAL_PXB_BYTES,
@@ -99,21 +116,6 @@ def _formal_cache_key(
         enforce_protocol_models,
     )
 
-
-def _tree_sha256(root: Path) -> str:
-    """Deterministic SHA-256 over a directory tree (sorted relative paths + bytes)."""
-    hasher = hashlib.sha256()
-    if not root.is_dir():
-        return hasher.hexdigest()
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            hasher.update(p.relative_to(root).as_posix().encode("utf-8") + b"\0")
-            try:
-                hasher.update(p.read_bytes() + b"\0")
-            except OSError:
-                hasher.update(b"<unreadable>\0")
-    return hasher.hexdigest()
-
 # Ground-truth outcomes on real historical candidate trees in targets/zstep/candidates/
 HISTORICAL_CANDIDATE_EXPECTATIONS: dict[str, tuple[bool, str]] = {
     "g0001-03408986": (False, "Rank 6 OOM: 4-slot PXB ring = 320.125 MiB (> 180 MiB)"),
@@ -132,84 +134,132 @@ HISTORICAL_CANDIDATE_EXPECTATIONS: dict[str, tuple[bool, str]] = {
 }
 
 
-class FormalVerificationError(RuntimeError):
-    pass
-
-
-class FormalViolationError(FormalVerificationError):
-    """Candidate broke a proved safety, conservation, or cross-language invariant (`REJECTED`)."""
-
-
-class FormalInconclusiveError(FormalVerificationError):
-    """Fail-closed modeling mismatch, parse failure, timeout, or missing Z3 (`INCONCLUSIVE`)."""
-
-
-class ClauseResult(BaseModel):
-    clause_id: str
-    pillar: str
-    method: str
-    enforced: bool = True
-    verdict: str = "PASS"
-    passed: bool
-    anchored_sites: list[str] = Field(default_factory=list)
-    explored_states: int = 0
-    detail: str | None = None
-    counterexample: str | None = None
-
-
-class MutantCalibrationRow(BaseModel):
-    mutant_id: str
-    mutation_kind: str = "real_source_edit"
-    expected_clause: str
-    model_verdict: str
-    killed: bool
-    violated_clauses: list[str] = Field(default_factory=list)
-    witness: str | None = None
-
-
-class HistoricalCandidateRow(BaseModel):
-    candidate_id: str
-    historical_note: str
-    expected_pass: bool
-    actual_pass: bool
-    matched_expectation: bool
-    violated_clauses: list[str] = Field(default_factory=list)
-    witness: str | None = None
-
-
-class FormalVerificationReport(BaseModel):
-    passed: bool
-    gate_verdict: Literal["CLOSED", "REJECTED", "INCONCLUSIVE", "NOT_APPLICABLE"] = "CLOSED"
-    contract_sha256: str = ""
-    target_tree_sha256: str = ""
-    z3_version: str = ""
-    weakest_link: str = ""
-    z3_available: bool
-    z3_binary: str | None = None
-    clauses: list[ClauseResult] = Field(default_factory=list)
-    violations: list[str] = Field(default_factory=list)
-
-
-class MutationCalibrationReport(BaseModel):
-    passed: bool
-    baseline_passed: bool
-    total_mutants: int
-    killed_mutants: int
-    kill_rate: float
-    rows: list[MutantCalibrationRow] = Field(default_factory=list)
-    historical_checked: int = 0
-    historical_matched: int = 0
-    historical_rows: list[HistoricalCandidateRow] = Field(default_factory=list)
+ZSTEP_FORMAL_MANIFEST = TargetFormalManifest(
+    target_engine="zstep",
+    contract_version="evolith-formal-v2",
+    clauses=(
+        TargetInvariantClauseSpec(
+            clause_id="STATIC_PXB_RING_BYTES_BOUND",
+            pillar="resource_safety",
+            method="python_ast_exact",
+            enforced=True,
+            watched_paths=("{shm_rel_dir}/shm_allreduce.py",),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="DIFF_PY_DESCRIPTOR_EQUIVALENCE",
+            pillar="cross_lang_differential",
+            method="compiled_py_differential",
+            enforced=True,
+            watched_paths=("{shm_rel_dir}/shm_allreduce.py",),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="DIFF_CPP_GUARD_EQUIVALENCE",
+            pillar="cross_lang_differential",
+            method="compiled_cpp_differential",
+            enforced=True,
+            watched_paths=("{shm_rel_dir}/csrc/shm_allreduce.cpp", "{shm_rel_dir}/shm_allreduce.py"),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="DIFF_CUDA_GUARD_EQUIVALENCE",
+            pillar="cross_lang_differential",
+            method="compiled_cuda_host_differential",
+            enforced=True,
+            watched_paths=("{shm_rel_dir}/csrc/shm_allreduce_kernels.cu", "{shm_rel_dir}/shm_allreduce.py"),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="Z3_FUSED_AR_3WAY_SOUNDNESS",
+            pillar="cross_lang_smt",
+            method="z3_smt2",
+            enforced=True,
+            watched_paths=(
+                "{shm_rel_dir}/shm_allreduce.py",
+                "{shm_rel_dir}/csrc/shm_allreduce.cpp",
+                "{shm_rel_dir}/csrc/shm_allreduce_kernels.cu",
+            ),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="CU_SMALL_LIM_BRANCH_PARITY",
+            pillar="cross_lang_differential",
+            method="cuda_ast_branch_parity",
+            enforced=True,
+            watched_paths=("{shm_rel_dir}/csrc/shm_allreduce_kernels.cu",),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="Z3_CROSS_LANG_SWA_POOL_SAFETY",
+            pillar="cross_lang_smt",
+            method="z3_smt2",
+            enforced=True,
+            watched_paths=(
+                "crates/zs-server/src/serve.rs",
+                "crates/zs-server/src/serve/cli.rs",
+                "worker/zstep_worker/models/deepseek_v41.py",
+            ),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="Z3_DSPARK_BT_CACHE_HORIZON",
+            pillar="cross_lang_smt",
+            method="z3_smt2",
+            enforced=True,
+            watched_paths=(
+                "worker/zstep_worker/models/deepseek_v41.py",
+                "worker/zstep_worker/models/deepseek_v41_dspark.py",
+            ),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="STATIC_RUNNER_PXB_TOTAL_BUDGET",
+            pillar="resource_safety",
+            method="python_ast_exact",
+            enforced=True,
+            watched_paths=("worker/zstep_worker/models/deepseek_v41.py",),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="TRACE_ZS_LEDGER_CONFORMANCE",
+            pillar="protocol_conformance",
+            method="rust_writer_census_and_trace",
+            enforced=True,
+            watched_paths=(
+                "crates/zs-kv/src/lib.rs",
+                "crates/zs-kv/src/ledger.rs",
+                "crates/zs-kv/src/prefix_cache.rs",
+                "crates/zs-scheduler/src/serving.rs",
+                "crates/zs-scheduler/src/serving/tests.rs",
+            ),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="STATIC_DECODE_GRAPH_SAMPLING_ORTHOGONALITY",
+            pillar="graph_safety",
+            method="python_ast_exact",
+            enforced=True,
+            watched_paths=(
+                "worker/zstep_worker/sampler.py",
+                "worker/zstep_worker/models/deepseek_v41.py",
+            ),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="STATIC_SAMPLER_NO_UNCONDITIONAL_FULL_SORT",
+            pillar="performance_safety",
+            method="python_ast_exact",
+            enforced=True,
+            watched_paths=("worker/zstep_worker/sampler.py",),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="SM_DOUBLE_BUFFER_RING_MODEL",
+            pillar="protocol_model",
+            method="explicit_state_bfs",
+            enforced=False,
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="SM_KV_PREFIX_SPEC_MODEL",
+            pillar="protocol_model",
+            method="explicit_state_bfs",
+            enforced=False,
+        ),
+    ),
+)
 
 
 def find_z3_binary() -> str | None:
-    found = shutil.which("z3")
-    if found:
-        return found
-    for fallback in ("/opt/homebrew/bin/z3", "/usr/local/bin/z3", "/usr/bin/z3"):
-        if Path(fallback).is_file():
-            return fallback
-    return None
+    return _formal_find_z3_binary(which_fn=shutil.which)
 
 
 def _run_z3_smt2(
@@ -219,95 +269,13 @@ def _run_z3_smt2(
     get_value_expr: str = "",
     timeout_sec: float = 5.0,
 ) -> tuple[str, str]:
-    """Run ``z3 -smt2 -in``; queries ``(get-value ...)`` only when ``sat``."""
-    check_script = assertions_smt2.rstrip() + "\n(check-sat)\n"
-    proc = subprocess.run(
-        [z3_bin, "-smt2", "-in"],
-        input=check_script,
-        text=True,
-        capture_output=True,
-        timeout=timeout_sec,
-        check=False,
+    return _formal_run_z3_smt2(
+        assertions_smt2,
+        z3_bin,
+        get_value_expr=get_value_expr,
+        timeout_sec=timeout_sec,
+        run_fn=subprocess.run,
     )
-    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
-    status = next((ln for ln in lines if ln in ("unsat", "sat", "unknown")), "error")
-    if status == "sat" and get_value_expr:
-        model_script = check_script + f"(get-value {get_value_expr})\n"
-        mproc = subprocess.run(
-            [z3_bin, "-smt2", "-in"],
-            input=model_script,
-            text=True,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        mlines = [
-            ln.strip()
-            for ln in mproc.stdout.splitlines()
-            if ln.strip() and ln.strip() != "sat"
-        ]
-        return "sat", " ".join(mlines)
-    return status, " ".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Strict Fail-Stop AST / C++ / CUDA Source Extractors (Split & Legacy Inline)
-# ---------------------------------------------------------------------------
-
-
-def _eval_int_expr(node: ast.AST, env: dict[str, int]) -> int | None:
-    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-        return int(node.value)
-    if isinstance(node, ast.Name):
-        return env.get(node.id)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        inner = _eval_int_expr(node.operand, env)
-        return -inner if inner is not None else None
-    if isinstance(node, ast.BinOp):
-        left = _eval_int_expr(node.left, env)
-        right = _eval_int_expr(node.right, env)
-        if left is None or right is None:
-            return None
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.FloorDiv) and right != 0:
-            return left // right
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_align_up"
-        and len(node.args) == 2
-        and not node.keywords
-    ):
-        val = _eval_int_expr(node.args[0], env)
-        align = _eval_int_expr(node.args[1], env)
-        if val is not None and align is not None and align > 0:
-            return ((val + align - 1) // align) * align
-    return None
-
-
-def _extract_c_fn_body(src: str, fn_name: str) -> tuple[str, int] | None:
-    """Extract function definition ``void <fn_name>(...) { ... }`` (ignoring ``;`` prototypes)."""
-    pattern = re.compile(rf"void\s+{re.escape(fn_name)}\s*\([^;{{}}]*\)\s*\{{")
-    m = pattern.search(src)
-    if m is None:
-        return None
-    start_brace = src.find("{", m.start())
-    depth = 0
-    for idx in range(start_brace, len(src)):
-        ch = src[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                lineno = src[: m.start()].count("\n") + 1
-                return src[start_brace + 1 : idx], lineno
-    return None
 
 
 def _resolve_shm_sources(candidate_dir: Path) -> dict[str, Any]:
@@ -1052,8 +1020,6 @@ def _run_py_diff_worker(
                         f"threads={threads}, pxb={pxb}): real_py={real_out} != descriptor={desc_out}"
                     )
         if shrink and first_sample is not None:
-            from evolith.zstep.cuda_diff import shrink_failing_input
-
             def _is_bad(cand: tuple[int, ...]) -> bool:
                 cr, cvpr, cb, ct, cos, cpxb = cand
                 r_o, d_o = _eval_one(spec_to_test, cr, cvpr * 8, cb, ct, cos, bool(cpxb))
@@ -2396,19 +2362,7 @@ def verify_zs_ledger_trace_conformance(
 
 
 def _detect_z3_version(z3_bin: str | None) -> str:
-    if not z3_bin:
-        return ""
-    try:
-        res = subprocess.run(
-            [z3_bin, "--version"],
-            text=True,
-            capture_output=True,
-            timeout=3.0,
-            check=False,
-        )
-        return (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr) else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    return _formal_detect_z3_version(z3_bin, run_fn=subprocess.run)
 
 
 def _compute_formal_hashes(
@@ -2419,31 +2373,12 @@ def _compute_formal_hashes(
     max_pp2_pxb_bytes: int,
     shm_rel_dir: str,
 ) -> tuple[str, str]:
-    contract_payload = json.dumps(
-        {
-            "contract_version": "evolith-formal-v2",
-            "max_single_pxb_bytes": max_single_pxb_bytes,
-            "max_pp1_pxb_bytes": max_pp1_pxb_bytes,
-            "max_pp2_pxb_bytes": max_pp2_pxb_bytes,
-            "shm_rel_dir": shm_rel_dir,
-            "enforced_clause_catalog": [
-                "STATIC_PXB_RING_BYTES_BOUND",
-                "DIFF_PY_DESCRIPTOR_EQUIVALENCE",
-                "DIFF_CPP_GUARD_EQUIVALENCE",
-                "DIFF_CUDA_GUARD_EQUIVALENCE",
-                "Z3_FUSED_AR_3WAY_SOUNDNESS",
-                "CU_SMALL_LIM_BRANCH_PARITY",
-                "Z3_CROSS_LANG_SWA_POOL_SAFETY",
-                "Z3_DSPARK_BT_CACHE_HORIZON",
-                "STATIC_RUNNER_PXB_TOTAL_BUDGET",
-                "TRACE_ZS_LEDGER_CONFORMANCE",
-                "STATIC_DECODE_GRAPH_SAMPLING_ORTHOGONALITY",
-                "STATIC_SAMPLER_NO_UNCONDITIONAL_FULL_SORT",
-            ],
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    contract_sha = hashlib.sha256(contract_payload).hexdigest()
+    contract_sha = ZSTEP_FORMAL_MANIFEST.compute_contract_sha256(
+        max_single_pxb_bytes=max_single_pxb_bytes,
+        max_pp1_pxb_bytes=max_pp1_pxb_bytes,
+        max_pp2_pxb_bytes=max_pp2_pxb_bytes,
+        shm_rel_dir=shm_rel_dir,
+    )
 
     tree_hasher = hashlib.sha256()
     watched_rels = (

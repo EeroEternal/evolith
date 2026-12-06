@@ -29,17 +29,15 @@ import subprocess
 import tempfile
 from typing import Any
 
+from evolith.formal import find_cpp_compiler as _formal_find_cpp_compiler, shrink_failing_input
+
 MAX_SAFE_PP1_TOTAL_PXB_BYTES: int = 256 * 1024 * 1024  # 256 MiB total PXB ring ceiling on TP=8 PP=1
 MAX_SAFE_PP2_TOTAL_PXB_BYTES: int = 384 * 1024 * 1024  # 384 MiB total PXB ring ceiling on PP=2 (12 GiB weight headroom)
 _CPP_DIFF_CACHE: dict[tuple[str, int, int], list[bool]] = {}
 
 
 def find_cpp_compiler() -> str | None:
-    for cand in ("clang++", "g++", "c++"):
-        found = shutil.which(cand)
-        if found:
-            return found
-    return None
+    return _formal_find_cpp_compiler(which_fn=shutil.which)
 
 
 def _eval_cpp_spec_descriptor(
@@ -394,8 +392,6 @@ int main() {{
             if real_bools[idx] != spec_val:
                 shrunk_suffix = ""
                 if _ensure_cpp_compiled() is None:
-                    from evolith.zstep.cuda_diff import shrink_failing_input
-
                     def _cpp_disagrees(cand: tuple[int, ...]) -> bool:
                         cr, cvpr, cb, ct, cos, cws, cpxb = cand
                         ch = cvpr * 8

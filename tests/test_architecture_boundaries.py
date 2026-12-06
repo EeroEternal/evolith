@@ -9,6 +9,8 @@ Enforces deterministic package-level dependency invariants across `src/evolith/`
    (unidirectional layering: `core -> {hardware, model_families} -> lab -> targets -> cli`).
 4. `[Evolith-Arch-04]` Legacy top-level synthetic demo directories (`controller`,
    `planes`, `verifiers`) MUST remain consolidated under `src/evolith/demo/`.
+5. `[Evolith-Arch-05]` `evolith.workbench` MUST NOT import `evolith.zstep`
+   (shared patch-boundary & RPC contracts belong in `evolith.core` / `evolith.formal`).
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ FORBIDDEN_TOP_LEVEL_DEMO_DIRS: frozenset[str] = frozenset(
     {"controller", "planes", "verifiers"}
 )
 PRODUCTION_PACKAGES: frozenset[str] = frozenset(
-    {"core", "hardware", "model_families", "lab", "targets", "workbench", "zstep"}
+    {"core", "formal", "hardware", "model_families", "lab", "targets", "workbench", "zstep"}
 )
 
 
@@ -75,6 +77,12 @@ def scan_package_boundaries(
                     f"[Evolith-Arch-03] {rel_path}:{lineno}: `evolith.lab` imports `evolith.targets` "
                     "| creates a bidirectional cycle with `evolith.targets -> evolith.lab` "
                     "| Fix: route target-level CLI commands through `evolith.cli_targets` or move shared types into `evolith.core`."
+                )
+            if src_pkg == "workbench" and dst_pkg == "zstep":
+                violations.append(
+                    f"[Evolith-Arch-05] {rel_path}:{lineno}: `evolith.workbench` imports `evolith.zstep` "
+                    "| couples resident execution substrate back to outer-loop `zstep` coordinator "
+                    "| Fix: move shared patch-safety or RPC contracts into `evolith.core` or `evolith.formal`."
                 )
 
     # Detect any directed cycles among top-level packages/modules via DFS.
@@ -142,11 +150,17 @@ def test_architecture_boundary_scanner_catches_synthetic_violations() -> None:
 
     lab_cycle = {
         "lab/cli.py": "from evolith.targets import load_profile\n",
-        "targets/export_nebula.py": "from evolith.lab.zstep_sail import SailPolicy\n",
+        "targets/export_nebula.py": "from evolith.lab.measurement import decide\n",
     }
     hits_cycle = scan_package_boundaries(lab_cycle)
     assert any("[Evolith-Arch-03]" in h for h in hits_cycle)
     assert any("[Evolith-Arch-01]" in h for h in hits_cycle)
+
+    wb_reverse = {
+        "workbench/worker_pool.py": "from evolith.zstep.redteam import scan_patch_boundaries\n",
+    }
+    hits_wb = scan_package_boundaries(wb_reverse)
+    assert any("[Evolith-Arch-05]" in h for h in hits_wb)
 
     clean = {
         "core/occam.py": "def occams_razor_gate(): pass\n",
@@ -201,8 +215,6 @@ _ESCAPE_HATCH_COMMENT_RE = re.compile(
 # budget here is tightened downward (monotonic hardening, Issue #60 AN-2c).
 LEGACY_ESCAPE_HATCH_BUDGET: dict[str, int] = {
     "cli_zstep.py": 1,
-    "lab/zstep_sail_bench.py": 2,
-    "workbench/gpu_daemon.py": 2,
     "zstep/composer.py": 8,
     "zstep/dispatch_verifier.py": 1,
     "zstep/gates.py": 6,

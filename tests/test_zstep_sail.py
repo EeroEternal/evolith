@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from evolith.cli import app
-from evolith.lab.zstep_sail import (
+from evolith.targets.zstep.sail import (
     SailPolicy,
     ZstepSailEvolution,
     ZstepSailEvolutionConfig,
@@ -297,7 +297,7 @@ def test_run_ssh_retries_transient_exit_255(tmp_path: Path, monkeypatch: pytest.
     import subprocess as sp
 
     evo = ZstepSailEvolution(make_cfg(tmp_path, control_path="/tmp/fake_sail_mux.sock"))
-    monkeypatch.setattr("evolith.lab.zstep_sail.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("evolith.targets.zstep.sail_evolution.time.sleep", lambda *_a: None)
     calls = {"n": 0}
 
     class FakeProc:
