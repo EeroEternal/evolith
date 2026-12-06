@@ -56,6 +56,8 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "128B Xeon DDIO cacheline alignment for host-pinned shm_v5 transfers",
             "16-byte pointer alignment on Triton tensor slices (prevent JIT recompilation)",
             "No TMEM on SM120: keep <=240 regs/thread via subtile register recycling & zero-spill ptxas gate",
+            "Exact `.nv.shared` carveout sizing: over-declaring shared memory by even 1 KiB across an SM120 carveout boundary can halve CTA occupancy",
+            "Register granule & shadow law: `.regcount N` allocates in 8-reg granules and exposes only `R0..R(N-3)` (2 shadow regs); 64-bit pairs must align on even regs and 128-bit quads/MMA tuples on multiples of 4",
         ),
         kernel_writing_guidelines=(
             "Use single-stream CUDA PDL (`cudaTriggerProgrammaticLaunchCompletion` + `cudaGridDependencySynchronize`) inside CUDAGraph rather than multi-stream SM oversubscription (156/170 SMs).",
@@ -66,6 +68,7 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "Multi-stream high-CTA aux kernels contending with 56-CTA `shm_v5_allreduce` regress M=32 by +0.24ms/step.",
             "Missing `gdc_wait` under PDL causes silent stale global-memory reads.",
             "Oversized 4-slot IPC rings breach the 100-150 MiB Engram warmup HBM ceiling.",
+            "SM120 SASS predicate-guard latency floor is S13 (S12 faults or corrupts silently); atomics return via write barrier; never blindly strip/re-schedule `ptxas` control codes on complex production cubins without full silicon parity verification.",
         ),
         extra_guard_rules=(
             "pdl_gdc_wait",
