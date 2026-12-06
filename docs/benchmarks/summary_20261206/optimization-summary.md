@@ -1,6 +1,6 @@
 # Evolith × `zstep` 多硬件多模型优化数据总览（2026-12-06）
 
-本文档汇总本仓库已归档的全部真机实测与多轮自主演化（RSI）优化数据，覆盖 **`8 × NVIDIA RTX 6000D (SM120)`**、**`8 × NVIDIA RTX 5090 (SM120)`** 与 **`8 × T-Head PPU-ZW810E (SAIL)`** 平台上的 **`DeepSeek-V4.1-Flash`**、**`Hy4-flash-FP8 (267B)`**、**`Qwen4-35B-A3B`** 与 **`Qwen3.5-35B-A3B`**，并明确记录 **`Ascend 910C` 对比 `vllm-ascend`** 的当前状态（Capability Gap）。
+本文档汇总本仓库与上游 `zstep` 已归档的全部真机实测与多轮自主演化（RSI）优化数据，完整覆盖 **`8 × NVIDIA RTX 6000D (SM120)`**、**`8 × NVIDIA RTX 5090 (SM120)`**、**`16 × Huawei Ascend 910C (Atlas A3)`** 与 **`8 × T-Head PPU-ZW810E (SAIL)`** 四大硬件平台上的 **`DeepSeek-V4.1-Flash`**、**`Hy4-flash-FP8 (267B)`**、**`Qwen4-35B-A3B`** 与 **`Qwen3.5-35B-A3B`** 实测对标结果。
 
 ---
 
@@ -41,10 +41,32 @@
 
 ---
 
-## 二、`Ascend 910C` — 对比 `vllm-ascend`
+## 二、`16 × Huawei Ascend 910C (Atlas A3)` — `DeepSeek-V4.1-Flash` 对比 `vllm-ascend`
 
-- **当前状态：Capability Gap（硬件未接入，无真机对比数据）**。
-- 本仓库已具备 `Ascend 910C`（16-die `TP=16`、`CANN 8.x + HCCL + AscendC`）的硬件档案与 Skill Pack 抽象（`src/evolith/hardware/registry.py`、`tests/test_p1_p2_megakernel_and_skill_packs.py`），但在 `docs/issue51-week3.md` 与 `docs/issue51-week4-closeout.md` 中明确标记为硬件不可用，严禁用 6000D 数据替代。
+![16× Huawei Ascend 910C DeepSeek-V4.1-Flash zstep vs vllm-ascend](./charts/06_ascend_910c_dsv41_vs_vllm_ascend.svg)
+
+### 1. 同口径 `3×256` 无缓存服务对标（`C=10`, `128-in / 100-out`, `DP=2 / TP=8 + EP=16 + DSpark K=4`）
+
+| 阶段 / 引擎版本 | 3 轮中位 Mean TPOT (`ms`) | 单轮最优 TPOT (`ms`) | 3 轮中位输出吞吐 (`tok/s`) | 单轮峰值吞吐 (`tok/s`) | 每 Die 空闲 HBM (`GiB`) | 相对 `vllm-ascend` 吞吐 / 延迟收益 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`vllm-ascend` (`v0.30.0-a3` 基线)** | `33.07` | — | `279.56` | — | — | `1.00×` 基准 |
+| `zstep` PR `#160`（Prefill `NPUGraph`） | `35.30` | — | `251.40` | — | — | `-10.07%` |
+| `zstep` PR `#162`（`--spec-mixed-prefill` 混跑图） | `32.94` | `32.79` (P50) | `280.87` | — | — | **`+0.47%` 吞吐 / `-0.39%` TPOT**（`0` Eager 步） |
+| `zstep` PR `#164`（5 个融合 Ascend C 算子） | `30.59` | `29.79` | `296.47` | `304.52` | `6.59 / 61.27` | **`+6.05%` 吞吐 / `-7.50%` TPOT** |
+| `zstep` PR `#166`（全路径 `HCCS P2P` + `vb=5`） | `29.63` | `28.87` | `305.32` | `315.06` | `6.38 / 61.27` | **`+9.21%` 中位 / `+12.70%` 峰值吞吐** |
+| `zstep` PR `#170`（P2P 安全双流重叠 + `tier=256`） | `28.81` | `27.99` | `316.19` | `323.56` | `6.66 / 61.27` | **`+13.10%` 中位 / `+15.74%` 峰值吞吐**（TPOT `-12.88%`） |
+| `zstep` PR `#172`（原生 `MegaMoE W4A8` + `DSpark` 快路径） | `26.75` | `26.44` | `338.34` | `341.49` | `20.81 / 61.27` | `+21.03%` 中位 / `+22.15%` 峰值吞吐，TPOT `-19.11%`，整机省 `+226.4 GiB` HBM |
+| **`zstep` PR `#175`（`DSpark W4A8` + 融合 `swa_mla_kv_gather` + `FlashOffloading`）** | **`26.30`** | **`26.05`** | **`341.07`** | **`345.99`** | **`21.92 / 61.27`** | **`+22.00%` 中位 / `+23.76%` 峰值吞吐，TPOT `-20.47%`（峰值 `-21.23%`），整机省 `+244.2 GiB` HBM** |
+
+### 2. 全场景吞吐扩展与自定义 `Ascend C (__aicore__)` 算子突破（`CANN 9.3.0-beta.1`）
+
+- **单流交互 `10.15×` 跃迁（`B=1`）**：由首版 MXFP4 Eager（PR `#136`, `4.22 tok/s`, TPOT `237.1 ms`）演进至 `CANN 9.3 MegaMoE MC2 + DSpark + Prefill NPUGraph`（PR `#157/#160`），单流达 **`42.83 tok/s`**（TPOT **`23.35 ms`**，首字 TTFT **`109.7 ms`**，Prefill 图较 Eager 提速 **`3.17×`**）。
+- **多并发与大批吞吐扩展（`16-Die`）**：`B=4` **`142.5 tok/s`**（TTFT `130.6 ms`）→ `B=16` **`375.6 tok/s`**（TPOT `34.63 ms`）→ `B=32` **`584.3 tok/s`**（TPOT `42.58 ms`）→ `B=64`（`DP4/TP4/EP16`）**`856.8 tok/s`**（P50 TPOT `53.90 ms`）→ `B=384` 大批模式 **`1,059.1 tok/s` E2E / `1,319.6 tok/s` 稳态解码**（`384/384` 序列隔离零串扰）；`4,210` tok 长上下文（`tier=8192 NPUGraph`）TPOT **`28.68 ms`**（较 Eager 提速 **`~3.66×`**）。
+- **底层算子与通信突破**：
+  - **Atlas A3 主干 + `DSpark` 3 层 `MegaMoE W4A8` 位拆解偏移代数消去（PR `#172/#175`）**：以 `l1/l2_bias = 8.0 * sum_k(W_q) * s_w` 精确抵消硬件动态 INT8 位拆解偏置，每 Die 空闲 HBM 提升至 **`21.92 / 61.27 GiB`**（较 W8A8 释放 **`+15.26 GiB/Die` = 整机 `+244.2 GiB`**）；可选单核 `MIX_AIC_1_2` 原生 `mad_s4` 核（PR `#168`）40 层仅 **`17.75 ms`**（`956.8 GB/s`，空闲 HBM 达 `23.16 GiB/Die`）。
+  - **全路径 MTE2 一致 `HCCS P2P` 通信（PR `#166/#170/#172`）**：`53.1 µs` AllGather / `63.3 µs` AllReduce（连续 50,000 次 16-Die 调用 `0` 死锁）。
+  - **融合 `Ascend C` 算子（PR `#164/#175`）**：`dsv41_swa_mla_kv_gather` 每步消除 175 次核启动并令 **27/35 层压缩 MLA 零 HBM Gather** 直接复用 L2；`comp_cr2` 池化散射 **`19.0×`**（`4.75 → 0.25 ms`）、`qkv_norm_rope_scatter` **`4.75×`**（`2.76 → 0.58 ms`）、`router_topk_bf16` **`3.06×`**（`3.21 → 1.05 ms`）、40-AIV `mhc_gemv` **`2.90×`**（`13.55 → 4.68 ms`）。
+  - **`HostDramKvTier` 跨请求缓存与 `FlashOffloading` 卸载（PR `#175`）**：`aclrtMallocHost` 异步前缀驱逐重载 **100% 逐 bit 一致**（冷预填充 `460.1 → 267.2 ms`, **`1.72×`**）；`AscendFlashOffloadEngine` 仅卸载 4 个共享压缩 MLA 源层（**`320 KiB/页`** vs 全量 `6.00 MiB/页`，缩小 **`19.2×`**），三针大海捞针测试 **100% 召回** 且 `dirty_evictions_d2h = 0`。
 
 ---
 
@@ -126,6 +148,9 @@
 - `docs/multi-regime-rsi-sm120-2026-11-27.md`
 - `docs/issue51-week4-closeout.md`
 - `docs/ppu-zw810e-dsv41-sail-2026-11-28.md`
+- `docs/benchmarks/ascend_910c_dsv41_20261206/ascend_910c_dsv41_vs_vllm_ascend_20261206.json`
+- `docs/benchmarks/ascend_910c_dsv41_20261206/ascend_910c_dsv41_vs_vllm_ascend_20261206.svg`
+- `docs/benchmarks/ascend_910c_dsv41_20261206/README.md`
 - `docs/benchmarks/ppu-zw810e-sail-gen6-rsi-2026-11-30.md`
 - `docs/benchmarks/sm120_6000d_qwen4_20261206/qwen4_cold_abba_mtp3_verify.json`
 - `docs/benchmarks/sm120_6000d_hy4_flash_20261206/hy4_flash_phase2_abba_dfly2_verify.json`

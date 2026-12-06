@@ -113,5 +113,5 @@
   <rect x="652" y="467" width="179.1" height="8" rx="2" fill="#0d9488"/>
   <text x="839.1" y="471" class="badge-txt">5,877 (+80.3%*)</text>
   <text x="516" y="498" class="note">6000D APC TTFT 16.2× (36.9ms)；MTP k=3 单流 584–763 tok/s (2.45×)。</text>
-  <text x="32" y="542" class="note">* Qwen3.5 6000D P2P 峰值对比 5090 vLLM 0.33.0 峰值；Ascend 910C 当前无真机数据（Capability Gap），未绘入对比图。</text>
+  <text x="32" y="542" class="note">* Qwen3.5 6000D P2P 峰值对比 5090 vLLM 0.33.0 峰值；16× Ascend 910C 对比 vllm-ascend 真机数据见 06_ascend_910c_dsv41_vs_vllm_ascend.svg。</text>
 </svg>
