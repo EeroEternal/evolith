@@ -37,11 +37,13 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
         gpu_arch="sm120",
         interconnect="pcie_pxb_dual_numa",
         topology_key="pp1_tp8",
+        runtime_tags={"vllm": "0.31.0", "triton": "3.7.1"},
     )
     fp_pp2 = InvalidationFingerprint(
         gpu_arch="sm120",
         interconnect="pcie_pxb_dual_numa",
         topology_key="pp2_tp4",
+        runtime_tags={"vllm": "0.31.0", "triton": "3.7.1"},
     )
 
     r12_sha, r12_wit = _sha256_rel(
@@ -76,7 +78,7 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
     facts: list[DistilledFact] = []
 
     # 1. Auto-distill controlled Stage-1 Scout telemetry from Round 7, Round 8 & Qwen4 JSON receipts
-    for rel_path, ev_sha, cid, roots in (
+    for rel_path, ev_sha, cid, roots, mfs, prims in (
         (
             "docs/benchmarks/sm120_6000d_rsi_20261127/round7_stage1_prefill_green_ctx_scout.json",
             r7_sha,
@@ -85,6 +87,8 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
                 "worker/zstep_worker/kernels_sm120",
                 "worker/zstep_worker/models/deepseek_v41.py",
             ),
+            ("deepseek_v41",),
+            ("attn.mla_absorbed_latent",),
         ),
         (
             "docs/benchmarks/sm120_6000d_rsi_20261127/round8_stage1_rans_vmm_nvfp4_scout.json",
@@ -94,6 +98,8 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
                 "worker/zstep_worker/kernels_sm120",
                 "worker/zstep_worker/models/deepseek_v41.py",
             ),
+            ("deepseek_v41",),
+            (),
         ),
         (
             "docs/benchmarks/sm120_6000d_qwen4_20261206/qwen4_stage1_shared_primitives_scout.json",
@@ -104,6 +110,8 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
                 "worker/zstep_worker/models/qwen4_sm120.py",
                 "worker/zstep_worker/models/qwen4_mtp.py",
             ),
+            ("qwen4_moe",),
+            ("norm.rmsnorm_gemma_unit_offset", "hc4.widen_streams_4x"),
         ),
     ):
         payload = json.loads((repo_root / rel_path).read_text(encoding="utf-8"))
@@ -117,7 +125,11 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
         for item in distilled:
             facts.append(
                 item.model_copy(
-                    update={"minimized_witness": {"tracked_evidence_relpath": rel_path}}
+                    update={
+                        "model_families": mfs,
+                        "primitive_ids": prims,
+                        "minimized_witness": {"tracked_evidence_relpath": rel_path},
+                    }
                 )
             )
 
@@ -463,11 +475,21 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
             minimized_witness=r8_abba_wit,
         ),
     ]
-    facts.extend(curated)
+    for item in curated:
+        low_subj = item.subject_key.lower()
+        low_sum = item.summary.lower()
+        mfs: tuple[str, ...] = ()
+        prims: tuple[str, ...] = ()
+        if any(tok in low_subj or tok in low_sum for tok in ("dsv41", "engram", "mla", "mhc", "dspark", "b12x", "tbo")):
+            mfs = ("deepseek_v41",)
+        if "mla" in low_subj or "mla" in low_sum:
+            prims = ("attn.mla_absorbed_latent",)
+        facts.append(item.model_copy(update={"model_families": mfs, "primitive_ids": prims}))
     return facts
 
 
-def build_sm120_guards() -> list[DeclarativeGuardSpec]:
+def build_common_guards() -> list[DeclarativeGuardSpec]:
+    """Hardware-agnostic PyTorch/Python Ring-1 guards shared across SM120, SAIL, Ascend, and ROCm."""
     return [
         DeclarativeGuardSpec(
             rule_id="DG-PYTORCH-INT64-IDX-01",
@@ -502,6 +524,11 @@ def build_sm120_guards() -> list[DeclarativeGuardSpec]:
             source_failure_ids=("g0011",),
             saved_gpu_hours_estimate=1.2,
         ),
+    ]
+
+
+def build_sm120_guards() -> list[DeclarativeGuardSpec]:
+    return [
         DeclarativeGuardSpec(
             rule_id="DG-SM120-GREEN-COOP-01",
             category="execution_context",
@@ -561,6 +588,7 @@ def build_sail_ppu_facts(repo_root: Path) -> list[DistilledFact]:
         gpu_arch="sail_ppu",
         interconnect="icn_ring4",
         topology_key="pp1_tp8",
+        runtime_tags={"backend": "sail"},
     )
     sail_roots = ("worker/zstep_worker",)
     return [
@@ -621,14 +649,25 @@ def build_sail_ppu_facts(repo_root: Path) -> list[DistilledFact]:
 
 def bootstrap_all(repo_root: Path) -> None:
     packs_root = repo_root / "knowledge_packs"
-    export_facts_to_knowledge_pack(
-        build_sm120_facts(repo_root), packs_root / "nvidia_sm120"
+    common_guards = build_common_guards()
+    sm120_guards = build_sm120_guards()
+    export_guards_to_knowledge_pack(
+        common_guards, packs_root / "common", replace_existing=True
     )
     export_guards_to_knowledge_pack(
-        build_sm120_guards(), packs_root / "nvidia_sm120"
+        sm120_guards, packs_root / "nvidia_sm120", replace_existing=True
     )
     export_facts_to_knowledge_pack(
-        build_sail_ppu_facts(repo_root), packs_root / "sail_ppu"
+        build_sm120_facts(repo_root),
+        packs_root / "nvidia_sm120",
+        active_guards=(*common_guards, *sm120_guards),
+        replace_existing=True,
+    )
+    export_facts_to_knowledge_pack(
+        build_sail_ppu_facts(repo_root),
+        packs_root / "sail_ppu",
+        active_guards=common_guards,
+        replace_existing=True,
     )
     violations = verify_repository_knowledge_packs(repo_root)
     if violations:

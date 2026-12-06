@@ -1354,6 +1354,11 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "--interconnect",
             help="Optional interconnect tag for invalidation fingerprinting.",
         ),
+        runtime_tag: list[str] = typer.Option(
+            [],
+            "--runtime-tag",
+            help="Repeatable `KEY=VALUE` stack version tag (e.g. `triton=3.7.1`, `vllm=0.31.0`) for freshness fingerprinting.",
+        ),
         compact_epoch: bool = typer.Option(
             False,
             "--compact-epoch",
@@ -1394,7 +1399,17 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         sdir = state_dir.expanduser().resolve()
         sdir.mkdir(parents=True, exist_ok=True)
         ledger = FactLedger(sdir / "knowledge")
-        fp = InvalidationFingerprint(gpu_arch=gpu_arch, interconnect=interconnect)
+        parsed_tags: dict[str, str] = {}
+        for raw_tag in runtime_tag:
+            if "=" in raw_tag:
+                tk, tv = raw_tag.split("=", 1)
+                if tk.strip() and tv.strip():
+                    parsed_tags[tk.strip()] = tv.strip()
+        fp = InvalidationFingerprint(
+            gpu_arch=gpu_arch,
+            interconnect=interconnect,
+            runtime_tags=parsed_tags,
+        )
 
         ingested_scout_ids: list[str] = []
         if scout_json is not None:
@@ -1457,14 +1472,16 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         if export_pack is not None:
             pdir = export_pack.expanduser().resolve()
             all_facts = (*ledger.load_frozen_snapshot().facts, *ledger.load_session_deltas())
-            if all_facts:
-                export_facts_to_knowledge_pack(all_facts, pdir)
             local_guards_path = sdir / "distilled_redteam_guards.json"
+            exported_guards: tuple[DeclarativeGuardSpec, ...] = ()
             if local_guards_path.is_file():
                 from evolith.core.guard_dsl import load_distilled_guards
 
-                export_guards_to_knowledge_pack(
-                    load_distilled_guards(local_guards_path).guards, pdir
+                exported_guards = load_distilled_guards(local_guards_path).guards
+                export_guards_to_knowledge_pack(exported_guards, pdir)
+            if all_facts:
+                export_facts_to_knowledge_pack(
+                    all_facts, pdir, active_guards=exported_guards
                 )
             exported_pack_dir = str(pdir)
 
@@ -1482,6 +1499,35 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             out_json.parent.mkdir(parents=True, exist_ok=True)
             out_json.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         console.print_json(json.dumps(receipt))
+
+    @app.command("zstep-knowledge-roi")
+    def zstep_knowledge_roi_cmd(
+        state_dir: Path = typer.Option(
+            Path(".evolith/zstep-rsi"),
+            "--state-dir",
+            help="State directory containing `archive.sqlite3`.",
+        ),
+        min_injections_for_dead: int = typer.Option(
+            20,
+            "--min-dead-injections",
+            min=1,
+            help="Injection threshold with zero accepted outcomes to flag a capsule as dead.",
+        ),
+    ) -> None:
+        """Report Knowledge ROI telemetry (capsule injections/wins, dead facts, and Ring-1 guard blocks)."""
+        import json
+
+        from evolith.zstep.archive import ZStepArchive
+
+        db_path = state_dir.expanduser().resolve() / "archive.sqlite3"
+        if not db_path.is_file():
+            console.print_json(json.dumps({"facts": [], "guards": [], "dead_fact_ids": []}))
+            return
+        with ZStepArchive(db_path) as archive:
+            roi = archive.list_knowledge_roi(
+                min_injections_for_dead=min_injections_for_dead
+            )
+        console.print_json(json.dumps(roi))
 
     @app.command("zstep-calibrate-shadow")
     def zstep_calibrate_shadow_cmd(

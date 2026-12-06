@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import time
 from typing import Any
@@ -17,11 +18,14 @@ from evolith.core.envelope import (
 from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
 from evolith.core.knowledge import (
     FactLedger,
+    InvalidationFingerprint,
     distill_fact_from_regime_seesaw,
     distill_facts_from_scout_telemetry,
     distill_facts_from_two_strike_niches,
+    distill_recipe_from_accepted_candidate,
 )
 from evolith.hardware import resolve_skill_pack
+from evolith.model_families import get_model_family
 from evolith.models import EvolutionPlane
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.campaigns import (
@@ -59,7 +63,7 @@ from evolith.zstep.gates import (
 )
 from evolith.zstep.memory_ring import (
     build_zstep_invalidation_fingerprint,
-    load_memory_ring,
+    load_memory_ring_with_ids,
     load_session_knowledge_delta,
 )
 from evolith.zstep.policy_pipeline import (
@@ -314,21 +318,33 @@ class ZStepRSILoop:
             candidate_dir,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
+            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
             watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
         )
-        memory_ring = load_memory_ring(
+        try:
+            mf_prims = get_model_family(task.model_type).primitive_ids
+        except KeyError:
+            mf_prims = ()
+        memory_ring, injected_fact_ids = load_memory_ring_with_ids(
             task.project_root,
             allowed_roots=task.allowed_roots,
             hardware_arch=hw.gpu_arch,
             knowledge_dir=task.knowledge_dir if task.enable_second_order_distillation else None,
             active_fingerprint=active_fp,
+            model_family=task.model_type,
+            primitive_ids=mf_prims,
         )
+        self._last_injected_fact_ids: tuple[str, ...] = injected_fact_ids
+        if injected_fact_ids:
+            self.archive.record_fact_injections(injected_fact_ids)
         memory_section = f"\n{memory_ring}\n" if memory_ring else ""
         delta_text = (
             load_session_knowledge_delta(
                 task.knowledge_dir,
                 allowed_roots=task.allowed_roots,
                 active_fingerprint=active_fp,
+                model_family=task.model_type,
+                primitive_ids=mf_prims,
             )
             if task.enable_second_order_distillation
             else ""
@@ -659,6 +675,46 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 gpu_hours=verify_gpu_hours,
                 gate_contract_json=gate_contract_json,
             )
+            self.archive.record_fact_accepted_outcomes(
+                getattr(self, "_last_injected_fact_ids", ())
+            )
+            if eff_task.enable_second_order_distillation:
+                cand_row = self.archive.get_candidate(candidate_id) or {}
+                hw = eff_task.resolved_hardware_profile()
+                dec_bytes = (evidence_dir / "decision.json").read_bytes()
+                raw_files = cand_row.get("changed_files")
+                if isinstance(raw_files, str):
+                    try:
+                        parsed_files = json.loads(raw_files)
+                        changed_files = [str(x) for x in parsed_files] if isinstance(parsed_files, list) else []
+                    except ValueError:
+                        changed_files = []
+                elif isinstance(raw_files, (list, tuple)):
+                    changed_files = [str(x) for x in raw_files]
+                else:
+                    changed_files = []
+                recipe = distill_recipe_from_accepted_candidate(
+                    candidate_id=candidate_id,
+                    hypothesis=str(cand_row.get("hypothesis") or cand_row.get("patch_summary") or ""),
+                    metric_delta=decision.metric_delta,
+                    geomean_gain=decision.geomean_gain,
+                    changed_files=changed_files,
+                    evidence_sha256=hashlib.sha256(dec_bytes).hexdigest(),
+                    fingerprint=InvalidationFingerprint(
+                        gpu_arch=hw.gpu_arch,
+                        interconnect=hw.interconnect,
+                        topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+                    ),
+                    model_family=eff_task.model_type,
+                    primitive_id=str(cand_row.get("primitive_id") or "") or None,
+                    niche_key=str(cand_row.get("niche_key") or ""),
+                )
+                added_recipes = FactLedger(eff_task.knowledge_dir).append_session_facts([recipe])
+                if added_recipes:
+                    (evidence_dir / "distilled-accepted-recipe.json").write_text(
+                        added_recipes[0].model_dump_json(indent=2) + "\n",
+                        encoding="utf-8",
+                    )
             return CandidateStatus.ACCEPTED
 
         reason = "; ".join(decision.reasons)
@@ -1383,6 +1439,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         "screen": CandidateStatus.SCREEN_REJECTED,
                     }.get(stage, CandidateStatus.FAILED)
                 costs.finish(status.value, error=str(error))
+                if isinstance(error, RedTeamRejectedError):
+                    fired_guards = re.findall(r"\bDG-[A-Z0-9-]+\b", str(error))
+                    if fired_guards:
+                        self.archive.record_guard_blocks(fired_guards)
                 if isinstance(error, RedTeamRejectedError) and (
                     "Coordinator-pinned spec file" in str(error)
                     or "outside allowed_roots" in str(error)

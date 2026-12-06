@@ -43,6 +43,7 @@ class CausalEvidenceKind(str, Enum):
     CONTROLLED_SCOUT_PROBE = "controlled_scout_probe"
     MULTI_REGIME_SEESAW = "multi_regime_seesaw"
     TWO_STRIKE_EMPIRICAL = "two_strike_empirical"
+    VERIFIED_ABBA_WINNER = "verified_abba_winner"
 
 
 class FactFreshness(str, Enum):
@@ -200,6 +201,8 @@ class DistilledFact(BaseModel):
     subject_key: str
     co_resident_subjects: tuple[str, ...] = ()
     scope_roots: tuple[str, ...] = ()
+    model_families: tuple[str, ...] = ()
+    primitive_ids: tuple[str, ...] = ()
     summary: str
     actionable_rule: str
     evidence_sha256: str
@@ -718,21 +721,151 @@ class EpochCompactionReport(BaseModel):
     snapshot_sha256: str
 
 
-def _format_fact_lines(
+def distill_recipe_from_accepted_candidate(
+    *,
+    candidate_id: str,
+    hypothesis: str,
+    metric_delta: str,
+    geomean_gain: float,
+    changed_files: Sequence[str],
+    evidence_sha256: str,
+    fingerprint: InvalidationFingerprint,
+    model_family: str | None = None,
+    primitive_id: str | None = None,
+    niche_key: str = "",
+) -> DistilledFact:
+    """Deterministically distill a `CONSTRUCTIVE_RECIPE` capsule from a verified `ACCEPTED` winner."""
+    clean_hyp = sanitize_telemetry_text(hypothesis.strip() or "Verified performance optimization")
+    clean_delta = sanitize_telemetry_text(metric_delta.strip())
+    scope_roots = tuple(sorted({f.strip().strip("/") for f in changed_files if f.strip()}))
+    mf_tag = (model_family or "").strip()
+    prim_tag = (primitive_id or "").strip()
+    niche_slug = re.sub(r"[^a-zA-Z0-9_.-]+", "_", (niche_key or candidate_id).strip()).strip("_")
+    subj = f"accepted_recipe.{prim_tag or mf_tag or 'engine'}.{niche_slug or candidate_id}"[:160]
+    gain_str = f"{geomean_gain:+.2%}"
+    summary = (
+        f"Verified winner `{candidate_id}` ({gain_str}"
+        + (f", {clean_delta}" if clean_delta else "")
+        + f"): {clean_hyp}"
+    )[:350]
+    actionable = (
+        f"Preserve and build upon `{candidate_id}` pattern ({clean_hyp})"
+        + (f" on primitive `{prim_tag}`" if prim_tag else "")
+        + (f" for `{mf_tag}`" if mf_tag else "")
+        + "."
+    )[:350]
+    return DistilledFact(
+        kind=FactKind.CONSTRUCTIVE_RECIPE,
+        evidence_kind=CausalEvidenceKind.VERIFIED_ABBA_WINNER,
+        subject_key=subj,
+        scope_roots=scope_roots,
+        model_families=(mf_tag,) if mf_tag else (),
+        primitive_ids=(prim_tag,) if prim_tag else (),
+        summary=summary,
+        actionable_rule=actionable,
+        evidence_sha256=evidence_sha256,
+        source_candidate_ids=(candidate_id,),
+        fingerprint=fingerprint,
+        minimized_witness={
+            "candidate_id": candidate_id,
+            "geomean_gain": round(float(geomean_gain), 6),
+            "changed_files": list(scope_roots[:8]),
+        },
+    )
+
+
+_KIND_PRIORITY_RANK: dict[FactKind, int] = {
+    FactKind.RESOURCE_CEILING: 0,
+    FactKind.CONSTRUCTIVE_RECIPE: 1,
+    FactKind.CROSSOVER_THRESHOLD: 2,
+    FactKind.ALIGNMENT_SWEET_SPOT: 3,
+    FactKind.MULTI_OP_CONTENTION: 4,
+    FactKind.FALSIFIED_MECHANISM: 5,
+}
+
+
+def _fact_matches_model_or_primitives(
+    fact: DistilledFact,
+    *,
+    model_family: str | None,
+    primitive_ids: tuple[str, ...],
+) -> tuple[bool, bool]:
+    """Return `(eligible, exact_scoped_match)` for `model_family` & `primitive_ids`."""
+    req_mf = (model_family or "").strip().lower()
+    req_prims = {p.strip() for p in primitive_ids if p.strip()}
+    fact_mfs = {m.strip().lower() for m in fact.model_families if m.strip()}
+    fact_prims = {p.strip() for p in fact.primitive_ids if p.strip()}
+
+    mf_match = bool(req_mf and fact_mfs and req_mf in fact_mfs)
+    prim_match = bool(req_prims and fact_prims and (req_prims & fact_prims))
+
+    if req_mf and fact_mfs and not mf_match and not prim_match:
+        return False, False
+    return True, (mf_match or prim_match)
+
+
+def _deterministic_fact_sort_key(
+    fact: DistilledFact,
+    *,
+    exact_scoped_match: bool,
+) -> tuple[int, int, str]:
+    """APC-safe deterministic priority key: safety ceilings > scoped recipes/crossovers > general > falsified."""
+    if fact.kind == FactKind.RESOURCE_CEILING:
+        tier = 0
+    elif exact_scoped_match and fact.kind in {
+        FactKind.CONSTRUCTIVE_RECIPE,
+        FactKind.CROSSOVER_THRESHOLD,
+        FactKind.ALIGNMENT_SWEET_SPOT,
+    }:
+        tier = 1
+    elif fact.kind in {
+        FactKind.MULTI_OP_CONTENTION,
+        FactKind.CONSTRUCTIVE_RECIPE,
+        FactKind.CROSSOVER_THRESHOLD,
+        FactKind.ALIGNMENT_SWEET_SPOT,
+    }:
+        tier = 2
+    else:
+        tier = 3
+    return (tier, _KIND_PRIORITY_RANK.get(fact.kind, 9), fact.fact_id)
+
+
+def _select_and_format_facts(
     facts: Sequence[DistilledFact],
     *,
     allowed_roots: tuple[str, ...],
     active_fingerprint: InvalidationFingerprint | None,
     max_chars: int,
-) -> list[str]:
-    lines: list[str] = []
-    used = 0
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
+) -> tuple[list[str], tuple[str, ...]]:
+    """Filter, deterministically rank, and format facts within `max_chars`, returning `(bullets, injected_fact_ids)`."""
+    eligible: list[tuple[tuple[int, int, str], DistilledFact, FactFreshness, str]] = []
     for fact in facts:
         if not _roots_overlap(fact.scope_roots, allowed_roots):
+            continue
+        ok_scope, exact_match = _fact_matches_model_or_primitives(
+            fact, model_family=model_family, primitive_ids=primitive_ids
+        )
+        if not ok_scope:
             continue
         freshness, why = evaluate_fact_freshness(fact, active_fingerprint)
         if freshness == FactFreshness.ARCH_MISMATCH:
             continue
+        eligible.append(
+            (
+                _deterministic_fact_sort_key(fact, exact_scoped_match=exact_match),
+                fact,
+                freshness,
+                why,
+            )
+        )
+
+    eligible.sort(key=lambda item: item[0])
+    lines: list[str] = []
+    injected_ids: list[str] = []
+    used = 0
+    for _, fact, freshness, why in eligible:
         if freshness == FactFreshness.STALE_NEEDS_REPROBE:
             bullet = (
                 f"- [UNVERIFIED_ON_CURRENT_STACK: {why}] ({fact.kind.value}) "
@@ -743,7 +876,28 @@ def _format_fact_lines(
         if used + len(bullet) + 1 > max_chars:
             break
         lines.append(bullet)
+        injected_ids.append(fact.fact_id)
         used += len(bullet) + 1
+    return lines, tuple(injected_ids)
+
+
+def _format_fact_lines(
+    facts: Sequence[DistilledFact],
+    *,
+    allowed_roots: tuple[str, ...],
+    active_fingerprint: InvalidationFingerprint | None,
+    max_chars: int,
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
+) -> list[str]:
+    lines, _ = _select_and_format_facts(
+        facts,
+        allowed_roots=allowed_roots,
+        active_fingerprint=active_fingerprint,
+        max_chars=max_chars,
+        model_family=model_family,
+        primitive_ids=primitive_ids,
+    )
     return lines
 
 
@@ -799,6 +953,8 @@ class FactLedger:
         allowed_roots: tuple[str, ...] = (),
         active_fingerprint: InvalidationFingerprint | None = None,
         max_chars: int = 3500,
+        model_family: str | None = None,
+        primitive_ids: tuple[str, ...] = (),
     ) -> str:
         """Render byte-stable epoch-frozen facts for the APC-cached prompt prefix."""
         if max_chars <= 0:
@@ -811,6 +967,8 @@ class FactLedger:
             allowed_roots=allowed_roots,
             active_fingerprint=active_fingerprint,
             max_chars=max_chars,
+            model_family=model_family,
+            primitive_ids=primitive_ids,
         )
         if not bullets:
             return ""
@@ -825,6 +983,8 @@ class FactLedger:
         allowed_roots: tuple[str, ...] = (),
         active_fingerprint: InvalidationFingerprint | None = None,
         max_chars: int = 2000,
+        model_family: str | None = None,
+        primitive_ids: tuple[str, ...] = (),
     ) -> str:
         """Render intra-session newly distilled facts for the dynamic prompt tail (APC-safe)."""
         if max_chars <= 0:
@@ -837,6 +997,8 @@ class FactLedger:
             allowed_roots=allowed_roots,
             active_fingerprint=active_fingerprint,
             max_chars=max_chars,
+            model_family=model_family,
+            primitive_ids=primitive_ids,
         )
         if not bullets:
             return ""

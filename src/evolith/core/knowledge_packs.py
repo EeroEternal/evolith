@@ -31,6 +31,7 @@ from evolith.core.knowledge import (
     InvalidationFingerprint,
     _canonical_arch_family,
     _format_fact_lines,
+    _select_and_format_facts,
     compute_fact_id,
     scan_privacy_leaks,
 )
@@ -112,6 +113,42 @@ def load_knowledge_pack_guards(
     return tuple(by_id[k] for k in sorted(by_id))
 
 
+def render_knowledge_packs_with_ids(
+    project_root: Path,
+    *,
+    allowed_roots: tuple[str, ...] = (),
+    hardware_arch: str | None = None,
+    active_fingerprint: InvalidationFingerprint | None = None,
+    max_chars: int = 4500,
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Render APC-deterministic Git-tracked capsules and return `(rendered_text, injected_fact_ids)`."""
+    if max_chars <= 0:
+        return "", ()
+    facts = load_knowledge_pack_facts(project_root, hardware_arch=hardware_arch)
+    if not facts:
+        return "", ()
+    eff_fp = active_fingerprint
+    if eff_fp is None and hardware_arch:
+        eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
+    bullets, injected_ids = _select_and_format_facts(
+        facts,
+        allowed_roots=allowed_roots,
+        active_fingerprint=eff_fp,
+        max_chars=max_chars,
+        model_family=model_family,
+        primitive_ids=primitive_ids,
+    )
+    if not bullets:
+        return "", ()
+    return (
+        "[Verified Hardware & Engine Knowledge Capsules (`knowledge_packs/`)]\n"
+        + "\n".join(bullets),
+        injected_ids,
+    )
+
+
 def render_knowledge_packs_section(
     project_root: Path,
     *,
@@ -119,28 +156,20 @@ def render_knowledge_packs_section(
     hardware_arch: str | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     max_chars: int = 4500,
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
 ) -> str:
     """Render APC-deterministic Git-tracked knowledge capsules scoped by `allowed_roots` & `hardware_arch`."""
-    if max_chars <= 0:
-        return ""
-    facts = load_knowledge_pack_facts(project_root, hardware_arch=hardware_arch)
-    if not facts:
-        return ""
-    eff_fp = active_fingerprint
-    if eff_fp is None and hardware_arch:
-        eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
-    bullets = _format_fact_lines(
-        facts,
+    section, _ = render_knowledge_packs_with_ids(
+        project_root,
         allowed_roots=allowed_roots,
-        active_fingerprint=eff_fp,
+        hardware_arch=hardware_arch,
+        active_fingerprint=active_fingerprint,
         max_chars=max_chars,
+        model_family=model_family,
+        primitive_ids=primitive_ids,
     )
-    if not bullets:
-        return ""
-    return (
-        "[Verified Hardware & Engine Knowledge Capsules (`knowledge_packs/`)]\n"
-        + "\n".join(bullets)
-    )
+    return section
 
 
 def render_knowledge_packs_markdown(
@@ -172,14 +201,42 @@ def render_knowledge_packs_markdown(
     return "\n".join(lines) + "\n"
 
 
+def prune_superseded_facts_for_guards(
+    facts: Sequence[DistilledFact],
+    guards: Sequence[DeclarativeGuardSpec],
+) -> tuple[list[DistilledFact], list[str]]:
+    """Drop Ring-2 facts already enforced by promoted Ring-1 guards (`supersedes_fact_subjects`)."""
+    superseded_ids = {g.rule_id for g in guards}
+    superseded_subjects = {
+        subj.strip()
+        for g in guards
+        for subj in g.supersedes_fact_subjects
+        if subj.strip()
+    }
+    kept: list[DistilledFact] = []
+    pruned_ids: list[str] = []
+    for fact in facts:
+        if (
+            (fact.superseded_by_guard_id and fact.superseded_by_guard_id in superseded_ids)
+            or fact.subject_key.strip() in superseded_subjects
+        ):
+            pruned_ids.append(fact.fact_id)
+            continue
+        kept.append(fact)
+    return kept, pruned_ids
+
+
 def export_facts_to_knowledge_pack(
     facts: Sequence[DistilledFact],
     pack_dir: Path,
+    *,
+    active_guards: Sequence[DeclarativeGuardSpec] = (),
+    replace_existing: bool = False,
 ) -> Path:
-    """Merge and atomically write `facts` sorted by `fact_id` into `<pack_dir>/facts.jsonl`."""
+    """Merge (or replace), apply subtractive guard GC, and atomically write `facts` sorted by `fact_id`."""
     facts_path = pack_dir / FACTS_JSONL_FILENAME
     by_id: dict[str, DistilledFact] = {}
-    if facts_path.is_file():
+    if not replace_existing and facts_path.is_file():
         for raw_line in facts_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if line:
@@ -189,11 +246,18 @@ def export_facts_to_knowledge_pack(
         validated = DistilledFact.model_validate(fact.model_dump(mode="json"))
         by_id[validated.fact_id] = validated
 
+    merged = [by_id[k] for k in sorted(by_id)]
+    guards_to_apply: list[DeclarativeGuardSpec] = list(active_guards)
+    local_guards_path = pack_dir / GUARDS_JSON_FILENAME
+    if not guards_to_apply and local_guards_path.is_file():
+        guards_to_apply = list(load_distilled_guards(local_guards_path).guards)
+    if guards_to_apply:
+        merged, _ = prune_superseded_facts_for_guards(merged, guards_to_apply)
+
     pack_dir.mkdir(parents=True, exist_ok=True)
-    ordered = [by_id[k] for k in sorted(by_id)]
     serialized_lines = [
         json.dumps(item.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-        for item in ordered
+        for item in merged
     ]
     tmp_path = facts_path.with_suffix(".jsonl.tmp")
     tmp_path.write_text(
@@ -207,11 +271,13 @@ def export_facts_to_knowledge_pack(
 def export_guards_to_knowledge_pack(
     guards: Sequence[DeclarativeGuardSpec],
     pack_dir: Path,
+    *,
+    replace_existing: bool = False,
 ) -> Path:
-    """Merge and atomically write `guards` sorted by `rule_id` into `<pack_dir>/guards.json`."""
+    """Merge (or replace) and atomically write `guards` sorted by `rule_id` into `<pack_dir>/guards.json`."""
     guards_path = pack_dir / GUARDS_JSON_FILENAME
     by_id: dict[str, DeclarativeGuardSpec] = {}
-    if guards_path.is_file():
+    if not replace_existing and guards_path.is_file():
         for g in load_distilled_guards(guards_path).guards:
             by_id[g.rule_id] = g
     for g in guards:
@@ -234,7 +300,47 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                 "Fix: migrate empirical facts into `knowledge_packs/<arch>/facts.jsonl` and remove `memory/facts/*.md`."
             )
 
+    common_guards_path = project_root / KNOWLEDGE_PACKS_DIRNAME / "common" / GUARDS_JSON_FILENAME
+    common_guards: tuple[DeclarativeGuardSpec, ...] = ()
+    if common_guards_path.is_file():
+        try:
+            common_guards = load_distilled_guards(common_guards_path).guards
+        except Exception:
+            common_guards = ()
+
     for pack_dir in discover_knowledge_pack_dirs(project_root):
+        pack_guards: list[DeclarativeGuardSpec] = list(common_guards)
+        guards_path = pack_dir / GUARDS_JSON_FILENAME
+        if guards_path.is_file():
+            raw_guards = guards_path.read_text(encoding="utf-8")
+            rel_guards = guards_path.relative_to(project_root).as_posix()
+            violations.extend(scan_privacy_leaks(raw_guards, rel_guards))
+            try:
+                reg = load_distilled_guards(guards_path)
+                rule_ids = [g.rule_id for g in reg.guards]
+                if rule_ids != sorted(rule_ids):
+                    violations.append(
+                        f"[Evolith-GuardDSL-12] {rel_guards}: guards must be sorted by `rule_id`"
+                    )
+                if pack_dir.name != "common":
+                    for g in reg.guards:
+                        if g.gpu_arch is None:
+                            violations.append(
+                                f"[Evolith-GuardDSL-13] {rel_guards}: arch-agnostic guard `{g.rule_id}` "
+                                f"(`gpu_arch=None`) is trapped inside `{pack_dir.name}/` | "
+                                "other hardware backends will silently miss it | "
+                                "Fix: move arch-agnostic guards into `knowledge_packs/common/guards.json`."
+                            )
+                    pack_guards.extend(reg.guards)
+            except Exception as exc:
+                violations.append(f"[Evolith-GuardDSL-12] {rel_guards}: invalid guard registry ({exc})")
+
+        superseded_subjects = {
+            subj.strip(): g.rule_id
+            for g in pack_guards
+            for subj in g.supersedes_fact_subjects
+            if subj.strip()
+        }
         facts_path = pack_dir / FACTS_JSONL_FILENAME
         if facts_path.is_file():
             raw_text = facts_path.read_text(encoding="utf-8")
@@ -263,6 +369,13 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                         "breaks deterministic capsule deduplication | "
                         "Fix: re-export via `export_facts_to_knowledge_pack`."
                     )
+                if fact.subject_key.strip() in superseded_subjects:
+                    guard_id = superseded_subjects[fact.subject_key.strip()]
+                    violations.append(
+                        f"[Evolith-KDG-10] {rel_facts}:{lineno}: fact `{fact.subject_key}` is already enforced "
+                        f"by Ring-1 guard `{guard_id}` | redundant Ring-2 prose wastes APC prompt budget | "
+                        "Fix: re-export via `export_facts_to_knowledge_pack(..., active_guards=...)` to apply subtractive GC."
+                    )
                 seen_ids.append(fact.fact_id)
                 if fact.minimized_witness and isinstance(
                     fact.minimized_witness.get("tracked_evidence_relpath"), str
@@ -286,20 +399,5 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                     "unsorted JSONL breaks APC prefix determinism and causes Git merge churn | "
                     "Fix: rewrite pack via `export_facts_to_knowledge_pack`."
                 )
-
-        guards_path = pack_dir / GUARDS_JSON_FILENAME
-        if guards_path.is_file():
-            raw_guards = guards_path.read_text(encoding="utf-8")
-            rel_guards = guards_path.relative_to(project_root).as_posix()
-            violations.extend(scan_privacy_leaks(raw_guards, rel_guards))
-            try:
-                reg = load_distilled_guards(guards_path)
-                rule_ids = [g.rule_id for g in reg.guards]
-                if rule_ids != sorted(rule_ids):
-                    violations.append(
-                        f"[Evolith-GuardDSL-12] {rel_guards}: guards must be sorted by `rule_id`"
-                    )
-            except Exception as exc:
-                violations.append(f"[Evolith-GuardDSL-12] {rel_guards}: invalid guard registry ({exc})")
 
     return violations
