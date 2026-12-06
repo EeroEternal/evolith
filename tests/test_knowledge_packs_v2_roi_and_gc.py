@@ -226,3 +226,26 @@ def test_p2_accepted_recipe_distiller_and_knowledge_roi_telemetry(tmp_path: Path
     assert facts_by_id["fact-dead"]["accepted_after_inject_count"] == 0
     guards_by_id = {r["item_id"]: r for r in roi["guards"]}
     assert guards_by_id["DG-SM120-GREEN-COOP-01"]["guard_block_count"] == 1
+
+
+def test_glob_subtractive_gc_prunes_green_split_and_runtime_tags_infer_staleness() -> None:
+    from evolith.core.knowledge import FactFreshness, evaluate_fact_freshness
+    from evolith.zstep.memory_ring import (
+        build_zstep_invalidation_fingerprint,
+        infer_runtime_tags_from_task,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sm120_facts = load_knowledge_pack_facts(repo_root, hardware_arch="sm120")
+    assert not any("green_split_" in f.subject_key for f in sm120_facts)
+
+    tags = infer_runtime_tags_from_task("vllm/vllm-openai:v0.32.0", gpu_arch="sm120")
+    assert tags == {"vllm": "0.32.0"}
+    active_fp = build_zstep_invalidation_fingerprint(
+        None, gpu_arch="sm120", runtime_tags=tags
+    )
+    sample_fact = sm120_facts[0]
+    freshness, why = evaluate_fact_freshness(sample_fact, active_fp)
+    assert freshness == FactFreshness.STALE_NEEDS_REPROBE
+    assert "vllm" in why
+
