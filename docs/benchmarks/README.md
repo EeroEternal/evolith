@@ -7,6 +7,8 @@
 Evolith 自身产出的精选 campaign 报告，是**对外引用的单一事实源**：
 
 - `sm120_6000d_rsi_20261127/` — SM120 6000D DeepSeek-V4.1-Flash RSI 多轮 campaign（round1–8）实测结果。
+- `sm120_6000d_hy4_flash_20261206/` — SM120 6000D `Hy4-flash-FP8 (267B)` `TP=8` Phase-2 演化验证（`hy4_flash_phase2_abba_dfly2_verify.json`）及官方 `vllm bench serve` 对比标准 `vLLM 0.31.0` / 上游 `vLLM 0.34` SM120 的四宫格矢量图（`vllm_bench_serve_6000d_hy4_flash_tp8_20261206.svg`）、结构化数据（`vllm_bench_serve_6000d_hy4_flash_tp8_20261206.json`）与评测报告（`README.md`）。
+- `sm120_6000d_qwen4_20261206/` — SM120 6000D `Qwen4-35B-A3B` `TP=8` + `MTP k=3` 共享原语冷启动 `AB/BA` 验证结果。
 - `ppu_zw810e_sail_20261128/` 与 `approved-sail-policy-gen6.json` — PPU-ZW810E SAIL 策略演化与晋升报告。
 - `vllm-bench-matrix-standard.md`、`ppu-zw810e-sail-gen6-rsi-2026-11-30.md` — 评测标准与阶段总结。
 
