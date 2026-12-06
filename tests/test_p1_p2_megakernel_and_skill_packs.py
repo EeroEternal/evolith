@@ -239,6 +239,8 @@ def test_p2_hardware_skill_packs_dropin_and_multi_vendor_kineto(tmp_path: Path) 
     rocm = resolve_skill_pack("mi350x")
     metal = resolve_skill_pack("m4_max")
     assert sm120 is not None and sm120.pack_id == "nvidia_sm120"
+    sm120_joined = "\n".join((*sm120.alignment_sweet_spots, *sm120.known_pitfalls))
+    assert ".nv.shared" in sm120_joined and ".regcount" in sm120_joined and "S13" in sm120_joined
     assert sail is not None and sail.pack_id == "thead_ppu_zw810e"
     assert rocm is not None and rocm.pack_id == "amd_rocm"
     assert metal is not None and metal.pack_id == "apple_metal"
