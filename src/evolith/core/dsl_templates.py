@@ -107,6 +107,72 @@ BUILTIN_KERNEL_DSL_TEMPLATES: dict[str, KernelDslTemplate] = {
             "    return main\n"
         ),
     ),
+    "sm120_hy4_ihc_collapse_triton": KernelDslTemplate(
+        template_id="sm120_hy4_ihc_collapse_triton",
+        backend=KernelDslBackend.TRITON,
+        arch_tag="sm_120a",
+        target_op_family="ihc_mixes",
+        max_registers_per_thread=128,
+        max_spill_bytes=0,
+        max_shared_mem_bytes=65536,
+        required_static_tokens=("@triton.jit", "tl.int64", "tl.constexpr"),
+        forbidden_tokens=("@triton.autotune", ".item()"),
+        ptxas_compile_flags=("-v", "--gpu-name=sm_120a"),
+        skeleton_code=(
+            "import triton\n"
+            "import triton.language as tl\n\n"
+            "@triton.jit\n"
+            "def hy4_ihc_pre_collapse_rmsnorm_kernel(\n"
+            "    streams_ptr, pre_ptr, norm_w_ptr, out_ptr,\n"
+            "    T_valid, H: tl.constexpr, EPS: tl.constexpr, BLOCK_H: tl.constexpr,\n"
+            "):\n"
+            "    row = tl.program_id(0).to(tl.int64)\n"
+            "    if row >= T_valid:\n"
+            "        return\n"
+            "    cols = tl.arange(0, BLOCK_H).to(tl.int64)\n"
+            "    mask = cols < H\n"
+            "    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)\n"
+            "    for s in tl.static_range(4):\n"
+            "        p = tl.load(pre_ptr + row * 4 + s).to(tl.float32)\n"
+            "        v = tl.load(streams_ptr + (row * 4 + s) * H + cols, mask=mask, other=0.0).to(tl.float32)\n"
+            "        acc += p * v\n"
+            "    var = tl.sum(acc * acc, axis=0) / H\n"
+            "    w = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)\n"
+            "    tl.store(out_ptr + row * H + cols, acc * tl.rsqrt(var + EPS) * w, mask=mask)\n"
+        ),
+    ),
+    "sm120_hy4_clamped_swiglu_triton": KernelDslTemplate(
+        template_id="sm120_hy4_clamped_swiglu_triton",
+        backend=KernelDslBackend.TRITON,
+        arch_tag="sm_120a",
+        target_op_family="latent_moe_experts",
+        max_registers_per_thread=128,
+        max_spill_bytes=0,
+        max_shared_mem_bytes=65536,
+        required_static_tokens=("@triton.jit", "tl.int64", "tl.constexpr"),
+        forbidden_tokens=("@triton.autotune", ".item()"),
+        ptxas_compile_flags=("-v", "--gpu-name=sm_120a"),
+        skeleton_code=(
+            "import triton\n"
+            "import triton.language as tl\n\n"
+            "@triton.jit\n"
+            "def hy4_clamped_swiglu_kernel(\n"
+            "    gate_up_ptr, out_ptr, M_valid,\n"
+            "    I_DIM: tl.constexpr, LIMIT: tl.constexpr, BLOCK_I: tl.constexpr,\n"
+            "):\n"
+            "    row = tl.program_id(0).to(tl.int64)\n"
+            "    if row >= M_valid:\n"
+            "        return\n"
+            "    cols = tl.arange(0, BLOCK_I).to(tl.int64)\n"
+            "    mask = cols < I_DIM\n"
+            "    g = tl.load(gate_up_ptr + row * (2 * I_DIM) + cols, mask=mask, other=0.0).to(tl.float32)\n"
+            "    u = tl.load(gate_up_ptr + row * (2 * I_DIM) + I_DIM + cols, mask=mask, other=0.0).to(tl.float32)\n"
+            "    g = tl.minimum(g, LIMIT)\n"
+            "    u = tl.minimum(tl.maximum(u, -LIMIT), LIMIT)\n"
+            "    act = (g * tl.sigmoid(g)) * u\n"
+            "    tl.store(out_ptr + row * I_DIM + cols, act, mask=mask)\n"
+        ),
+    ),
 }
 
 
