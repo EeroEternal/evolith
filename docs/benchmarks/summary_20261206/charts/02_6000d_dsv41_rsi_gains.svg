@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="980" height="520" role="img" aria-label="Evolith Multi-Regime RSI Breakthroughs on 8x RTX 6000D DeepSeek-V4.1-Flash">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 400; fill: #64748b; }
+      .sec-title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #1e293b; }
+      .axis-label { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 600; fill: #334155; }
+      .tick { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #64748b; }
+      .val { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #1e293b; }
+      .val-em { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #0f766e; }
+      .badge-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #047857; }
+      .badge-warn { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #b45309; }
+      .legend { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 12px; fill: #334155; }
+      .note { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #64748b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="980" height="520" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <text x="32" y="40" class="title">8× RTX 6000D — DeepSeek-V4.1-Flash Evolith 多场景自主演化 (RSI) 净增益</text>
+  <text x="32" y="62" class="subtitle">基于冻结在位 zstep 基线，全部经过 3 轮交错冷启动 AB/BA 终审门控（100% 贪心对齐 · 0 Triton 重编译）</text>
+  <line x1="310.0" y1="84" x2="310.0" y2="468" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="310.0" y="484" text-anchor="middle" class="tick">+0%</text>
+  <line x1="385.6" y1="84" x2="385.6" y2="468" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="385.6" y="484" text-anchor="middle" class="tick">+10%</text>
+  <line x1="461.1" y1="84" x2="461.1" y2="468" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="461.1" y="484" text-anchor="middle" class="tick">+20%</text>
+  <line x1="536.7" y1="84" x2="536.7" y2="468" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="536.7" y="484" text-anchor="middle" class="tick">+30%</text>
+  <line x1="612.2" y1="84" x2="612.2" y2="468" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="612.2" y="484" text-anchor="middle" class="tick">+40%</text>
+  <line x1="310" y1="84" x2="310" y2="468" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="298" y="107" text-anchor="end" class="axis-label">Round 7 · Cold-Prefill (8K–32K)</text>
+  <text x="298" y="122" text-anchor="end" class="note">chunk 2K→8K + PXB-4K TBO</text>
+  <rect x="310" y="99" width="304.2" height="22" rx="4" fill="#0d9488"/>
+  <text x="622.2" y="114" class="val-em">+40.26%</text>
+  <text x="680.2" y="114" class="note">TTFT -31.2% ~ -33.7% (15.86K tot tok/s)</text>
+  <text x="298" y="149" text-anchor="end" class="axis-label">Round 6 · Speculative DSpark K=5</text>
+  <text x="298" y="164" text-anchor="end" class="note">THP Engram卸载 + 融合双CUDAGraph</text>
+  <rect x="310" y="141" width="261.2" height="22" rx="4" fill="#0d9488"/>
+  <text x="579.2" y="156" class="val-em">+34.57%</text>
+  <text x="637.2" y="156" class="note">VRAM -94.3 GiB · c4 P99 ITL -90.9%</text>
+  <text x="298" y="191" text-anchor="end" class="axis-label">长文拓扑 · 100K_P10_Cold (vs TP=8)</text>
+  <text x="298" y="206" text-anchor="end" class="note">PP=2×TP=4 + 跨步 1F1B 流水线</text>
+  <rect x="310" y="183" width="173.0" height="22" rx="4" fill="#2563eb"/>
+  <text x="491.0" y="198" class="val-em">+22.90%</text>
+  <text x="549.0" y="198" class="note">180.82 tok/s · 超目标 +27.1%</text>
+  <text x="298" y="233" text-anchor="end" class="axis-label">长文拓扑 · 32K_P20_Cache90 (vs 串行PP)</text>
+  <text x="298" y="248" text-anchor="end" class="note">PP=2×TP=4 + 1F1B 双微批解码</text>
+  <rect x="310" y="225" width="151.1" height="22" rx="4" fill="#2563eb"/>
+  <text x="469.1" y="240" class="val-em">+20.00%</text>
+  <text x="527.1" y="240" class="note">1,394.47 tok/s · TPOT 10.04 ms</text>
+  <text x="298" y="275" text-anchor="end" class="axis-label">长文拓扑 · 32K_P20_Cold (vs TP=8)</text>
+  <text x="298" y="290" text-anchor="end" class="note">PP=2×TP=4 + 按层 Engram</text>
+  <rect x="310" y="267" width="130.0" height="22" rx="4" fill="#2563eb"/>
+  <text x="448.0" y="282" class="val-em">+17.20%</text>
+  <text x="506.0" y="282" class="note">479.82 tok/s · 峰值显存 70.9 GiB</text>
+  <text x="298" y="317" text-anchor="end" class="axis-label">Round 5 · LongCtx-TP8 (8K–32K)</text>
+  <text x="298" y="332" text-anchor="end" class="note">FI 0.7.6 + SMEM mHC + 32K DSA</text>
+  <rect x="310" y="309" width="81.4" height="22" rx="4" fill="#0ea5e9"/>
+  <text x="399.4" y="324" class="val-em">+10.77%</text>
+  <text x="457.4" y="324" class="note">ctx32k_c4 +18.82% (TPOT -29.2%)</text>
+  <text x="298" y="359" text-anchor="end" class="axis-label">Phase 1 · 单代最大内核跃升 (g0018)</text>
+  <text x="298" y="374" text-anchor="end" class="note">TP=8 MoE I=288→320 N64 核</text>
+  <rect x="310" y="351" width="59.2" height="22" rx="4" fill="#6366f1"/>
+  <text x="377.2" y="366" class="val-em">+7.83%</text>
+  <text x="435.2" y="366" class="note">6/35 代终审晋升 (+3.72% ~ +7.83%)</text>
+  <text x="298" y="401" text-anchor="end" class="axis-label">Issue #51 · 100K+120短请求混跑</text>
+  <text x="298" y="416" text-anchor="end" class="note">vg64 + CHUNK=4096 (BABABA)</text>
+  <rect x="310" y="393" width="40.0" height="22" rx="4" fill="#6366f1"/>
+  <text x="358.0" y="408" class="val-em">+5.30%</text>
+  <text x="416.0" y="408" class="note">短请求卡顿 -5.83pp · P99间隔 -6.2%</text>
+  <text x="298" y="443" text-anchor="end" class="axis-label">Round 8 · DP=2×TP=4 16K Prefill</text>
+  <text x="298" y="458" text-anchor="end" class="note">双 NUMA 独立 Prefill 岛</text>
+  <rect x="310" y="435" width="30.7" height="22" rx="4" fill="#8b5cf6"/>
+  <text x="348.7" y="450" class="val-em">+4.06%</text>
+  <text x="406.7" y="450" class="note">TTFT -4.51% · P99 ITL -16.40%</text>
+  <text x="32" y="504" class="note">注：以上为在位基线之上的独立场景净增益；Round 8 同时验证 GPU rANS 无损 KV 压缩 1.236×（0 ULP）与 VmmPeerArena +59.7% 跨卡读带宽。</text>
+</svg>
