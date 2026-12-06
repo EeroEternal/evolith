@@ -309,19 +309,58 @@ def test_p2_hardware_skill_packs_dropin_and_multi_vendor_kineto(tmp_path: Path) 
 
 
 def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> None:
-    facts_dir = tmp_path / "memory" / "facts"
-    facts_dir.mkdir(parents=True)
-    (facts_dir / "sm120-collectives.md").write_text(
-        "<!-- roots: worker/zstep_worker -->\nSM120-ONLY-FACT: PXB ring 256 MiB",
-        encoding="utf-8",
+    from evolith.core.knowledge import (
+        CausalEvidenceKind,
+        DistilledFact,
+        FactKind,
+        InvalidationFingerprint,
     )
-    (facts_dir / "ppu-sail-ozaki.md").write_text(
-        "<!-- roots: worker/zstep_worker -->\n<!-- arch: ppu_zw810e, sail -->\nPPU-SAIL-FACT: Ozaki BF16",
-        encoding="utf-8",
+    from evolith.core.knowledge_packs import export_facts_to_knowledge_pack
+
+    export_facts_to_knowledge_pack(
+        [
+            DistilledFact(
+                kind=FactKind.RESOURCE_CEILING,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="sm120.pxb_ring",
+                scope_roots=("worker/zstep_worker",),
+                summary="SM120-ONLY-FACT: PXB ring 256 MiB",
+                actionable_rule="Keep PXB ring <= 256 MiB",
+                evidence_sha256="a" * 64,
+                fingerprint=InvalidationFingerprint(gpu_arch="sm120"),
+            )
+        ],
+        tmp_path / "knowledge_packs" / "nvidia_sm120",
     )
-    (facts_dir / "generic-engine.md").write_text(
-        "<!-- roots: worker/zstep_worker -->\nGENERIC-FACT: zero recompilations",
-        encoding="utf-8",
+    export_facts_to_knowledge_pack(
+        [
+            DistilledFact(
+                kind=FactKind.CONSTRUCTIVE_RECIPE,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="sail.ozaki",
+                scope_roots=("worker/zstep_worker",),
+                summary="PPU-SAIL-FACT: Ozaki BF16",
+                actionable_rule="Use Ozaki BF16 accumulation",
+                evidence_sha256="b" * 64,
+                fingerprint=InvalidationFingerprint(gpu_arch="sail_ppu"),
+            )
+        ],
+        tmp_path / "knowledge_packs" / "sail_ppu",
+    )
+    export_facts_to_knowledge_pack(
+        [
+            DistilledFact(
+                kind=FactKind.CONSTRUCTIVE_RECIPE,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="generic.recomp",
+                scope_roots=("worker/zstep_worker",),
+                summary="GENERIC-FACT: zero recompilations",
+                actionable_rule="Maintain triton_recompilations == 0",
+                evidence_sha256="c" * 64,
+                fingerprint=InvalidationFingerprint(gpu_arch="common"),
+            )
+        ],
+        tmp_path / "knowledge_packs" / "common",
     )
 
     sail_ring = load_memory_ring(
@@ -387,10 +426,42 @@ def test_ascend_910c_16die_profile_skill_pack_and_explicit_capability_gaps(
     by_id = {s.phase_id: s for s in pm.phases}
     assert set(by_id) >= {"collectives", "moe_gemm", "mla_swa_attn"}
 
-    facts_dir = tmp_path / "memory" / "facts"
-    facts_dir.mkdir(parents=True)
-    (facts_dir / "sm120-only.md").write_text("SM120_FACT", encoding="utf-8")
-    (facts_dir / "910c-topo.md").write_text("ASCEND_910C_FACT", encoding="utf-8")
+    from evolith.core.knowledge import (
+        CausalEvidenceKind,
+        DistilledFact,
+        FactKind,
+        InvalidationFingerprint,
+    )
+    from evolith.core.knowledge_packs import export_facts_to_knowledge_pack
+
+    export_facts_to_knowledge_pack(
+        [
+            DistilledFact(
+                kind=FactKind.RESOURCE_CEILING,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="sm120.only",
+                summary="SM120_FACT",
+                actionable_rule="SM120 rule",
+                evidence_sha256="d" * 64,
+                fingerprint=InvalidationFingerprint(gpu_arch="sm120"),
+            )
+        ],
+        tmp_path / "knowledge_packs" / "nvidia_sm120",
+    )
+    export_facts_to_knowledge_pack(
+        [
+            DistilledFact(
+                kind=FactKind.CONSTRUCTIVE_RECIPE,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="ascend.topo",
+                summary="ASCEND_910C_FACT",
+                actionable_rule="Use 16-die HCCS",
+                evidence_sha256="e" * 64,
+                fingerprint=InvalidationFingerprint(gpu_arch="ascend_910c"),
+            )
+        ],
+        tmp_path / "knowledge_packs" / "ascend_910c",
+    )
     ring = load_memory_ring(tmp_path, hardware_arch="ascend_910c")
     assert "ASCEND_910C_FACT" in ring
     assert "SM120_FACT" not in ring

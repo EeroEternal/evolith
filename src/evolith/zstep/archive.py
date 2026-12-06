@@ -29,6 +29,7 @@ _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("gpu_hours", "REAL NOT NULL DEFAULT 0"),
     ("repair_of", "TEXT NOT NULL DEFAULT ''"),
     ("composition_key", "TEXT NOT NULL DEFAULT ''"),
+    ("primitive_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -291,6 +292,18 @@ class ZStepArchive:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_accepted_for_primitive(self, primitive_id: str) -> list[dict[str, object]]:
+        """Return cold-verified `ACCEPTED` candidates touching `primitive_id`, ordered by gain descending."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM candidates
+            WHERE primitive_id = ? AND status = ?
+            ORDER BY geomean_gain DESC, generation DESC
+            """,
+            (primitive_id.strip(), CandidateStatus.ACCEPTED.value),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def close(self) -> None:
         self._conn.close()
 
@@ -360,6 +373,7 @@ class ZStepArchive:
         gate_contract_sha256: str = "",
         repair_of: str = "",
         composition_key: str = "",
+        primitive_id: str = "",
     ) -> None:
         files_json = json.dumps(list(changed_files))
         self._conn.execute(
@@ -368,8 +382,8 @@ class ZStepArchive:
                 candidate_id, generation, parent_id, patch, source_hash, status,
                 evidence_dir, plane, niche_key, changed_lines, changed_files,
                 hypothesis, patch_summary, stage, baseline_hash, upstream_sha,
-                origin, gate_contract_sha256, repair_of, composition_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?)
+                origin, gate_contract_sha256, repair_of, composition_key, primitive_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 patch = excluded.patch,
                 source_hash = excluded.source_hash,
@@ -387,7 +401,8 @@ class ZStepArchive:
                 origin = CASE WHEN excluded.origin != '' THEN excluded.origin ELSE candidates.origin END,
                 gate_contract_sha256 = CASE WHEN excluded.gate_contract_sha256 != '' THEN excluded.gate_contract_sha256 ELSE candidates.gate_contract_sha256 END,
                 repair_of = CASE WHEN excluded.repair_of != '' THEN excluded.repair_of ELSE candidates.repair_of END,
-                composition_key = CASE WHEN excluded.composition_key != '' THEN excluded.composition_key ELSE candidates.composition_key END
+                composition_key = CASE WHEN excluded.composition_key != '' THEN excluded.composition_key ELSE candidates.composition_key END,
+                primitive_id = CASE WHEN excluded.primitive_id != '' THEN excluded.primitive_id ELSE candidates.primitive_id END
             """,
             (
                 candidate_id,
@@ -409,6 +424,7 @@ class ZStepArchive:
                 gate_contract_sha256,
                 repair_of,
                 composition_key,
+                primitive_id,
             ),
         )
         self._log_event(

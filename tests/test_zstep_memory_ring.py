@@ -6,6 +6,13 @@ import pytest
 from typer.testing import CliRunner
 
 from evolith.cli import app
+from evolith.core.knowledge import (
+    CausalEvidenceKind,
+    DistilledFact,
+    FactKind,
+    InvalidationFingerprint,
+)
+from evolith.core.knowledge_packs import export_facts_to_knowledge_pack
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.loop import ZStepRSILoop
 from evolith.zstep.memory_ring import load_memory_ring
@@ -44,23 +51,38 @@ class _StubProposer:
         )
 
 
-def test_load_memory_ring_filters_facts_by_allowed_roots_and_extracts_active_directives(
+def test_load_memory_ring_filters_capsules_by_allowed_roots_and_reserves_directive_headroom(
     tmp_path: Path,
 ) -> None:
     assert load_memory_ring(tmp_path) == ""
 
-    facts = tmp_path / "memory/facts"
-    facts.mkdir(parents=True)
-    (facts / "01-moe.md").write_text(
-        "<!-- roots: worker/zstep_worker/kernels_sm120/b12x_dsv41.py -->\n"
-        "# MoE Facts\n- Zero-pad I=288->320 for N64.\n",
-        encoding="utf-8",
+    fp = InvalidationFingerprint(gpu_arch="sm120")
+    export_facts_to_knowledge_pack(
+        [
+            DistilledFact(
+                kind=FactKind.ALIGNMENT_SWEET_SPOT,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="b12x_moe.n64",
+                scope_roots=("worker/zstep_worker/kernels_sm120/b12x_dsv41.py",),
+                summary="Zero-pad I=288->320 for N64.",
+                actionable_rule="Pad narrow MoE dim to % 128 == 64.",
+                evidence_sha256="a" * 64,
+                fingerprint=fp,
+            ),
+            DistilledFact(
+                kind=FactKind.RESOURCE_CEILING,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="sched.mixed_cap",
+                scope_roots=("crates/zs-scheduler/src",),
+                summary="Clamp mixed_cap <= 3072.",
+                actionable_rule="Keep max_mixed_step_tokens <= 3072.",
+                evidence_sha256="b" * 64,
+                fingerprint=fp,
+            ),
+        ],
+        tmp_path / "knowledge_packs" / "nvidia_sm120",
     )
-    (facts / "02-sched.md").write_text(
-        "<!-- roots: crates/zs-scheduler/src -->\n"
-        "# Scheduler Facts\n- Clamp mixed_cap <= 3072.\n",
-        encoding="utf-8",
-    )
+    (tmp_path / "memory").mkdir(parents=True)
     (tmp_path / "memory/directives.md").write_text(
         "# Directives\n\n## Active Directives\n- Combine g0021 and g0025.\n\n## Archived\n- Old directive.\n",
         encoding="utf-8",
@@ -70,34 +92,48 @@ def test_load_memory_ring_filters_facts_by_allowed_roots_and_extracts_active_dir
         encoding="utf-8",
     )
 
-    # Scoped to crates/zs-scheduler/src -> includes 02-sched, excludes 01-moe
+    # Scoped to crates/zs-scheduler/src -> includes sched.mixed_cap, excludes b12x_moe.n64
     sched_mem = load_memory_ring(
-        tmp_path, allowed_roots=("crates/zs-scheduler/src/serving.rs",)
+        tmp_path,
+        allowed_roots=("crates/zs-scheduler/src/serving.rs",),
+        hardware_arch="sm120",
     )
     assert "Clamp mixed_cap <= 3072" in sched_mem
     assert "Zero-pad I=288->320" not in sched_mem
     assert "Combine g0021 and g0025" in sched_mem
     assert "Old directive" not in sched_mem
     assert "g0025 (+2.88%)" in sched_mem
-    assert "<!-- roots:" not in sched_mem
 
-    # Scoped to kernels_sm120 -> includes 01-moe, excludes 02-sched
+    # Scoped to kernels_sm120 -> includes b12x_moe.n64, excludes sched.mixed_cap
     moe_mem = load_memory_ring(
-        tmp_path, allowed_roots=("worker/zstep_worker/kernels_sm120",)
+        tmp_path,
+        allowed_roots=("worker/zstep_worker/kernels_sm120",),
+        hardware_arch="sm120",
     )
     assert "Zero-pad I=288->320" in moe_mem
     assert "Clamp mixed_cap <= 3072" not in moe_mem
 
 
-def test_zstep_loop_injects_local_memory_ring_before_dynamic_lineage(
+def test_zstep_loop_injects_knowledge_capsules_before_directives_and_dynamic_lineage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("evolith.zstep.loop.run_local_gates", lambda *args: None)
-    (tmp_path / "memory/facts").mkdir(parents=True)
-    (tmp_path / "memory/facts/ar.md").write_text(
-        "<!-- roots: worker/zstep_worker/kernels_sm120 -->\n# AR Fact\n- Keep 2-slot PXB ring.\n",
-        encoding="utf-8",
+    export_facts_to_knowledge_pack(
+        [
+            DistilledFact(
+                kind=FactKind.RESOURCE_CEILING,
+                evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                subject_key="shm_v5.ring_slots",
+                scope_roots=("worker/zstep_worker/kernels_sm120",),
+                summary="Keep 2-slot PXB ring.",
+                actionable_rule="Never allocate 4-slot 320 MiB IPC ring.",
+                evidence_sha256="c" * 64,
+                fingerprint=InvalidationFingerprint(gpu_arch="sm120"),
+            )
+        ],
+        tmp_path / "knowledge_packs" / "nvidia_sm120",
     )
+    (tmp_path / "memory").mkdir(parents=True)
     (tmp_path / "memory/directives.md").write_text(
         "## Active Directives\n- Test single-stream PDL overlap.\n",
         encoding="utf-8",
@@ -137,4 +173,12 @@ def test_cli_zstep_memory_command_renders_scoped_real_repo_memory() -> None:
     assert "Active Human & Scout Directives" in res.stdout
     assert "FlashInfer Autotune" in res.stdout
     assert "SM120 MoE" not in res.stdout
+    assert "Zero-padding TP=8 MoE" not in res.stdout
     assert "...[truncated]" not in res.stdout
+
+    md_res = runner.invoke(
+        app, ["zstep-memory", "--campaign", "t1-3", "--arch", "sm120", "--markdown"]
+    )
+    assert md_res.exit_code == 0
+    assert "# Evolith Verified Knowledge Capsules" in md_res.stdout
+    assert "FlashInfer Autotune" in md_res.stdout

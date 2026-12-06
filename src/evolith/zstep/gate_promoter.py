@@ -100,6 +100,7 @@ class EveningPromotionReport(BaseModel):
     evaluated_rules: int
     promoted_rule_ids: tuple[str, ...] = ()
     rejected_rule_ids: tuple[str, ...] = ()
+    superseded_fact_subjects: tuple[str, ...] = ()
     total_active_guards: int = 0
     total_saved_gpu_hours: float = 0.0
     registry_sha256: str = ""
@@ -323,10 +324,7 @@ def evaluate_declarative_guard_promotion(
     mean_ms = round(elapsed_ms / float(denom), 4)
 
     baseline_fps: list[str] = []
-    if upstream_dir is not None and upstream_dir.is_dir() and spec.scope in (
-        "hotpath_py_fn",
-        "py_module_ast",
-    ):
+    if upstream_dir is not None and upstream_dir.is_dir():
         base_hits = evaluate_guard_on_source_tree(spec, upstream_dir)
         baseline_fps = sorted({h.file_path for h in base_hits})
 
@@ -424,6 +422,7 @@ def synthesize_builtin_candidate_guards(
             DeclarativeGuardSpec(
                 rule_id="DG-SM120-GREEN-COOP-01",
                 category="execution_context",
+                gpu_arch="sm120",
                 file_globs=("worker/zstep_worker/**/*.py",),
                 scope="added_lines",
                 matcher_kind="stripped_regex",
@@ -439,6 +438,11 @@ def synthesize_builtin_candidate_guards(
                 positive_bad_snippet="ctx = cuGreenCtxCreate(sm_resource, flags=0)",
                 negative_good_snippet="stream = torch.cuda.Stream(priority=-1)",
                 source_failure_ids=c.candidate_ids,
+                supersedes_fact_subjects=(
+                    "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_8_148",
+                    "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_16_140",
+                    "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_24_132",
+                ),
                 saved_gpu_hours_estimate=c.wasted_gpu_hours,
             )
         )
@@ -449,6 +453,7 @@ def synthesize_builtin_candidate_guards(
             DeclarativeGuardSpec(
                 rule_id="DG-SM120-UNALIGNED-BT-01",
                 category="indices_offsets",
+                gpu_arch="sm120",
                 file_globs=("worker/zstep_worker/**/*.py",),
                 scope="added_lines",
                 matcher_kind="stripped_regex",
@@ -464,6 +469,7 @@ def synthesize_builtin_candidate_guards(
                 positive_bad_snippet="sub_bt = self.comp_bt_gpu[r_start:r_end]",
                 negative_good_snippet="sub_bt = self._tbo_comp_bt_gpu[u][:u_reqs]",
                 source_failure_ids=c.candidate_ids,
+                supersedes_fact_subjects=("unaligned_comp_bt_gpu_slice",),
                 saved_gpu_hours_estimate=c.wasted_gpu_hours,
             )
         )
@@ -571,12 +577,23 @@ def run_evening_gate_promotion(
         6,
     )
 
+    superseded_subjects = tuple(
+        sorted(
+            {
+                subj
+                for g in merged_registry.guards
+                for subj in g.supersedes_fact_subjects
+                if subj.strip()
+            }
+        )
+    )
     report = EveningPromotionReport(
         archive_samples=len(samples),
         remote_failure_clusters=len(clusters),
         evaluated_rules=len(verdicts),
         promoted_rule_ids=tuple(promoted_ids),
         rejected_rule_ids=tuple(rejected_ids),
+        superseded_fact_subjects=superseded_subjects,
         total_active_guards=len(merged_registry.guards),
         total_saved_gpu_hours=total_saved,
         registry_sha256=reg_sha,

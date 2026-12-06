@@ -270,3 +270,32 @@ def test_evolith_escape_hatch_ratchet_is_monotonically_enforced() -> None:
         "below legacy budget" in h
         for h in scan_escape_hatch_budget({"core/clean.py": "x = 1\n"}, budget={"core/clean.py": 1})
     )
+
+
+def test_repository_knowledge_packs_are_valid_sorted_and_privacy_clean() -> None:
+    from evolith.core.knowledge import scan_privacy_leaks
+    from evolith.core.knowledge_packs import (
+        load_knowledge_pack_facts,
+        load_knowledge_pack_guards,
+        verify_repository_knowledge_packs,
+    )
+
+    repo_root = SRC_ROOT.parents[1]
+    violations = verify_repository_knowledge_packs(repo_root)
+    assert not violations, "Knowledge pack boundary/privacy violations:\n" + "\n".join(violations)
+
+    sm120_facts = load_knowledge_pack_facts(repo_root, hardware_arch="sm120")
+    sail_facts = load_knowledge_pack_facts(repo_root, hardware_arch="sail_ppu")
+    sm120_guards = load_knowledge_pack_guards(repo_root, hardware_arch="sm120")
+    assert len(sm120_facts) >= 18
+    assert len(sail_facts) >= 3
+    assert len(sm120_guards) >= 4
+
+    # Synthetic negative controls for `[Evolith-Priv-01]`:
+    ip_addr = ".".join(["10", "23", "51", "105"])
+    assert any("[Evolith-Priv-01]" in v for v in scan_privacy_leaks(f"ssh {ip_addr}", "test"))
+    assert any(
+        "[Evolith-Priv-01]" in v
+        for v in scan_privacy_leaks("error in /fast2/secret/run.py", "test")
+    )
+    assert scan_privacy_leaks("keep scan strictly inside `~/.cache/flashinfer`", "test") == []

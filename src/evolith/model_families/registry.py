@@ -30,6 +30,7 @@ class ModelFamilySpec:
     page_block_tokens: int
     parity_prompt_ids: tuple[int, ...] = (671, 6102, 294, 8760, 344)
     attention_geometry: AttentionGeometrySpec = AttentionGeometrySpec()
+    primitive_ids: tuple[str, ...] = ()
 
 
 _MODEL_REGISTRY: dict[str, ModelFamilySpec] = {}
@@ -74,6 +75,15 @@ register_model_family(
             v_head_dim=512,
             has_compressed_kv_latent=True,
         ),
+        primitive_ids=(
+            "gemm.fp8_e4m3_block128.bf16_out",
+            "gemm.grouped_moe_fp8_e4m3_block128.bf16_out",
+            "norm.rmsnorm_mxfp8_group32",
+            "rope.interleaved_fp32_pairs",
+            "attn.mla_absorbed_latent",
+            "hc4.widen_streams_4x",
+            "hc4.mhc_sinkhorn",
+        ),
     )
 )
 
@@ -97,6 +107,12 @@ register_model_family(
             qk_rope_head_dim=0,
             v_head_dim=256,
             has_compressed_kv_latent=False,
+        ),
+        primitive_ids=(
+            "gemm.fp8_e4m3_block128.bf16_out",
+            "gemm.grouped_moe_fp8_e4m3_block128.bf16_out",
+            "norm.rmsnorm_gemma_unit_offset",
+            "rope.neox_half_rotary_fp32",
         ),
     )
 )
@@ -125,6 +141,47 @@ register_model_family(
             qk_rope_head_dim=64,
             v_head_dim=256,
             has_compressed_kv_latent=False,
+        ),
+        primitive_ids=(
+            "norm.rmsnorm_gemma_unit_offset",
+            "rope.neox_half_rotary_fp32",
+            "hc4.widen_streams_4x",
+            "hc4.qwen_lowrank_gated",
+        ),
+    )
+)
+
+register_model_family(
+    ModelFamilySpec(
+        name="hy_v4_flash",
+        architecture="Tencent-Hunyuan Hy4-flash (iHC 4-Stream + Absorbed Sink MLA/SWA + Clamped Latent MoE + Engram + DFly2)",
+        operator_families=(
+            "moe_experts",
+            "sparse_attn",
+            "ihc_mixes",
+            "attn_qkv_o_proj",
+            "engram_compressor_indexer",
+            "allreduce",
+            "lm_head",
+        ),
+        default_speculative_method="dfly2",
+        default_num_spec_tokens=5,
+        page_block_tokens=128,
+        attention_geometry=AttentionGeometrySpec(
+            attention_kind="mla_sparse_swa",
+            qk_nope_head_dim=192,
+            qk_rope_head_dim=64,
+            v_head_dim=256,
+            has_compressed_kv_latent=True,
+        ),
+        primitive_ids=(
+            "gemm.fp8_e4m3_block128.bf16_out",
+            "gemm.grouped_moe_fp8_e4m3_block128.bf16_out",
+            "norm.rmsnorm_t5_bf16_mul",
+            "rope.interleaved_fp32_pairs",
+            "attn.mla_absorbed_gated_sink",
+            "hc4.widen_streams_4x",
+            "hc4.ihc_sigmoid",
         ),
     )
 )
@@ -156,6 +213,15 @@ register_model_family(
             qk_rope_head_dim=64,
             v_head_dim=256,
             has_compressed_kv_latent=True,
+        ),
+        primitive_ids=(
+            "gemm.fp8_e4m3_block128.bf16_out",
+            "gemm.grouped_moe_fp8_e4m3_block128.bf16_out",
+            "norm.rmsnorm_t5_bf16_mul",
+            "rope.interleaved_fp32_pairs",
+            "attn.mla_absorbed_gated_sink",
+            "hc4.widen_streams_4x",
+            "hc4.ihc_sigmoid",
         ),
     )
 )

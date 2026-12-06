@@ -1,0 +1,195 @@
+{
+  "campaign": "sm120-8x6000d-qwen4-shared-primitives-scout",
+  "device_name": "NVIDIA RTX 6000D",
+  "model": "Qwen4-35B-A3B",
+  "model_family": "qwen4_moe",
+  "measurement_protocol": "clock_locked_interleaved_abba_do_bench_200rep",
+  "qwen4_standalone_grouped_rmsnorm_warps": {
+    "T=1": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 7.924,
+        "candidate_us": 7.251,
+        "speedup": 1.0929,
+        "cos_sim": 1.0,
+        "bit_exact": true
+      }
+    },
+    "T=16": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 8.395,
+        "candidate_us": 7.624,
+        "speedup": 1.1012,
+        "cos_sim": 1.0,
+        "bit_exact": true
+      }
+    },
+    "T=64": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 10.858,
+        "candidate_us": 10.831,
+        "speedup": 1.0025,
+        "cos_sim": 1.0,
+        "bit_exact": false
+      }
+    },
+    "T=128": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 12.468,
+        "candidate_us": 12.307,
+        "speedup": 1.0131,
+        "cos_sim": 1.0,
+        "bit_exact": false
+      }
+    },
+    "T=256": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 17.803,
+        "candidate_us": 15.03,
+        "speedup": 1.1845,
+        "cos_sim": 1.0,
+        "bit_exact": false
+      }
+    },
+    "T=512": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 21.503,
+        "candidate_us": 20.354,
+        "speedup": 1.0564,
+        "cos_sim": 1.0,
+        "bit_exact": false
+      }
+    },
+    "T=1024": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 37.264,
+        "candidate_us": 36.072,
+        "speedup": 1.033,
+        "cos_sim": 1.0,
+        "bit_exact": false
+      }
+    },
+    "T=2048": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 66.466,
+        "candidate_us": 63.845,
+        "speedup": 1.041,
+        "cos_sim": 1.0,
+        "bit_exact": false
+      }
+    },
+    "T=4096": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 118.581,
+        "candidate_us": 117.414,
+        "speedup": 1.0099,
+        "cos_sim": 1.0,
+        "bit_exact": false
+      }
+    }
+  },
+  "qwen4_hc_combine_and_grouped_rmsnorm": {
+    "T=1": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 8.214,
+        "candidate_us": 8.472,
+        "speedup": 0.9696,
+        "cos_sim": 1.0
+      }
+    },
+    "T=4": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 8.479,
+        "candidate_us": 8.575,
+        "speedup": 0.9887,
+        "cos_sim": 1.0
+      }
+    },
+    "T=16": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 9.25,
+        "candidate_us": 9.306,
+        "speedup": 0.9939,
+        "cos_sim": 1.0
+      }
+    },
+    "T=32": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 10.011,
+        "candidate_us": 10.119,
+        "speedup": 0.9893,
+        "cos_sim": 1.0
+      }
+    },
+    "T=64": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 10.831,
+        "candidate_us": 10.937,
+        "speedup": 0.9903,
+        "cos_sim": 1.0
+      }
+    },
+    "T=128": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 12.453,
+        "candidate_us": 12.481,
+        "speedup": 0.9977,
+        "cos_sim": 1.0
+      }
+    },
+    "T=256": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 18.26,
+        "candidate_us": 15.914,
+        "speedup": 1.1474,
+        "cos_sim": 1.0
+      }
+    },
+    "T=512": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 30.648,
+        "candidate_us": 28.451,
+        "speedup": 1.0772,
+        "cos_sim": 1.0
+      }
+    },
+    "T=2048": {
+      "warps4_vs_warps8": {
+        "incumbent_us": 96.123,
+        "candidate_us": 95.389,
+        "speedup": 1.0077,
+        "cos_sim": 1.0
+      }
+    }
+  },
+  "qwen4_intermediate_bucket_probe": {
+    "active_18_bkt_24_vs_32": {
+      "fine_bucket_us": 11.25,
+      "coarse_bucket_us": 11.225,
+      "speedup": 0.9978
+    },
+    "active_36_bkt_48_vs_64": {
+      "fine_bucket_us": 11.228,
+      "coarse_bucket_us": 11.195,
+      "speedup": 0.9971
+    },
+    "active_72_bkt_96_vs_128": {
+      "fine_bucket_us": 10.935,
+      "coarse_bucket_us": 11.017,
+      "speedup": 1.0075
+    }
+  },
+  "alignment_sweet_spots": [
+    {
+      "subject_key": "qwen4_sm120.grouped_gemma_rmsnorm_4x2048_warps4",
+      "summary": "Standalone 4-stream `grouped_rmsnorm_gemma_unit_offset` (`[T, 8192]`, `BLOCK_G=2048` BF16 = 4 KiB/CTA) achieves 1.093x..1.185x speedup across `T=1..2048` with `num_warps=4` (16 BF16/thread = two 128B vector loads) vs `num_warps=8`",
+      "actionable_rule": "Dispatch `grouped_rmsnorm_gemma_unit_offset` with `num_warps=4` when `BLOCK_G <= 2048`, while keeping multi-input fused `_hc_combine_and_grouped_rmsnorm_kernel` at `num_warps=8` for `T <= 128` decode MLP hiding."
+    }
+  ],
+  "constructive_recipes": [
+    {
+      "subject_key": "sm120_shared_primitives.qwen4_tp8_mtp3_handshake",
+      "summary": "Delegating Qwen4-35B-A3B (`TP=8` BF16 + `MTP k=3`) `GroupedGemmaRMSNorm`, `UngroupedGemmaRMSNorm8192`, and `widen_streams_4x` to `kernels_sm120/primitives/` achieves +0.67% cold-court AB/BA geomean (+3.10% `in512_c32`, +5.97% `in2048_c8`), 33111 MiB identical peak VRAM, and 0 Triton recompilations across 49 watched kernels",
+      "actionable_rule": "Bind new model families via two-key `PrimitiveAlgebraId` (`norm.rmsnorm_gemma_unit_offset` separate from `norm.rmsnorm_t5_bf16_mul`, `hc4.widen_streams_4x` shared while keeping `hc4.qwen_lowrank_gated` algebra distinct) and register primitive kernels in `watched_sm120_triton_kernels`."
+    }
+  ]
+}

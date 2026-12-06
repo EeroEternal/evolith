@@ -16,6 +16,16 @@ from evolith.formal.hy4_contracts import (
     verify_z3_hy4_dfly2_kv_index_share,
     verify_z3_hy4_dual_pool_swa_conservation,
 )
+from evolith.formal.primitives import (
+    BUILTIN_LAYOUT_SPECIALIZATIONS,
+    BUILTIN_PRIMITIVE_ALGEBRAS,
+    LayoutSpecializationSpec,
+    PrimitiveAlgebraSpec,
+    PrimitiveHandshakeReport,
+    get_primitive_algebra,
+    list_specializations_for_primitive,
+    verify_zstep_primitive_handshake,
+)
 from evolith.formal.ptx_safety import (
     PtxHazardKind,
     PtxSafetyFinding,
@@ -56,6 +66,8 @@ from evolith.formal.types import (
 )
 
 __all__ = [
+    "BUILTIN_LAYOUT_SPECIALIZATIONS",
+    "BUILTIN_PRIMITIVE_ALGEBRAS",
     "ClauseResult",
     "ExplicitStateBFSResult",
     "FormalInconclusiveError",
@@ -66,8 +78,11 @@ __all__ = [
     "HY4_DEFAULT_SWA_PATTERN",
     "HY4_FLASH_RING0_SPECS",
     "HistoricalCandidateRow",
+    "LayoutSpecializationSpec",
     "MutantCalibrationRow",
     "MutationCalibrationReport",
+    "PrimitiveAlgebraSpec",
+    "PrimitiveHandshakeReport",
     "PtxHazardKind",
     "PtxSafetyFinding",
     "PtxSafetyReport",
@@ -87,7 +102,9 @@ __all__ = [
     "extract_c_fn_body",
     "find_cpp_compiler",
     "find_z3_binary",
+    "get_primitive_algebra",
     "higham_gamma",
+    "list_specializations_for_primitive",
     "run_z3_smt2",
     "shrink_failing_input",
     "strip_cpp_comments",
@@ -96,4 +113,5 @@ __all__ = [
     "verify_tensorlean_proof_bundle",
     "verify_z3_hy4_dfly2_kv_index_share",
     "verify_z3_hy4_dual_pool_swa_conservation",
+    "verify_zstep_primitive_handshake",
 ]

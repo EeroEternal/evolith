@@ -710,14 +710,33 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "-c",
             help="Optional campaign ID/alias (e.g. 't1-2', 't1-3', 't2-4') to preview scoped fact filtering.",
         ),
+        arch: str | None = typer.Option(
+            None,
+            "--arch",
+            help="Optional accelerator architecture filter (e.g. 'sm120', 'sail_ppu').",
+        ),
+        markdown: bool = typer.Option(
+            False,
+            "--markdown",
+            help="Render structured `knowledge_packs/` capsules as standalone Markdown.",
+        ),
     ) -> None:
-        """Preview the local Memory Ring (facts, stepping stones, directives) injected into zstep prompts."""
+        """Preview the local Memory Ring (capsules, stepping stones, directives) injected into zstep prompts."""
+        from evolith.core.knowledge_packs import render_knowledge_packs_markdown
         from evolith.zstep.campaigns import resolve_campaign
         from evolith.zstep.memory_ring import load_memory_ring
 
         spec = resolve_campaign(campaign)
         roots = spec.allowed_roots if spec is not None else ()
-        rendered = load_memory_ring(Path.cwd(), allowed_roots=roots)
+        if markdown:
+            typer.echo(
+                render_knowledge_packs_markdown(
+                    Path.cwd(), allowed_roots=roots, hardware_arch=arch
+                ),
+                nl=False,
+            )
+            return
+        rendered = load_memory_ring(Path.cwd(), allowed_roots=roots, hardware_arch=arch)
         if not rendered:
             console.print("No local memory/ entries found.")
             return
@@ -1340,6 +1359,11 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "--compact-epoch",
             help="Compact `session_delta.jsonl` into a new `frozen_snapshot.json` APC epoch.",
         ),
+        export_pack: Path | None = typer.Option(
+            None,
+            "--export-pack",
+            help="Optional `<repo>/knowledge_packs/<arch>` directory to export sanitized facts and guards.",
+        ),
         out_json: Path | None = typer.Option(
             None,
             "--out",
@@ -1359,6 +1383,10 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             FactLedger,
             InvalidationFingerprint,
             distill_facts_from_scout_telemetry,
+        )
+        from evolith.core.knowledge_packs import (
+            export_facts_to_knowledge_pack,
+            export_guards_to_knowledge_pack,
         )
         from evolith.zstep.archive import ZStepArchive
         from evolith.zstep.gate_promoter import run_evening_gate_promotion
@@ -1391,6 +1419,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         db_path = sdir / "archive.sqlite3"
         promo_dict: dict[str, object] | None = None
         promoted_ids: tuple[str, ...] = ()
+        superseded_subjs: tuple[str, ...] = ()
         rfc_dicts: list[dict[str, object]] = []
         if db_path.is_file() or extra_specs:
             with ZStepArchive(db_path) as archive:
@@ -1404,6 +1433,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 )
                 promo_dict = promo.model_dump(mode="json")
                 promoted_ids = promo.promoted_rule_ids
+                superseded_subjs = promo.superseded_fact_subjects
                 rfcs = synthesize_capability_unlock_rfcs(archive.list_envelope_gaps())
                 if rfcs:
                     save_capability_unlock_rfcs(
@@ -1413,12 +1443,30 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
 
         compaction_dict: dict[str, object] | None = None
         if compact_epoch:
-            comp = ledger.compact_epoch(promoted_guard_ids=promoted_ids)
+            comp = ledger.compact_epoch(
+                promoted_guard_ids=promoted_ids,
+                superseded_subjects=superseded_subjs,
+            )
             (sdir / "knowledge-compaction-report.json").write_text(
                 comp.model_dump_json(indent=2) + "\n",
                 encoding="utf-8",
             )
             compaction_dict = comp.model_dump(mode="json")
+
+        exported_pack_dir: str | None = None
+        if export_pack is not None:
+            pdir = export_pack.expanduser().resolve()
+            all_facts = (*ledger.load_frozen_snapshot().facts, *ledger.load_session_deltas())
+            if all_facts:
+                export_facts_to_knowledge_pack(all_facts, pdir)
+            local_guards_path = sdir / "distilled_redteam_guards.json"
+            if local_guards_path.is_file():
+                from evolith.core.guard_dsl import load_distilled_guards
+
+                export_guards_to_knowledge_pack(
+                    load_distilled_guards(local_guards_path).guards, pdir
+                )
+            exported_pack_dir = str(pdir)
 
         receipt = {
             "state_dir": str(sdir),
@@ -1428,6 +1476,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "guard_promotion": promo_dict,
             "epoch_compaction": compaction_dict,
             "capability_unlock_rfcs": rfc_dicts,
+            "exported_pack_dir": exported_pack_dir,
         }
         if out_json is not None:
             out_json.parent.mkdir(parents=True, exist_ok=True)

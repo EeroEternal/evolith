@@ -1,0 +1,145 @@
+{
+  "campaign": "sm120-8x6000d-qwen4-shared-primitives-cold-abba",
+  "model": "Qwen4-35B-A3B",
+  "model_family": "qwen4_moe",
+  "device_name": "NVIDIA RTX 6000D",
+  "topology": "PP1xTP8",
+  "world_size": 8,
+  "dtype": "bfloat16",
+  "speculative_decoding": {
+    "method": "mtp",
+    "num_speculative_tokens": 3
+  },
+  "incumbent_commit": "821897b",
+  "candidate_commit": "ba33679",
+  "schedule": [
+    "r1_incumbent_A",
+    "r1_candidate_B",
+    "r2_candidate_B",
+    "r2_incumbent_A"
+  ],
+  "peak_vram_used_mib": {
+    "incumbent": 33111,
+    "candidate": 33111
+  },
+  "parity": {
+    "spec_none": {
+      "triton_recompilations": 0,
+      "watched_kernels": 49,
+      "prime_squares_table_exact_match": {
+        "single": 1.0,
+        "batched": 1.0,
+        "chunked": 1.0
+      }
+    },
+    "spec_mtp_k3": {
+      "triton_recompilations": 0,
+      "watched_kernels": 49,
+      "prime_squares_table_exact_match": {
+        "single": 1.0,
+        "batched": 1.0,
+        "chunked": 1.0
+      }
+    }
+  },
+  "geomean_throughput_delta_ratio": 0.006668,
+  "paired_round_stats": {
+    "mean_gain": 0.007413,
+    "se_gain": 0.005664,
+    "lcb_2se": -0.003916
+  },
+  "tiers": {
+    "in512_c1": {
+      "incumbent_samples_tok_s": [
+        350.84,
+        297.98,
+        352.54,
+        307.45
+      ],
+      "candidate_samples_tok_s": [
+        350.91,
+        290.51,
+        354.32,
+        298.9
+      ],
+      "incumbent_median_tok_s": 329.145,
+      "candidate_median_tok_s": 324.905,
+      "throughput_delta_ratio": -0.012882,
+      "incumbent_median_ttft_ms": 48.17,
+      "candidate_median_ttft_ms": 48.565,
+      "incumbent_median_tpot_ms": 2.7,
+      "candidate_median_tpot_ms": 2.745,
+      "incumbent_median_p99_itl_ms": 7.725,
+      "candidate_median_p99_itl_ms": 7.675
+    },
+    "in512_c16": {
+      "incumbent_samples_tok_s": [
+        1053.55,
+        969.15,
+        1069.57,
+        990.08
+      ],
+      "candidate_samples_tok_s": [
+        996.56,
+        944.19,
+        1008.05,
+        949.32
+      ],
+      "incumbent_median_tok_s": 1021.815,
+      "candidate_median_tok_s": 972.94,
+      "throughput_delta_ratio": -0.047832,
+      "incumbent_median_ttft_ms": 139.205,
+      "candidate_median_ttft_ms": 105.61,
+      "incumbent_median_tpot_ms": 12.47,
+      "candidate_median_tpot_ms": 13.31,
+      "incumbent_median_p99_itl_ms": 95.84,
+      "candidate_median_p99_itl_ms": 95.665
+    },
+    "in512_c32": {
+      "incumbent_samples_tok_s": [
+        1176.83,
+        1205.69,
+        1200.92,
+        1232.59
+      ],
+      "candidate_samples_tok_s": [
+        1200.04,
+        1264.0,
+        1217.27,
+        1266.25
+      ],
+      "incumbent_median_tok_s": 1203.305,
+      "candidate_median_tok_s": 1240.635,
+      "throughput_delta_ratio": 0.031023,
+      "incumbent_median_ttft_ms": 169.33,
+      "candidate_median_ttft_ms": 190.715,
+      "incumbent_median_tpot_ms": 21.57,
+      "candidate_median_tpot_ms": 20.745,
+      "incumbent_median_p99_itl_ms": 170.76,
+      "candidate_median_p99_itl_ms": 169.475
+    },
+    "in2048_c8": {
+      "incumbent_samples_tok_s": [
+        309.82,
+        331.56,
+        318.22,
+        341.59
+      ],
+      "candidate_samples_tok_s": [
+        343.15,
+        344.25,
+        349.5,
+        344.34
+      ],
+      "incumbent_median_tok_s": 324.89,
+      "candidate_median_tok_s": 344.295,
+      "throughput_delta_ratio": 0.059728,
+      "incumbent_median_ttft_ms": 233.46,
+      "candidate_median_ttft_ms": 255.855,
+      "incumbent_median_tpot_ms": 18.94,
+      "candidate_median_tpot_ms": 17.865,
+      "incumbent_median_p99_itl_ms": 209.875,
+      "candidate_median_p99_itl_ms": 242.525
+    }
+  }
+}

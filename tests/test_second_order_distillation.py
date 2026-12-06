@@ -743,3 +743,88 @@ def test_slice3_envelope_gap_capability_unlock_rfc_synthesis_and_cli(tmp_path: P
     assert len(out["capability_unlock_rfcs"]) == 2
     assert (state_dir / "capability-unlock-rfcs.json").is_file()
 
+
+def test_distilled_fact_v2_constructive_contention_topology_privacy_and_subtractive_gc(
+    tmp_path: Path,
+) -> None:
+    from evolith.core.knowledge_packs import (
+        export_facts_to_knowledge_pack,
+        load_knowledge_pack_facts,
+    )
+
+    fp_tp8 = InvalidationFingerprint(gpu_arch="sm120", topology_key="pp1_tp8")
+    fp_pp2 = InvalidationFingerprint(gpu_arch="sm120", topology_key="pp2_tp4")
+
+    # 1. Topology-keyed facts on the same subject do NOT overwrite each other!
+    f_tp8 = DistilledFact(
+        kind=FactKind.CONSTRUCTIVE_RECIPE,
+        evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+        subject_key="shm_v5.ring_config",
+        summary="TP=8 uses cross-NUMA 2-slot BFP7",
+        actionable_rule="Keep 2-slot ring on TP=8",
+        evidence_sha256="1" * 64,
+        fingerprint=fp_tp8,
+    )
+    f_pp2 = DistilledFact(
+        kind=FactKind.CONSTRUCTIVE_RECIPE,
+        evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+        subject_key="shm_v5.ring_config",
+        summary="PP=2xTP=4 uses intra-socket world_size=4 BFP7",
+        actionable_rule="Enable world_size=4 SHM ring per NUMA socket",
+        evidence_sha256="2" * 64,
+        fingerprint=fp_pp2,
+    )
+    assert f_tp8.fact_id != f_pp2.fact_id
+    assert evaluate_fact_freshness(f_tp8, fp_pp2)[0] == FactFreshness.STALE_NEEDS_REPROBE
+
+    # 2. MULTI_OP_CONTENTION enforces non-empty `co_resident_subjects` (`[Evolith-KDG-05]`)
+    with pytest.raises(ValueError, match=r"\[Evolith-KDG-05\]"):
+        DistilledFact(
+            kind=FactKind.MULTI_OP_CONTENTION,
+            evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+            subject_key="shm_v5.m32",
+            summary="Contention without peer",
+            actionable_rule="Avoid contention",
+            evidence_sha256="3" * 64,
+            fingerprint=fp_tp8,
+        )
+
+    cont = DistilledFact(
+        kind=FactKind.MULTI_OP_CONTENTION,
+        evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+        subject_key="scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_8_148",
+        co_resident_subjects=("tp_moe_dynamic_launch",),
+        summary="Green Context split collides with persistent MoE",
+        actionable_rule="Use single-stream PDL",
+        evidence_sha256="4" * 64,
+        fingerprint=fp_tp8,
+    )
+
+    # 3. `[Evolith-Priv-01]` blocks private host paths and intranet IPs at construction time
+    priv_ip = ".".join(["192", "168", "1", "42"])
+    with pytest.raises(ValueError, match=r"\[Evolith-Priv-01\]"):
+        DistilledFact(
+            kind=FactKind.RESOURCE_CEILING,
+            evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+            subject_key="bad_priv",
+            summary=f"Failed connecting to {priv_ip} on worker",
+            actionable_rule="Fix host",
+            evidence_sha256="5" * 64,
+            fingerprint=fp_tp8,
+        )
+
+    # 4. Subtractive GC prunes facts superseded by promoted Ring-1 guards via `superseded_subjects`
+    ledger = FactLedger(tmp_path / "knowledge")
+    ledger.append_session_facts([f_tp8, f_pp2, cont])
+    comp = ledger.compact_epoch(
+        superseded_subjects=("scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_8_148",)
+    )
+    assert comp.pruned_by_promoted_guards == 1
+    assert comp.final_frozen_count == 2
+
+    pack_dir = tmp_path / "knowledge_packs" / "nvidia_sm120"
+    export_facts_to_knowledge_pack(ledger.load_frozen_snapshot().facts, pack_dir)
+    loaded = load_knowledge_pack_facts(tmp_path, hardware_arch="sm120")
+    assert len(loaded) == 2
+    assert [x.fact_id for x in loaded] == sorted(x.fact_id for x in loaded)
+

@@ -25,6 +25,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from evolith.core.knowledge import _canonical_arch_family, scan_privacy_leaks
+
 GuardCategory = Literal[
     "indices_offsets",
     "value_ranges",
@@ -163,9 +165,12 @@ class DeclarativeGuardSpec(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal["evolith.guard_spec.v1"] = "evolith.guard_spec.v1"
+    schema_version: Literal["evolith.guard_spec.v1", "evolith.guard_spec.v2"] = (
+        "evolith.guard_spec.v2"
+    )
     rule_id: str
     category: GuardCategory
+    gpu_arch: str | None = None
     file_globs: tuple[str, ...]
     scope: GuardScope = "added_lines"
     matcher_kind: GuardMatcherKind = "stripped_regex"
@@ -179,6 +184,7 @@ class DeclarativeGuardSpec(BaseModel):
     positive_bad_snippet: str
     negative_good_snippet: str
     source_failure_ids: tuple[str, ...] = ()
+    supersedes_fact_subjects: tuple[str, ...] = ()
     saved_gpu_hours_estimate: float = Field(default=0.0, ge=0.0)
 
     @model_validator(mode="after")
@@ -228,7 +234,24 @@ class DeclarativeGuardSpec(BaseModel):
                 )
         if self.unless_accompanied_by is not None:
             _validate_safe_regex(self.unless_accompanied_by, "unless_accompanied_by")
+        for ctx, txt in (
+            ("DeclarativeGuardSpec.violated_invariant", self.violated_invariant),
+            ("DeclarativeGuardSpec.why_it_fails", self.why_it_fails),
+            ("DeclarativeGuardSpec.canonical_fix", self.canonical_fix),
+            ("DeclarativeGuardSpec.positive_bad_file", self.positive_bad_file),
+            ("DeclarativeGuardSpec.positive_bad_snippet", self.positive_bad_snippet),
+            ("DeclarativeGuardSpec.negative_good_snippet", self.negative_good_snippet),
+        ):
+            leaks = scan_privacy_leaks(txt, ctx)
+            if leaks:
+                raise ValueError(leaks[0])
         return self
+
+    def applies_to_arch(self, hardware_arch: str | None) -> bool:
+        """Return True when this guard applies to `hardware_arch` (unscoped guards apply everywhere)."""
+        if not self.gpu_arch or not hardware_arch:
+            return True
+        return _canonical_arch_family(self.gpu_arch) == _canonical_arch_family(hardware_arch)
 
     def format_message(self, lineno: int | None = None) -> str:
         loc = f"Line {lineno}: " if lineno is not None else ""

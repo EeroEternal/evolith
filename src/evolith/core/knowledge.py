@@ -35,6 +35,8 @@ class FactKind(str, Enum):
     RESOURCE_CEILING = "resource_ceiling"
     FALSIFIED_MECHANISM = "falsified_mechanism"
     ALIGNMENT_SWEET_SPOT = "alignment_sweet_spot"
+    CONSTRUCTIVE_RECIPE = "constructive_recipe"
+    MULTI_OP_CONTENTION = "multi_op_contention"
 
 
 class CausalEvidenceKind(str, Enum):
@@ -86,6 +88,56 @@ def _roots_overlap(fact_roots: tuple[str, ...], allowed_roots: tuple[str, ...]) 
     return False
 
 
+_PRIVATE_IPV4_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3})\b"
+)
+_USER_AT_HOST_RE = re.compile(
+    r"\b[A-Za-z0-9._-]+@(?:10\.|172\.|192\.168\.|[A-Za-z0-9.-]*\.(?:local|lan|internal))\S*"
+)
+_SSH_PORT_FLAG_RE = re.compile(r"(?:^|\s)(?:-p|-P|--port)\s+\d{4,5}\b")
+_HOST_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s'\"=:(])(/(?:Users|home|root|fast\d*|data\d*|mnt)/[^\s'\"):,]+)"
+)
+
+
+def sanitize_telemetry_text(text: str) -> str:
+    """Scrub private host IPs, SSH targets/ports, and host filesystem paths from telemetry strings."""
+    out = _USER_AT_HOST_RE.sub("<redacted_ssh_target>", text)
+    out = _PRIVATE_IPV4_RE.sub("<redacted_private_ip>", out)
+    out = _SSH_PORT_FLAG_RE.sub(" --port <redacted>", out)
+    out = re.sub(
+        r"/(?:Users|home|root|fast\d*|data\d*|mnt)/[^\s'\"):,]+",
+        "<redacted_host_path>",
+        out,
+    )
+    return out
+
+
+def scan_privacy_leaks(text: str, context: str) -> list[str]:
+    """Return `[Evolith-Priv-01]` violations if `text` contains private IPs, SSH ports, or host paths."""
+    violations: list[str] = []
+    if not text:
+        return violations
+    for label, pattern in (
+        ("private IPv4 address", _PRIVATE_IPV4_RE),
+        ("SSH user@host target", _USER_AT_HOST_RE),
+        ("SSH port flag", _SSH_PORT_FLAG_RE),
+        ("private host filesystem path", _HOST_ABS_PATH_RE),
+    ):
+        m = pattern.search(text)
+        if m is not None:
+            snippet = m.group(1) if m.lastindex else m.group(0).strip()
+            violations.append(
+                f"[Evolith-Priv-01] {context} contains {label} `{snippet}` | "
+                "tracked knowledge capsules and guards must never leak intranet IPs, SSH ports, "
+                "usernames, or host filesystem paths | "
+                "Fix: scrub host-specific identifiers via `sanitize_telemetry_text()` or use repo-relative paths."
+            )
+    return violations
+
+
 class InvalidationFingerprint(BaseModel):
     """Hardware, topology, and watched-source digest governing fact validity."""
 
@@ -93,6 +145,7 @@ class InvalidationFingerprint(BaseModel):
 
     gpu_arch: str
     interconnect: str = ""
+    topology_key: str = ""
     system_identity_digest: str = ""
     watched_file_hashes: dict[str, str] = Field(default_factory=dict)
     runtime_tags: dict[str, str] = Field(default_factory=dict)
@@ -114,14 +167,19 @@ def compute_fact_id(
     gpu_arch: str,
     subject_key: str,
     scope_roots: Sequence[str] = (),
+    topology_key: str = "",
 ) -> str:
+    raw_obj: dict[str, Any] = {
+        "kind": kind.value,
+        "arch": _canonical_arch_family(gpu_arch),
+        "subject": subject_key.strip(),
+        "roots": sorted({r.strip().strip("/") for r in scope_roots if r.strip()}),
+    }
+    clean_topo = topology_key.strip().lower()
+    if clean_topo:
+        raw_obj["topology"] = clean_topo
     payload = json.dumps(
-        {
-            "kind": kind.value,
-            "arch": _canonical_arch_family(gpu_arch),
-            "subject": subject_key.strip(),
-            "roots": sorted({r.strip().strip("/") for r in scope_roots if r.strip()}),
-        },
+        raw_obj,
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -133,17 +191,21 @@ class DistilledFact(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal["evolith.distilled_fact.v1"] = "evolith.distilled_fact.v1"
+    schema_version: Literal["evolith.distilled_fact.v1", "evolith.distilled_fact.v2"] = (
+        "evolith.distilled_fact.v2"
+    )
     fact_id: str = ""
     kind: FactKind
     evidence_kind: CausalEvidenceKind
     subject_key: str
+    co_resident_subjects: tuple[str, ...] = ()
     scope_roots: tuple[str, ...] = ()
     summary: str
     actionable_rule: str
     evidence_sha256: str
     source_candidate_ids: tuple[str, ...] = ()
     fingerprint: InvalidationFingerprint
+    minimized_witness: dict[str, Any] | None = None
     superseded_by_guard_id: str | None = None
     created_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -163,6 +225,41 @@ class DistilledFact(BaseModel):
                 "every distilled fact must anchor to a 64-hex SHA-256 telemetry receipt | "
                 "Fix: compute `hashlib.sha256(receipt_bytes).hexdigest()`."
             )
+        if self.kind == FactKind.MULTI_OP_CONTENTION and not any(
+            s.strip() for s in self.co_resident_subjects
+        ):
+            raise ValueError(
+                "[Evolith-KDG-05] `MULTI_OP_CONTENTION` requires non-empty `co_resident_subjects` | "
+                "cross-stream or multi-operator contention facts must identify the contending peer operator(s) | "
+                "Fix: populate `co_resident_subjects` (e.g. `('mhc_stream',)`)."
+            )
+        if self.minimized_witness is not None:
+            witness_bytes = json.dumps(
+                self.minimized_witness, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            if len(witness_bytes) > 2048:
+                raise ValueError(
+                    f"[Evolith-KDG-07] `minimized_witness` exceeds 2048 bytes ({len(witness_bytes)} B) | "
+                    "tracked capsules must embed compact summaries rather than raw traces | "
+                    "Fix: trim witness payload to essential scalar metrics and status fields."
+                )
+
+        priv_checks: list[tuple[str, str]] = [
+            ("DistilledFact.subject_key", self.subject_key),
+            ("DistilledFact.summary", self.summary),
+            ("DistilledFact.actionable_rule", self.actionable_rule),
+            ("InvalidationFingerprint.interconnect", self.fingerprint.interconnect),
+        ]
+        for k, v in sorted(self.fingerprint.runtime_tags.items()):
+            priv_checks.append((f"InvalidationFingerprint.runtime_tags[{k}]", f"{k}={v}"))
+        if self.minimized_witness is not None:
+            priv_checks.append(
+                ("DistilledFact.minimized_witness", json.dumps(self.minimized_witness, sort_keys=True))
+            )
+        for ctx, txt in priv_checks:
+            leaks = scan_privacy_leaks(txt, ctx)
+            if leaks:
+                raise ValueError(leaks[0])
 
         distinct_cands = {c.strip() for c in self.source_candidate_ids if c.strip()}
         if self.kind == FactKind.FALSIFIED_MECHANISM:
@@ -190,6 +287,7 @@ class DistilledFact(BaseModel):
                 gpu_arch=self.fingerprint.gpu_arch,
                 subject_key=self.subject_key,
                 scope_roots=self.scope_roots,
+                topology_key=self.fingerprint.topology_key,
             )
             object.__setattr__(self, "fact_id", computed)
         return self
@@ -204,6 +302,8 @@ def evaluate_fact_freshness(
         return FactFreshness.ACTIVE, "no active stack filter"
 
     fact_arch = _canonical_arch_family(fact.fingerprint.gpu_arch)
+    if fact_arch in {"common", "all", "generic"}:
+        return FactFreshness.ACTIVE, "arch-independent common capsule"
     active_arch = _canonical_arch_family(active_fingerprint.gpu_arch)
     if fact_arch != active_arch:
         return (
@@ -219,6 +319,22 @@ def evaluate_fact_freshness(
             f"interconnect changed ({f_ic} -> {a_ic})",
         )
 
+    f_topo = fact.fingerprint.topology_key.strip().lower()
+    a_topo = active_fingerprint.topology_key.strip().lower()
+    if f_topo and a_topo and f_topo != a_topo:
+        return (
+            FactFreshness.STALE_NEEDS_REPROBE,
+            f"topology changed ({f_topo} -> {a_topo})",
+        )
+
+    f_sys = fact.fingerprint.system_identity_digest.strip().lower()
+    a_sys = active_fingerprint.system_identity_digest.strip().lower()
+    if f_sys and a_sys and f_sys != a_sys:
+        return (
+            FactFreshness.STALE_NEEDS_REPROBE,
+            f"system identity changed ({f_sys[:8]} -> {a_sys[:8]})",
+        )
+
     for tag_key in sorted(set(fact.fingerprint.runtime_tags) & set(active_fingerprint.runtime_tags)):
         old_val = fact.fingerprint.runtime_tags[tag_key]
         new_val = active_fingerprint.runtime_tags[tag_key]
@@ -228,9 +344,15 @@ def evaluate_fact_freshness(
                 f"runtime `{tag_key}` changed ({old_val} -> {new_val})",
             )
 
-    for rel_path in sorted(
-        set(fact.fingerprint.watched_file_hashes) & set(active_fingerprint.watched_file_hashes)
-    ):
+    tree_scanned = active_fingerprint.runtime_tags.get("target_tree_scanned") == "1"
+    for rel_path in sorted(fact.fingerprint.watched_file_hashes):
+        if rel_path not in active_fingerprint.watched_file_hashes:
+            if tree_scanned:
+                return (
+                    FactFreshness.STALE_NEEDS_REPROBE,
+                    f"watched file `{rel_path}` missing in target tree",
+                )
+            continue
         old_sha = fact.fingerprint.watched_file_hashes[rel_path]
         new_sha = active_fingerprint.watched_file_hashes[rel_path]
         if old_sha != new_sha:
@@ -300,6 +422,50 @@ def distill_facts_from_scout_telemetry(
                 )
             )
 
+    for item in telemetry_payload.get("constructive_recipes") or ():
+        if isinstance(item, Mapping) and item.get("subject_key") and item.get("summary"):
+            _add(
+                DistilledFact(
+                    kind=FactKind.CONSTRUCTIVE_RECIPE,
+                    evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                    subject_key=str(item["subject_key"]),
+                    scope_roots=scope_roots,
+                    summary=sanitize_telemetry_text(str(item["summary"]))[:350],
+                    actionable_rule=sanitize_telemetry_text(
+                        str(item.get("actionable_rule") or item["summary"])
+                    )[:350],
+                    evidence_sha256=evidence_sha256,
+                    source_candidate_ids=cands,
+                    fingerprint=fingerprint,
+                )
+            )
+
+    for item in telemetry_payload.get("multi_op_contentions") or ():
+        if (
+            isinstance(item, Mapping)
+            and item.get("subject_key")
+            and item.get("summary")
+            and item.get("co_resident_subjects")
+        ):
+            peers = tuple(str(x) for x in item["co_resident_subjects"] if str(x).strip())
+            if peers:
+                _add(
+                    DistilledFact(
+                        kind=FactKind.MULTI_OP_CONTENTION,
+                        evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
+                        subject_key=str(item["subject_key"]),
+                        co_resident_subjects=peers,
+                        scope_roots=scope_roots,
+                        summary=sanitize_telemetry_text(str(item["summary"]))[:350],
+                        actionable_rule=sanitize_telemetry_text(
+                            str(item.get("actionable_rule") or item["summary"])
+                        )[:350],
+                        evidence_sha256=evidence_sha256,
+                        source_candidate_ids=cands,
+                        fingerprint=fingerprint,
+                    )
+                )
+
     # 2. Recursive scan for unsupported/error hardware configurations (`{"supported": False, "error": ...}`)
     unsupported_groups: dict[str, str] = {}
 
@@ -307,7 +473,9 @@ def distill_facts_from_scout_telemetry(
         if isinstance(node, Mapping):
             if node.get("supported") is False and "error" in node:
                 subj = _normalize_unsupported_subject(path)
-                err_txt = str(node.get("error") or "unsupported").strip()
+                err_txt = sanitize_telemetry_text(
+                    str(node.get("error") or "unsupported").strip()
+                )
                 unsupported_groups.setdefault(subj, err_txt)
                 return
             for k, v in node.items():
@@ -683,23 +851,28 @@ class FactLedger:
         max_facts: int = 32,
         max_chars: int = 5000,
         promoted_guard_ids: Collection[str] = (),
+        superseded_subjects: Collection[str] = (),
     ) -> EpochCompactionReport:
         """Compact `session_delta.jsonl` into a new `frozen_snapshot.json` epoch with subtractive GC."""
         prev = self.load_frozen_snapshot()
         deltas = self.load_session_deltas()
         guard_set = set(promoted_guard_ids)
+        subject_set = {s.strip() for s in superseded_subjects if s.strip()}
 
         pruned_guards = 0
         dedup_dropped = 0
-        by_key: dict[tuple[str, str, str], DistilledFact] = {}
+        by_key: dict[tuple[str, str, str, str], DistilledFact] = {}
 
         for f in (*prev.facts, *deltas):
-            if f.superseded_by_guard_id and f.superseded_by_guard_id in guard_set:
+            if (f.superseded_by_guard_id and f.superseded_by_guard_id in guard_set) or (
+                f.subject_key in subject_set
+            ):
                 pruned_guards += 1
                 continue
             dedup_key = (
                 f.kind.value,
                 _canonical_arch_family(f.fingerprint.gpu_arch),
+                f.fingerprint.topology_key.strip().lower(),
                 f.subject_key,
             )
             if dedup_key in by_key:

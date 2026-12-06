@@ -27,6 +27,7 @@ class KernelDslTemplate(BaseModel):
     backend: KernelDslBackend
     arch_tag: str
     target_op_family: str
+    primitive_id: str | None = None
     max_registers_per_thread: int = Field(default=240, ge=32, le=256)
     max_spill_bytes: int = Field(default=0, ge=0)
     max_shared_mem_bytes: int = Field(default=98304, ge=0)
@@ -105,6 +106,98 @@ BUILTIN_KERNEL_DSL_TEMPLATES: dict[str, KernelDslTemplate] = {
             "        with T.Kernel(1, threads=128):\n"
             "            T.gemm(A, B, C, clear_accum=True)\n"
             "    return main\n"
+        ),
+    ),
+    "sm120_fp8_block128_gemm_triton": KernelDslTemplate(
+        template_id="sm120_fp8_block128_gemm_triton",
+        backend=KernelDslBackend.TRITON,
+        arch_tag="sm_120a",
+        target_op_family="attn_qkv_o_proj",
+        primitive_id="gemm.fp8_e4m3_block128.bf16_out",
+        max_registers_per_thread=224,
+        max_spill_bytes=0,
+        max_shared_mem_bytes=98304,
+        required_static_tokens=("@triton.jit", "tl.dot", "tl.int64"),
+        forbidden_tokens=("@triton.autotune", ".item()"),
+        ptxas_compile_flags=("-v", "--gpu-name=sm_120a"),
+        skeleton_code=(
+            "import triton\nimport triton.language as tl\n\n"
+            "@triton.jit\n"
+            "def fp8_block128_matmul_kernel(a_ptr, a_s_ptr, b_ptr, b_s_ptr, c_ptr, M, N: tl.constexpr, K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):\n"
+            "    pid_m = tl.program_id(0).to(tl.int64)\n"
+            "    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)\n"
+            "    # 128-element per-token activation x 128x128 weight block-scale FP8 GEMM\n"
+            "    tl.dot(acc.to(tl.bfloat16), acc.to(tl.bfloat16))\n"
+        ),
+    ),
+    "sm120_rmsnorm_gemma_triton": KernelDslTemplate(
+        template_id="sm120_rmsnorm_gemma_triton",
+        backend=KernelDslBackend.TRITON,
+        arch_tag="sm_120a",
+        target_op_family="epilogue_norm_quant",
+        primitive_id="norm.rmsnorm_gemma_unit_offset",
+        max_registers_per_thread=128,
+        max_spill_bytes=0,
+        max_shared_mem_bytes=65536,
+        required_static_tokens=("@triton.jit", "1.0 +", "tl.int64"),
+        forbidden_tokens=("@triton.autotune", ".item()"),
+        ptxas_compile_flags=("-v", "--gpu-name=sm_120a"),
+        skeleton_code=(
+            "import triton\nimport triton.language as tl\n\n"
+            "@triton.jit\n"
+            "def rmsnorm_gemma_unit_offset_kernel(x_ptr, w_ptr, out_ptr, stride, eps, N: tl.constexpr, BLOCK_N: tl.constexpr):\n"
+            "    row = tl.program_id(0).to(tl.int64)\n"
+            "    cols = tl.arange(0, BLOCK_N)\n"
+            "    x = tl.load(x_ptr + row * stride + cols, mask=cols < N, other=0.0).to(tl.float32)\n"
+            "    w = tl.load(w_ptr + cols, mask=cols < N, other=0.0).to(tl.float32)\n"
+            "    y = (x * tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)) * (1.0 + w)\n"
+            "    tl.store(out_ptr + row * stride + cols, y.to(tl.bfloat16), mask=cols < N)\n"
+        ),
+    ),
+    "sm120_rmsnorm_t5_triton": KernelDslTemplate(
+        template_id="sm120_rmsnorm_t5_triton",
+        backend=KernelDslBackend.TRITON,
+        arch_tag="sm_120a",
+        target_op_family="epilogue_norm_quant",
+        primitive_id="norm.rmsnorm_t5_bf16_mul",
+        max_registers_per_thread=128,
+        max_spill_bytes=0,
+        max_shared_mem_bytes=65536,
+        required_static_tokens=("@triton.jit", "tl.bfloat16", "tl.int64"),
+        forbidden_tokens=("@triton.autotune", ".item()"),
+        ptxas_compile_flags=("-v", "--gpu-name=sm_120a"),
+        skeleton_code=(
+            "import triton\nimport triton.language as tl\n\n"
+            "@triton.jit\n"
+            "def rmsnorm_t5_bf16_mul_kernel(x_ptr, w_ptr, out_ptr, stride, eps, N: tl.constexpr, BLOCK_N: tl.constexpr):\n"
+            "    row = tl.program_id(0).to(tl.int64)\n"
+            "    cols = tl.arange(0, BLOCK_N)\n"
+            "    x = tl.load(x_ptr + row * stride + cols, mask=cols < N, other=0.0).to(tl.float32)\n"
+            "    w = tl.load(w_ptr + cols, mask=cols < N, other=0.0).to(tl.bfloat16)\n"
+            "    norm_bf16 = (x * tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)).to(tl.bfloat16)\n"
+            "    tl.store(out_ptr + row * stride + cols, norm_bf16 * w, mask=cols < N)\n"
+        ),
+    ),
+    "sm120_mla_absorbed_decode_triton": KernelDslTemplate(
+        template_id="sm120_mla_absorbed_decode_triton",
+        backend=KernelDslBackend.TRITON,
+        arch_tag="sm_120a",
+        target_op_family="sparse_attn",
+        primitive_id="attn.mla_absorbed_latent",
+        max_registers_per_thread=240,
+        max_spill_bytes=0,
+        max_shared_mem_bytes=98304,
+        required_static_tokens=("@triton.jit", "tl.int64", "tl.exp"),
+        forbidden_tokens=("@triton.autotune", ".item()"),
+        ptxas_compile_flags=("-v", "--gpu-name=sm_120a", "--maxrregcount=240"),
+        skeleton_code=(
+            "import triton\nimport triton.language as tl\n\n"
+            "@triton.jit\n"
+            "def mla_absorbed_decode_kernel(q_nope_ptr, q_rot_ptr, kv_cache_ptr, out_ptr, sm_scale, KV_LORA: tl.constexpr, D_ROPE: tl.constexpr):\n"
+            "    seq = tl.program_id(0).to(tl.int64)\n"
+            "    m_i = -float('inf') + seq * 0.0\n"
+            "    p = tl.exp(m_i - m_i)\n"
+            "    tl.store(out_ptr + seq, p.to(tl.bfloat16))\n"
         ),
     ),
     "sm120_hy4_ihc_collapse_triton": KernelDslTemplate(
