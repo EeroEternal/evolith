@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from enum import Enum
+import fnmatch
 import hashlib
 import json
 from pathlib import Path
@@ -1026,8 +1027,8 @@ class FactLedger:
         by_key: dict[tuple[str, str, str, str], DistilledFact] = {}
 
         for f in (*prev.facts, *deltas):
-            if (f.superseded_by_guard_id and f.superseded_by_guard_id in guard_set) or (
-                f.subject_key in subject_set
+            if (f.superseded_by_guard_id and f.superseded_by_guard_id in guard_set) or any(
+                fnmatch.fnmatchcase(f.subject_key.strip(), pat) for pat in subject_set
             ):
                 pruned_guards += 1
                 continue

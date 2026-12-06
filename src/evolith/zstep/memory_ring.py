@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import re
 
 from evolith.core.knowledge import FactLedger, InvalidationFingerprint
 from evolith.core.knowledge_packs import render_knowledge_packs_with_ids
@@ -49,6 +50,34 @@ def _extract_markdown_section(path: Path, heading_prefix: str) -> str:
                 continue
             captured.append(line)
     return "\n".join(captured).strip()
+
+
+_VLLM_TAG_RE = re.compile(r"vllm[^:]*:v?(\d+\.\d+(?:\.\d+)?)", re.IGNORECASE)
+_TRITON_TAG_RE = re.compile(r"triton[-_:]?v?(\d+\.\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def infer_runtime_tags_from_task(
+    image: str = "",
+    *,
+    gpu_arch: str = "",
+    extra_tags: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Infer stack version `runtime_tags` (`vllm`, `triton`, `backend`) from container image / arch."""
+    tags: dict[str, str] = {}
+    if image:
+        m_vllm = _VLLM_TAG_RE.search(image)
+        if m_vllm is not None:
+            tags["vllm"] = m_vllm.group(1)
+        m_triton = _TRITON_TAG_RE.search(image)
+        if m_triton is not None:
+            tags["triton"] = m_triton.group(1)
+    if "sail" in gpu_arch.strip().lower() or "ppu" in gpu_arch.strip().lower():
+        tags["backend"] = "sail"
+    if extra_tags:
+        for k, v in extra_tags.items():
+            if k.strip() and v.strip():
+                tags[k.strip()] = v.strip()
+    return tags
 
 
 def build_zstep_invalidation_fingerprint(

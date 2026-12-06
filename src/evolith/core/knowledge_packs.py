@@ -16,6 +16,7 @@ contracts (`guards.json`), replacing handwritten `memory/facts/*.md` prose cards
 from __future__ import annotations
 
 from collections.abc import Sequence
+import fnmatch
 import hashlib
 import json
 from pathlib import Path
@@ -205,20 +206,21 @@ def prune_superseded_facts_for_guards(
     facts: Sequence[DistilledFact],
     guards: Sequence[DeclarativeGuardSpec],
 ) -> tuple[list[DistilledFact], list[str]]:
-    """Drop Ring-2 facts already enforced by promoted Ring-1 guards (`supersedes_fact_subjects`)."""
+    """Drop Ring-2 facts already enforced by promoted Ring-1 guards (`supersedes_fact_subjects`, exact or glob)."""
     superseded_ids = {g.rule_id for g in guards}
-    superseded_subjects = {
+    superseded_patterns = tuple(
         subj.strip()
         for g in guards
         for subj in g.supersedes_fact_subjects
         if subj.strip()
-    }
+    )
     kept: list[DistilledFact] = []
     pruned_ids: list[str] = []
     for fact in facts:
+        subj = fact.subject_key.strip()
         if (
             (fact.superseded_by_guard_id and fact.superseded_by_guard_id in superseded_ids)
-            or fact.subject_key.strip() in superseded_subjects
+            or any(fnmatch.fnmatchcase(subj, pat) for pat in superseded_patterns)
         ):
             pruned_ids.append(fact.fact_id)
             continue
@@ -335,12 +337,12 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
             except Exception as exc:
                 violations.append(f"[Evolith-GuardDSL-12] {rel_guards}: invalid guard registry ({exc})")
 
-        superseded_subjects = {
-            subj.strip(): g.rule_id
+        superseded_patterns = tuple(
+            (subj.strip(), g.rule_id)
             for g in pack_guards
             for subj in g.supersedes_fact_subjects
             if subj.strip()
-        }
+        )
         facts_path = pack_dir / FACTS_JSONL_FILENAME
         if facts_path.is_file():
             raw_text = facts_path.read_text(encoding="utf-8")
@@ -369,11 +371,18 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                         "breaks deterministic capsule deduplication | "
                         "Fix: re-export via `export_facts_to_knowledge_pack`."
                     )
-                if fact.subject_key.strip() in superseded_subjects:
-                    guard_id = superseded_subjects[fact.subject_key.strip()]
+                matched_guard_id = next(
+                    (
+                        gid
+                        for pat, gid in superseded_patterns
+                        if fnmatch.fnmatchcase(fact.subject_key.strip(), pat)
+                    ),
+                    None,
+                )
+                if matched_guard_id is not None:
                     violations.append(
                         f"[Evolith-KDG-10] {rel_facts}:{lineno}: fact `{fact.subject_key}` is already enforced "
-                        f"by Ring-1 guard `{guard_id}` | redundant Ring-2 prose wastes APC prompt budget | "
+                        f"by Ring-1 guard `{matched_guard_id}` | redundant Ring-2 prose wastes APC prompt budget | "
                         "Fix: re-export via `export_facts_to_knowledge_pack(..., active_guards=...)` to apply subtractive GC."
                     )
                 seen_ids.append(fact.fact_id)

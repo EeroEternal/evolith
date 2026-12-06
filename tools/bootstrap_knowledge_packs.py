@@ -549,9 +549,9 @@ def build_sm120_guards() -> list[DeclarativeGuardSpec]:
             negative_good_snippet="stream = torch.cuda.Stream(priority=-1)",
             source_failure_ids=("r7-green-ctx",),
             supersedes_fact_subjects=(
-                "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_8_148",
-                "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_16_140",
-                "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_24_132",
+                "*green_split_8_148",
+                "*green_split_16_140",
+                "*green_split_24_132",
             ),
             saved_gpu_hours_estimate=1.8,
         ),

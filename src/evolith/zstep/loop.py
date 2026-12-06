@@ -63,6 +63,7 @@ from evolith.zstep.gates import (
 )
 from evolith.zstep.memory_ring import (
     build_zstep_invalidation_fingerprint,
+    infer_runtime_tags_from_task,
     load_memory_ring_with_ids,
     load_session_knowledge_delta,
 )
@@ -320,6 +321,9 @@ class ZStepRSILoop:
             interconnect=hw.interconnect,
             topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
             watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
+            runtime_tags=infer_runtime_tags_from_task(
+                task.image, gpu_arch=hw.gpu_arch
+            ),
         )
         try:
             mf_prims = get_model_family(task.model_type).primitive_ids
@@ -704,6 +708,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         gpu_arch=hw.gpu_arch,
                         interconnect=hw.interconnect,
                         topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+                        runtime_tags=infer_runtime_tags_from_task(
+                            eff_task.image, gpu_arch=hw.gpu_arch
+                        ),
                     ),
                     model_family=eff_task.model_type,
                     primitive_id=str(cand_row.get("primitive_id") or "") or None,
@@ -1504,7 +1511,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             candidate_dir,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
+            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
             watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
+            runtime_tags=infer_runtime_tags_from_task(
+                active_task.image, gpu_arch=hw.gpu_arch
+            ),
         )
         facts = distill_facts_from_scout_telemetry(
             payload,
@@ -1534,6 +1545,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             eff_task.upstream_dir if eff_task.upstream_dir.is_dir() else None,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
+            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+            runtime_tags=infer_runtime_tags_from_task(
+                eff_task.image, gpu_arch=hw.gpu_arch
+            ),
         )
         niche = str(cand_row.get("niche_key") or "(plane=auto,target=deepseek_v41)")
         distilled = []
@@ -1572,6 +1587,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
+            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+            runtime_tags=infer_runtime_tags_from_task(
+                self.task.image, gpu_arch=hw.gpu_arch
+            ),
         )
         ledger = FactLedger(self.task.knowledge_dir)
         two_strike_facts = distill_facts_from_two_strike_niches(
