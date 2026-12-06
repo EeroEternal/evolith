@@ -214,6 +214,15 @@ register_model_family(
             v_head_dim=256,
             has_compressed_kv_latent=True,
         ),
+        primitive_ids=(
+            "gemm.fp8_e4m3_block128.bf16_out",
+            "gemm.grouped_moe_fp8_e4m3_block128.bf16_out",
+            "norm.rmsnorm_t5_bf16_mul",
+            "rope.interleaved_fp32_pairs",
+            "attn.mla_absorbed_gated_sink",
+            "hc4.widen_streams_4x",
+            "hc4.ihc_sigmoid",
+        ),
     )
 )
 
