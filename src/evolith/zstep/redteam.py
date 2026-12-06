@@ -12,6 +12,7 @@ from evolith.core.guard_dsl import (
     evaluate_guard_on_patch,
     load_distilled_guards,
 )
+from evolith.core.knowledge_packs import load_knowledge_pack_guards
 from evolith.core.patch_safety import (
     SEVEN_BOUNDARY_CATEGORIES,
     PatchStats,
@@ -345,15 +346,26 @@ def scan_distilled_guards(
 
 
 def _load_active_distilled_guards(task: ZStepRSITask) -> tuple[DeclarativeGuardSpec, ...]:
+    hw_arch = task.resolved_hardware_profile().gpu_arch
     merged: dict[str, DeclarativeGuardSpec] = {}
+
+    # 1. Load Git-tracked immutable repository contracts first (cannot be overwritten by local `.evolith` state).
+    for g in load_knowledge_pack_guards(task.project_root, hardware_arch=hw_arch):
+        merged[g.rule_id] = g
+
     contract_file = (
         Path(__file__).resolve().parent / "contracts" / DISTILLED_GUARDS_FILENAME
     )
-    for path in (contract_file, task.distilled_guards_path):
-        if path.is_file():
-            reg = load_distilled_guards(path)
-            for g in reg.guards:
-                merged[g.rule_id] = g
+    if contract_file.is_file():
+        for g in load_distilled_guards(contract_file).guards:
+            if g.applies_to_arch(hw_arch):
+                merged.setdefault(g.rule_id, g)
+
+    # 2. Append local session-promoted guards without overwriting tracked repository rules.
+    if task.distilled_guards_path.is_file():
+        for g in load_distilled_guards(task.distilled_guards_path).guards:
+            if g.applies_to_arch(hw_arch):
+                merged.setdefault(g.rule_id, g)
     return tuple(merged.values())
 
 

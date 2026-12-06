@@ -1530,6 +1530,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         )
         compaction = ledger.compact_epoch(
             promoted_guard_ids=promo_report.promoted_rule_ids,
+            superseded_subjects=promo_report.superseded_fact_subjects,
         )
         (self.task.state_dir / "knowledge-compaction-report.json").write_text(
             compaction.model_dump_json(indent=2) + "\n",

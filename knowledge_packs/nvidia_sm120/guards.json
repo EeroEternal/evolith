@@ -1,0 +1,159 @@
+{
+  "schema_version": "evolith.guard_registry.v1",
+  "guards": [
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-PYTORCH-INT64-IDX-01",
+      "category": "indices_offsets",
+      "gpu_arch": null,
+      "file_globs": [
+        "worker/zstep_worker/**/*.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\.(?:index_copy_|index_select|index_add_)\\s*\\([^#\\n]*\\b(?:slot_ids_gpu|out_tokens_gpu|comp_bt_gpu)\\b",
+      "unless_accompanied_by": "\\.(?:to\\s*\\(\\s*(?:dtype\\s*=\\s*)?torch\\.(?:int64|long)|long\\s*\\(\\s*\\))",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "PyTorch index operation called with uncast int32 GPU index tensor",
+      "why_it_fails": "CUDA `index_copy_`/`index_select`/`index_add_` require `torch.int64` indices and abort at runtime",
+      "canonical_fix": "Cast the index tensor explicitly with `.to(torch.int64)` before indexing",
+      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_snippet": "self.buf.index_copy_(0, self.slot_ids_gpu[:n], src)",
+      "negative_good_snippet": "self.buf.index_copy_(0, self.slot_ids_gpu[:n].to(torch.int64), src)",
+      "source_failure_ids": [
+        "g0004"
+      ],
+      "supersedes_fact_subjects": [],
+      "saved_gpu_hours_estimate": 2.5
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-PYTORCH-WHERE-OUT-01",
+      "category": "value_ranges",
+      "gpu_arch": null,
+      "file_globs": [
+        "worker/zstep_worker/**/*.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\btorch\\.where\\s*\\([^;\\n]*,\\s*-?\\d+(?:\\.\\d+)?\\s*,\\s*out\\s*=",
+      "unless_accompanied_by": null,
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "`torch.where(..., scalar, out=...)` called with a Python numeric literal",
+      "why_it_fails": "PyTorch's `where(..., out=)` C++ overload requires Tensor operands and raises TypeError on scalars",
+      "canonical_fix": "Pass a pre-allocated zero/constant GPU Tensor operand when using `out=`",
+      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_snippet": "torch.where(mask, x, 0, out=buf)",
+      "negative_good_snippet": "torch.where(mask, x, self.zero_scalar_gpu, out=buf)",
+      "source_failure_ids": [
+        "g0011"
+      ],
+      "supersedes_fact_subjects": [],
+      "saved_gpu_hours_estimate": 1.2
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-SM120-GREEN-COOP-01",
+      "category": "execution_context",
+      "gpu_arch": "sm120",
+      "file_globs": [
+        "worker/zstep_worker/**/*.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\b(?:cuGreenCtxCreate|cuDevSmResourceSplitByCount|green_split_\\d+_\\d+)\\b",
+      "unless_accompanied_by": "\\bdisable_persistent_coop_moe\\b",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "SM-partitioned CUDA Green Context on full-chip cooperative persistent stream",
+      "why_it_fails": "156-SM/170-SM persistent cooperative kernels (`tp_moe_dynamic_launch`) fail with CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE (720) on reduced-SM Green Contexts",
+      "canonical_fix": "Use single-stream CUDA PDL overlap on the full-SM primary context instead of SM partitioning",
+      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_snippet": "ctx = cuGreenCtxCreate(sm_resource, flags=0)",
+      "negative_good_snippet": "stream = torch.cuda.Stream(priority=-1)",
+      "source_failure_ids": [
+        "r7-green-ctx"
+      ],
+      "supersedes_fact_subjects": [
+        "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_8_148",
+        "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_16_140",
+        "scout_unsupported.exp3_green_ctx_sm_split.pxb4k_green_split_24_132"
+      ],
+      "saved_gpu_hours_estimate": 1.8
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-SM120-UNALIGNED-BT-01",
+      "category": "indices_offsets",
+      "gpu_arch": "sm120",
+      "file_globs": [
+        "worker/zstep_worker/**/*.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\bself\\.comp_bt_gpu\\s*\\[\\s*[A-Za-z_][A-Za-z0-9_]*\\s*:",
+      "unless_accompanied_by": "%\\s*4\\s*==\\s*0|_tbo_comp_bt_gpu",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Unaligned row slice into int32 `self.comp_bt_gpu[start:end]`",
+      "why_it_fails": "4-byte rows sliced at `start % 4 != 0` break 16-byte pointer alignment and trigger runtime Triton JIT recompilations (`TRITON_RECOMPILATIONS > 0`)",
+      "canonical_fix": "Use pre-allocated 16-byte-aligned `self._tbo_comp_bt_gpu[u][:u_reqs]` or enforce `start % 4 == 0`",
+      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_snippet": "sub_bt = self.comp_bt_gpu[r_start:r_end]",
+      "negative_good_snippet": "sub_bt = self._tbo_comp_bt_gpu[u][:u_reqs]",
+      "source_failure_ids": [
+        "g0003"
+      ],
+      "supersedes_fact_subjects": [
+        "unaligned_comp_bt_gpu_slice"
+      ],
+      "saved_gpu_hours_estimate": 1.75
+    }
+  ]
+}
