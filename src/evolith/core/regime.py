@@ -130,6 +130,7 @@ class WorkloadRegime(BaseModel):
     physical_rows: int | None = Field(default=None, ge=1)
     prefill_chunk_tokens: int | None = Field(default=None, ge=1)
     comm_green_ctx_sms: int | None = Field(default=None, ge=0)
+    island_role: str = "colocated"  # "colocated" | "prefill" | "decode" | "kv_transfer"
 
     def effective_physical_rows(self) -> int:
         """Return actual physical rows (`P <= B * W` under confidence pruning, or `batch_tokens`)."""
@@ -223,6 +224,23 @@ class MultiRegimeLedger:
         supported.sort(key=lambda s: s.weighted_share, reverse=True)
         gaps.sort(key=lambda s: s.weighted_share, reverse=True)
         return supported, gaps
+
+    def rank_targets_by_island(
+        self,
+        *,
+        blocked_niches: set[str] | None = None,
+    ) -> dict[str, tuple[list[MultiRegimeTargetScore], list[MultiRegimeTargetScore]]]:
+        """Partition regimes by `island_role` so disaggregated Prefill & Decode pools rank targets independently."""
+        by_role: dict[str, list[WorkloadRegime]] = {}
+        for reg in self.regimes.values():
+            by_role.setdefault(reg.island_role, []).append(reg)
+        out: dict[str, tuple[list[MultiRegimeTargetScore], list[MultiRegimeTargetScore]]] = {}
+        for role, role_regimes in sorted(by_role.items()):
+            role_ids = {r.regime_id for r in role_regimes}
+            role_entries = [e for e in self.entries if e.regime_id in role_ids]
+            sub_ledger = MultiRegimeLedger(role_regimes, role_entries)
+            out[role] = sub_ledger.rank_targets(blocked_niches=blocked_niches)
+        return out
 
 
 class BackendCellMeasurement(BaseModel):
