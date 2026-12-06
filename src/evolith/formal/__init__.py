@@ -8,6 +8,16 @@ from evolith.formal.diff_harness import (
     find_cpp_compiler,
     shrink_failing_input,
 )
+from evolith.formal.primitives import (
+    BUILTIN_LAYOUT_SPECIALIZATIONS,
+    BUILTIN_PRIMITIVE_ALGEBRAS,
+    LayoutSpecializationSpec,
+    PrimitiveAlgebraSpec,
+    PrimitiveHandshakeReport,
+    get_primitive_algebra,
+    list_specializations_for_primitive,
+    verify_zstep_primitive_handshake,
+)
 from evolith.formal.ptx_safety import (
     PtxHazardKind,
     PtxSafetyFinding,
@@ -48,6 +58,8 @@ from evolith.formal.types import (
 )
 
 __all__ = [
+    "BUILTIN_LAYOUT_SPECIALIZATIONS",
+    "BUILTIN_PRIMITIVE_ALGEBRAS",
     "ClauseResult",
     "ExplicitStateBFSResult",
     "FormalInconclusiveError",
@@ -55,8 +67,11 @@ __all__ = [
     "FormalVerificationReport",
     "FormalViolationError",
     "HistoricalCandidateRow",
+    "LayoutSpecializationSpec",
     "MutantCalibrationRow",
     "MutationCalibrationReport",
+    "PrimitiveAlgebraSpec",
+    "PrimitiveHandshakeReport",
     "PtxHazardKind",
     "PtxSafetyFinding",
     "PtxSafetyReport",
@@ -75,11 +90,14 @@ __all__ = [
     "extract_c_fn_body",
     "find_cpp_compiler",
     "find_z3_binary",
+    "get_primitive_algebra",
     "higham_gamma",
+    "list_specializations_for_primitive",
     "run_z3_smt2",
     "shrink_failing_input",
     "strip_cpp_comments",
     "tree_sha256",
     "verify_ring0_spec_immutability",
     "verify_tensorlean_proof_bundle",
+    "verify_zstep_primitive_handshake",
 ]

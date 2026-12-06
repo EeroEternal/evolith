@@ -95,6 +95,12 @@ class TensorLeanToleranceSpec(BaseModel):
         "fp64", "fp32", "tf32", "fp16", "bf16", "fp8_e4m3", "fp8_e5m2", "nvfp4_e2m1"
     ] = "bf16"
     accumulate_dtype: Literal["fp32", "fp16", "bf16"] = "fp32"
+    output_dtype: Literal[
+        "fp64", "fp32", "tf32", "fp16", "bf16", "fp8_e4m3", "fp8_e5m2", "nvfp4_e2m1"
+    ] | None = None
+    quantization_origin: Literal["post_hoc_downcast", "native_checkpoint"] = (
+        "post_hoc_downcast"
+    )
     reduction_depth: int = Field(default=128, ge=1)
     max_rel_err: float = Field(default=2.0**-7, ge=0.0)
     max_abs_err: float = Field(default=1e-3, ge=0.0)
@@ -107,6 +113,7 @@ class TensorLeanFiveTupleSpec(BaseModel):
 
     spec_id: str
     namespace: str = "Evolith.ZStep"
+    symbolic_dims: tuple[str, ...] = ()
     in_type_decl: str
     out_type_decl: str = "Unit"
     state_type_decl: str = "Unit"
@@ -122,19 +129,31 @@ class TensorLeanFiveTupleSpec(BaseModel):
         `spec_layout_lean` is intentionally excluded so candidate kernels can evolve physical
         tiling/shared-memory layouts while preserving exact mathematical equivalence.
         """
-        payload = json.dumps(
-            {
-                "spec_id": self.spec_id,
-                "in_type_decl": self.in_type_decl,
-                "out_type_decl": self.out_type_decl,
-                "state_type_decl": self.state_type_decl,
-                "requires_lean": self.requires_lean.strip(),
-                "spec_math_lean": self.spec_math_lean.strip(),
-                "spec_mut_lean": self.spec_mut_lean.strip(),
-                "spec_tol": self.spec_tol.model_dump(mode="json"),
-            },
-            sort_keys=True,
-        ).encode("utf-8")
+        tol_dict: dict[str, Any] = {
+            "dtype": self.spec_tol.dtype,
+            "accumulate_dtype": self.spec_tol.accumulate_dtype,
+            "reduction_depth": self.spec_tol.reduction_depth,
+            "max_rel_err": self.spec_tol.max_rel_err,
+            "max_abs_err": self.spec_tol.max_abs_err,
+        }
+        if self.spec_tol.output_dtype is not None:
+            tol_dict["output_dtype"] = self.spec_tol.output_dtype
+        if self.spec_tol.quantization_origin != "post_hoc_downcast":
+            tol_dict["quantization_origin"] = self.spec_tol.quantization_origin
+
+        raw_obj: dict[str, Any] = {
+            "spec_id": self.spec_id,
+            "in_type_decl": self.in_type_decl,
+            "out_type_decl": self.out_type_decl,
+            "state_type_decl": self.state_type_decl,
+            "requires_lean": self.requires_lean.strip(),
+            "spec_math_lean": self.spec_math_lean.strip(),
+            "spec_mut_lean": self.spec_mut_lean.strip(),
+            "spec_tol": tol_dict,
+        }
+        if self.symbolic_dims:
+            raw_obj["symbolic_dims"] = list(self.symbolic_dims)
+        payload = json.dumps(raw_obj, sort_keys=True).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
 
@@ -222,15 +241,21 @@ def emit_tensorlean_spec_module(
         "open Spec",
         "",
     ]
+    layout_lean_expr = "none"
     if layout_block:
         lines.extend([layout_block.rstrip(), ""])
+        m_def = re.search(r"\bdef\s+([A-Za-z_][A-Za-z0-9_]*)\b", layout_block)
+        if m_def is not None:
+            layout_lean_expr = f"some {m_def.group(1)}"
+        else:
+            layout_lean_expr = f"some ({layout_block.strip()})"
     lines.extend(
         [
             f"def spec_{safe_id} : KernelSpec ({spec.in_type_decl}) ({spec.out_type_decl}) ({spec.state_type_decl}) where",
             f"  Pre := {spec.requires_lean}",
             f"  f_machine := {spec.spec_mut_lean}",
             f"  f_math := {spec.spec_math_lean}",
-            "  Layout := none",
+            f"  Layout := {layout_lean_expr}",
             "",
             f"end {spec.namespace}",
             "",
@@ -251,20 +276,23 @@ def classify_precision_track_from_spec_tol(
     tol: TensorLeanToleranceSpec,
 ) -> tuple[PrecisionTrack, str]:
     """Classify `TensorLeanToleranceSpec` into `LOSSLESS` vs `CALIBRATED_LOSSY` (`[Evolith-TL-03]`)."""
-    if tol.dtype in {"fp8_e4m3", "fp8_e5m2", "nvfp4_e2m1", "tf32"}:
+    sub_bf16 = {"fp8_e4m3", "fp8_e5m2", "nvfp4_e2m1", "tf32"}
+    if tol.dtype in sub_bf16 and tol.quantization_origin != "native_checkpoint":
         return (
             PrecisionTrack.CALIBRATED_LOSSY,
-            f"[Evolith-TL-03] `spec_tol.dtype={tol.dtype}` uses sub-BF16/TF32 quantization "
+            f"[Evolith-TL-03] `spec_tol.dtype={tol.dtype}` uses post-hoc sub-BF16/TF32 quantization "
             "-> routed to `PrecisionTrack.CALIBRATED_LOSSY`.",
         )
-    u_out = _UNIT_ROUNDOFF[tol.dtype]
+    eff_out_dtype = tol.output_dtype or ("bf16" if tol.dtype in sub_bf16 else tol.dtype)
+    u_out = _UNIT_ROUNDOFF[eff_out_dtype]
     u_acc = _UNIT_ROUNDOFF[tol.accumulate_dtype]
     # Output cast roundoff `u_out` + FP32/FP16 reduction roundoff `gamma_k(u_acc)` with 2x FMA slack:
     lossless_rel_ceiling = 2.0 * (u_out + higham_gamma(tol.reduction_depth, u_acc))
     if tol.max_rel_err <= lossless_rel_ceiling:
         return (
             PrecisionTrack.LOSSLESS,
-            f"spec_tol.max_rel_err={tol.max_rel_err:.6g} <= associative envelope {lossless_rel_ceiling:.6g} ({tol.dtype})",
+            f"spec_tol.max_rel_err={tol.max_rel_err:.6g} <= associative envelope {lossless_rel_ceiling:.6g} "
+            f"(dtype={tol.dtype}, origin={tol.quantization_origin}, out={eff_out_dtype})",
         )
     return (
         PrecisionTrack.CALIBRATED_LOSSY,
@@ -328,9 +356,22 @@ def verify_tensorlean_proof_bundle(
         )
 
     bound_ptx_hashes: dict[str, str] = {}
+    expected_ring0_sha = (
+        ring0_spec.compute_ring0_math_sha256() if ring0_spec is not None else ""
+    )
+    ring0_comment_re = re.compile(r"Ring-0 Math SHA-256:\s*`([0-9a-f]{64})`")
     for lf in lean_files:
         raw = lf.read_text(encoding="utf-8", errors="replace")
         rel = lf.relative_to(proof_root).as_posix()
+        if expected_ring0_sha:
+            for m_sha in ring0_comment_re.finditer(raw):
+                if m_sha.group(1) != expected_ring0_sha:
+                    violations.append(
+                        f"[Evolith-TL-01] `{rel}` binds Ring-0 Math SHA-256 `{m_sha.group(1)[:12]}` "
+                        f"!= expected `{expected_ring0_sha[:12]}` (`{ring0_spec.spec_id if ring0_spec else ''}`) "
+                        "| proof bundle attempted to mutate or swap the frozen Ring-0 mathematical spec "
+                        "| Fix: keep the canonical Ring-0 specification intact."
+                    )
         stripped = _strip_lean_comments(raw)
 
         bad_imp = _FORBIDDEN_IMPORTS_RE.search(stripped)

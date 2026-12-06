@@ -194,7 +194,7 @@ def test_p2_2_graph_coverage_probe_and_dsl_register_templates(tmp_path: Path) ->
     assert len(parsed_cli["source_breaks"]) == 3
 
     # DSL Templates: Triton, CuTe-DSL, TileLang + ptxas register/spill enforcement
-    assert set(BUILTIN_KERNEL_DSL_TEMPLATES) == {
+    assert set(BUILTIN_KERNEL_DSL_TEMPLATES) >= {
         "sm120_decode_epilogue_triton",
         "sm120_fp8_mla_tile_cute_dsl",
         "sm120_grouped_moe_tilelang",

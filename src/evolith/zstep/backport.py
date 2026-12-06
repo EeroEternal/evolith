@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from evolith.formal.primitives import get_primitive_algebra
 from evolith.formal.ptx_safety import audit_ptx_safety
 from evolith.formal.tensorlean import verify_tensorlean_proof_bundle
 from evolith.zstep.archive import ZStepArchive
@@ -34,6 +35,8 @@ class VerifiedKernelBackportBundle(BaseModel):
     upstream_sha: str
     target_engine: BackportTargetEngine
     gpu_arch: str
+    primitive_id: str = ""
+    ring0_math_sha256: str = ""
     kernel_files: tuple[str, ...]
     verified_geomean_gain_pct: float
     parity_exact_match: Literal[1.0] = 1.0
@@ -162,6 +165,7 @@ def export_verified_kernel_backport(
     output_dir: Path | None = None,
     ptx_path: Path | None = None,
     tensorlean_proof_dir: Path | None = None,
+    primitive_id: str | None = None,
     run_lake_build: bool = False,
 ) -> VerifiedKernelBackportBundle:
     """Export an `ACCEPTED` 100%-lossless kernel candidate to a vLLM or SGLang backport bundle."""
@@ -228,10 +232,23 @@ def export_verified_kernel_backport(
             "z3_used": ptx_rep.z3_used,
         }
 
+    resolved_prim_id = (primitive_id or str(row.get("primitive_id") or "")).strip()
+    ring0_spec = None
+    ring0_sha = ""
+    if resolved_prim_id:
+        alg = get_primitive_algebra(resolved_prim_id)
+        ring0_spec = alg.tensorlean_spec
+        ring0_sha = alg.ring0_math_sha256
+        formal_attestation["primitive_algebra"] = {
+            "primitive_id": resolved_prim_id,
+            "ring0_math_sha256": ring0_sha,
+        }
+
     if resolved_proof_dir is not None:
         tl_rep = verify_tensorlean_proof_bundle(
             resolved_proof_dir,
             expected_ptx_sha256=ptx_sha,
+            ring0_spec=ring0_spec,
             run_lake_build=run_lake_build,
         )
         if not tl_rep.passed:
@@ -259,6 +276,9 @@ def export_verified_kernel_backport(
         "kernel_files": list(kernel_files),
         "patch_sha256": patch_sha,
     }
+    if resolved_prim_id:
+        manifest["primitive_id"] = resolved_prim_id
+        manifest["ring0_math_sha256"] = ring0_sha
     if formal_attestation:
         manifest["formal_safety_attestation"] = formal_attestation
     stub_code = _render_adapter_stub(
@@ -287,6 +307,8 @@ def export_verified_kernel_backport(
         upstream_sha=upstream_sha,
         target_engine=target_engine,
         gpu_arch=gpu_arch,
+        primitive_id=resolved_prim_id,
+        ring0_math_sha256=ring0_sha,
         kernel_files=kernel_files,
         verified_geomean_gain_pct=round(gain_pct, 4),
         patch_sha256=patch_sha,
