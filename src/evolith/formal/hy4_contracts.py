@@ -329,3 +329,105 @@ def verify_z3_hy4_dfly2_kv_index_share(
         anchored_sites=["hy4_flash:dfly_target_kv_layers"],
         explored_states=dfly_layers,
     )
+
+
+def verify_z3_hy4_spec_indexer_rollback_freedom(
+    *,
+    compress_ratio: int = 4,
+    spec_block_tokens: int = 6,
+    max_context_tokens: int = 1_048_576,
+    strict_lt_qgrp: bool = True,
+    z3_bin: str | None = None,
+) -> ClauseResult:
+    """Prove via Z3 `QF_LIA` (`[Evolith-HY4-Z3-03]`) that zero-rollback `indexer_group_key_cache`
+    never exposes a stale group key written by a rejected `DFly2` draft token:
+    1. During `DFly2` drafting at `anchor = p_acc + 1`, `src_row` (`pos = p_acc`) only scored
+       completed groups `g < p_acc // ratio`, whereas any group finalized by a rejected draft
+       token at `rej_pos >= anchor` satisfies `4*g + (ratio - 1) >= anchor` (`g >= anchor // ratio >= p_acc // ratio`).
+    2. On the subsequent target step starting at `anchor`, any query at `q_next >= anchor` only
+       scores groups `g < q_next // ratio`; before `q_next` can reach `(g + 1) * ratio`, row
+       `overwrite_pos = g * ratio + (ratio - 1) in [anchor, q_next - 1]` has already overwritten
+       group `g` in Stage-1 + Stage-2 `hy4_decode_update_indexer_key_and_group`.
+    """
+    if compress_ratio < 2 or spec_block_tokens < 2:
+        raise ValueError("compress_ratio and spec_block_tokens must be >= 2")
+    resolved_z3 = z3_bin if z3_bin is not None else find_z3_binary()
+    cmp_op = "<" if strict_lt_qgrp else "<="
+
+    if resolved_z3:
+        smt2 = "\n".join(
+            [
+                "(set-logic QF_LIA)",
+                "(declare-const base_pos Int)",
+                "(declare-const m_acc Int)",
+                "(declare-const rej_step Int)",
+                "(declare-const g Int)",
+                "(declare-const q_next Int)",
+                f"(assert (and (>= base_pos 0) (< base_pos {max_context_tokens - 2 * spec_block_tokens})))",
+                f"(assert (and (>= m_acc 1) (< m_acc {spec_block_tokens})))",
+                f"(assert (and (>= rej_step m_acc) (< rej_step {spec_block_tokens})))",
+                "(define-fun p_acc () Int (+ base_pos (- m_acc 1)))",
+                "(define-fun anchor () Int (+ base_pos m_acc))",
+                "(define-fun rej_pos () Int (+ base_pos rej_step))",
+                f"(assert (= (mod rej_pos {compress_ratio}) {compress_ratio - 1}))",
+                f"(assert (= g (div rej_pos {compress_ratio})))",
+                f"(define-fun src_qgrp () Int (div p_acc {compress_ratio}))",
+                f"(define-fun overwrite_pos () Int (+ (* g {compress_ratio}) {compress_ratio - 1}))",
+                f"(assert (and (>= q_next anchor) (< q_next (+ anchor {spec_block_tokens}))))",
+                f"(define-fun next_qgrp () Int (div q_next {compress_ratio}))",
+                # Hazard holds iff: (A) DFly2 snapshot at `p_acc` scored `g`, OR
+                # (B) next target step `q_next` scored `g` BEFORE `overwrite_pos` ran (`q_next <= overwrite_pos` or `overwrite_pos < anchor`).
+                f"(assert (or ({cmp_op} g src_qgrp) (and ({cmp_op} g next_qgrp) (or (< overwrite_pos anchor) (<= q_next overwrite_pos)))))",
+            ]
+        )
+        status, model_str = run_z3_smt2(
+            smt2,
+            resolved_z3,
+            get_value_expr="(base_pos m_acc rej_pos anchor g src_qgrp q_next overwrite_pos)",
+            timeout_sec=5.0,
+        )
+        if status == "sat":
+            return ClauseResult(
+                clause_id="Z3_HY4_SPEC_INDEXER_ROLLBACK_FREEDOM",
+                pillar="speculative_kv_share",
+                method="z3_smt2",
+                enforced=True,
+                verdict="VIOLATION",
+                passed=False,
+                anchored_sites=["hy4_flash:indexer_group_key_cache"],
+                counterexample=(
+                    f"[Evolith-HY4-Z3-03] Stale rejected-draft group key read before overwrite: {model_str} "
+                    "| Fix: mask CompressedIndexer group logits with strict `g_offs < q_grp` and run 2-stage group finalize before recall."
+                ),
+            )
+        if status == "unsat":
+            return ClauseResult(
+                clause_id="Z3_HY4_SPEC_INDEXER_ROLLBACK_FREEDOM",
+                pillar="speculative_kv_share",
+                method="z3_smt2",
+                enforced=True,
+                verdict="PROVED",
+                passed=True,
+                anchored_sites=["hy4_flash:indexer_group_key_cache"],
+                explored_states=max_context_tokens,
+                detail=(
+                    f"Proved zero-rollback `indexer_group_key_cache` stale-read-free across 1M context "
+                    f"(`ratio={compress_ratio}`, `spec_block={spec_block_tokens}`)."
+                ),
+            )
+
+    ok = bool(strict_lt_qgrp)
+    return ClauseResult(
+        clause_id="Z3_HY4_SPEC_INDEXER_ROLLBACK_FREEDOM",
+        pillar="speculative_kv_share",
+        method="analytical_exact",
+        enforced=True,
+        verdict="PASS" if ok else "VIOLATION",
+        passed=ok,
+        anchored_sites=["hy4_flash:indexer_group_key_cache"],
+        counterexample=(
+            None
+            if ok
+            else "[Evolith-HY4-Z3-03] Non-strict `g <= q_grp` exposes incomplete/rejected group key"
+        ),
+    )

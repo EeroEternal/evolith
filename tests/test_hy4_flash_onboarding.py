@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from evolith.core.dsl_templates import BUILTIN_KERNEL_DSL_TEMPLATES
 from evolith.core.graph_coverage import scan_source_graph_breaks
+from evolith.core.knowledge import scan_privacy_leaks
+from evolith.core.knowledge_packs import (
+    load_knowledge_pack_facts,
+    verify_repository_knowledge_packs,
+)
 from evolith.core.topology import PrecisionTrack
 from evolith.formal import (
     HY4_DEFAULT_DFLY_TARGET_LAYERS,
@@ -16,6 +24,7 @@ from evolith.formal import (
     verify_ring0_spec_immutability,
     verify_z3_hy4_dfly2_kv_index_share,
     verify_z3_hy4_dual_pool_swa_conservation,
+    verify_z3_hy4_spec_indexer_rollback_freedom,
 )
 from evolith.model_families import get_model_family
 from evolith.targets.registry import get_target
@@ -157,3 +166,56 @@ def test_z3_hy4_dfly2_kv_index_share_proves_default_and_rejects_swa_or_mismatch(
     assert res_bad_mm.passed is False
     assert res_bad_mm.counterexample is not None
     assert "[Evolith-HY4-Z3-02]" in res_bad_mm.counterexample
+
+
+def test_z3_hy4_spec_indexer_rollback_freedom_proves_strict_and_catches_non_strict() -> None:
+    res_ok = verify_z3_hy4_spec_indexer_rollback_freedom(
+        compress_ratio=4,
+        spec_block_tokens=6,
+        strict_lt_qgrp=True,
+    )
+    assert res_ok.passed is True
+    assert res_ok.verdict in {"PROVED", "PASS"}
+
+    res_bug = verify_z3_hy4_spec_indexer_rollback_freedom(
+        compress_ratio=4,
+        spec_block_tokens=6,
+        strict_lt_qgrp=False,
+    )
+    assert res_bug.passed is False
+    assert res_bug.verdict == "VIOLATION"
+    assert res_bug.counterexample is not None
+    assert "[Evolith-HY4-Z3-03]" in res_bug.counterexample
+
+
+def test_hy4_phase2_knowledge_capsules_and_profile_verified() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    violations = verify_repository_knowledge_packs(repo_root)
+    assert violations == [], violations
+
+    facts = load_knowledge_pack_facts(repo_root, hardware_arch="sm120")
+    subjects = {f.subject_key: f for f in facts}
+    expected_subjects = {
+        "hy4_flash.ep_latent_moe_cpp_align_fp8_tc_sm120",
+        "hy4_flash.splitkv_mla_and_group_key_cache_no_2048_cliff",
+        "hy4_flash.dfly2_zero_kv_cudagraph_concurrency_crossover",
+    }
+    assert expected_subjects.issubset(subjects.keys())
+    expected_rel = (
+        "docs/benchmarks/sm120_6000d_hy4_flash_20261206/hy4_flash_phase2_abba_dfly2_verify.json"
+    )
+    for subj in expected_subjects:
+        cap = subjects[subj]
+        assert cap.minimized_witness is not None
+        assert cap.minimized_witness.get("tracked_evidence_relpath") == expected_rel
+
+    ev_data = json.loads((repo_root / expected_rel).read_text(encoding="utf-8"))
+    assert ev_data["model_family"] == "hy4_flash"
+    assert ev_data["adaptive_dfly2_crossover_policy"]["triton_recompilations_zero_verified"] is True
+
+    profile_path = repo_root / "profiles" / "sm120_6000d_hy4_flash_zstep.json"
+    profile_raw = profile_path.read_text(encoding="utf-8")
+    assert scan_privacy_leaks(profile_raw, "profiles/sm120_6000d_hy4_flash_zstep.json") == []
+    profile_obj = json.loads(profile_raw)
+    assert profile_obj["model_family"] == "hy4_flash"
+    assert profile_obj["nebula"]["speculative_method"] == "dfly2"
