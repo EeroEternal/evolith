@@ -8,6 +8,12 @@ from evolith.formal.diff_harness import (
     find_cpp_compiler,
     shrink_failing_input,
 )
+from evolith.formal.ptx_safety import (
+    PtxHazardKind,
+    PtxSafetyFinding,
+    PtxSafetyReport,
+    audit_ptx_safety,
+)
 from evolith.formal.smt import (
     detect_z3_version,
     eval_python_int_ast,
@@ -15,6 +21,17 @@ from evolith.formal.smt import (
     find_z3_binary,
     run_z3_smt2,
     strip_cpp_comments,
+)
+from evolith.formal.tensorlean import (
+    TensorLeanFiveTupleSpec,
+    TensorLeanProofVerificationReport,
+    TensorLeanToleranceSpec,
+    classify_precision_track_from_spec_tol,
+    derive_spec_layout_from_dsl_template,
+    emit_tensorlean_spec_module,
+    higham_gamma,
+    verify_ring0_spec_immutability,
+    verify_tensorlean_proof_bundle,
 )
 from evolith.formal.types import (
     ClauseResult,
@@ -40,16 +57,29 @@ __all__ = [
     "HistoricalCandidateRow",
     "MutantCalibrationRow",
     "MutationCalibrationReport",
+    "PtxHazardKind",
+    "PtxSafetyFinding",
+    "PtxSafetyReport",
     "TargetFormalManifest",
     "TargetInvariantClauseSpec",
+    "TensorLeanFiveTupleSpec",
+    "TensorLeanProofVerificationReport",
+    "TensorLeanToleranceSpec",
+    "audit_ptx_safety",
+    "classify_precision_track_from_spec_tol",
+    "derive_spec_layout_from_dsl_template",
     "detect_z3_version",
+    "emit_tensorlean_spec_module",
     "eval_python_int_ast",
     "explore_explicit_state_bfs",
     "extract_c_fn_body",
     "find_cpp_compiler",
     "find_z3_binary",
+    "higham_gamma",
     "run_z3_smt2",
     "shrink_failing_input",
     "strip_cpp_comments",
     "tree_sha256",
+    "verify_ring0_spec_immutability",
+    "verify_tensorlean_proof_bundle",
 ]

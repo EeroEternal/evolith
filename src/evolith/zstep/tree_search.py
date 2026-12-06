@@ -56,6 +56,15 @@ _RECOMPILATION_OR_SPILL_TOKENS: tuple[str, ...] = (
     "register spill gate failed",
 )
 
+_PTX_OR_BOUNDARY_WITNESS_TOKENS: tuple[str, ...] = (
+    "[evolith-ptx-01]",
+    "[evolith-ptx-02]",
+    "[evolith-canary-01]",
+    "[evolith-canary-02]",
+    "ptx_64bit_global_offset_safety",
+    "ptx_mbarrier_elect_sync_discipline",
+)
+
 
 class TreeBranchKind(str, Enum):
     AUTO_COMPOSE = "auto_compose"
@@ -66,6 +75,7 @@ class TreeBranchKind(str, Enum):
 class SurgicalRepairCategory(str, Enum):
     VRAM_BOUNDARY = "vram_boundary"
     RECOMPILATION_OR_SPILL = "recompilation_or_spill"
+    PTX_OR_BOUNDARY_WITNESS = "ptx_or_boundary_witness"
     NEAR_MISS_GAIN = "near_miss_gain"
     REGIME_OR_TIER_REGRESSION = "regime_or_tier_regression"
     COMPLEXITY_PENALTY = "complexity_penalty"
@@ -254,7 +264,11 @@ def classify_surgical_repair_reason(
     if status not in allowed_statuses:
         return None
     low = failure_reason.lower().strip()
-    if not low or any(tok in low for tok in _NON_REPAIRABLE_TOKENS):
+    if not low:
+        return None
+    if any(tok in low for tok in _PTX_OR_BOUNDARY_WITNESS_TOKENS):
+        return SurgicalRepairCategory.PTX_OR_BOUNDARY_WITNESS
+    if any(tok in low for tok in _NON_REPAIRABLE_TOKENS):
         return None
     if any(tok in low for tok in _VRAM_TOKENS):
         return SurgicalRepairCategory.VRAM_BOUNDARY
@@ -352,6 +366,7 @@ def find_surgical_repair_target(
         if priority_gain <= 0.0 and category in {
             SurgicalRepairCategory.VRAM_BOUNDARY,
             SurgicalRepairCategory.RECOMPILATION_OR_SPILL,
+            SurgicalRepairCategory.PTX_OR_BOUNDARY_WITNESS,
         }:
             priority_gain = 0.015
         generation = int(row.get("generation") or 0)
@@ -474,6 +489,12 @@ _CATEGORY_PLAYBOOK_ADVICE: dict[SurgicalRepairCategory, str] = {
     SurgicalRepairCategory.RECOMPILATION_OR_SPILL: (
         "Eliminate dynamic tensor shape/stride specialization (`TRITON_RECOMPILATIONS == 0`) or lower "
         "`num_stages` / `num_warps` / live accumulator registers so ptxas local-memory spills drop to zero."
+    ),
+    SurgicalRepairCategory.PTX_OR_BOUNDARY_WITNESS: (
+        "Fix the exact PTX/canary boundary counterexample cited above in place: widen 32-bit row/stride "
+        "multiplications to 64-bit (`int64_t` / `tl.int64`) before global pointer addition, add exact "
+        "tail/head bounds predicates (`row < M_valid && col < D_valid`), guard `-inf` online max updates, "
+        "or restore missing `bar.warp.sync` / `mbarrier` / `tcgen05.wait` synchronization."
     ),
     SurgicalRepairCategory.REGIME_OR_TIER_REGRESSION: (
         "Guard the new kernel/scheduler path behind an explicit batch-size or token-count dispatch threshold "

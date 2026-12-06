@@ -58,6 +58,7 @@ from evolith.formal import (
     MutationCalibrationReport,
     TargetFormalManifest,
     TargetInvariantClauseSpec,
+    audit_ptx_safety as _formal_audit_ptx_safety,
     detect_z3_version as _formal_detect_z3_version,
     eval_python_int_ast as _eval_int_expr,
     extract_c_fn_body as _extract_c_fn_body,
@@ -241,6 +242,20 @@ ZSTEP_FORMAL_MANIFEST = TargetFormalManifest(
             method="python_ast_exact",
             enforced=True,
             watched_paths=("worker/zstep_worker/sampler.py",),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="PTX_64BIT_GLOBAL_OFFSET_SAFETY",
+            pillar="ptx_memory_safety",
+            method="ptx_slice_z3_qfbv",
+            enforced=True,
+            watched_paths=("{shm_rel_dir}/csrc",),
+        ),
+        TargetInvariantClauseSpec(
+            clause_id="PTX_MBARRIER_ELECT_SYNC_DISCIPLINE",
+            pillar="ptx_concurrency_safety",
+            method="ptx_cfg_sync_audit",
+            enforced=True,
+            watched_paths=("{shm_rel_dir}/csrc",),
         ),
         TargetInvariantClauseSpec(
             clause_id="SM_DOUBLE_BUFFER_RING_MODEL",
@@ -2409,7 +2424,46 @@ def _compute_formal_hashes(
                 continue
             tree_hasher.update(rel.encode("utf-8") + b"\0")
             tree_hasher.update(fp.read_bytes() + b"\0")
+    for ptx_fp in sorted(candidate_dir.rglob("*.ptx")):
+        if ptx_fp.is_file():
+            rel_ptx = ptx_fp.relative_to(candidate_dir).as_posix()
+            tree_hasher.update(rel_ptx.encode("utf-8") + b"\0")
+            tree_hasher.update(ptx_fp.read_bytes() + b"\0")
     return contract_sha, tree_hasher.hexdigest()
+
+
+def _verify_candidate_ptx_clauses(
+    candidate_dir: Path,
+    *,
+    use_z3: bool,
+) -> tuple[ClauseResult, ClauseResult]:
+    ptx_files = sorted(p for p in candidate_dir.rglob("*.ptx") if p.is_file())
+    if not ptx_files:
+        return (
+            ClauseResult(
+                clause_id="PTX_64BIT_GLOBAL_OFFSET_SAFETY",
+                pillar="ptx_memory_safety",
+                method="ptx_slice_z3_qfbv",
+                enforced=False,
+                verdict="NOT_APPLICABLE",
+                passed=True,
+                detail="No compiled `.ptx` artifacts present in candidate tree",
+            ),
+            ClauseResult(
+                clause_id="PTX_MBARRIER_ELECT_SYNC_DISCIPLINE",
+                pillar="ptx_concurrency_safety",
+                method="ptx_cfg_sync_audit",
+                enforced=False,
+                verdict="NOT_APPLICABLE",
+                passed=True,
+                detail="No compiled `.ptx` artifacts present in candidate tree",
+            ),
+        )
+    combined_ptx = "\n".join(
+        p.read_text(encoding="utf-8", errors="replace") for p in ptx_files
+    )
+    rep = _formal_audit_ptx_safety(combined_ptx, use_z3=use_z3)
+    return rep.to_clause_results()
 
 
 def run_formal_verification(
@@ -2601,6 +2655,12 @@ def run_formal_verification(
         verify_sampler_unconditional_full_sort(
             candidate_dir,
             clause_cls=ClauseResult,
+        )
+    )
+    clauses.extend(
+        _verify_candidate_ptx_clauses(
+            candidate_dir,
+            use_z3=(z3_bin is not None),
         )
     )
 

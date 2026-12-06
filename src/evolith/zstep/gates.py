@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 
+from evolith.core.adversarial_parity import CanaryAuditReport
 from evolith.core.occam import occams_razor_gate
 from evolith.core.register_wall import (
     KernelRegisterAudit,
@@ -21,6 +22,7 @@ from evolith.core.register_wall import (
     parse_ptxas_verbose_log,
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
+from evolith.formal.ptx_safety import audit_ptx_safety
 from evolith.zstep.agent_replay import validate_agent_replay_run
 from evolith.zstep.execution_evidence import evaluate_policy_execution_evidence
 from evolith.zstep.stall_gate import evaluate_stall_gate, load_preregistered_contract
@@ -774,6 +776,24 @@ def evaluate_hot_prescreen(
         )
         if not spill_ok:
             reasons.extend(f"register spill gate failed: {r}" for r in spill_reasons)
+
+    raw_canary = payload.get("canary_audit")
+    if isinstance(raw_canary, dict):
+        try:
+            canary_rep = CanaryAuditReport.model_validate(raw_canary)
+            if not canary_rep.passed:
+                reasons.extend(
+                    canary_rep.reasons
+                    or ("canary redzone audit failed with unspecified corruption",)
+                )
+        except ValueError as exc:
+            reasons.append(f"hot pre-screen malformed canary_audit: {exc}")
+
+    raw_ptx_source = payload.get("ptx_source")
+    if isinstance(raw_ptx_source, str) and raw_ptx_source.strip():
+        ptx_rep = audit_ptx_safety(raw_ptx_source)
+        if not ptx_rep.passed:
+            reasons.extend(f.message for f in ptx_rep.findings)
 
     raw_speedup = payload.get("geomean_speedup")
     if not isinstance(raw_speedup, (int, float)) or not math.isfinite(float(raw_speedup)) or float(raw_speedup) <= 0.0:

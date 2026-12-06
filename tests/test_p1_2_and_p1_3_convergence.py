@@ -96,7 +96,11 @@ def test_p1_2_sail_stack_consolidated_under_targets_zstep() -> None:
 
 def test_p1_3_evolith_formal_manifest_and_bfs_witness() -> None:
     assert isinstance(ZSTEP_FORMAL_MANIFEST, TargetFormalManifest)
-    assert len(ZSTEP_FORMAL_MANIFEST.enforced_clause_ids()) == 12
+    assert len(ZSTEP_FORMAL_MANIFEST.enforced_clause_ids()) == 14
+    assert {
+        "PTX_64BIT_GLOBAL_OFFSET_SAFETY",
+        "PTX_MBARRIER_ELECT_SYNC_DISCIPLINE",
+    }.issubset(ZSTEP_FORMAL_MANIFEST.enforced_clause_ids())
     assert set(ZSTEP_FORMAL_MANIFEST.model_only_clause_ids()) == {
         "SM_DOUBLE_BUFFER_RING_MODEL",
         "SM_KV_PREFIX_SPEC_MODEL",

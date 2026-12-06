@@ -13,8 +13,10 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
+from evolith.formal.ptx_safety import audit_ptx_safety
+from evolith.formal.tensorlean import verify_tensorlean_proof_bundle
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.shadow_calibration import build_vllm_backport_manifest
 from evolith.zstep.task import CandidateStatus
@@ -37,6 +39,7 @@ class VerifiedKernelBackportBundle(BaseModel):
     parity_exact_match: Literal[1.0] = 1.0
     precision_track: Literal["lossless"] = "lossless"
     patch_sha256: str
+    formal_safety_attestation: dict[str, object] = Field(default_factory=dict)
     manifest: dict[str, object]
     adapter_stub_code: str
 
@@ -157,6 +160,9 @@ def export_verified_kernel_backport(
     target_engine: BackportTargetEngine = BackportTargetEngine.VLLM,
     gpu_arch: str = "sm120",
     output_dir: Path | None = None,
+    ptx_path: Path | None = None,
+    tensorlean_proof_dir: Path | None = None,
+    run_lake_build: bool = False,
 ) -> VerifiedKernelBackportBundle:
     """Export an `ACCEPTED` 100%-lossless kernel candidate to a vLLM or SGLang backport bundle."""
     try:
@@ -187,7 +193,53 @@ def export_verified_kernel_backport(
             "| Fix: select an L1 kernel candidate touching `worker/zstep_worker/kernels_*`."
         )
 
-    _verify_lossless_parity_evidence(str(row.get("evidence_dir") or ""), candidate_id)
+    evidence_dir_str = str(row.get("evidence_dir") or "")
+    _verify_lossless_parity_evidence(evidence_dir_str, candidate_id)
+    ev_dir = Path(evidence_dir_str)
+
+    resolved_ptx = ptx_path
+    if resolved_ptx is None and (ev_dir / "candidate.ptx").is_file():
+        resolved_ptx = ev_dir / "candidate.ptx"
+    resolved_proof_dir = tensorlean_proof_dir
+    if resolved_proof_dir is None and (ev_dir / "tensorlean-proof").is_dir():
+        resolved_proof_dir = ev_dir / "tensorlean-proof"
+
+    formal_attestation: dict[str, object] = {}
+    ptx_sha: str | None = None
+    if resolved_ptx is not None:
+        if not resolved_ptx.is_file():
+            raise ValueError(
+                f"[Evolith-BP-02] PTX artifact `{resolved_ptx}` not found for `{candidate_id}`"
+            )
+        ptx_bytes = resolved_ptx.read_bytes()
+        ptx_sha = hashlib.sha256(ptx_bytes).hexdigest()
+        ptx_rep = audit_ptx_safety(ptx_bytes.decode("utf-8", errors="replace"))
+        if not ptx_rep.passed:
+            first_msg = ptx_rep.findings[0].message
+            raise ValueError(
+                f"[Evolith-BP-02] Refusing backport for `{candidate_id}`: PTX safety audit failed: {first_msg}"
+            )
+        formal_attestation["ptx_safety"] = {
+            "passed": True,
+            "ptx_sha256": ptx_sha,
+            "target_arch": ptx_rep.target_arch,
+            "ptx_version": ptx_rep.ptx_version,
+            "kernels_audited": list(ptx_rep.kernels_audited),
+            "z3_used": ptx_rep.z3_used,
+        }
+
+    if resolved_proof_dir is not None:
+        tl_rep = verify_tensorlean_proof_bundle(
+            resolved_proof_dir,
+            expected_ptx_sha256=ptx_sha,
+            run_lake_build=run_lake_build,
+        )
+        if not tl_rep.passed:
+            raise ValueError(
+                f"[Evolith-BP-02] Refusing backport for `{candidate_id}`: TensorLean proof verification failed: "
+                f"{'; '.join(tl_rep.violations)}"
+            )
+        formal_attestation["tensorlean_proof"] = tl_rep.model_dump(mode="json")
 
     base_manifest = build_vllm_backport_manifest(
         kernel_name=f"{candidate_id}:{Path(kernel_files[0]).stem}",
@@ -207,6 +259,8 @@ def export_verified_kernel_backport(
         "kernel_files": list(kernel_files),
         "patch_sha256": patch_sha,
     }
+    if formal_attestation:
+        manifest["formal_safety_attestation"] = formal_attestation
     stub_code = _render_adapter_stub(
         target_engine=target_engine,
         candidate_id=candidate_id,
@@ -236,6 +290,7 @@ def export_verified_kernel_backport(
         kernel_files=kernel_files,
         verified_geomean_gain_pct=round(gain_pct, 4),
         patch_sha256=patch_sha,
+        formal_safety_attestation=formal_attestation,
         manifest=manifest,
         adapter_stub_code=stub_code,
     )
