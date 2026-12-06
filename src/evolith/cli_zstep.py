@@ -1564,6 +1564,15 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         output_dir: Path | None = typer.Option(
             None, "--output", help="Optional directory to write manifest, patch, and adapter stub."
         ),
+        ptx_path: Path | None = typer.Option(
+            None, "--ptx-path", help="Optional compiled `.ptx` artifact to formally audit and bind."
+        ),
+        tensorlean_proof_dir: Path | None = typer.Option(
+            None, "--tensorlean-proof-dir", help="Optional TensorLean proof bundle (`Goal.lean`)."
+        ),
+        lake_build: bool = typer.Option(
+            False, "--lake-build", help="Run mechanized Lean 4 `lake build` when verifying proof."
+        ),
         hw_profile: str | None = typer.Option(None, "--hw-profile"),
     ) -> None:
         """Export an accepted lossless zstep kernel candidate into a vLLM/SGLang backport bundle (`P2-3`)."""
@@ -1591,8 +1600,93 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 target_engine=engine_enum,
                 gpu_arch=gpu_arch,
                 output_dir=output_dir,
+                ptx_path=ptx_path,
+                tensorlean_proof_dir=tensorlean_proof_dir,
+                run_lake_build=lake_build,
             )
         console.print_json(bundle.model_dump_json())
+
+    @app.command("zstep-audit-ptx")
+    def zstep_audit_ptx_cmd(
+        ptx_path: Path = typer.Argument(..., help="Compiled NVIDIA `.ptx` assembly file to audit."),
+        proof_dir: Path | None = typer.Option(
+            None, "--proof-dir", help="Optional TensorLean proof directory (`Goal.lean`) to verify."
+        ),
+        emit_spec_for_template: str | None = typer.Option(
+            None,
+            "--emit-spec-template",
+            help="Optional builtin DSL template ID (`sm120_decode_epilogue_triton`, etc.) to emit Lean 4 spec.",
+        ),
+        lake_build: bool = typer.Option(
+            False, "--lake-build", help="Invoke `lake build` on `--proof-dir` when Lean 4 is installed."
+        ),
+        max_row_bound: int = typer.Option(
+            4_194_304, "--max-row-bound", help="Proved host precondition upper bound on grid/row index."
+        ),
+        max_stride_bound: int = typer.Option(
+            1_048_576, "--max-stride-bound", help="Proved host precondition upper bound on tensor stride."
+        ),
+        no_z3: bool = typer.Option(
+            False, "--no-z3", help="Disable Z3 QF_BV counterexample synthesis and use analytical fallback."
+        ),
+    ) -> None:
+        """Audit compiled NVIDIA PTX for 32-bit global offset overflows, sync hazards & TensorLean proofs."""
+        import hashlib
+        import json
+
+        from evolith.core.dsl_templates import BUILTIN_KERNEL_DSL_TEMPLATES
+        from evolith.formal.ptx_safety import audit_ptx_safety
+        from evolith.formal.tensorlean import (
+            TensorLeanFiveTupleSpec,
+            emit_tensorlean_spec_module,
+            verify_tensorlean_proof_bundle,
+        )
+
+        if not ptx_path.is_file():
+            raise typer.BadParameter(f"PTX file not found: {ptx_path}")
+        ptx_bytes = ptx_path.read_bytes()
+        ptx_sha = hashlib.sha256(ptx_bytes).hexdigest()
+        ptx_report = audit_ptx_safety(
+            ptx_bytes.decode("utf-8", errors="replace"),
+            use_z3=(not no_z3),
+            max_row_bound=max_row_bound,
+            max_stride_bound=max_stride_bound,
+        )
+        payload: dict[str, object] = {
+            "ptx_path": str(ptx_path),
+            "ptx_sha256": ptx_sha,
+            "ptx_safety": ptx_report.model_dump(mode="json"),
+        }
+        overall_ok = ptx_report.passed
+
+        if emit_spec_for_template:
+            if emit_spec_for_template not in BUILTIN_KERNEL_DSL_TEMPLATES:
+                raise typer.BadParameter(
+                    f"Unknown DSL template `{emit_spec_for_template}`; "
+                    f"choices: {sorted(BUILTIN_KERNEL_DSL_TEMPLATES)}"
+                )
+            tmpl = BUILTIN_KERNEL_DSL_TEMPLATES[emit_spec_for_template]
+            spec = TensorLeanFiveTupleSpec(
+                spec_id=tmpl.template_id,
+                in_type_decl="Tensor ℝ [M, N]",
+                out_type_decl="Tensor ℝ [M, N]",
+            )
+            payload["emitted_lean4_spec"] = emit_tensorlean_spec_module(spec, dsl_template=tmpl)
+            payload["ring0_math_sha256"] = spec.compute_ring0_math_sha256()
+
+        if proof_dir is not None:
+            tl_report = verify_tensorlean_proof_bundle(
+                proof_dir,
+                expected_ptx_sha256=ptx_sha,
+                run_lake_build=lake_build,
+            )
+            payload["tensorlean_proof"] = tl_report.model_dump(mode="json")
+            overall_ok = overall_ok and tl_report.passed
+
+        payload["passed"] = overall_ok
+        console.print_json(json.dumps(payload))
+        if not overall_ok:
+            raise typer.Exit(code=1)
 
 
 
