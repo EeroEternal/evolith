@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="SM120 Multi-Model Optimization: Hy4-flash, Qwen4, Qwen3.5">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 400; fill: #64748b; }
+      .sec-title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #1e293b; }
+      .axis-label { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 600; fill: #334155; }
+      .tick { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #64748b; }
+      .val { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #1e293b; }
+      .val-em { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #0f766e; }
+      .badge-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #047857; }
+      .badge-warn { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #b45309; }
+      .legend { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 12px; fill: #334155; }
+      .note { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #64748b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="980" height="560" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <text x="32" y="40" class="title">SM120 多模型优化全景：Hy4-flash (267B) · Qwen4-35B-A3B · Qwen3.5-35B-A3B</text>
+  <text x="32" y="62" class="subtitle">覆盖 8× RTX 6000D 与 8× RTX 5090 (TP=8)，展示各模型核心吞吐突破与投机解码拐点</text>
+  <rect x="32" y="84" width="452" height="430" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="48" y="110" class="sec-title">Hy4-flash-FP8 (267B) · 8× RTX 6000D</text>
+  <text x="48" y="128" class="note">Phase-2 FP8 TC LatentMoE + Split-KV MLA + DFly2 (k=5)</text>
+  <rect x="48" y="141" width="10" height="10" rx="2" fill="#94a3b8"/>
+  <text x="62" y="150" class="note">Phase-1</text>
+  <rect x="144" y="141" width="10" height="10" rx="2" fill="#3b82f6"/>
+  <text x="158" y="150" class="note">P2 none</text>
+  <rect x="240" y="141" width="10" height="10" rx="2" fill="#0d9488"/>
+  <text x="254" y="150" class="note">P2 DFly2</text>
+  <rect x="336" y="141" width="10" height="10" rx="2" fill="#f59e0b"/>
+  <text x="350" y="150" class="note">自适应 DFly2</text>
+  <line x1="86" y1="416.0" x2="466" y2="416.0" stroke="#e2e8f0" stroke-width="0.8"/>
+  <text x="80" y="420.0" text-anchor="end" class="tick">0</text>
+  <line x1="86" y1="364.1" x2="466" y2="364.1" stroke="#e2e8f0" stroke-width="0.8"/>
+  <text x="80" y="368.1" text-anchor="end" class="tick">400</text>
+  <line x1="86" y1="312.2" x2="466" y2="312.2" stroke="#e2e8f0" stroke-width="0.8"/>
+  <text x="80" y="316.2" text-anchor="end" class="tick">800</text>
+  <line x1="86" y1="260.3" x2="466" y2="260.3" stroke="#e2e8f0" stroke-width="0.8"/>
+  <text x="80" y="264.3" text-anchor="end" class="tick">1200</text>
+  <line x1="86" y1="208.4" x2="466" y2="208.4" stroke="#e2e8f0" stroke-width="0.8"/>
+  <text x="80" y="212.4" text-anchor="end" class="tick">1600</text>
+  <rect x="100.8" y="409.4" width="22" height="6.6" rx="3" fill="#94a3b8"/>
+  <text x="111.8" y="405.4" text-anchor="middle" class="tick">51</text>
+  <rect x="125.8" y="404.7" width="22" height="11.3" rx="3" fill="#3b82f6"/>
+  <text x="136.8" y="400.7" text-anchor="middle" class="tick">87</text>
+  <rect x="150.8" y="397.0" width="22" height="19.0" rx="3" fill="#0d9488"/>
+  <text x="161.8" y="393.0" text-anchor="middle" class="tick">147</text>
+  <rect x="175.8" y="397.0" width="22" height="19.0" rx="3" fill="#f59e0b"/>
+  <rect x="123.3" y="361.0" width="52" height="18" rx="9" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="149.3" y="373.0" text-anchor="middle" class="badge-txt">2.87×</text>
+  <text x="149.3" y="434" text-anchor="middle" class="axis-label">c=1</text>
+  <rect x="227.5" y="378.1" width="22" height="37.9" rx="3" fill="#94a3b8"/>
+  <text x="238.5" y="374.1" text-anchor="middle" class="tick">292</text>
+  <rect x="252.5" y="353.4" width="22" height="62.6" rx="3" fill="#3b82f6"/>
+  <text x="263.5" y="349.4" text-anchor="middle" class="tick">483</text>
+  <rect x="277.5" y="357.7" width="22" height="58.3" rx="3" fill="#0d9488"/>
+  <text x="288.5" y="353.7" text-anchor="middle" class="tick">449</text>
+  <rect x="302.5" y="360.0" width="22" height="56.0" rx="3" fill="#f59e0b"/>
+  <rect x="250.0" y="317.4" width="52" height="18" rx="9" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="276.0" y="329.4" text-anchor="middle" class="badge-txt">1.65×</text>
+  <text x="276.0" y="434" text-anchor="middle" class="axis-label">c=8</text>
+  <rect x="354.2" y="328.9" width="22" height="87.1" rx="3" fill="#94a3b8"/>
+  <text x="365.2" y="324.9" text-anchor="middle" class="tick">671</text>
+  <rect x="379.2" y="227.3" width="22" height="188.7" rx="3" fill="#3b82f6"/>
+  <text x="390.2" y="223.3" text-anchor="middle" class="tick">1454</text>
+  <rect x="404.2" y="321.9" width="22" height="94.1" rx="3" fill="#0d9488"/>
+  <text x="415.2" y="317.9" text-anchor="middle" class="tick">725</text>
+  <rect x="429.2" y="256.3" width="22" height="159.7" rx="3" fill="#f59e0b"/>
+  <text x="440.2" y="252.3" text-anchor="middle" class="tick">1231</text>
+  <rect x="376.7" y="191.3" width="52" height="18" rx="9" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="402.7" y="203.3" text-anchor="middle" class="badge-txt">2.17×</text>
+  <text x="402.7" y="434" text-anchor="middle" class="axis-label">c=32</text>
+  <text x="48" y="456" class="note">• c=1 DFly2 达 146.7 tok/s (TPOT 6.19 ms, 2.87× Phase-1)</text>
+  <text x="48" y="474" class="note">• c=32 阶段二 none 达 1,454.4 tok/s (TTFT 3.59×)；自适应门控</text>
+  <text x="48" y="492" class="note">  在 c&gt;=8 回退解码图，较无门控 DFly2 挽回 +69.7%；3 条 Z3 证明通过。</text>
+  <rect x="500" y="84" width="448" height="200" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="516" y="110" class="sec-title">Qwen4-35B-A3B (TP=8 BF16 + MTP k=3) · 8× RTX 6000D</text>
+  <text x="516" y="128" class="note">共享原语冷启动 AB/BA（0 Triton 重编译，33,111 MiB 显存持平）</text>
+  <text x="584" y="159" text-anchor="end" class="axis-label">in2048_c8</text>
+  <rect x="592" y="148" width="46.4" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="592" y="157" width="49.2" height="8" rx="2" fill="#0d9488"/>
+  <text x="649.2" y="160" class="badge-txt">344 (+5.97%)</text>
+  <text x="584" y="189" text-anchor="end" class="axis-label">in512_c32</text>
+  <rect x="592" y="178" width="171.9" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="592" y="187" width="177.2" height="8" rx="2" fill="#0d9488"/>
+  <text x="777.2" y="190" class="badge-txt">1,241 (+3.10%)</text>
+  <text x="584" y="219" text-anchor="end" class="axis-label">in512_c1</text>
+  <rect x="592" y="208" width="47.0" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="592" y="217" width="46.4" height="8" rx="2" fill="#f59e0b"/>
+  <text x="647.0" y="220" class="badge-warn">325 (-1.29%)</text>
+  <text x="584" y="249" text-anchor="end" class="axis-label">in512_c16</text>
+  <rect x="592" y="238" width="146.0" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="592" y="247" width="139.0" height="8" rx="2" fill="#f59e0b"/>
+  <text x="746.0" y="250" class="badge-warn">973 (-4.78% (TTFT -24.1%))</text>
+  <text x="516" y="272" class="note">算子探针：GroupedRMSNorm(w=4) 1.09×–1.19×；HC融合 T&gt;=256 1.15×。</text>
+  <rect x="500" y="300" width="448" height="214" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="516" y="326" class="sec-title">Qwen3.5-35B-A3B · vs vLLM 0.33.0 &amp; 6000D P2P 峰值</text>
+  <text x="516" y="344" class="note">TP=8 无缓存无投机输出吞吐 (tok/s) · 8× 5090 对称对标 + 8× 6000D P2P</text>
+  <text x="644" y="373" text-anchor="end" class="axis-label">in512_c1 (5090)</text>
+  <rect x="652" y="362" width="5.9" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="652" y="371" width="8.0" height="8" rx="2" fill="#3b82f6"/>
+  <text x="668.0" y="375" class="badge-txt">262 (+36.1%)</text>
+  <text x="644" y="405" text-anchor="end" class="axis-label">in512_c16 (5090)</text>
+  <rect x="652" y="394" width="51.8" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="652" y="403" width="62.1" height="8" rx="2" fill="#3b82f6"/>
+  <text x="722.1" y="407" class="badge-txt">2,038 (+19.8%)</text>
+  <text x="644" y="437" text-anchor="end" class="axis-label">in512_c128 (5090)</text>
+  <rect x="652" y="426" width="99.3" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="652" y="435" width="153.0" height="8" rx="2" fill="#3b82f6"/>
+  <text x="813.0" y="439" class="badge-txt">5,022 (+54.1%)</text>
+  <text x="644" y="469" text-anchor="end" class="axis-label">in512_c128 (6000D P2P)</text>
+  <rect x="652" y="458" width="99.3" height="8" rx="2" fill="#94a3b8"/>
+  <rect x="652" y="467" width="179.1" height="8" rx="2" fill="#0d9488"/>
+  <text x="839.1" y="471" class="badge-txt">5,877 (+80.3%*)</text>
+  <text x="516" y="498" class="note">6000D APC TTFT 16.2× (36.9ms)；MTP k=3 单流 584–763 tok/s (2.45×)。</text>
+  <text x="32" y="542" class="note">* Qwen3.5 6000D P2P 峰值对比 5090 vLLM 0.33.0 峰值；Ascend 910C 当前无真机数据（Capability Gap），未绘入对比图。</text>
+</svg>

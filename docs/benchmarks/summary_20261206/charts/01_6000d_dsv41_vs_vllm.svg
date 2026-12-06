@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="8x RTX 6000D DeepSeek-V4.1-Flash: zstep vs vLLM 0.31.0">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 400; fill: #64748b; }
+      .sec-title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #1e293b; }
+      .axis-label { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 600; fill: #334155; }
+      .tick { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #64748b; }
+      .val { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #1e293b; }
+      .val-em { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #0f766e; }
+      .badge-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #047857; }
+      .badge-warn { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #b45309; }
+      .legend { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 12px; fill: #334155; }
+      .note { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #64748b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="980" height="560" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <text x="32" y="40" class="title">8× RTX 6000D (SM120) — DeepSeek-V4.1-Flash：zstep vs vLLM 0.31.0</text>
+  <text x="32" y="62" class="subtitle">TP=8 · 无前缀缓存 · 无投机解码 · output=256 · Warm n=3（对比 vLLM 0.31.0 纯引擎）</text>
+  <rect x="32" y="78" width="14" height="14" rx="3" fill="#94a3b8"/>
+  <text x="52" y="89" class="legend">vLLM 0.31.0 纯引擎</text>
+  <rect x="227" y="78" width="14" height="14" rx="3" fill="#3b82f6"/>
+  <text x="247" y="89" class="legend">zstep 无 P2P (shm_v5)</text>
+  <rect x="422" y="78" width="14" height="14" rx="3" fill="#0d9488"/>
+  <text x="442" y="89" class="legend">zstep 自适应 P2P + FP12/BFP7 + Cluster-8 mHC</text>
+  <line x1="78" y1="380.0" x2="943" y2="380.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="68" y="384.0" text-anchor="end" class="tick">0</text>
+  <line x1="78" y1="334.5" x2="943" y2="334.5" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="68" y="338.5" text-anchor="end" class="tick">500</text>
+  <line x1="78" y1="288.9" x2="943" y2="288.9" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="68" y="292.9" text-anchor="end" class="tick">1,000</text>
+  <line x1="78" y1="243.4" x2="943" y2="243.4" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="68" y="247.4" text-anchor="end" class="tick">1,500</text>
+  <line x1="78" y1="197.9" x2="943" y2="197.9" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="68" y="201.9" text-anchor="end" class="tick">2,000</text>
+  <line x1="78" y1="152.3" x2="943" y2="152.3" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="68" y="156.3" text-anchor="end" class="tick">2,500</text>
+  <line x1="78" y1="380" x2="943" y2="380" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="22" y="252.5" transform="rotate(-90 22 252.5)" text-anchor="middle" class="axis-label">Output Throughput (tok/s)</text>
+  <rect x="107.5" y="372.1" width="34" height="7.9" rx="4" fill="#94a3b8"/>
+  <text x="124.5" y="366.1" text-anchor="middle" class="val">87.1</text>
+  <rect x="147.5" y="368.7" width="34" height="11.3" rx="4" fill="#3b82f6"/>
+  <text x="164.5" y="362.7" text-anchor="middle" class="val">124.0</text>
+  <rect x="187.5" y="368.7" width="34" height="11.3" rx="4" fill="#0d9488"/>
+  <text x="204.5" y="362.7" text-anchor="middle" class="val-em">124.0</text>
+  <rect x="130.5" y="332.7" width="68" height="20" rx="10" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="164.5" y="346.7" text-anchor="middle" class="badge-txt">+42.5%</text>
+  <text x="164.5" y="402" text-anchor="middle" class="axis-label">in512_c1</text>
+  <rect x="280.5" y="329.4" width="34" height="50.6" rx="4" fill="#94a3b8"/>
+  <text x="297.5" y="323.4" text-anchor="middle" class="val">556</text>
+  <rect x="320.5" y="303.8" width="34" height="76.2" rx="4" fill="#3b82f6"/>
+  <text x="337.5" y="297.8" text-anchor="middle" class="val">837</text>
+  <rect x="360.5" y="296.0" width="34" height="84.0" rx="4" fill="#0d9488"/>
+  <text x="377.5" y="290.0" text-anchor="middle" class="val-em">922</text>
+  <rect x="303.5" y="260.0" width="68" height="20" rx="10" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="337.5" y="274.0" text-anchor="middle" class="badge-txt">+65.9%</text>
+  <text x="337.5" y="402" text-anchor="middle" class="axis-label">in512_c16</text>
+  <rect x="453.5" y="324.9" width="34" height="55.1" rx="4" fill="#94a3b8"/>
+  <text x="470.5" y="318.9" text-anchor="middle" class="val">605</text>
+  <rect x="493.5" y="299.0" width="34" height="81.0" rx="4" fill="#3b82f6"/>
+  <text x="510.5" y="293.0" text-anchor="middle" class="val">889</text>
+  <rect x="533.5" y="283.3" width="34" height="96.7" rx="4" fill="#0d9488"/>
+  <text x="550.5" y="277.3" text-anchor="middle" class="val-em">1,061</text>
+  <rect x="476.5" y="247.3" width="68" height="20" rx="10" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="510.5" y="261.3" text-anchor="middle" class="badge-txt">+75.4%</text>
+  <text x="510.5" y="402" text-anchor="middle" class="axis-label">in1024_c32</text>
+  <rect x="626.5" y="277.4" width="34" height="102.6" rx="4" fill="#94a3b8"/>
+  <text x="643.5" y="271.4" text-anchor="middle" class="val">1,126</text>
+  <rect x="666.5" y="215.4" width="34" height="164.6" rx="4" fill="#3b82f6"/>
+  <text x="683.5" y="209.4" text-anchor="middle" class="val">1,807</text>
+  <rect x="706.5" y="158.0" width="34" height="222.0" rx="4" fill="#0d9488"/>
+  <text x="723.5" y="152.0" text-anchor="middle" class="val-em">2,437</text>
+  <rect x="649.5" y="122.0" width="68" height="20" rx="10" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="683.5" y="136.0" text-anchor="middle" class="badge-txt">+116.4%</text>
+  <text x="683.5" y="402" text-anchor="middle" class="axis-label">in512_c128</text>
+  <rect x="799.5" y="301.1" width="34" height="78.9" rx="4" fill="#94a3b8"/>
+  <text x="816.5" y="295.1" text-anchor="middle" class="val">866</text>
+  <rect x="839.5" y="270.7" width="34" height="109.3" rx="4" fill="#3b82f6"/>
+  <text x="856.5" y="264.7" text-anchor="middle" class="val">1,201</text>
+  <rect x="879.5" y="219.4" width="34" height="160.6" rx="4" fill="#0d9488"/>
+  <text x="896.5" y="213.4" text-anchor="middle" class="val-em">1,763</text>
+  <rect x="822.5" y="183.4" width="68" height="20" rx="10" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="856.5" y="197.4" text-anchor="middle" class="badge-txt">+103.6%</text>
+  <text x="856.5" y="402" text-anchor="middle" class="axis-label">in1024_c128</text>
+  <rect x="32" y="432" width="916" height="84" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="48" y="454" class="sec-title">中位首字延迟 Med TTFT 降幅（vLLM 0.31.0 → zstep P2P+BFP7）</text>
+  <rect x="48" y="466" width="212" height="38" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="58" y="481" class="axis-label">in512_c16  <tspan class="badge-txt">-78.4% (4.63×)</tspan></text>
+  <text x="58" y="497" class="tick">1,086.5 → 234.6 ms</text>
+  <rect x="272" y="466" width="212" height="38" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="282" y="481" class="axis-label">in1024_c32  <tspan class="badge-txt">-88.8% (8.93×)</tspan></text>
+  <text x="282" y="497" class="tick">2,127.6 → 238.4 ms</text>
+  <rect x="496" y="466" width="212" height="38" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="506" y="481" class="axis-label">in512_c128  <tspan class="badge-txt">-84.6% (6.49×)</tspan></text>
+  <text x="506" y="497" class="tick">3,066.3 → 472.4 ms</text>
+  <rect x="720" y="466" width="212" height="38" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="730" y="481" class="axis-label">in1024_c128  <tspan class="badge-txt">-84.6% (6.48×)</tspan></text>
+  <text x="730" y="497" class="tick">3,107.5 → 479.7 ms</text>
+  <text x="32" y="542" class="note">数据来源：targets/zstep/upstream/docs/benchmark.md（4.2 &amp; 4.4 节）· 全部档位 TRITON_RECOMPILATIONS = 0，贪心等价率 99.56%–100%。</text>
+</svg>
