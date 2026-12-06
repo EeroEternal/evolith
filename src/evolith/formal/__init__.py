@@ -15,6 +15,7 @@ from evolith.formal.hy4_contracts import (
     compute_min_safe_swa_ring_pages,
     verify_z3_hy4_dfly2_kv_index_share,
     verify_z3_hy4_dual_pool_swa_conservation,
+    verify_z3_hy4_spec_indexer_rollback_freedom,
 )
 from evolith.formal.primitives import (
     BUILTIN_LAYOUT_SPECIALIZATIONS,
@@ -113,5 +114,6 @@ __all__ = [
     "verify_tensorlean_proof_bundle",
     "verify_z3_hy4_dfly2_kv_index_share",
     "verify_z3_hy4_dual_pool_swa_conservation",
+    "verify_z3_hy4_spec_indexer_rollback_freedom",
     "verify_zstep_primitive_handshake",
 ]
