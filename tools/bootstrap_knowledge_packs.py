@@ -68,20 +68,42 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
     r8_scout_sha, _ = _sha256_rel(
         repo_root, "docs/benchmarks/sm120_6000d_rsi_20261127/round8_stage1_rans_vmm_nvfp4_scout.json"
     )
+    qwen4_scout_sha, _ = _sha256_rel(
+        repo_root,
+        "docs/benchmarks/sm120_6000d_qwen4_20261206/qwen4_stage1_shared_primitives_scout.json",
+    )
 
     facts: list[DistilledFact] = []
 
-    # 1. Auto-distill controlled Stage-1 Scout telemetry from Round 7 & Round 8 JSON receipts
-    for rel_path, ev_sha, cid in (
+    # 1. Auto-distill controlled Stage-1 Scout telemetry from Round 7, Round 8 & Qwen4 JSON receipts
+    for rel_path, ev_sha, cid, roots in (
         (
             "docs/benchmarks/sm120_6000d_rsi_20261127/round7_stage1_prefill_green_ctx_scout.json",
             r7_sha,
             "round7-scout",
+            (
+                "worker/zstep_worker/kernels_sm120",
+                "worker/zstep_worker/models/deepseek_v41.py",
+            ),
         ),
         (
             "docs/benchmarks/sm120_6000d_rsi_20261127/round8_stage1_rans_vmm_nvfp4_scout.json",
             r8_scout_sha,
             "round8-scout",
+            (
+                "worker/zstep_worker/kernels_sm120",
+                "worker/zstep_worker/models/deepseek_v41.py",
+            ),
+        ),
+        (
+            "docs/benchmarks/sm120_6000d_qwen4_20261206/qwen4_stage1_shared_primitives_scout.json",
+            qwen4_scout_sha,
+            "qwen4-shared-primitives-scout",
+            (
+                "worker/zstep_worker/kernels_sm120",
+                "worker/zstep_worker/models/qwen4_sm120.py",
+                "worker/zstep_worker/models/qwen4_mtp.py",
+            ),
         ),
     ):
         payload = json.loads((repo_root / rel_path).read_text(encoding="utf-8"))
@@ -90,10 +112,7 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
             evidence_sha256=ev_sha,
             candidate_id=cid,
             fingerprint=fp_tp8,
-            scope_roots=(
-                "worker/zstep_worker/kernels_sm120",
-                "worker/zstep_worker/models/deepseek_v41.py",
-            ),
+            scope_roots=roots,
         )
         for item in distilled:
             facts.append(

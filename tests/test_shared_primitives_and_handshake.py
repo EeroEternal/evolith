@@ -170,3 +170,34 @@ def test_soft_decoupled_zstep_ast_handshake_and_cross_model_archive_lookup(
         assert bundle.primitive_id == "gemm.fp8_e4m3_block128.bf16_out"
         assert bundle.ring0_math_sha256 == fp8_alg.ring0_math_sha256
         assert bundle.manifest["primitive_id"] == "gemm.fp8_e4m3_block128.bf16_out"
+
+
+def test_qwen4_sm120_shared_primitives_capsules_distilled_and_verified() -> None:
+    from evolith.core.knowledge_packs import (
+        load_knowledge_pack_facts,
+        verify_repository_knowledge_packs,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    violations = verify_repository_knowledge_packs(repo_root)
+    assert not violations, violations
+
+    sm120_facts = load_knowledge_pack_facts(repo_root, hardware_arch="sm120")
+    subjects = {f.subject_key for f in sm120_facts}
+    assert "qwen4_sm120.grouped_gemma_rmsnorm_4x2048_warps4" in subjects
+    assert "qwen4_hc_combine_and_grouped_rmsnorm.warps4_vs_warps8" in subjects
+    assert "sm120_shared_primitives.qwen4_tp8_mtp3_handshake" in subjects
+
+    abba_path = (
+        repo_root
+        / "docs/benchmarks/sm120_6000d_qwen4_20261206/qwen4_cold_abba_mtp3_verify.json"
+    )
+    abba = json.loads(abba_path.read_text(encoding="utf-8"))
+    assert abba["parity"]["spec_none"]["triton_recompilations"] == 0
+    assert abba["parity"]["spec_mtp_k3"]["triton_recompilations"] == 0
+    assert abba["parity"]["spec_mtp_k3"]["prime_squares_table_exact_match"] == {
+        "single": 1.0,
+        "batched": 1.0,
+        "chunked": 1.0,
+    }
+
