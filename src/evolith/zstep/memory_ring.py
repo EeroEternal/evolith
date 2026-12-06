@@ -15,7 +15,7 @@ import hashlib
 from pathlib import Path
 
 from evolith.core.knowledge import FactLedger, InvalidationFingerprint
-from evolith.core.knowledge_packs import render_knowledge_packs_section
+from evolith.core.knowledge_packs import render_knowledge_packs_with_ids
 from evolith.hardware.skill_packs import format_skill_pack_prompt, resolve_skill_pack
 
 _DEFAULT_WATCHED_STACK_FILES: tuple[str, ...] = (
@@ -81,7 +81,7 @@ def build_zstep_invalidation_fingerprint(
     )
 
 
-def load_memory_ring(
+def load_memory_ring_with_ids(
     project_root: Path,
     allowed_roots: tuple[str, ...] = (),
     *,
@@ -89,10 +89,12 @@ def load_memory_ring(
     max_chars: int = 12000,
     knowledge_dir: Path | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
-) -> str:
-    """Load playbook laws, hardware skill pack, Git-tracked knowledge_packs, frozen FactLedger, stepping stones, and directives."""
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Load memory ring sections and return `(rendered_text, injected_pack_fact_ids)`."""
     if max_chars <= 0:
-        return ""
+        return "", ()
 
     memory_dir = project_root / "memory"
     header_sections: list[str] = []
@@ -143,12 +145,14 @@ def load_memory_ring(
 
     # 1. Canonical Git-tracked structured knowledge capsules (`knowledge_packs/*/facts.jsonl`)
     pack_budget = fact_budget if knowledge_dir is None else max(600, int(fact_budget * 0.65))
-    capsules_section = render_knowledge_packs_section(
+    capsules_section, injected_pack_ids = render_knowledge_packs_with_ids(
         project_root,
         allowed_roots=allowed_roots,
         hardware_arch=hardware_arch,
         active_fingerprint=active_fingerprint,
         max_chars=pack_budget,
+        model_family=model_family,
+        primitive_ids=primitive_ids,
     )
     if capsules_section:
         header_sections.append(capsules_section)
@@ -164,18 +168,45 @@ def load_memory_ring(
             allowed_roots=allowed_roots,
             active_fingerprint=eff_fp,
             max_chars=rem_budget,
+            model_family=model_family,
+            primitive_ids=primitive_ids,
         )
         if frozen_section:
             header_sections.append(frozen_section)
 
     sections = [*header_sections, *tail_sections]
     if not sections:
-        return ""
+        return "", ()
 
     combined = "\n\n".join(sections)
     if len(combined) > max_chars:
         combined = combined[: max_chars - 24].rstrip() + "\n...[truncated]"
-    return combined
+    return combined, injected_pack_ids
+
+
+def load_memory_ring(
+    project_root: Path,
+    allowed_roots: tuple[str, ...] = (),
+    *,
+    hardware_arch: str | None = None,
+    max_chars: int = 12000,
+    knowledge_dir: Path | None = None,
+    active_fingerprint: InvalidationFingerprint | None = None,
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
+) -> str:
+    """Load playbook laws, hardware skill pack, Git-tracked knowledge_packs, frozen FactLedger, stepping stones, and directives."""
+    rendered, _ = load_memory_ring_with_ids(
+        project_root,
+        allowed_roots=allowed_roots,
+        hardware_arch=hardware_arch,
+        max_chars=max_chars,
+        knowledge_dir=knowledge_dir,
+        active_fingerprint=active_fingerprint,
+        model_family=model_family,
+        primitive_ids=primitive_ids,
+    )
+    return rendered
 
 
 def load_session_knowledge_delta(
@@ -185,6 +216,8 @@ def load_session_knowledge_delta(
     hardware_arch: str | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     max_chars: int = 2000,
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
 ) -> str:
     """Load intra-session newly distilled facts for the dynamic prompt tail (preserving APC prefix)."""
     if knowledge_dir is None or max_chars <= 0:
@@ -196,4 +229,6 @@ def load_session_knowledge_delta(
         allowed_roots=allowed_roots,
         active_fingerprint=eff_fp,
         max_chars=max_chars,
+        model_family=model_family,
+        primitive_ids=primitive_ids,
     )

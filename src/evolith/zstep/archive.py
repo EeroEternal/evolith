@@ -231,6 +231,19 @@ class ZStepArchive:
         )
         self._conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS knowledge_roi (
+                item_kind TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                injected_count INTEGER NOT NULL DEFAULT 0,
+                accepted_after_inject_count INTEGER NOT NULL DEFAULT 0,
+                guard_block_count INTEGER NOT NULL DEFAULT 0,
+                last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (item_kind, item_id)
+            )
+            """
+        )
+        self._conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS anchor_checks (
                 check_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 incumbent_id INTEGER NOT NULL,
@@ -1331,4 +1344,100 @@ class ZStepArchive:
             "verified_gain_per_gpu_hour": (
                 round(gain_per_gpu_hr, 4) if gain_per_gpu_hr is not None else None
             ),
+        }
+
+    def record_fact_injections(self, fact_ids: list[str] | tuple[str, ...]) -> None:
+        """Increment injection counters for capsules rendered into a Proposer prompt."""
+        clean = [fid.strip() for fid in fact_ids if fid and fid.strip()]
+        if not clean:
+            return
+        with self._conn:
+            for fid in dict.fromkeys(clean):
+                self._conn.execute(
+                    """
+                    INSERT INTO knowledge_roi (item_kind, item_id, injected_count, last_seen_at)
+                    VALUES ('fact', ?, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT(item_kind, item_id) DO UPDATE SET
+                        injected_count = injected_count + 1,
+                        last_seen_at = CURRENT_TIMESTAMP
+                    """,
+                    (fid,),
+                )
+
+    def record_fact_accepted_outcomes(
+        self, fact_ids: list[str] | tuple[str, ...]
+    ) -> None:
+        """Attribute an ACCEPTED candidate outcome to the capsules injected during its proposal."""
+        clean = [fid.strip() for fid in fact_ids if fid and fid.strip()]
+        if not clean:
+            return
+        with self._conn:
+            for fid in dict.fromkeys(clean):
+                self._conn.execute(
+                    """
+                    INSERT INTO knowledge_roi (
+                        item_kind, item_id, accepted_after_inject_count, last_seen_at
+                    )
+                    VALUES ('fact', ?, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT(item_kind, item_id) DO UPDATE SET
+                        accepted_after_inject_count = accepted_after_inject_count + 1,
+                        last_seen_at = CURRENT_TIMESTAMP
+                    """,
+                    (fid,),
+                )
+
+    def record_guard_blocks(self, rule_ids: list[str] | tuple[str, ...]) -> None:
+        """Increment block counters whenever a Ring-1 DeclarativeGuardSpec rejects a candidate."""
+        clean = [rid.strip() for rid in rule_ids if rid and rid.strip()]
+        if not clean:
+            return
+        with self._conn:
+            for rid in dict.fromkeys(clean):
+                self._conn.execute(
+                    """
+                    INSERT INTO knowledge_roi (
+                        item_kind, item_id, guard_block_count, last_seen_at
+                    )
+                    VALUES ('guard', ?, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT(item_kind, item_id) DO UPDATE SET
+                        guard_block_count = guard_block_count + 1,
+                        last_seen_at = CURRENT_TIMESTAMP
+                    """,
+                    (rid,),
+                )
+
+    def list_knowledge_roi(self, *, min_injections_for_dead: int = 20) -> dict[str, object]:
+        """Summarize capsule/guard ROI telemetry and identify zero-yield dead capsules."""
+        rows = self._conn.execute(
+            """
+            SELECT item_kind, item_id, injected_count, accepted_after_inject_count,
+                   guard_block_count, last_seen_at
+            FROM knowledge_roi
+            ORDER BY item_kind ASC, item_id ASC
+            """
+        ).fetchall()
+        facts: list[dict[str, object]] = []
+        guards: list[dict[str, object]] = []
+        dead_fact_ids: list[str] = []
+        for r in rows:
+            entry = {
+                "item_id": str(r["item_id"]),
+                "injected_count": int(r["injected_count"]),
+                "accepted_after_inject_count": int(r["accepted_after_inject_count"]),
+                "guard_block_count": int(r["guard_block_count"]),
+                "last_seen_at": str(r["last_seen_at"]),
+            }
+            if str(r["item_kind"]) == "fact":
+                facts.append(entry)
+                if (
+                    int(r["injected_count"]) >= min_injections_for_dead
+                    and int(r["accepted_after_inject_count"]) == 0
+                ):
+                    dead_fact_ids.append(str(r["item_id"]))
+            else:
+                guards.append(entry)
+        return {
+            "facts": facts,
+            "guards": guards,
+            "dead_fact_ids": dead_fact_ids,
         }
