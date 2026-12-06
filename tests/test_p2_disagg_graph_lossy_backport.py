@@ -194,11 +194,11 @@ def test_p2_2_graph_coverage_probe_and_dsl_register_templates(tmp_path: Path) ->
     assert len(parsed_cli["source_breaks"]) == 3
 
     # DSL Templates: Triton, CuTe-DSL, TileLang + ptxas register/spill enforcement
-    assert set(BUILTIN_KERNEL_DSL_TEMPLATES) >= {
+    assert {
         "sm120_decode_epilogue_triton",
         "sm120_fp8_mla_tile_cute_dsl",
         "sm120_grouped_moe_tilelang",
-    }
+    }.issubset(BUILTIN_KERNEL_DSL_TEMPLATES)
     cute_tpl = BUILTIN_KERNEL_DSL_TEMPLATES["sm120_fp8_mla_tile_cute_dsl"]
     good_ptxas = (
         "ptxas info    : Compiling entry function 'sm120_fp8_mla_subtile_kernel' for 'sm_120a'\n"

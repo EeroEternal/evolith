@@ -8,6 +8,14 @@ from evolith.formal.diff_harness import (
     find_cpp_compiler,
     shrink_failing_input,
 )
+from evolith.formal.hy4_contracts import (
+    HY4_DEFAULT_DFLY_TARGET_LAYERS,
+    HY4_DEFAULT_SWA_PATTERN,
+    HY4_FLASH_RING0_SPECS,
+    compute_min_safe_swa_ring_pages,
+    verify_z3_hy4_dfly2_kv_index_share,
+    verify_z3_hy4_dual_pool_swa_conservation,
+)
 from evolith.formal.primitives import (
     BUILTIN_LAYOUT_SPECIALIZATIONS,
     BUILTIN_PRIMITIVE_ALGEBRAS,
@@ -66,6 +74,9 @@ __all__ = [
     "FormalVerificationError",
     "FormalVerificationReport",
     "FormalViolationError",
+    "HY4_DEFAULT_DFLY_TARGET_LAYERS",
+    "HY4_DEFAULT_SWA_PATTERN",
+    "HY4_FLASH_RING0_SPECS",
     "HistoricalCandidateRow",
     "LayoutSpecializationSpec",
     "MutantCalibrationRow",
@@ -82,6 +93,7 @@ __all__ = [
     "TensorLeanToleranceSpec",
     "audit_ptx_safety",
     "classify_precision_track_from_spec_tol",
+    "compute_min_safe_swa_ring_pages",
     "derive_spec_layout_from_dsl_template",
     "detect_z3_version",
     "emit_tensorlean_spec_module",
@@ -99,5 +111,7 @@ __all__ = [
     "tree_sha256",
     "verify_ring0_spec_immutability",
     "verify_tensorlean_proof_bundle",
+    "verify_z3_hy4_dfly2_kv_index_share",
+    "verify_z3_hy4_dual_pool_swa_conservation",
     "verify_zstep_primitive_handshake",
 ]

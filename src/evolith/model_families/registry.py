@@ -186,3 +186,34 @@ register_model_family(
     )
 )
 
+register_model_family(
+    ModelFamilySpec(
+        name="hy4_flash",
+        architecture=(
+            "Tencent-Hunyuan/Hy4-flash (Hybrid Gated-MLA 12-Indexed/30-SWA + "
+            "LatentMoE + 4-Stream iHC + Engram + DFly2)"
+        ),
+        operator_families=(
+            "latent_moe_experts",
+            "sparse_attn",
+            "swa_mla_attn",
+            "ihc_mixes",
+            "engram_ngram_memory",
+            "compressed_indexer",
+            "allreduce",
+            "lm_head",
+        ),
+        default_speculative_method="dfly2",
+        default_num_spec_tokens=5,
+        page_block_tokens=128,
+        parity_prompt_ids=(120000, 9906, 11, 358, 1097),
+        attention_geometry=AttentionGeometrySpec(
+            attention_kind="mla_sparse_swa",
+            qk_nope_head_dim=192,
+            qk_rope_head_dim=64,
+            v_head_dim=256,
+            has_compressed_kv_latent=True,
+        ),
+    )
+)
+

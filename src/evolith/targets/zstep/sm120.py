@@ -37,6 +37,9 @@ class Sm120Policy(StrictModel):
     sm120_fp8_fmha_score_recycling: bool = False
     sm120_nvfp4_attention_enabled: bool = False
     sm120_nvfp4_legacy_preprocess: bool = False
+    hy4_enable_fused_ihc: bool = True
+    hy4_enable_engram_host_offload: bool = True
+    hy4_enable_clamped_latent_moe: bool = True
 
     @model_validator(mode="after")
     def _enforce_precision_boundary(self) -> Sm120Policy:
@@ -69,6 +72,9 @@ class Sm120Policy(StrictModel):
             "sm120_fp8_fmha_zero_c_qk": int(self.sm120_fp8_fmha_zero_c_qk),
             "sm120_fp8_fmha_score_recycling": int(self.sm120_fp8_fmha_score_recycling),
             "sm120_nvfp4_legacy_preprocess": int(self.sm120_nvfp4_legacy_preprocess),
+            "hy4_enable_fused_ihc": int(self.hy4_enable_fused_ihc),
+            "hy4_enable_engram_host_offload": int(self.hy4_enable_engram_host_offload),
+            "hy4_enable_clamped_latent_moe": int(self.hy4_enable_clamped_latent_moe),
         }
         if self.shm_max_ar_numel is not None:
             out["shm_max_ar_numel"] = self.shm_max_ar_numel
@@ -110,6 +116,9 @@ class Sm120Policy(StrictModel):
             "FLASHINFER_NVFP4_ATTN_LEGACY_PREPROCESS": str(
                 int(self.sm120_nvfp4_legacy_preprocess)
             ),
+            "ZSTEP_HY4_ENABLE_FUSED_IHC": str(int(self.hy4_enable_fused_ihc)),
+            "ZSTEP_HY4_ENGRAM_HOST_OFFLOAD": str(int(self.hy4_enable_engram_host_offload)),
+            "ZSTEP_HY4_CLAMPED_LATENT_MOE": str(int(self.hy4_enable_clamped_latent_moe)),
         }
         if self.shm_max_ar_numel is not None:
             env_map["ZSTEP_SHM_MAX_AR_NUMEL"] = str(self.shm_max_ar_numel)
@@ -179,8 +188,31 @@ SM120_QWEN4_TARGET = register_target(
     )
 )
 
+SM120_HY4_FLASH_TARGET = register_target(
+    TargetRegistration(
+        engine="zstep",
+        hardware="nvidia_sm120",
+        model_family="hy4_flash",
+        supported_operator_families=(
+            "latent_moe_experts",
+            "sparse_attn",
+            "swa_mla_attn",
+            "ihc_mixes",
+            "engram_ngram_memory",
+            "compressed_indexer",
+            "allreduce",
+            "lm_head",
+        ),
+        evolution_mode="hybrid",
+        entrypoint="evolith.zstep.loop",
+        supported_precision_tracks=("lossless", "calibrated_lossy"),
+        policy_schema="Sm120Policy",
+    )
+)
+
 __all__ = [
     "SM120_DSV41_TARGET",
+    "SM120_HY4_FLASH_TARGET",
     "SM120_QWEN35_TARGET",
     "SM120_QWEN4_TARGET",
     "Sm120Policy",
