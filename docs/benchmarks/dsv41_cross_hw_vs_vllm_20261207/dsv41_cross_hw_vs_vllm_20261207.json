@@ -1,0 +1,248 @@
+{
+  "title": "DeepSeek-V4.1-Flash — zstep vs vLLM 全平台性能对标（6000D / 910C / 810E）",
+  "date": "2026-12-07",
+  "model": "DeepSeek-V4.1-Flash (476 GiB)",
+  "sources": {
+    "6000d": "zstep origin/main (02bc8d5): docs/17-vllm-matrix-standard-dsv41-6000d-benchmark.md & docs/16-vllm-bench-serve-dsv41-6000d-benchmark.md",
+    "910c": "zstep origin/main (02bc8d5, Wave 4): docs/benchmarks/ascend_910c_dsv41_vs_vllm_ascend_20261207.json",
+    "810e": "evolith main + zstep origin/main: docs/benchmarks/ppu-zw810e-sail-gen6-rsi-2026-11-30.md & docs/14-ppu-zw810e-sail-dsv41-benchmark.md"
+  },
+  "note": "对标标准为 vLLM 体系（6000D: vLLM 0.31.0；910C: vllm-ascend v0.30.0-a3），仓库无 SGLang 实测归档数据；810E 无同机 vLLM 基线，按初始基线对照。",
+  "rtx_6000d_matrix_1k": [
+    {
+      "tier": "c=1",
+      "vllm": 83.49,
+      "zstep": 179.91,
+      "ratio": 2.15,
+      "vllm_ttft": 206.4,
+      "zstep_ttft": 100.9,
+      "vllm_tpot": 11.64,
+      "zstep_tpot": 5.38
+    },
+    {
+      "tier": "c=16",
+      "vllm": 572.48,
+      "zstep": 1193.7,
+      "ratio": 2.09,
+      "vllm_ttft": 1736.2,
+      "zstep_ttft": 581.5,
+      "vllm_tpot": 24.58,
+      "zstep_tpot": 12.18
+    },
+    {
+      "tier": "c=32",
+      "vllm": 759.97,
+      "zstep": 1714.4,
+      "ratio": 2.26,
+      "vllm_ttft": 3031.9,
+      "zstep_ttft": 1143.0,
+      "vllm_tpot": 36.51,
+      "zstep_tpot": 16.44
+    },
+    {
+      "tier": "c=64",
+      "vllm": 922.76,
+      "zstep": 2334.07,
+      "ratio": 2.53,
+      "vllm_ttft": 3110.0,
+      "zstep_ttft": 1324.2,
+      "vllm_tpot": 63.04,
+      "zstep_tpot": 24.56
+    },
+    {
+      "tier": "c=128",
+      "vllm": 1071.55,
+      "zstep": 2718.54,
+      "ratio": 2.54,
+      "vllm_ttft": 4462.7,
+      "zstep_ttft": 1968.8,
+      "vllm_tpot": 102.44,
+      "zstep_tpot": 38.58
+    }
+  ],
+  "rtx_6000d_longctx_c1": [
+    {
+      "ctx": "1K",
+      "vllm": 83.49,
+      "zstep": 179.91,
+      "ratio": 2.15,
+      "vllm_ttft_s": 0.21,
+      "zstep_ttft_s": 0.1,
+      "zstep_tpot": 5.38
+    },
+    {
+      "ctx": "4K",
+      "vllm": 80.23,
+      "zstep": 173.14,
+      "ratio": 2.16,
+      "vllm_ttft_s": 0.59,
+      "zstep_ttft_s": 0.27,
+      "zstep_tpot": 5.26
+    },
+    {
+      "ctx": "16K",
+      "vllm": 64.07,
+      "zstep": 138.28,
+      "ratio": 2.16,
+      "vllm_ttft_s": 2.22,
+      "zstep_ttft_s": 0.99,
+      "zstep_tpot": 5.32
+    },
+    {
+      "ctx": "32K",
+      "vllm": 50.08,
+      "zstep": 109.09,
+      "ratio": 2.18,
+      "vllm_ttft_s": 4.43,
+      "zstep_ttft_s": 1.97,
+      "zstep_tpot": 5.33
+    },
+    {
+      "ctx": "64K",
+      "vllm": 34.44,
+      "zstep": 75.56,
+      "ratio": 2.19,
+      "vllm_ttft_s": 9.07,
+      "zstep_ttft_s": 4.03,
+      "zstep_tpot": 5.34
+    },
+    {
+      "ctx": "128K",
+      "vllm": 20.48,
+      "zstep": 45.54,
+      "ratio": 2.22,
+      "vllm_ttft_s": 19.2,
+      "zstep_ttft_s": 8.47,
+      "zstep_tpot": 5.36
+    }
+  ],
+  "rtx_6000d_sharegpt": [
+    {
+      "tier": "c=1",
+      "vllm": 92.5,
+      "zstep": 184.6,
+      "dspark": 296.5,
+      "ratio": 3.21
+    },
+    {
+      "tier": "c=4",
+      "vllm": 239.1,
+      "zstep": 508.3,
+      "dspark": 585.5,
+      "ratio": 2.45
+    },
+    {
+      "tier": "c=16",
+      "vllm": 494.4,
+      "zstep": 1020.0,
+      "dspark": 1043.3,
+      "ratio": 2.11
+    },
+    {
+      "tier": "c=32",
+      "vllm": 609.5,
+      "zstep": 1307.6,
+      "dspark": 1120.8,
+      "ratio": 2.15
+    },
+    {
+      "tier": "c=128",
+      "vllm": 1016.0,
+      "zstep": 2371.6,
+      "dspark": null,
+      "ratio": 2.33
+    }
+  ],
+  "ascend_910c_wave4": {
+    "c10_vs_vllm_ascend": {
+      "vllm_tok_s": 279.56,
+      "zstep_med_tok_s": 397.06,
+      "zstep_peak_tok_s": 407.08,
+      "gain_med_pct": 42.0,
+      "gain_peak_pct": 45.6,
+      "vllm_tpot_ms": 33.07,
+      "zstep_med_tpot_ms": 22.57,
+      "zstep_best_tpot_ms": 22.22,
+      "tpot_drop_pct": -31.8
+    },
+    "scaling": [
+      {
+        "tier": "B=1",
+        "zstep": 65.68,
+        "tpot_ms": 14.64
+      },
+      {
+        "tier": "C=10",
+        "zstep": 397.06,
+        "tpot_ms": 22.57
+      },
+      {
+        "tier": "C=32",
+        "zstep": 782.21,
+        "tpot_ms": 36.61
+      },
+      {
+        "tier": "C=64",
+        "zstep": 1215.73,
+        "tpot_ms": 47.37
+      },
+      {
+        "tier": "B=384*",
+        "zstep": 1319.6,
+        "tpot_ms": null
+      }
+    ]
+  },
+  "ppu_810e_sail": [
+    {
+      "tier": "c=1",
+      "base": 32.46,
+      "zstep": 72.38,
+      "ratio": 2.23,
+      "base_ttft": 750.5,
+      "zstep_ttft": 210.6,
+      "base_tpot": 25.14,
+      "zstep_tpot": 12.26
+    },
+    {
+      "tier": "c=8",
+      "base": 112.13,
+      "zstep": 327.37,
+      "ratio": 2.92,
+      "base_ttft": 3892.0,
+      "zstep_ttft": 788.9,
+      "base_tpot": 41.25,
+      "zstep_tpot": 18.41
+    },
+    {
+      "tier": "c=16",
+      "base": 140.01,
+      "zstep": 441.57,
+      "ratio": 3.15,
+      "base_ttft": 3890.4,
+      "zstep_ttft": 790.3,
+      "base_tpot": 78.62,
+      "zstep_tpot": 30.12
+    },
+    {
+      "tier": "c=32",
+      "base": 93.07,
+      "zstep": 559.41,
+      "ratio": 6.01,
+      "base_ttft": 6414.0,
+      "zstep_ttft": 1346.4,
+      "base_tpot": 290.03,
+      "zstep_tpot": 49.23
+    },
+    {
+      "tier": "c=64",
+      "base": 113.57,
+      "zstep": 623.93,
+      "ratio": 5.49,
+      "base_ttft": 6949.6,
+      "zstep_ttft": 1427.5,
+      "base_tpot": 469.18,
+      "zstep_tpot": 90.96
+    }
+  ]
+}
