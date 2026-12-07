@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 580" width="980" height="580" role="img" aria-label="8x RTX 6000D DeepSeek-V4.1-Flash zstep v1.6.0 Latest Baseline Retest">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 400; fill: #64748b; }
+      .sec-title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #1e293b; }
+      .axis-label { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 11.5px; font-weight: 600; fill: #334155; }
+      .tick { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #64748b; }
+      .val { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #475569; paint-order: stroke; stroke: #f8fafc; stroke-width: 3px; }
+      .val-b { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #1d4ed8; paint-order: stroke; stroke: #f8fafc; stroke-width: 3px; }
+      .val-em { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #0f766e; paint-order: stroke; stroke: #f8fafc; stroke-width: 3px; }
+      .badge-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #047857; }
+      .note { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #64748b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="980" height="580" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="32" y="40" class="title">8× RTX 6000D — DeepSeek-V4.1-Flash：zstep v1.6.0 (@ 8cf2ae4) 最新基线复测</text>
+  <text x="32" y="62" class="subtitle">FlashInfer 0.7.6 + 自适应 PXB P2P + 异步 THP Engram（显存 81→66 GiB/卡，KV 池 4× 扩至 1.31M tok，0 重编译）</text>
+  <rect x="32" y="82" width="464" height="346" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="48" y="108" class="sec-title">单流真实任务解码吞吐 (c=1, Decode tok/s)</text>
+  <rect x="48" y="120" width="10" height="10" rx="2" fill="#94a3b8"/>
+  <text x="62" y="129" class="note">vLLM 0.31.0</text>
+  <rect x="148" y="120" width="10" height="10" rx="2" fill="#3b82f6"/>
+  <text x="162" y="129" class="note">v1.6.0 (none)</text>
+  <rect x="262" y="120" width="10" height="10" rx="2" fill="#0d9488"/>
+  <text x="276" y="129" class="note">v1.6.0 + DSpark (K=5)</text>
+  <line x1="80.0" y1="380.0" x2="480.0" y2="380.0" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="74.0" y="384.0" text-anchor="end" class="tick">0</text>
+  <line x1="80.0" y1="311.1" x2="480.0" y2="311.1" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="74.0" y="315.1" text-anchor="end" class="tick">200</text>
+  <line x1="80.0" y1="242.2" x2="480.0" y2="242.2" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="74.0" y="246.2" text-anchor="end" class="tick">400</text>
+  <line x1="80.0" y1="173.2" x2="480.0" y2="173.2" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="74.0" y="177.2" text-anchor="end" class="tick">600</text>
+  <rect x="93.0" y="348.2" width="22.0" height="31.8" rx="3" fill="#94a3b8"/>
+  <text x="104.0" y="344.2" text-anchor="middle" class="val">92</text>
+  <rect x="119.0" y="315.0" width="22.0" height="65.0" rx="3" fill="#3b82f6"/>
+  <text x="130.0" y="311.0" text-anchor="middle" class="val-b">189</text>
+  <rect x="145.0" y="183.0" width="22.0" height="197.0" rx="3" fill="#0d9488"/>
+  <text x="156.0" y="179.0" text-anchor="middle" class="val-em">572</text>
+  <rect x="131.0" y="150.0" width="50" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="156.0" y="161.5" text-anchor="middle" class="badge-txt">6.19×</text>
+  <text x="130.0" y="398" text-anchor="middle" class="axis-label">代码生成</text>
+  <text x="130.0" y="413" text-anchor="middle" class="val-em">TPOT 1.75ms</text>
+  <rect x="193.0" y="348.2" width="22.0" height="31.8" rx="3" fill="#94a3b8"/>
+  <text x="204.0" y="344.2" text-anchor="middle" class="val">92</text>
+  <rect x="219.0" y="315.6" width="22.0" height="64.4" rx="3" fill="#3b82f6"/>
+  <text x="230.0" y="311.6" text-anchor="middle" class="val-b">187</text>
+  <rect x="245.0" y="186.1" width="22.0" height="193.9" rx="3" fill="#0d9488"/>
+  <text x="256.0" y="182.1" text-anchor="middle" class="val-em">563</text>
+  <rect x="231.0" y="153.1" width="50" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="256.0" y="164.6" text-anchor="middle" class="badge-txt">6.09×</text>
+  <text x="230.0" y="398" text-anchor="middle" class="axis-label">JSON 抽取</text>
+  <text x="230.0" y="413" text-anchor="middle" class="val-em">TPOT 1.78ms</text>
+  <rect x="293.0" y="348.2" width="22.0" height="31.8" rx="3" fill="#94a3b8"/>
+  <text x="304.0" y="344.2" text-anchor="middle" class="val">92</text>
+  <rect x="319.0" y="314.8" width="22.0" height="65.2" rx="3" fill="#3b82f6"/>
+  <text x="330.0" y="310.8" text-anchor="middle" class="val-b">189</text>
+  <rect x="345.0" y="276.0" width="22.0" height="104.0" rx="3" fill="#0d9488"/>
+  <text x="356.0" y="272.0" text-anchor="middle" class="val-em">302</text>
+  <rect x="331.0" y="243.0" width="50" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="356.0" y="254.5" text-anchor="middle" class="badge-txt">3.27×</text>
+  <text x="330.0" y="398" text-anchor="middle" class="axis-label">原理解析</text>
+  <text x="330.0" y="413" text-anchor="middle" class="val-em">TPOT 3.31ms</text>
+  <rect x="393.0" y="348.2" width="22.0" height="31.8" rx="3" fill="#94a3b8"/>
+  <text x="404.0" y="344.2" text-anchor="middle" class="val">92</text>
+  <rect x="419.0" y="314.7" width="22.0" height="65.3" rx="3" fill="#3b82f6"/>
+  <text x="430.0" y="310.7" text-anchor="middle" class="val-b">190</text>
+  <rect x="445.0" y="304.1" width="22.0" height="75.9" rx="3" fill="#0d9488"/>
+  <text x="456.0" y="300.1" text-anchor="middle" class="val-em">220</text>
+  <rect x="431.0" y="271.1" width="50" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="456.0" y="282.6" text-anchor="middle" class="badge-txt">2.39×</text>
+  <text x="430.0" y="398" text-anchor="middle" class="axis-label">故事续写</text>
+  <text x="430.0" y="413" text-anchor="middle" class="val-em">TPOT 4.54ms</text>
+  <rect x="510" y="82" width="438" height="346" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="526" y="108" class="sec-title">vllm bench serve 同口径对标 (Output tok/s)</text>
+  <text x="526" y="128" class="note">灰色: vLLM 0.31.0 · 橙色: v1.6.0 无P2P · 蓝色: v1.6.0 PXB 默认</text>
+  <line x1="562.0" y1="380.0" x2="934.0" y2="380.0" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="556.0" y="384.0" text-anchor="end" class="tick">0</text>
+  <line x1="562.0" y1="324.0" x2="934.0" y2="324.0" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="556.0" y="328.0" text-anchor="end" class="tick">600</text>
+  <line x1="562.0" y1="268.0" x2="934.0" y2="268.0" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="556.0" y="272.0" text-anchor="end" class="tick">1200</text>
+  <line x1="562.0" y1="212.0" x2="934.0" y2="212.0" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="556.0" y="216.0" text-anchor="end" class="tick">1800</text>
+  <line x1="562.0" y1="156.0" x2="934.0" y2="156.0" stroke="#e2e8f0" stroke-width="0.9"/>
+  <text x="556.0" y="160.0" text-anchor="end" class="tick">2400</text>
+  <rect x="576.5" y="346.7" width="20.0" height="33.3" rx="3" fill="#94a3b8"/>
+  <text x="586.5" y="342.7" text-anchor="middle" class="val">357</text>
+  <rect x="600.0" y="323.6" width="20.0" height="56.4" rx="3" fill="#f59e0b"/>
+  <rect x="623.5" y="308.5" width="20.0" height="71.5" rx="3" fill="#2563eb"/>
+  <text x="633.5" y="304.5" text-anchor="middle" class="val-b">767</text>
+  <rect x="586.0" y="275.5" width="48" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="610.0" y="287.0" text-anchor="middle" class="badge-txt">2.15×</text>
+  <text x="610.0" y="398" text-anchor="middle" class="axis-label">512 c=8</text>
+  <rect x="668.5" y="320.2" width="20.0" height="59.8" rx="3" fill="#94a3b8"/>
+  <text x="678.5" y="316.2" text-anchor="middle" class="val">641</text>
+  <rect x="692.0" y="287.2" width="20.0" height="92.8" rx="3" fill="#f59e0b"/>
+  <rect x="715.5" y="244.8" width="20.0" height="135.2" rx="3" fill="#2563eb"/>
+  <text x="725.5" y="240.8" text-anchor="middle" class="val-b">1448</text>
+  <rect x="678.0" y="211.8" width="48" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="702.0" y="223.3" text-anchor="middle" class="badge-txt">2.26×</text>
+  <text x="702.0" y="398" text-anchor="middle" class="axis-label">512 c=32</text>
+  <rect x="760.5" y="299.3" width="20.0" height="80.7" rx="3" fill="#94a3b8"/>
+  <text x="770.5" y="295.3" text-anchor="middle" class="val">865</text>
+  <rect x="784.0" y="258.8" width="20.0" height="121.2" rx="3" fill="#f59e0b"/>
+  <rect x="807.5" y="179.2" width="20.0" height="200.8" rx="3" fill="#2563eb"/>
+  <text x="817.5" y="175.2" text-anchor="middle" class="val-b">2152</text>
+  <rect x="770.0" y="146.2" width="48" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="794.0" y="157.7" text-anchor="middle" class="badge-txt">2.49×</text>
+  <text x="794.0" y="398" text-anchor="middle" class="axis-label">512 c=128</text>
+  <rect x="852.5" y="296.0" width="20.0" height="84.0" rx="3" fill="#94a3b8"/>
+  <text x="862.5" y="292.0" text-anchor="middle" class="val">900</text>
+  <rect x="876.0" y="225.7" width="20.0" height="154.3" rx="3" fill="#f59e0b"/>
+  <rect x="899.5" y="195.1" width="20.0" height="184.9" rx="3" fill="#2563eb"/>
+  <text x="909.5" y="191.1" text-anchor="middle" class="val-b">1982</text>
+  <rect x="862.0" y="162.1" width="48" height="16" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="886.0" y="173.6" text-anchor="middle" class="badge-txt">2.20×</text>
+  <text x="886.0" y="398" text-anchor="middle" class="axis-label">128→512 c32</text>
+  <text x="748.0" y="414" text-anchor="middle" class="tick">512→128 c=128 P99 TPOT = 49.98 ms (守住 ≤50 ms SLO!)</text>
+  <rect x="32" y="442" width="916" height="92" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="48" y="464" class="sec-title">zstep v1.6.0 (@ 8cf2ae4) 相比历史 @ 8e6832e 基线与 vLLM 0.31.0 的四大升级收益</text>
+  <rect x="48" y="476" width="212" height="44" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="58" y="493" class="axis-label">显存与 KV 池  <tspan class="badge-txt">4.0× 容量</tspan></text>
+  <text x="58" y="511" class="tick">66.0GiB/卡 · 10240页(1.31M)</text>
+  <rect x="272" y="476" width="212" height="44" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="282" y="493" class="axis-label">Code/JSON DSpark  <tspan class="badge-txt">572 tok/s</tspan></text>
+  <text x="282" y="511" class="tick">TPOT 1.75ms · 接受率 90.2%</text>
+  <rect x="496" y="476" width="212" height="44" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="506" y="493" class="axis-label">4K RAG c=8 TTFT  <tspan class="badge-txt">-26.4%</tspan></text>
+  <text x="506" y="511" class="tick">1383→1018ms (快vLLM 2.67×)</text>
+  <rect x="720" y="476" width="212" height="44" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="730" y="493" class="axis-label">8K/16K 冷预填充  <tspan class="badge-txt">15.8K tok/s</tspan></text>
+  <text x="730" y="511" class="tick">16K TTFT 1036ms · TPOT 5.3ms</text>
+  <text x="32" y="558" class="note">数据来源：docs/benchmarks/sm120_6000d_dsv41_v160_20261207/vllm_bench_serve_6000d_dsv41_v160_tp8_20261207.json（2026-12-07 真机复测）。</text>
+</svg>

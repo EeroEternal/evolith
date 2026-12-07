@@ -41,6 +41,21 @@
 
 ---
 
+### 3. `zstep v1.6.0 (@ 8cf2ae4)` 最新在线基线复测（`2026-12-07`）
+
+![8× RTX 6000D DeepSeek-V4.1-Flash zstep v1.6.0 Retest](./charts/07_6000d_dsv41_v160_retest.svg)
+
+| 评测维度（`--no-enable-prefix-caching`） | `vLLM 0.31.0` 基线 | 历史 `zstep @ 8e6832e` | **`zstep v1.6.0 (@ 8cf2ae4)`** | 相对 `vLLM` / 历史基线收益 |
+| :--- | :---: | :---: | :---: | :--- |
+| **每卡峰值显存 & 物理 KV 池** | `~81.5 GiB` | `~81.0–85.0 GiB` · `2,560` 页 (`328K`) | **`66.0–66.9 GiB/GPU` · `10,240` 页 (`1.31M`)** | **整机省 `~120–144 GiB` 显存，KV 容量 `4.00×`** |
+| **单流代码 / JSON 真实任务 (`c=1`)** | `92.35 tok/s` (`10.69 ms`) | — | `none`: `186.9–188.6` / **`DSpark K=5`: `562.6–571.6 tok/s`** | **`6.09×–6.19×` `vLLM`**（TPOT **`1.75–1.78 ms`**, 接受率 **`89.7%–90.2%`**） |
+| **`Random 512→128` (`c=1` / `c=64` / `c=128`)** | `83.6` / `771.6` / `864.7 tok/s` | `206.0` (`DSpark`) / `1,860.2` / `2,169.4` | **`216.5` (`DSpark`) / `1,860.4` / `2,151.8 tok/s`** | `DSpark c=1` **`+5.1%`**；`c=64` TTFT **`-29.1%`** (`574.5 ms`)；`c=128` **P99 TPOT `49.98 ms <= 50 ms` SLO**（**`2.49×` `vLLM`**，较强制 `LOC` 无 P2P **`+65.8%`**） |
+| **`RAG 4096→128` (`c=1` / `c=8` / `c=32`)** | TTFT `586.6` / `2,720.5 ms` · 总 `6,409 tok/s` | TTFT `285.8` / `1,382.8 ms` · 总 `13,850` | **TTFT `278.1` / `1,018.3 ms` · 总 `13,820.3 tok/s`** | **`c=8` 首字较 `vLLM` 快 `2.67×`**，较 `@8e6832e` **`-26.4%`** |
+| **长生成 `128→512` (`c=1 DSpark` / `c=32`)** | `92.35` / `899.45 tok/s` | `308.8` (P99 ITL `18.63 ms`) / `1,911.3` | **`307.52` (P99 ITL `10.03 ms`) / `1,981.60 tok/s`** | **`3.33×` / `2.20×` `vLLM`**；`DSpark` P99 ITL **`-46.2%`**，`c=32` **`+3.7%`** (TTFT `-14.4%`) |
+| **`8K` / `16K` 冷预填充 (`c=1, out=128`)** | — | — | **TTFT `527.34 ms` (`15.5K/s`) / `1,036.14 ms` (`15.8K/s`)** | 解码 TPOT 稳定 **`5.29 / 5.32 ms`**，`0` 重编译、`0` 抢占 |
+
+---
+
 ## 二、`16 × Huawei Ascend 910C (Atlas A3)` — `DeepSeek-V4.1-Flash` 对比 `vllm-ascend`
 
 ![16× Huawei Ascend 910C DeepSeek-V4.1-Flash zstep vs vllm-ascend](./charts/06_ascend_910c_dsv41_vs_vllm_ascend.svg)
@@ -148,6 +163,9 @@
 - `docs/multi-regime-rsi-sm120-2026-11-27.md`
 - `docs/issue51-week4-closeout.md`
 - `docs/ppu-zw810e-dsv41-sail-2026-11-28.md`
+- `docs/benchmarks/sm120_6000d_dsv41_v160_20261207/vllm_bench_serve_6000d_dsv41_v160_tp8_20261207.json`
+- `docs/benchmarks/sm120_6000d_dsv41_v160_20261207/vllm_bench_serve_6000d_dsv41_v160_tp8_20261207.svg`
+- `docs/benchmarks/sm120_6000d_dsv41_v160_20261207/README.md`
 - `docs/benchmarks/ascend_910c_dsv41_20261206/ascend_910c_dsv41_vs_vllm_ascend_20261206.json`
 - `docs/benchmarks/ascend_910c_dsv41_20261206/ascend_910c_dsv41_vs_vllm_ascend_20261206.svg`
 - `docs/benchmarks/ascend_910c_dsv41_20261206/README.md`
