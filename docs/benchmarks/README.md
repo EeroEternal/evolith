@@ -12,6 +12,7 @@ Evolith 自身产出的精选 campaign 报告，是**对外引用的单一事实
 - `sm120_6000d_qwen4_20261206/` — SM120 6000D `Qwen4-35B-A3B` `TP=8` + `MTP k=3` 共享原语冷启动 `AB/BA` 验证结果。
 - `ascend_910c_dsv41_20261206/` — `16 × Huawei Ascend 910C (Atlas A3, CANN 9.3.0-beta.1)` `DeepSeek-V4.1-Flash` 对比 `vllm-ascend v0.30.0-a3` 四宫格矢量图（`ascend_910c_dsv41_vs_vllm_ascend_20261206.svg`）、结构化数据（`.json`）与报告（`README.md`）。
 - `ppu_zw810e_sail_20261128/` 与 `approved-sail-policy-gen6.json` — PPU-ZW810E SAIL 策略演化与晋升报告。
+- `dsv41_cross_hw_vs_vllm_20261207/` — `DeepSeek-V4.1-Flash` 跨三平台（`8 × RTX 6000D` / `16 × Ascend 910C` Wave 4 / `8 × PPU-ZW810E`）对比 `vLLM` 标准的 Xinfer 配色对比图（`01_dsv41_all_hw_overview_xinfer.svg`、`02_dsv41_longctx_and_scaling_xinfer.svg`）、结构化数据（`.json`）与报告（`README.md`）。
 - `summary_20261206/` — 多硬件多模型优化数据总览（`optimization-summary.md` 与 `charts/01..07.svg` 矢量图表，完整覆盖 SM120 `DeepSeek-V4.1-Flash` 初始对标/RSI/`v1.6.0` 最新复测、`Hy4-flash-FP8 vs vLLM`、`Qwen4`、`Qwen3.5`、`16 × Ascend 910C vs vllm-ascend` 与 PPU-ZW810E `SAIL`）。
 - `vllm-bench-matrix-standard.md`、`ppu-zw810e-sail-gen6-rsi-2026-11-30.md` — 评测标准与阶段总结。
 

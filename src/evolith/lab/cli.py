@@ -159,3 +159,61 @@ def register(app: typer.Typer) -> None:
     ):
         """Read append-only measured experiment records without triggering work."""
         emit({"runs": RunStore(db).list()})
+
+    @app.command("serve-bench")
+    def serve_bench(
+        model: Annotated[str, typer.Option(help="Served model name.")],
+        base_url: Annotated[str, typer.Option(help="OpenAI-compatible server base URL.")] = "http://127.0.0.1:8000",
+        suite: Annotated[str, typer.Option(help="Built-in preset: standard | quick | matrix.")] = "standard",
+        suite_file: Annotated[
+            Path | None,
+            typer.Option(exists=True, dir_okay=False, help="Custom ServingBenchSuite JSON file."),
+        ] = None,
+        dataset_path: Annotated[
+            Path | None,
+            typer.Option(exists=True, dir_okay=False, help="Optional generic JSONL dataset path."),
+        ] = None,
+        max_model_len: Annotated[int, typer.Option(min=1024)] = 262144,
+        output_dir: Annotated[Path | None, typer.Option()] = None,
+        api_key: Annotated[str | None, typer.Option()] = None,
+        ignore_eos: Annotated[bool, typer.Option()] = False,
+        timeout_sec: Annotated[float, typer.Option(min=5.0)] = 300.0,
+        dry_run: Annotated[bool, typer.Option(help="Print execution plan without sending requests.")] = False,
+    ):
+        """Run multi-turn, long-context, prefix-cache, and SLA-gated serving benchmarks."""
+        try:
+            from evolith.core.serving_bench import ServingBenchSuite, build_preset_suite
+            from evolith.lab.serving_bench_runner import plan_suite, run_suite
+
+            if suite_file is not None:
+                bench_suite = ServingBenchSuite.model_validate_json(
+                    suite_file.read_text(encoding="utf-8")
+                )
+            else:
+                if suite not in ("standard", "quick", "matrix"):
+                    raise ValueError(f"Unsupported --suite {suite!r}; choose standard, quick, or matrix")
+                bench_suite = build_preset_suite(
+                    suite,
+                    max_model_len=max_model_len,
+                    dataset_path=str(dataset_path) if dataset_path is not None else None,
+                )
+
+            if dry_run:
+                emit(plan_suite(bench_suite))
+                return
+
+            report = run_suite(
+                bench_suite,
+                base_url=base_url,
+                model=model,
+                output_dir=output_dir,
+                api_key=api_key,
+                ignore_eos=ignore_eos,
+                timeout_sec=timeout_sec,
+            )
+            emit(report.model_dump())
+        except typer.Exit:
+            raise
+        except (ImportError, RuntimeError, ValueError, TypeError, OSError) as exc:
+            emit(refusal(str(exc)))
+            raise typer.Exit(2) from exc
