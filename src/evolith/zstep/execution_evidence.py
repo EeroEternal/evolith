@@ -28,12 +28,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from evolith.core.patch_safety import scan_banned_runtime_env
+
 MERGED_AUDIT_SCHEMAS = frozenset({"zstep.exec_audit.merged.v2"})
 SERVING_STAGE = "serving"
 
 NEGATIVE_CONTROL_ZERO_TARGET_REQUESTS = "zero_target_requests"
 NEGATIVE_CONTROL_MISSING_RANK = "missing_participating_rank"
 NEGATIVE_CONTROL_BASELINE_ONLY = "baseline_audit_only"
+NEGATIVE_CONTROL_BANNED_ENV = "banned_simulation_env"
 
 
 class ExpectedRegimeHit(BaseModel):
@@ -109,6 +112,25 @@ def evaluate_policy_execution_evidence(
             NEGATIVE_CONTROL_MISSING_RANK,
             f"rank coverage incomplete: ranks_merged={ranks} missing={missing}",
         )
+
+    runtime_env_raw = merged_audit.get("runtime_env")
+    if isinstance(runtime_env_raw, Mapping):
+        banned_hits = scan_banned_runtime_env(runtime_env_raw, reject_any_presence=False)
+        if banned_hits:
+            _control(
+                NEGATIVE_CONTROL_BANNED_ENV,
+                f"[Evolith-Env-01] banned simulation env var(s) active in runtime_env: {banned_hits}",
+            )
+    rank_envs = merged_audit.get("runtime_env_by_rank")
+    if isinstance(rank_envs, Mapping):
+        for rk, env_map in sorted(rank_envs.items(), key=lambda kv: str(kv[0])):
+            if isinstance(env_map, Mapping):
+                rk_hits = scan_banned_runtime_env(env_map, reject_any_presence=False)
+                if rk_hits:
+                    _control(
+                        NEGATIVE_CONTROL_BANNED_ENV,
+                        f"[Evolith-Env-01] rank {rk} active banned simulation env var(s): {rk_hits}",
+                    )
 
     policy = merged_audit.get("policy_audit")
     policy_map = policy if isinstance(policy, Mapping) else {}

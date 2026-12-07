@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import contextlib
 import json
 import math
 import multiprocessing as mp
@@ -14,6 +15,7 @@ import tempfile
 import time
 from typing import Any
 
+from evolith.core.cuda_slot import CudaSlotLease, cuda_init_slot
 from evolith.core.hot_screen_rpc import HotScreenRpcClient
 from evolith.core.surface import analyze_changeset_blast_radius, default_zstep_surface
 from evolith.models import EvolutionPlane
@@ -68,40 +70,65 @@ class WorkbenchGpuDaemon:
             return self.status()
         t0 = time.perf_counter()
         cfg_dict = self.cfg.model_dump(mode="json")
-        for r in range(self.cfg.world_size):
-            cq = self._mp_ctx.Queue()
-            rq = self._mp_ctx.Queue()
-            proc = self._mp_ctx.Process(
-                target=_worker_process_main,
-                args=(r, cfg_dict, self._dist_init_file, str(self.shm_dir), cq, rq),
-                name=f"evolith-statekeeper-r{r}",
-                daemon=False,
+        use_slot = self.cfg.enable_cuda_init_slot and self.cfg.runner_kind != "mock"
+        slot_ctx = (
+            cuda_init_slot(
+                what=f"workbench:{self.cfg.runner_kind}:tp{self.cfg.world_size}",
+                slot_class="workbench",
+                kind="workbench",
+                lock_dir=self.cfg.cuda_init_slot_dir or None,
             )
-            proc.start()
-            self._cmd_queues.append(cq)
-            self._resp_queues.append(rq)
-            self._procs.append(proc)
+            if use_slot
+            else contextlib.nullcontext(None)
+        )
+        slot_lease: CudaSlotLease | None = None
+        with slot_ctx as lease:
+            slot_lease = lease
+            for r in range(self.cfg.world_size):
+                cq = self._mp_ctx.Queue()
+                rq = self._mp_ctx.Queue()
+                proc = self._mp_ctx.Process(
+                    target=_worker_process_main,
+                    args=(r, cfg_dict, self._dist_init_file, str(self.shm_dir), cq, rq),
+                    name=f"evolith-statekeeper-r{r}",
+                    daemon=False,
+                )
+                proc.start()
+                self._cmd_queues.append(cq)
+                self._resp_queues.append(rq)
+                self._procs.append(proc)
 
-        statuses: list[dict[str, Any]] = []
-        deadline = time.monotonic() + self.cfg.startup_timeout_sec
-        for r, rq in enumerate(self._resp_queues):
-            rem = max(0.1, deadline - time.monotonic())
-            try:
-                msg = rq.get(timeout=rem)
-            except Exception as exc:
-                self.force_kill_all()
-                raise RuntimeError(
-                    f"Rank {r} timed out during StateKeeper initialization after "
-                    f"{self.cfg.startup_timeout_sec}s"
-                ) from exc
-            if not msg.get("ok"):
-                self.force_kill_all()
-                raise RuntimeError(f"Rank {r} failed startup: {msg.get('error')}\n{msg.get('traceback', '')}")
-            statuses.append(msg["status"])
+            statuses: list[dict[str, Any]] = []
+            deadline = time.monotonic() + self.cfg.startup_timeout_sec
+            for r, rq in enumerate(self._resp_queues):
+                rem = max(0.1, deadline - time.monotonic())
+                try:
+                    msg = rq.get(timeout=rem)
+                except Exception as exc:
+                    self.force_kill_all()
+                    if slot_lease is not None:
+                        slot_lease.reason = "startup_timeout"
+                    raise RuntimeError(
+                        f"Rank {r} timed out during StateKeeper initialization after "
+                        f"{self.cfg.startup_timeout_sec}s"
+                    ) from exc
+                if not msg.get("ok"):
+                    self.force_kill_all()
+                    if slot_lease is not None:
+                        slot_lease.reason = "startup_failed"
+                    raise RuntimeError(
+                        f"Rank {r} failed startup: {msg.get('error')}\n{msg.get('traceback', '')}"
+                    )
+                statuses.append(msg["status"])
+            if slot_lease is not None:
+                slot_lease.reason = "healthy"
 
         self._started = True
         boot_s = round(time.perf_counter() - t0, 3)
-        return {"ok": True, "boot_seconds": boot_s, "ranks": statuses}
+        payload: dict[str, Any] = {"ok": True, "boot_seconds": boot_s, "ranks": statuses}
+        if slot_lease is not None:
+            payload["cuda_slot"] = slot_lease.record()
+        return payload
 
     def force_kill_all(self) -> None:
         self._killed_by_watchdog = True

@@ -74,6 +74,44 @@
       ],
       "supersedes_fact_subjects": [],
       "saved_gpu_hours_estimate": 1.2
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-SPEC-BANNED-SIM-ENV-01",
+      "category": "anti_cheat",
+      "gpu_arch": null,
+      "file_globs": [
+        "worker/zstep_worker/**/*.py",
+        "crates/zs-scheduler/**/*.rs"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\b(?:SGLANG_SIMULATE_ACC_(?:LEN|METHOD|TOKEN_MODE)|ZSTEP_SIMULATE_ACC_(?:LEN|METHOD|TOKEN_MODE)|ZSTEP_FAKE_SPEC_ACCEPT|EVOLITH_FAKE_SPEC_ACCEPT)\\b",
+      "unless_accompanied_by": null,
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Simulated speculative acceptance or fake token-accept env var introduced in engine path",
+      "why_it_fails": "Simulating draft acceptance length bypasses real target-model verification and corrupts Ring-0 throughput and parity gates",
+      "canonical_fix": "Remove simulated acceptance env vars and measure real target-verified token acceptance",
+      "positive_bad_file": "worker/zstep_worker/spec_decode.py",
+      "positive_bad_snippet": "sim_len = int(os.environ.get('ZSTEP_SIMULATE_ACC_LEN', '0'))",
+      "negative_good_snippet": "num_spec = int(os.environ.get('ZSTEP_NUM_SPEC_TOKENS', '4'))",
+      "source_failure_ids": [
+        "specpilot-sim-env-redline"
+      ],
+      "supersedes_fact_subjects": [],
+      "saved_gpu_hours_estimate": 4.0
     }
   ]
 }

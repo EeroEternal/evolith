@@ -7,12 +7,46 @@ creating a `workbench -> zstep` reverse dependency (`[Evolith-Arch-05]`).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 import re
 
 from pydantic import BaseModel, Field
 
 from evolith.models import EvolutionPlane
+
+BANNED_SIMULATION_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "SGLANG_SIMULATE_ACC_LEN",
+        "SGLANG_SIMULATE_ACC_METHOD",
+        "SGLANG_SIMULATE_ACC_TOKEN_MODE",
+        "ZSTEP_SIMULATE_ACC_LEN",
+        "ZSTEP_SIMULATE_ACC_METHOD",
+        "ZSTEP_SIMULATE_ACC_TOKEN_MODE",
+        "ZSTEP_FAKE_SPEC_ACCEPT",
+        "EVOLITH_FAKE_SPEC_ACCEPT",
+    }
+)
+_INACTIVE_ENV_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
+
+
+def scan_banned_runtime_env(
+    env: Mapping[str, object],
+    *,
+    reject_any_presence: bool = False,
+) -> list[str]:
+    """Return sorted banned speculative-simulation env keys active in `env` (`[Evolith-Env-01]`)."""
+    hits: list[str] = []
+    for key, val in env.items():
+        if key not in BANNED_SIMULATION_ENV_KEYS:
+            continue
+        if reject_any_presence:
+            hits.append(key)
+            continue
+        norm = "" if val is None else str(val).strip().lower()
+        if norm not in _INACTIVE_ENV_VALUES:
+            hits.append(key)
+    return sorted(hits)
 
 SEVEN_BOUNDARY_CATEGORIES: tuple[str, ...] = (
     "indices_offsets",
