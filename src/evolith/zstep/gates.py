@@ -25,6 +25,11 @@ from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.formal.ptx_safety import audit_ptx_safety
 from evolith.zstep.agent_replay import validate_agent_replay_run
 from evolith.zstep.execution_evidence import evaluate_policy_execution_evidence
+from evolith.zstep.forced_replay import (
+    evaluate_forced_replay_audit,
+    load_forced_replay_audits,
+    validate_forced_replay_spec_monotonicity,
+)
 from evolith.zstep.stall_gate import evaluate_stall_gate, load_preregistered_contract
 from evolith.zstep.task import (
     ScreenDecision,
@@ -972,6 +977,9 @@ def build_gate_contract(task: ZStepRSITask) -> tuple[dict[str, object], str]:
             else None
         ),
         "require_policy_execution_evidence": task.require_policy_execution_evidence,
+        "forced_replay_spec": (
+            task.forced_replay_spec.model_dump() if task.forced_replay_spec is not None else None
+        ),
     }
     canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -1086,6 +1094,16 @@ def validate_monotonic_gate_contract(
     ):
         violations.append("gate disabled `require_policy_execution_evidence`")
 
+    prev_fr = previous_contract.get("forced_replay_spec")
+    next_fr = next_contract.get("forced_replay_spec")
+    if isinstance(prev_fr, dict):
+        violations.extend(
+            validate_forced_replay_spec_monotonicity(
+                prev_fr,
+                next_fr if isinstance(next_fr, dict) else None,
+            )
+        )
+
     return not violations, violations
 
 
@@ -1183,6 +1201,43 @@ def _check_extended_verification_gates(
                     reasons.extend(f"[AgentReplay] {r}" for r in rep_verdict.reasons)
             except Exception as exc:
                 reasons.append(f"[AgentReplay] malformed replay receipt: {exc}")
+
+    default_fr_jsonl = evidence_dir / "forced-replay-audit.jsonl"
+    default_fr_json = evidence_dir / "forced-replay-audit.json"
+    fr_path: Path | None = task.forced_replay_audit_path
+    if fr_path is None:
+        if default_fr_jsonl.is_file():
+            fr_path = default_fr_jsonl
+        elif default_fr_json.is_file():
+            fr_path = default_fr_json
+    if (
+        task.forced_replay_audit_path is not None
+        or task.forced_replay_spec is not None
+        or fr_path is not None
+    ):
+        if fr_path is None or not fr_path.is_file():
+            expected_loc = (
+                str(task.forced_replay_audit_path)
+                if task.forced_replay_audit_path is not None
+                else str(default_fr_jsonl)
+            )
+            reasons.append(
+                f"[ForcedReplay] configured forced-replay audit missing at {expected_loc} (fail-closed)"
+            )
+        else:
+            try:
+                fr_audits = load_forced_replay_audits(fr_path)
+                fr_verdict = evaluate_forced_replay_audit(
+                    fr_audits, spec=task.forced_replay_spec
+                )
+                (evidence_dir / "forced-replay-verdict.json").write_text(
+                    fr_verdict.model_dump_json(indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                if not fr_verdict.promotable:
+                    reasons.extend(f"[ForcedReplay] {r}" for r in fr_verdict.reasons)
+            except Exception as exc:
+                reasons.append(f"[ForcedReplay] malformed forced-replay audit: {exc}")
 
 
 def evaluate_candidate(

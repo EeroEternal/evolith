@@ -9,6 +9,7 @@ import subprocess
 import time
 from typing import Callable
 
+from evolith.core.cuda_slot import build_remote_flock_slot_snippet
 from evolith.zstep.task import ZStepRSITask
 
 Executor = Callable[..., subprocess.CompletedProcess[str]]
@@ -569,6 +570,15 @@ fi"""
         )
         entrypoint_flag = "" if is_ppu else "--entrypoint bash "
         shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
+        cuda_slot_snip = (
+            build_remote_flock_slot_snippet(
+                lock_dir=self.task.cuda_init_slot_dir,
+                stagger_s=self.task.cuda_init_slot_stagger_s,
+                slot_label=container_name,
+            )
+            if self.task.enable_cuda_init_slot and not is_ppu
+            else ""
+        )
         return f"""set -euo pipefail
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 {rustup_snip}
@@ -585,7 +595,7 @@ cd {shlex.quote(source_dir)}
   fi
 fi
 {overlay_snip}
-{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size={shm_sz} --network=none {entrypoint_flag}\\
+{cuda_slot_snip}{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size={shm_sz} --network=none {entrypoint_flag}\\
   -v "$PWD:/workspace" -v "$HOME/evolith-rsi/container-cache:/root/.cache" -v {quoted_model_mount} -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
@@ -634,6 +644,15 @@ fi
         ppu_env = "-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo " if is_ppu else ""
         entrypoint_flag = "" if is_ppu else "--entrypoint bash "
         shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
+        cuda_slot_snip = (
+            build_remote_flock_slot_snippet(
+                lock_dir=self.task.cuda_init_slot_dir,
+                stagger_s=self.task.cuda_init_slot_stagger_s,
+                slot_label=container_name,
+            )
+            if self.task.enable_cuda_init_slot and not is_ppu
+            else ""
+        )
         inner_cmd = (
             "set -euo pipefail\n"
             + 'trap \'rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
@@ -645,7 +664,7 @@ fi
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 cd {shlex.quote(source_dir)}
 {overlay_snip}
-{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none {entrypoint_flag}\\
+{cuda_slot_snip}{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none {entrypoint_flag}\\
   -v "$PWD:/workspace" -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\

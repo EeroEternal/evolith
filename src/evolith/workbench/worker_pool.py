@@ -42,6 +42,8 @@ class WorkbenchDaemonConfig(BaseModel):
     startup_timeout_sec: float = 900.0
     rpc_watchdog_timeout_sec: float = 30.0
     envelope_db_path: str = ""
+    enable_cuda_init_slot: bool = True
+    cuda_init_slot_dir: str = ""
 
 
 class BucketScreenMetrics(BaseModel):

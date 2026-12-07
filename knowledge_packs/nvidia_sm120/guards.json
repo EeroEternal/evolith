@@ -3,6 +3,43 @@
   "guards": [
     {
       "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-SM120-GDN-NO-TAILPAD-01",
+      "category": "initial_values",
+      "gpu_arch": "sm120",
+      "file_globs": [
+        "worker/zstep_worker/**/*.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\b(?:gdn|delta_rule|chunk_gated_delta)[A-Za-z0-9_]*\\s*\\([^#\\n]*\\b(?:tail_pad|pad_tail|right_pad)\\s*=\\s*(?:True|[1-9])",
+      "unless_accompanied_by": null,
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Tail-padding enabled on GDN / chunked delta-rule recurrent prefill state",
+      "why_it_fails": "GDN recurrent state `h_t = exp(g_t) * h_{t-1}` decays across trailing dummy slots, silently corrupting post-chunk state and output logits",
+      "canonical_fix": "Use front-padding (`front_pad=True`) or exact ragged chunk boundaries without trailing dummy slots",
+      "positive_bad_file": "worker/zstep_worker/kernels_sm120/gdn_chunk.py",
+      "positive_bad_snippet": "out, state = chunk_gated_delta_rule(q, k, v, g, tail_pad=True)",
+      "negative_good_snippet": "out, state = chunk_gated_delta_rule(q, k, v, g, front_pad=True)",
+      "source_failure_ids": [
+        "specpilot-gdn-tailpad-bug"
+      ],
+      "supersedes_fact_subjects": [],
+      "saved_gpu_hours_estimate": 3.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
       "rule_id": "DG-SM120-GREEN-COOP-01",
       "category": "execution_context",
       "gpu_arch": "sm120",

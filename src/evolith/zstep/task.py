@@ -8,11 +8,14 @@ import re
 from pydantic import BaseModel, Field, model_validator
 
 from evolith.core.patch_safety import (
+    BANNED_SIMULATION_ENV_KEYS,
     PatchStats as PatchStats,
     RedTeamFinding as RedTeamFinding,
     RedTeamReport as RedTeamReport,
+    scan_banned_runtime_env,
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
+from evolith.zstep.forced_replay import ForcedReplayGateSpec
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _FORBIDDEN_ENV_KEYS = frozenset(
@@ -25,7 +28,7 @@ _FORBIDDEN_ENV_KEYS = frozenset(
         "HOST_UID",
         "HOST_GID",
     }
-)
+) | BANNED_SIMULATION_ENV_KEYS
 
 
 class CandidateStatus(str, Enum):
@@ -167,6 +170,8 @@ class ZStepRSITask(BaseModel):
     policy_target_ops: tuple[str, ...] = ()
     shadow_traffic_jsonl: Path | None = None
     agent_replay_receipt_path: Path | None = None
+    forced_replay_audit_path: Path | None = None
+    forced_replay_spec: ForcedReplayGateSpec | None = None
     secondary_benchmark_profiles: tuple[str, ...] = ()
     gdrive_folder_id: str = Field(
         default_factory=lambda: os.environ.get("EVOLITH_GDRIVE_FOLDER_ID", "")
@@ -176,6 +181,9 @@ class ZStepRSITask(BaseModel):
     max_step_tokens: int = Field(default=4096, ge=192)
     worker_env_overrides: dict[str, str] = Field(default_factory=dict)
     keep_remote_stage: bool = False
+    enable_cuda_init_slot: bool = False
+    cuda_init_slot_dir: str = "/tmp/evolith_cudaslot"
+    cuda_init_slot_stagger_s: float = Field(default=10.0, ge=0.0)
     sandbox_root: Path | None = None
     campaign: str = "none"
     propose_only: bool = False
@@ -313,6 +321,15 @@ class ZStepRSITask(BaseModel):
                 self.worker_env_overrides = dict(preset.env_overrides)
         if self.precision_track == PrecisionTrack.CALIBRATED_LOSSY and self.lossy_quality_gate is None:
             self.lossy_quality_gate = LossyQualityGateSpec()
+        banned_sim_keys = scan_banned_runtime_env(
+            self.worker_env_overrides, reject_any_presence=True
+        )
+        if banned_sim_keys:
+            raise ValueError(
+                f"[Evolith-Env-01] Banned speculative-simulation env override(s) {banned_sim_keys} | "
+                "simulated acceptance lengths or fake token forcing invalidate Ring-0 measurement integrity | "
+                "Fix: remove all `*_SIMULATE_ACC_*` and `*_FAKE_SPEC_ACCEPT` keys from worker_env_overrides."
+            )
         for env_key in self.worker_env_overrides:
             if not _ENV_KEY_RE.match(env_key) or env_key in _FORBIDDEN_ENV_KEYS:
                 raise ValueError(

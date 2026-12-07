@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class RegisterMicroarchSpec:
-    """Microarchitectural register-file and Tensor/Matrix-Core execution traits."""
+    """Microarchitectural register-file, Tensor/Matrix-Core, and roofline traits."""
 
     regs_per_sm: int = 65536
     max_regs_per_thread: int = 255
@@ -14,6 +14,10 @@ class RegisterMicroarchSpec:
     mma_execution_model: str = "sync_warp_mma"
     spill_audit_tool: str = "ptxas"
     pipeline_priors: tuple[str, ...] = ()
+    peak_hbm_bw_gb_s: float = 1792.0
+    peak_dense_bf16_tflops: float = 503.8
+    practical_bw_eff: float = 0.90
+    practical_compute_eff: float = 0.60
 
 
 @dataclass(frozen=True)
@@ -129,6 +133,8 @@ register_hardware(
                 "algebraic_coord_over_identity_tensor",
                 "compile_time_aux_output_elision",
             ),
+            peak_hbm_bw_gb_s=1792.0,
+            peak_dense_bf16_tflops=503.8,
         ),
     ),
     aliases=("sm120", "sm_120a", "sm120a", "cuda"),
@@ -161,6 +167,8 @@ register_hardware(
                 "two_cta_cluster_mma",
                 "compile_time_aux_output_elision",
             ),
+            peak_hbm_bw_gb_s=8000.0,
+            peak_dense_bf16_tflops=2250.0,
         ),
     ),
     aliases=("sm100", "sm_100a", "sm100a"),
@@ -193,6 +201,8 @@ register_hardware(
                 "wgmma_descriptor_pipelining",
                 "compile_time_aux_output_elision",
             ),
+            peak_hbm_bw_gb_s=3350.0,
+            peak_dense_bf16_tflops=989.5,
         ),
     ),
     aliases=("sm90", "sm_90a", "sm90a"),
@@ -223,6 +233,8 @@ register_hardware(
                 "warp_shfl_fp4_moe_gemv",
                 "vec_1pass_mhc_fusion",
             ),
+            peak_hbm_bw_gb_s=3200.0,
+            peak_dense_bf16_tflops=512.0,
         ),
     ),
     aliases=("sail", "ppu001", "zw810e"),
@@ -254,6 +266,8 @@ register_hardware(
                 "hip_graph_max_autotune",
                 "aiter_ck_fused_moe",
             ),
+            peak_hbm_bw_gb_s=8000.0,
+            peak_dense_bf16_tflops=2300.0,
         ),
     ),
     aliases=("rocm", "mi350x", "gfx942", "mi300x"),
@@ -280,6 +294,8 @@ register_hardware(
                 "single_dispatch_residual_fusion",
                 "threadgroup_32kb_tile_budget",
             ),
+            peak_hbm_bw_gb_s=546.0,
+            peak_dense_bf16_tflops=50.0,
         ),
     ),
     aliases=("metal", "mlx", "m4_max", "apple_silicon"),
@@ -310,6 +326,8 @@ register_hardware(
                 "hccs_16die_sio_ring_hierarchy",
                 "acl_graph_zero_host_sync",
             ),
+            peak_hbm_bw_gb_s=3200.0,
+            peak_dense_bf16_tflops=800.0,
         ),
     ),
     aliases=("910c", "ascend910c", "npu_910c", "cann"),
