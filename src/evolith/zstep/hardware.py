@@ -121,6 +121,25 @@ BUILTIN_BENCHMARK_PROFILES: dict[str, BenchmarkProfile] = {
             "ZSTEP_ENGRAM_GPU_LAYERS": "0",
         },
     ),
+    "ascend-dsv41-k4": BenchmarkProfile(
+        profile_id="ascend-dsv41-k4",
+        description="16-die Ascend 910C DeepSeek-V4.1-Flash DSpark K=4 serving ladder (b1/c10/c32/c64/l4k)",
+        screen_tiers="b1:1:4:128:100;c32:32:64:128:100",
+        verify_tiers=(
+            "b1:1:4:128:100;c10:10:30:128:100;c32:32:64:128:100;"
+            "c64:64:64:128:100;l4k:4:8:4096:100"
+        ),
+        regime_phase="speculative",
+        num_kv_pages=2560,
+        max_pages_per_seq=256,
+        env_overrides={
+            "ZSTEP_BACKEND": "ascend",
+            "ZSTEP_SPEC_METHOD": "dspark",
+            "ZSTEP_NUM_SPEC_TOKENS": "4",
+            "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+            "TASK_QUEUE_ENABLE": "1",
+        },
+    ),
 }
 
 
@@ -300,8 +319,47 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         world_size=16,
         tp_size=16,
         pp_size=1,
+        ep_size=16,
         numa_nodes=2,
-        vram_per_gpu_mib=65536,
+        vram_per_gpu_mib=62740,
+        interconnect="hccs_16die",
+        kernel_backend_dir="worker/zstep_worker/kernels_ascend",
+        overlay_script="",
+        max_single_pxb_bytes=256 * 1024 * 1024,
+        max_pp1_pxb_bytes=384 * 1024 * 1024,
+        max_pp2_pxb_bytes=512 * 1024 * 1024,
+    ),
+    "ascend-16x910c-dp2tp8-ep16": HardwareProfile(
+        profile_id="ascend-16x910c-dp2tp8-ep16",
+        gpu_name="Huawei Ascend 910C (16-Die DP2xTP8+EP16)",
+        gpu_arch="ascend_910c",
+        compute_capability="ascend910_9392",
+        world_size=16,
+        dp_size=2,
+        tp_size=8,
+        pp_size=1,
+        ep_size=16,
+        numa_nodes=2,
+        vram_per_gpu_mib=62740,
+        interconnect="hccs_16die",
+        kernel_backend_dir="worker/zstep_worker/kernels_ascend",
+        overlay_script="",
+        max_single_pxb_bytes=256 * 1024 * 1024,
+        max_pp1_pxb_bytes=384 * 1024 * 1024,
+        max_pp2_pxb_bytes=512 * 1024 * 1024,
+    ),
+    "ascend-16x910c-dp4tp4-ep16": HardwareProfile(
+        profile_id="ascend-16x910c-dp4tp4-ep16",
+        gpu_name="Huawei Ascend 910C (16-Die DP4xTP4+EP16)",
+        gpu_arch="ascend_910c",
+        compute_capability="ascend910_9392",
+        world_size=16,
+        dp_size=4,
+        tp_size=4,
+        pp_size=1,
+        ep_size=16,
+        numa_nodes=2,
+        vram_per_gpu_mib=62740,
         interconnect="hccs_16die",
         kernel_backend_dir="worker/zstep_worker/kernels_ascend",
         overlay_script="",
@@ -419,4 +477,63 @@ def infer_hardware_profile_from_probe(
         max_single_pxb_bytes=single_pxb,
         max_pp1_pxb_bytes=pp1_pxb,
         max_pp2_pxb_bytes=pp2_pxb,
+    )
+
+
+def infer_ascend_hardware_profile_from_probe(
+    npu_smi_info: str,
+    *,
+    dp_size: int = 2,
+) -> HardwareProfile:
+    """Parse `npu-smi info` output into a canonical Ascend 910C `HardwareProfile`."""
+    import re
+
+    die_records: list[tuple[str, int]] = []
+    current_name = "Ascend910_93"
+    for line in npu_smi_info.splitlines():
+        m_hdr = re.match(r"^\|\s*\d+\s+((?:Ascend)?910\S*)\s+\|", line)
+        if m_hdr:
+            current_name = m_hdr.group(1).strip()
+            continue
+        m_chip = re.match(r"^\|\s*\d+\s+\d+\s+\|", line)
+        m_hbm = re.search(r"(\d+)\s*/\s*(\d+)\s*\|$", line)
+        if m_chip and m_hbm:
+            total_mib = int(m_hbm.group(2))
+            die_records.append((current_name, total_mib))
+
+    if not die_records:
+        raise ValueError("Empty or unrecognized `npu-smi info` output")
+
+    world_size = len(die_records)
+    soc_name = die_records[0][0]
+    vram_mib = min(mem for _, mem in die_records if mem > 0) if die_records else 62740
+    eff_dp = dp_size if (dp_size >= 1 and world_size % dp_size == 0) else 1
+    tp_size = world_size // eff_dp
+    soc_low = soc_name.lower()
+    if "9392" in soc_low or "9391" in soc_low:
+        cc = "ascend910_9392"
+    elif any(tok in soc_low for tok in ("9362", "9363", "9372", "9381", "9382")):
+        cc = "ascend910_9362"
+    else:
+        cc = "910c"
+
+    topo_tag = f"dp{eff_dp}tp{tp_size}-ep{world_size}" if eff_dp > 1 else f"tp{tp_size}"
+    return HardwareProfile(
+        profile_id=f"ascend-{world_size}x910c-{topo_tag}",
+        gpu_name=f"Huawei {soc_name} ({world_size}-Die)",
+        gpu_arch="ascend_910c",
+        compute_capability=cc,
+        world_size=world_size,
+        dp_size=eff_dp,
+        tp_size=tp_size,
+        pp_size=1,
+        ep_size=world_size,
+        numa_nodes=2 if world_size >= 8 else 1,
+        vram_per_gpu_mib=vram_mib,
+        interconnect="hccs_16die",
+        kernel_backend_dir="worker/zstep_worker/kernels_ascend",
+        overlay_script="",
+        max_single_pxb_bytes=256 * 1024 * 1024,
+        max_pp1_pxb_bytes=384 * 1024 * 1024,
+        max_pp2_pxb_bytes=512 * 1024 * 1024,
     )

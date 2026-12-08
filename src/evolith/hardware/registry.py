@@ -301,18 +301,89 @@ register_hardware(
     aliases=("metal", "mlx", "m4_max", "apple_silicon"),
 )
 
+@dataclass(frozen=True)
+class Ascend910CVariantSpec:
+    """Typed Ascend 910C (Atlas A3 / arch22) SoC sub-variant capabilities."""
+
+    soc_name: str
+    aic_cores: int
+    aiv_cores: int
+    ub_kib: int = 192
+    l2_mib: int = 192
+    aux_stream_aiv_cap: int = 32
+    default_w8a8_attn: bool = True
+    bmm_max_rows: int = 20
+    supports_fp8_native: bool = False
+    capabilities: tuple[str, ...] = (
+        "MC2_FULLMESH_V2_COMM",
+        "GMM1_SITU_QUANT_MSD",
+        "ENGRAM_LOCAL_HOST_VMM",
+        "ENGRAM_ROTATED_GATE",
+        "NATIVE_INT8_SPARSE",
+        "RMS_NORM_DYNAMIC_QUANT",
+        "MM_REDUCE_SCATTER_BF16",
+    )
+
+
+ASCEND_910C_VARIANTS: dict[str, Ascend910CVariantSpec] = {
+    "ascend910_9362": Ascend910CVariantSpec(
+        soc_name="Ascend910_9362",
+        aic_cores=20,
+        aiv_cores=40,
+        ub_kib=192,
+        l2_mib=128,
+        aux_stream_aiv_cap=32,
+        default_w8a8_attn=True,
+        bmm_max_rows=20,
+    ),
+    "ascend910_9392": Ascend910CVariantSpec(
+        soc_name="Ascend910_9392",
+        aic_cores=24,
+        aiv_cores=48,
+        ub_kib=192,
+        l2_mib=192,
+        aux_stream_aiv_cap=40,
+        default_w8a8_attn=False,
+        bmm_max_rows=80,
+    ),
+}
+
+
+def resolve_ascend_910c_variant(
+    soc_or_aiv: str | int,
+) -> Ascend910CVariantSpec:
+    """Resolve an Ascend 910C sub-variant by SoC name (`Ascend910_9362`/`9392`) or AIV count."""
+    if isinstance(soc_or_aiv, int):
+        if soc_or_aiv >= 48:
+            return ASCEND_910C_VARIANTS["ascend910_9392"]
+        if soc_or_aiv > 0:
+            return ASCEND_910C_VARIANTS["ascend910_9362"]
+        raise ValueError(f"Invalid Ascend 910C AIV core count: {soc_or_aiv}")
+    norm = soc_or_aiv.strip().lower().replace("-", "_")
+    if norm in ASCEND_910C_VARIANTS:
+        return ASCEND_910C_VARIANTS[norm]
+    if "9392" in norm or "9391" in norm:
+        return ASCEND_910C_VARIANTS["ascend910_9392"]
+    if any(tok in norm for tok in ("9362", "9363", "9372", "9381", "9382")):
+        return ASCEND_910C_VARIANTS["ascend910_9362"]
+    raise KeyError(
+        f"Unknown Ascend 910C variant {soc_or_aiv!r}; known: {sorted(ASCEND_910C_VARIANTS)}"
+    )
+
+
 register_hardware(
     HardwareProfile(
         name="huawei_ascend_910c",
         vendor="huawei",
         arch="ascend_910c",
-        runtime="cann-8.x+hccl+ascendc",
+        runtime="cann-9.3+hccl+ascendc",
         interconnect="hccs_16die",
         default_world_size=16,
         docker_backend="ascend",
         cache_env_vars=(
             "ASCEND_CACHE_PATH",
             "TORCH_EXTENSIONS_DIR",
+            "PYTORCH_NPU_ALLOC_CONF",
         ),
         microarch=RegisterMicroarchSpec(
             regs_per_sm=65536,
@@ -323,12 +394,24 @@ register_hardware(
             spill_audit_tool="msprof",
             pipeline_priors=(
                 "cube_16x16_fractal_nz_tiling",
+                "ub_192kib_32b_aligned_dma",
                 "hccs_16die_sio_ring_hierarchy",
                 "acl_graph_zero_host_sync",
+                "dual_die_global_slice_binding",
+                "soc_aiv_gated_w8a8_attn",
             ),
             peak_hbm_bw_gb_s=3200.0,
             peak_dense_bf16_tflops=800.0,
         ),
     ),
-    aliases=("910c", "ascend910c", "npu_910c", "cann"),
+    aliases=(
+        "910c",
+        "ascend910c",
+        "npu_910c",
+        "cann",
+        "ascend910_93",
+        "ascend910_9362",
+        "ascend910_9392",
+        "atlas_a3",
+    ),
 )

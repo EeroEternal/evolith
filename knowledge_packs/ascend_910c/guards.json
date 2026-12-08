@@ -1,0 +1,208 @@
+{
+  "schema_version": "evolith.guard_registry.v1",
+  "guards": [
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-AUX-AIV-CAP-01",
+      "category": "execution_context",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/**/*.py",
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.cpp",
+        "worker/zstep_worker/models/deepseek_v41_ascend.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\b(?:aux_stream_aiv_cap|aux_aiv_limit|aux_max_blocks)\\s*=\\s*(?:4[1-9]|[5-9]\\d)\\b",
+      "unless_accompanied_by": "\\baiv_cores\\b|\\bvector_core_num\\b",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Hardcoded _aux_stream AIV concurrency cap above 40 cores on Ascend 910C",
+      "why_it_fails": "Exceeding aiv_cores - 8 (32 on 40-AIV Ascend910_9362, 40 on 48-AIV Ascend910_9392) deadlocks NPUGraph + MIX-24 (N=4608) concurrent Cube/Vector execution",
+      "canonical_fix": "Compute aux_aiv_cap dynamically from device vector_core_num (<= aiv_cores - 8) and verify test_ascend_aux_mhc_no_split_npugraph_mix24_stress",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",
+      "positive_bad_snippet": "aux_stream_aiv_cap = 48",
+      "negative_good_snippet": "aux_stream_aiv_cap = max(8, aiv_cores - 8)",
+      "source_failure_ids": [
+        "ascend910c-mix24-aux-deadlock"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.aux_stream_hardcoded_aiv_cap"
+      ],
+      "saved_gpu_hours_estimate": 2.5
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-MEGAMOE-SHARED-01",
+      "category": "initial_values",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/**/*.py",
+        "worker/zstep_worker/models/deepseek_v41_ascend.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\b(?:megamoe_shared_fusion|enable_megamoe_shared_fusion|shared_expert_fusion)\\s*=\\s*(?:True|1)\\b",
+      "unless_accompanied_by": "\\barch35\\b|\\bascend_950\\b|\\bis_a5\\b",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Enabling CANN aclnnMegaMoe fused shared-expert path on Ascend 910C (arch22)",
+      "why_it_fails": "CANN 9.3 arch22 aclnnMegaMoe silently zeroes fused shared-expert outputs, corrupting downstream logits without raising an exception",
+      "canonical_fix": "Keep megamoe_shared_fusion disabled on arch22 (Ascend 910C) and execute shared experts separately on _aux_stream",
+      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41_ascend.py",
+      "positive_bad_snippet": "enable_megamoe_shared_fusion = True",
+      "negative_good_snippet": "enable_megamoe_shared_fusion = False",
+      "source_failure_ids": [
+        "ascend910c-cann93-megamoe-shared-zero"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.megamoe_shared_expert_zeroing"
+      ],
+      "saved_gpu_hours_estimate": 4.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-UINT64-CEILDIV-01",
+      "category": "value_ranges",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.cpp",
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.h",
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.hpp"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\bCeilDiv\\s*(?:<\\s*(?:u?int64_t)\\s*>)?\\s*\\([^;\\n]*(?:uint64_t|int64_t)",
+      "unless_accompanied_by": null,
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "64-bit integer CeilDiv in Ascend 910C (__aicore__) kernel source",
+      "why_it_fails": "The Ascend910_93 BiSheng compiler miscompiles uint64_t/int64_t CeilDiv to a zero stride, causing silent empty-work loops or memory corruption",
+      "canonical_fix": "Cast work-item counts and tile sizes to uint32_t or int32_t before calling CeilDiv or computing block partitions",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
+      "positive_bad_snippet": "auto tiles = CeilDiv<uint64_t>(static_cast<uint64_t>(n), 64);",
+      "negative_good_snippet": "int32_t tiles = (n + 63) / 64;",
+      "source_failure_ids": [
+        "vllm-ascend-910_93-uint64-ceildiv-bug"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.uint64_ceildiv_zero_stride"
+      ],
+      "saved_gpu_hours_estimate": 3.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-UNPERMUTE-ABS-01",
+      "category": "indices_offsets",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/**/*.py",
+        "worker/zstep_worker/models/deepseek_v41_ascend.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\bnpu_moe_token_unpermute\\s*\\([^#\\n]*\\bsorted_indices\\s*=\\s*(?!torch\\.abs\\b)[A-Za-z_][A-Za-z0-9_]*(?!\\.abs\\s*\\()",
+      "unless_accompanied_by": "\\b\\.abs\\s*\\(|\\btorch\\.abs\\s*\\(",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Passing raw signed sorted_indices without abs() to npu_moe_token_unpermute on A3",
+      "why_it_fails": "Ascend A2/A3 (arch22) npu_moe_token_unpermute requires non-negative indices; raw signed sorted_indices corrupt MoE combine outputs",
+      "canonical_fix": "Pass sorted_indices=torch.abs(sorted_indices) (or sorted_indices.abs()) on A2/A3",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",
+      "positive_bad_snippet": "out = torch_npu.npu_moe_token_unpermute(x, sorted_indices=idx, probs=w)",
+      "negative_good_snippet": "out = torch_npu.npu_moe_token_unpermute(x, sorted_indices=torch.abs(idx), probs=w)",
+      "source_failure_ids": [
+        "vllm-ascend-a3-unpermute-abs"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.unpermute_signed_indices"
+      ],
+      "saved_gpu_hours_estimate": 1.5
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-UVA-HOST-REG-01",
+      "category": "execution_context",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/**/*.py",
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.cpp",
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.h"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\bACL_HOST_REG_PINNED\\b|\\bACL_HOST_REG_MAPPED\\s*\\|\\s*0x10000000\\b",
+      "unless_accompanied_by": null,
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Combining ACL_HOST_REG_PINNED (0x10000000) with ACL_HOST_REG_MAPPED on A3 HDK",
+      "why_it_fails": "New Ascend 910C HDK host memory registration rejects PINNED|MAPPED combinations and breaks Host UVA / DRAM KV offload initialization",
+      "canonical_fix": "Register host UVA buffers with ACL_HOST_REG_MAPPED (0x2) only",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/csrc/torch_bridge.cpp",
+      "positive_bad_snippet": "uint32_t flags = ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED;",
+      "negative_good_snippet": "uint32_t flags = ACL_HOST_REG_MAPPED;",
+      "source_failure_ids": [
+        "vllm-ascend-a3-uva-host-reg-flag"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.uva_host_reg_pinned_flag"
+      ],
+      "saved_gpu_hours_estimate": 1.5
+    }
+  ]
+}

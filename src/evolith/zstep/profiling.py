@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+from io import StringIO
 import json
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -866,6 +868,228 @@ def parse_kineto_phase_profile(
     return None
 
 
+class AscendObserveSummary(BaseModel):
+    """Typed summary parsed from `ZSTEP_ASCEND_OBSERVE_PATH` telemetry JSON/JSONL."""
+
+    steps: int = Field(default=0, ge=0)
+    num_spec_tokens: int = Field(default=0, ge=0)
+    spec_verify_steps: int = Field(default=0, ge=0)
+    spec_draft_tokens: int = Field(default=0, ge=0)
+    spec_accepted_tokens: int = Field(default=0, ge=0)
+    spec_alpha: float = Field(default=0.0, ge=0.0, le=1.0)
+    eager_steps: int = Field(default=0, ge=0)
+    graph_steps: int = Field(default=0, ge=0)
+    bucket_mean_ms: dict[str, float] = Field(default_factory=dict)
+    bucket_counts: dict[str, int] = Field(default_factory=dict)
+
+
+def parse_ascend_observe_summary(
+    payload: dict[str, Any] | str,
+) -> AscendObserveSummary | None:
+    """Parse `ZSTEP_ASCEND_OBSERVE_PATH` summary JSON or JSONL step records."""
+    if isinstance(payload, str):
+        lines = [ln.strip() for ln in payload.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        try:
+            first = json.loads(payload)
+            if isinstance(first, dict):
+                payload = first
+            else:
+                return None
+        except json.JSONDecodeError:
+            counts: dict[str, int] = {}
+            sums_us: dict[str, float] = {}
+            spec_verify_steps = 0
+            spec_draft_tokens = 0
+            spec_accepted_tokens = 0
+            num_spec_tokens = 0
+            for ln in lines:
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                bucket = str(rec.get("bucket") or rec.get("key") or rec.get("mode") or "").strip()
+                dur_us = float(rec.get("duration_us") or rec.get("step_us") or 0.0)
+                if bucket and dur_us > 0.0:
+                    counts[bucket] = counts.get(bucket, 0) + 1
+                    sums_us[bucket] = sums_us.get(bucket, 0.0) + dur_us
+                draft = int(rec.get("spec_draft_tokens") or 0)
+                acc = int(rec.get("spec_accepted_tokens") or 0)
+                if draft > 0:
+                    spec_verify_steps += 1
+                    spec_draft_tokens += draft
+                    spec_accepted_tokens += acc
+                if int(rec.get("num_spec_tokens") or 0) > num_spec_tokens:
+                    num_spec_tokens = int(rec["num_spec_tokens"])
+            if not counts:
+                return None
+            payload = {
+                "steps": sum(counts.values()),
+                "num_spec_tokens": num_spec_tokens,
+                "counts": counts,
+                "mean_us": {k: sums_us[k] / counts[k] for k in counts},
+                "spec_verify_steps": spec_verify_steps,
+                "spec_draft_tokens": spec_draft_tokens,
+                "spec_accepted_tokens": spec_accepted_tokens,
+                "spec_alpha": (
+                    spec_accepted_tokens / spec_draft_tokens if spec_draft_tokens > 0 else 0.0
+                ),
+            }
+
+    if not isinstance(payload, dict):
+        return None
+    raw_counts = payload.get("counts")
+    raw_mean_us = payload.get("mean_us")
+    if not isinstance(raw_counts, dict) or not isinstance(raw_mean_us, dict):
+        return None
+
+    bucket_counts: dict[str, int] = {}
+    bucket_mean_ms: dict[str, float] = {}
+    eager_steps = 0
+    graph_steps = 0
+    for k, cnt_val in raw_counts.items():
+        key = str(k)
+        cnt = int(cnt_val or 0)
+        if cnt <= 0:
+            continue
+        bucket_counts[key] = cnt
+        if key.startswith("eager:"):
+            eager_steps += cnt
+        elif key.startswith("graph:"):
+            graph_steps += cnt
+        mu = raw_mean_us.get(k)
+        if isinstance(mu, (int, float)) and float(mu) >= 0.0:
+            bucket_mean_ms[key] = round(float(mu) / 1000.0, 4)
+
+    total_steps = int(payload.get("steps") or sum(bucket_counts.values()))
+    draft_tok = int(payload.get("spec_draft_tokens") or 0)
+    acc_tok = int(payload.get("spec_accepted_tokens") or 0)
+    raw_alpha = payload.get("spec_alpha")
+    if isinstance(raw_alpha, (int, float)):
+        alpha = max(0.0, min(1.0, float(raw_alpha)))
+    else:
+        alpha = max(0.0, min(1.0, (acc_tok / draft_tok) if draft_tok > 0 else 0.0))
+    return AscendObserveSummary(
+        steps=total_steps,
+        num_spec_tokens=int(payload.get("num_spec_tokens") or 0),
+        spec_verify_steps=int(payload.get("spec_verify_steps") or 0),
+        spec_draft_tokens=draft_tok,
+        spec_accepted_tokens=acc_tok,
+        spec_alpha=round(alpha, 4),
+        eager_steps=eager_steps,
+        graph_steps=graph_steps,
+        bucket_mean_ms=bucket_mean_ms,
+        bucket_counts=bucket_counts,
+    )
+
+
+def parse_ascend_msprof_kernel_csv(
+    csv_text: str,
+    *,
+    kernel_backend_dir: str = "worker/zstep_worker/kernels_ascend",
+    source: str = "msprof_kernel_csv",
+    skill_pack: HardwareSkillPack | None = None,
+    num_steps: int | None = None,
+    cpu_wall_ms: float | None = None,
+) -> StepPhaseMap | None:
+    """Parse CANN `msprof` / `torch_npu.profiler` `kernel_details.csv` into a `StepPhaseMap`."""
+    if not csv_text or not csv_text.strip():
+        return None
+    eff_pack = skill_pack if skill_pack is not None else resolve_skill_pack("ascend_910c")
+    eff_kdir = (
+        eff_pack.kernel_backend_dir
+        if eff_pack is not None and eff_pack.kernel_backend_dir
+        else kernel_backend_dir
+    )
+
+    reader = csv.DictReader(StringIO(csv_text))
+    if not reader.fieldnames:
+        return None
+
+    bucket_us: dict[str, float] = {}
+    bucket_counts: dict[str, int] = {}
+    intervals: list[tuple[float, float]] = []
+    min_ts: float | None = None
+    max_end: float | None = None
+    total_ops = 0
+
+    for row in reader:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("Name") or row.get("Op Name") or row.get("Kernel Name") or "").strip()
+        if not name:
+            continue
+        raw_dur = (
+            row.get("Duration(us)")
+            or row.get("Task Duration(us)")
+            or row.get("Duration")
+            or "0"
+        )
+        try:
+            dur_us = float(str(raw_dur).strip())
+        except ValueError:
+            continue
+        if dur_us <= 0.0:
+            continue
+
+        pid = _classify_op_name(name, skill_pack=eff_pack)
+        bucket_us[pid] = bucket_us.get(pid, 0.0) + dur_us
+        bucket_counts[pid] = bucket_counts.get(pid, 0) + 1
+        total_ops += 1
+
+        raw_ts = row.get("Start Time(us)") or row.get("Task Start Time(us)")
+        if raw_ts is not None and str(raw_ts).strip():
+            try:
+                ts_f = float(str(raw_ts).strip())
+                end_f = ts_f + dur_us
+                intervals.append((ts_f, end_f))
+                min_ts = ts_f if min_ts is None else min(min_ts, ts_f)
+                max_end = end_f if max_end is None else max(max_end, end_f)
+            except ValueError:
+                pass
+
+    if not bucket_us or total_ops == 0:
+        return None
+
+    step_div = float(num_steps) if (num_steps is not None and num_steps > 0) else 1.0
+    union_us = _merge_interval_union_us(intervals) if intervals else sum(bucket_us.values())
+    gpu_active_ms: float | None = (union_us / 1000.0) / step_div
+
+    eff_cpu_wall_ms = cpu_wall_ms
+    if (
+        eff_cpu_wall_ms is None
+        and min_ts is not None
+        and max_end is not None
+        and max_end > min_ts
+        and union_us > 0.0
+        and (max_end - min_ts) <= 2.5 * union_us
+    ):
+        eff_cpu_wall_ms = ((max_end - min_ts) / 1000.0) / step_div
+
+    items = [
+        {
+            "phase_id": pid,
+            "duration_ms": (us / 1000.0) / step_div,
+            "evidence": (
+                f"msprof:{pid}={(us / 1000.0) / step_div:.3f}ms"
+                f"({bucket_counts.get(pid, 0)} ops)"
+            ),
+        }
+        for pid, us in bucket_us.items()
+    ]
+    return _normalize_phase_slices(
+        items,
+        source=source,
+        cpu_wall_ms=eff_cpu_wall_ms,
+        gpu_active_ms=gpu_active_ms,
+        kernel_backend_dir=eff_kdir,
+        skill_pack=eff_pack,
+    )
+
+
 def _build_phase_map_from_subsystem_audits(
     candidate_dir: Path,
     baseline_screen_metrics: Path | None = None,
@@ -1027,6 +1251,38 @@ def build_step_phase_map(
             )
             if parsed is not None:
                 return parsed
+
+    csv_search_files: list[Path] = []
+    if baseline_cache_dir is not None and baseline_cache_dir.is_dir():
+        for pattern in ("*kernel_details*.csv", "*msprof*.csv"):
+            csv_search_files.extend(
+                sorted(
+                    baseline_cache_dir.glob(pattern),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+            )
+    for rel_csv in (
+        "docs/benchmarks/kernel_details.csv",
+        "docs/benchmarks/msprof_kernel_details.csv",
+    ):
+        cand_csv = candidate_dir / rel_csv
+        if cand_csv.is_file():
+            csv_search_files.append(cand_csv)
+
+    for csv_path in csv_search_files:
+        try:
+            csv_text = csv_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        parsed_csv = parse_ascend_msprof_kernel_csv(
+            csv_text,
+            kernel_backend_dir=eff_kdir,
+            source=f"msprof:{csv_path.name}",
+            skill_pack=skill_pack,
+        )
+        if parsed_csv is not None:
+            return parsed_csv
 
     if baseline_cache_dir is not None:
         regime_file = baseline_cache_dir / "multi-regime-profile.json"

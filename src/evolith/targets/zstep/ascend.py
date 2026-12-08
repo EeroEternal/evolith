@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from evolith.hardware import resolve_ascend_910c_variant
+from evolith.lab.contracts import StrictModel
+from evolith.targets.base import TargetRegistration
+from evolith.targets.registry import register_target
+
+
+class AscendDieCpuBinding(StrictModel):
+    """Deterministic Atlas A3 (`DUAL_CHIP_CARD`) per-die CPU/IRQ/NUMA binding slice."""
+
+    logical_die_id: int = Field(ge=0)
+    card_id: int = Field(ge=0)
+    chip_id: Literal[0, 1]
+    numa_node: int = Field(ge=0)
+    irq_cpus: tuple[int, int]
+    worker_cpus: tuple[int, ...]
+    acl_thread_cpu: int = Field(ge=0)
+    release_thread_cpu: int = Field(ge=0)
+
+
+def build_ascend_a3_cpu_binding_plan(
+    num_dies: int = 16,
+    total_cpus: int = 192,
+    *,
+    numa_nodes: int = 2,
+    min_cpus_per_npu: int = 5,
+) -> tuple[AscendDieCpuBinding, ...]:
+    """Build a deterministic `GLOBAL_SLICE` dual-die CPU/IRQ/NUMA binding plan for Atlas A3.
+
+    Mirrors `vllm-ascend`'s A3 `GLOBAL_SLICE` + `DUAL_CHIP_CARD` (`card=die//2, chip=die%2`)
+    layout to prevent multi-DP process contention and cold-container AB/BA CV drift.
+    """
+    if num_dies <= 0:
+        raise ValueError(f"num_dies must be >= 1, got {num_dies}")
+    if numa_nodes <= 0:
+        raise ValueError(f"numa_nodes must be >= 1, got {numa_nodes}")
+    if min_cpus_per_npu < 5:
+        raise ValueError(
+            "Atlas A3 requires >= 5 CPUs per NPU die (2 IRQ + >=1 main + acl + release threads)"
+        )
+    required_cpus = num_dies * min_cpus_per_npu
+    if total_cpus < required_cpus:
+        raise ValueError(
+            f"Insufficient host CPUs for Atlas A3 GLOBAL_SLICE binding: "
+            f"have {total_cpus}, need >= {required_cpus} ({num_dies} dies x {min_cpus_per_npu})"
+        )
+
+    cpus_per_die = total_cpus // num_dies
+    dies_per_numa = max(1, (num_dies + numa_nodes - 1) // numa_nodes)
+    plan: list[AscendDieCpuBinding] = []
+    for die in range(num_dies):
+        lo = die * cpus_per_die
+        hi = lo + cpus_per_die
+        cpu_slice = list(range(lo, hi))
+        irq_cpus = (cpu_slice[0], cpu_slice[1])
+        acl_cpu = cpu_slice[-2]
+        release_cpu = cpu_slice[-1]
+        worker_cpus = tuple(cpu_slice[2:-2])
+        chip: Literal[0, 1] = 1 if (die % 2) == 1 else 0
+        plan.append(
+            AscendDieCpuBinding(
+                logical_die_id=die,
+                card_id=die // 2,
+                chip_id=chip,
+                numa_node=min(numa_nodes - 1, die // dies_per_numa),
+                irq_cpus=irq_cpus,
+                worker_cpus=worker_cpus,
+                acl_thread_cpu=acl_cpu,
+                release_thread_cpu=release_cpu,
+            )
+        )
+    return tuple(plan)
+
+
+class Ascend910CPolicy(StrictModel):
+    """Bounded, typed Huawei Ascend 910C (Atlas A3 / CANN 9.3) runtime policy for `zstep`."""
+
+    version: Literal[1] = 1
+    precision_track: Literal["lossless", "calibrated_lossy"] = "lossless"
+    soc_variant: Literal["auto", "ascend910_9362", "ascend910_9392"] = "auto"
+    dp_size: Literal[1, 2, 4] = 4
+    enable_ascendc_ops: bool = True
+    enable_megamoe: bool = True
+    enable_megamoe_w4a8: bool = True
+    enable_megamoe_shared_fusion: bool = False
+    w8a8_attn: Literal["auto", "on", "off"] = "auto"
+    aux_stream_aiv_cap: int | None = Field(default=None, ge=8, le=40)
+    enable_weight_nz: bool = True
+    enable_engram_cpu_offload: bool = False
+    enable_kv_c8_quant: bool = False
+    enable_kv_turboquant_4bit: bool = False
+    pytorch_npu_alloc_conf: str = "expandable_segments:True"
+    task_queue_enable: Literal[0, 1, 2] = 1
+    hccl_buffsize_mb: int = Field(default=512, ge=128, le=2048)
+    cpu_binding_mode: Literal["global_slice", "off"] = "global_slice"
+
+    @model_validator(mode="after")
+    def _enforce_ascend_910c_invariants(self) -> Ascend910CPolicy:
+        if self.enable_megamoe_shared_fusion:
+            raise ValueError(
+                "enable_megamoe_shared_fusion=True is forbidden on Ascend 910C (arch22 / CANN 9.3): "
+                "aclnnMegaMoe silently zeroes fused shared-expert outputs"
+            )
+        if (
+            self.enable_kv_c8_quant or self.enable_kv_turboquant_4bit
+        ) and self.precision_track != "calibrated_lossy":
+            raise ValueError(
+                "Lossy KV quantization (enable_kv_c8_quant / enable_kv_turboquant_4bit) "
+                "requires precision_track='calibrated_lossy'"
+            )
+        if self.aux_stream_aiv_cap is not None and self.soc_variant != "auto":
+            variant = resolve_ascend_910c_variant(self.soc_variant)
+            if self.aux_stream_aiv_cap > variant.aux_stream_aiv_cap:
+                raise ValueError(
+                    f"aux_stream_aiv_cap={self.aux_stream_aiv_cap} exceeds safe limit "
+                    f"{variant.aux_stream_aiv_cap} for {variant.soc_name} "
+                    f"({variant.aiv_cores} AIV cores; requires <= aiv_cores - 8)"
+                )
+        return self
+
+    def resolved_w8a8_attn(self) -> str:
+        if self.w8a8_attn != "auto":
+            return self.w8a8_attn
+        if self.soc_variant == "auto":
+            return "auto"
+        variant = resolve_ascend_910c_variant(self.soc_variant)
+        return "on" if variant.default_w8a8_attn else "off"
+
+    def to_worker_policy_dict(self) -> dict[str, int | str | bool]:
+        out: dict[str, int | str | bool] = {
+            "soc_variant": self.soc_variant,
+            "dp_size": self.dp_size,
+            "enable_ascendc_ops": int(self.enable_ascendc_ops),
+            "enable_megamoe": int(self.enable_megamoe),
+            "enable_megamoe_w4a8": int(self.enable_megamoe_w4a8),
+            "enable_megamoe_shared_fusion": int(self.enable_megamoe_shared_fusion),
+            "w8a8_attn": self.resolved_w8a8_attn(),
+            "enable_weight_nz": int(self.enable_weight_nz),
+            "enable_engram_cpu_offload": int(self.enable_engram_cpu_offload),
+            "enable_kv_c8_quant": int(self.enable_kv_c8_quant),
+            "enable_kv_turboquant_4bit": int(self.enable_kv_turboquant_4bit),
+            "task_queue_enable": self.task_queue_enable,
+            "hccl_buffsize_mb": self.hccl_buffsize_mb,
+            "cpu_binding_mode": self.cpu_binding_mode,
+        }
+        if self.aux_stream_aiv_cap is not None:
+            out["aux_stream_aiv_cap"] = self.aux_stream_aiv_cap
+        return out
+
+    def to_worker_env_dict(self) -> dict[str, str]:
+        env_map: dict[str, str] = {
+            "ZSTEP_BACKEND": "ascend",
+            "ZSTEP_ASCEND_DP_SIZE": str(self.dp_size),
+            "ZSTEP_ASCEND_ENABLE_ASCENDC_OPS": str(int(self.enable_ascendc_ops)),
+            "ZSTEP_ASCEND_MEGAMOE": str(int(self.enable_megamoe)),
+            "ZSTEP_ASCEND_MEGAMOE_W4A8": str(int(self.enable_megamoe_w4a8)),
+            "ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION": "0",
+            "ZSTEP_ASCEND_W8A8_ATTN": self.resolved_w8a8_attn(),
+            "ZSTEP_ASCEND_WEIGHT_NZ": str(int(self.enable_weight_nz)),
+            "ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD": str(int(self.enable_engram_cpu_offload)),
+            "PYTORCH_NPU_ALLOC_CONF": self.pytorch_npu_alloc_conf,
+            "TASK_QUEUE_ENABLE": str(self.task_queue_enable),
+            "HCCL_BUFFSIZE": str(self.hccl_buffsize_mb),
+        }
+        if self.aux_stream_aiv_cap is not None:
+            env_map["ZSTEP_ASCEND_AUX_AIV_CAP"] = str(self.aux_stream_aiv_cap)
+        if self.enable_kv_c8_quant:
+            env_map["ZSTEP_ASCEND_KV_C8_QUANT"] = "1"
+        if self.enable_kv_turboquant_4bit:
+            env_map["ZSTEP_ASCEND_KV_TURBOQUANT_4BIT"] = "1"
+        return env_map
+
+
+ASCEND_910C_DSV41_TARGET = register_target(
+    TargetRegistration(
+        engine="zstep",
+        hardware="huawei_ascend_910c",
+        model_family="deepseek_v41",
+        supported_operator_families=(
+            "moe_experts",
+            "sparse_attn",
+            "mhc_mixes",
+            "hccs_p2p_collectives",
+            "attn_qkv_o_proj",
+            "engram_compressor_indexer",
+            "lm_head",
+        ),
+        evolution_mode="hybrid",
+        entrypoint="evolith.zstep.loop",
+        supported_precision_tracks=("lossless", "calibrated_lossy"),
+        policy_schema="Ascend910CPolicy",
+    )
+)
+
+__all__ = [
+    "ASCEND_910C_DSV41_TARGET",
+    "Ascend910CPolicy",
+    "AscendDieCpuBinding",
+    "build_ascend_a3_cpu_binding_plan",
+]

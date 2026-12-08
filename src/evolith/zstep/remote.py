@@ -136,9 +136,22 @@ class ZStepRemoteRunner:
             raise RemoteInfraError(f"{action} exited {result.returncode}: {detail}")
         return result.stdout
 
+    def _docker_backend(self) -> str:
+        return self.task.resolved_hardware_profile().canonical_accelerator_spec().docker_backend
+
+    def _is_ppu(self) -> bool:
+        return self._docker_backend() == "sail"
+
+    def _is_ascend(self) -> bool:
+        return self._docker_backend() == "ascend"
+
     def _expected_gpu_ids(self) -> list[str]:
-        ids = [tok.strip() for tok in self.task.gpu_devices.split(",") if tok.strip()]
-        return ids or ["0", "1", "2", "3", "4", "5", "6", "7"]
+        raw = self.task.gpu_devices.strip()
+        hw = self.task.resolved_hardware_profile()
+        if self._is_ascend() and raw == "0,1,2,3,4,5,6,7" and hw.world_size != 8:
+            return [str(i) for i in range(hw.world_size)]
+        ids = [tok.strip() for tok in raw.split(",") if tok.strip()]
+        return ids or [str(i) for i in range(hw.world_size)]
 
     def _sudo_shell_prefix(self) -> str:
         if not self._use_sudo_docker:
@@ -181,9 +194,6 @@ fi"""
             f"fi"
         )
 
-    def _is_ppu(self) -> bool:
-        return self.task.resolved_hardware_profile().gpu_arch == "ppu_zw810e"
-
     @staticmethod
     def _parse_ppu_smi_memory_mib(output: str) -> dict[str, int]:
         mem_by_idx: dict[str, int] = {}
@@ -200,7 +210,77 @@ fi"""
                     cur_idx = None
         return mem_by_idx
 
+    @staticmethod
+    def _parse_npu_smi_info(output: str) -> tuple[dict[str, int], dict[str, int]]:
+        """Parse `npu-smi info` into `(total_hbm_mib_by_die, process_mem_mib_by_die)`.
+
+        Handles both single-die and Atlas A3 dual-die (`card, chip`) tables: idle Ascend
+        dies keep ~3 GiB firmware HBM resident, so occupancy is determined from active
+        processes in the bottom process table rather than raw HBM usage.
+        """
+        card_chips: list[tuple[int, int, int]] = []
+        proc_rows: list[tuple[int, int, int]] = []
+        in_proc_table = False
+        for line in output.splitlines():
+            if "Process id" in line and "Process name" in line:
+                in_proc_table = True
+                continue
+            if not in_proc_table:
+                m_chip = re.match(r"^\|\s*(\d+)\s+(\d+)\s+\|", line)
+                m_hbm = re.search(r"(\d+)\s*/\s*(\d+)\s*\|$", line)
+                if m_chip and m_hbm:
+                    card_chips.append(
+                        (int(m_chip.group(1)), int(m_chip.group(2)), int(m_hbm.group(2)))
+                    )
+            else:
+                if "No running processes found" in line:
+                    continue
+                m_proc = re.match(
+                    r"^\|\s*(\d+)\s+(\d+)\s+\|\s*(\d+)\s+\|\s*\S+\s+\|\s*(\d+)\s*\|",
+                    line,
+                )
+                if m_proc:
+                    proc_rows.append(
+                        (int(m_proc.group(1)), int(m_proc.group(2)), int(m_proc.group(4)))
+                    )
+
+        total_by_die: dict[str, int] = {}
+        pair_to_die: dict[tuple[int, int], str] = {}
+        for logical_idx, (card, chip, total_mib) in enumerate(card_chips):
+            die_key = str(logical_idx)
+            total_by_die[die_key] = total_mib
+            pair_to_die[(card, chip)] = die_key
+
+        chips_per_card = max((chip for _, chip, _ in card_chips), default=0) + 1
+        proc_mem_by_die: dict[str, int] = {k: 0 for k in total_by_die}
+        for card, chip, proc_mib in proc_rows:
+            die_key = pair_to_die.get((card, chip), str(card * chips_per_card + chip))
+            proc_mem_by_die[die_key] = proc_mem_by_die.get(die_key, 0) + max(proc_mib, 1)
+        return total_by_die, proc_mem_by_die
+
     def _check_gpus(self) -> None:
+        if self._is_ascend():
+            result = self._ssh(["npu-smi", "info"])
+            if result.returncode:
+                detail = (result.stderr + result.stdout).strip()
+                raise RemotePreflightError(f"Unable to inspect remote Ascend NPUs: {detail}")
+            total_by_die, proc_mem_by_die = self._parse_npu_smi_info(result.stdout)
+            wanted = self._expected_gpu_ids()
+            seen_wanted = 0
+            for idx in wanted:
+                if idx not in total_by_die:
+                    continue
+                seen_wanted += 1
+                proc_mib = proc_mem_by_die.get(idx, 0)
+                if proc_mib > self.task.max_gpu_idle_mib:
+                    raise RemotePreflightError(
+                        f"NPU die {idx} is occupied by active process ({proc_mib} MiB)"
+                    )
+            if len(total_by_die) < len(wanted) or seen_wanted != len(wanted):
+                raise RemotePreflightError(
+                    f"Expected {len(wanted)} NPU dies, found {len(total_by_die)}"
+                )
+            return
         if self._is_ppu():
             result = self._ssh(["ppu-smi"])
             if result.returncode:
@@ -247,8 +327,28 @@ fi"""
             raise RemotePreflightError(f"Expected {len(wanted)} GPUs, found {len(rows)}")
 
     def probe_hardware(self, *, prefer_pp2_on_dual_socket_pcie: bool = True):
-        """Auto-probe remote GPU architecture, VRAM, and NUMA/PXB/NVLink topology."""
-        from evolith.zstep.hardware import infer_hardware_profile_from_probe
+        """Auto-probe remote accelerator architecture, VRAM/HBM, and interconnect topology."""
+        from evolith.zstep.hardware import (
+            infer_ascend_hardware_profile_from_probe,
+            infer_hardware_profile_from_probe,
+        )
+
+        if self._is_ascend():
+            smi = self._ssh(["npu-smi", "info"], timeout=30)
+            if smi.returncode:
+                raise RemotePreflightError(
+                    f"Failed to query Ascend NPU capabilities on {self.destination}: "
+                    f"{(smi.stderr + smi.stdout).strip()}"
+                )
+            hw = self.task.resolved_hardware_profile()
+            profile = infer_ascend_hardware_profile_from_probe(
+                smi.stdout,
+                dp_size=hw.dp_size if hw.dp_size > 1 else 2,
+            )
+            out_path = self.task.project_root / ".evolith/zstep-rsi/hardware-profile.json"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
+            return profile
 
         smi = self._ssh(
             [
@@ -354,10 +454,47 @@ fi"""
         return shlex.quote(f'"device={self.task.gpu_devices}"')
 
     def _docker_device_args(self) -> str:
+        if self._is_ascend():
+            devs = " ".join(f"--device=/dev/davinci{idx}" for idx in self._expected_gpu_ids())
+            return (
+                "--ulimit memlock=-1:-1 "
+                "--device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc "
+                "-v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro "
+                "-v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro "
+                f"{devs}"
+            )
         if self._is_ppu():
             devs = " ".join(f"--device=/dev/alixpu_ppu{idx}" for idx in self._expected_gpu_ids())
             return f"--ulimit memlock=-1:-1 --device=/dev/alixpu --device=/dev/alixpu_ctl {devs}"
         return f"--gpus {self._docker_gpus_spec()}"
+
+    def _backend_docker_env(self, *, include_caches: bool = True) -> str:
+        if self._is_ascend():
+            hw = self.task.resolved_hardware_profile()
+            die_csv = ",".join(self._expected_gpu_ids())
+            cache_env = (
+                "-e ASCEND_CACHE_PATH=/root/.cache/ascend "
+                "-e TORCH_EXTENSIONS_DIR=/root/.cache/torch_extensions "
+                if include_caches
+                else ""
+            )
+            return (
+                f"-e ZSTEP_BACKEND=ascend -e ZSTEP_ASCEND_DP_SIZE={hw.dp_size} "
+                f"-e ASCEND_RT_VISIBLE_DEVICES={shlex.quote(die_csv)} "
+                "-e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True "
+                "-e TASK_QUEUE_ENABLE=1 -e HCCL_BUFFSIZE=512 -e HCCL_WHITELIST_DISABLE=1 "
+                f"{cache_env}"
+            )
+        if self._is_ppu():
+            if include_caches:
+                return (
+                    '-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo '
+                    '-e TORCH_EXTENSIONS_DIR=/root/.cache/torch_extensions '
+                    '-v "$HOME/evolith-rsi/container-cache/triton:/root/.triton" '
+                    '-v "$HOME/evolith-rsi/container-cache/rtccache:/root/.rtccache" '
+                )
+            return "-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo "
+        return ""
 
     def benchmark_script(
         self,
@@ -375,13 +512,16 @@ fi"""
         quoted_model_dir = shlex.quote(self.task.model_dir)
         quoted_model_mount = shlex.quote(f"{self.task.model_dir}:{self.task.model_dir}:ro")
         is_ppu = self._is_ppu()
-        py_bin = "/usr/local/bin/python3" if is_ppu else "/usr/bin/python3"
+        is_ascend = self._is_ascend()
+        is_non_nvidia = is_ppu or is_ascend
+        py_bin = "/usr/local/bin/python3" if is_ppu else ("python3" if is_ascend else "/usr/bin/python3")
         zstep_bin = (
             '$([ -x ./target/release/zstep ] && echo ./target/release/zstep || echo /usr/local/bin/zstep)'
-            if is_ppu
+            if is_non_nvidia
             else "./target/release/zstep"
         )
-        replica_world = hw.tp_size * hw.pp_size if hw.dp_size > 1 else hw.world_size
+        split_dp2_nvidia = hw.dp_size == 2 and not is_ascend
+        replica_world = hw.tp_size * hw.pp_size if (hw.dp_size > 1 and not is_ascend) else hw.world_size
         common = (
             f"{zstep_bin} --world-size {replica_world} "
             f"--python {py_bin} --worker-root ./worker "
@@ -397,7 +537,7 @@ fi"""
         greedy = ""
         if parity_name:
             exact_flag = "" if is_lossy else " --require-exact-cases prime_squares_table"
-            greedy_env = "CUDA_VISIBLE_DEVICES=0,1,2,3 " if hw.dp_size == 2 else ""
+            greedy_env = "CUDA_VISIBLE_DEVICES=0,1,2,3 " if split_dp2_nvidia else ""
             greedy = (
                 f"{greedy_env}{common} --max-seqs 16 --max-prefill-chunk {self.task.parity_prefill_chunk} "
                 f"--verify-greedy-json {shlex.quote(self.task.parity_reference_json)} "
@@ -406,12 +546,12 @@ fi"""
             if is_lossy:
                 q_par = shlex.quote(f"/workspace/results/{parity_name}")
                 greedy += (
-                    "/usr/bin/python3 -c 'import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+                    f"{py_bin} -c 'import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); "
                     "d = json.loads(p.read_text()); d[\"precision_track\"] = \"calibrated_lossy\"; "
                     "p.write_text(json.dumps(d, indent=2))' "
                     f"{q_par}\n"
                 )
-        if hw.dp_size == 2:
+        if split_dp2_nvidia:
             q_tiers = shlex.quote(tiers)
             q_out = shlex.quote(f"/workspace/results/{metrics_name}")
             benchmark = (
@@ -527,10 +667,10 @@ fi"""
             + 'rm -f /tmp/evolith_vram_stop /tmp/evolith_peak_vram\n'
             + 'EVOLITH_VRAM_PID=""\n'
             + 'trap \'touch /tmp/evolith_vram_stop >/dev/null 2>&1 || true; [ -n "$EVOLITH_VRAM_PID" ] && kill "$EVOLITH_VRAM_PID" >/dev/null 2>&1 || true; rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace /root/.cache >/dev/null 2>&1 || true\' EXIT\n'
-            + ("" if is_ppu else vram_probe_snip)
+            + ("" if is_non_nvidia else vram_probe_snip)
             + greedy
             + benchmark
-            + ("" if is_ppu else vram_stamp_snip)
+            + ("" if is_non_nvidia else vram_stamp_snip)
         )
         device_args = self._docker_device_args()
         rustup_snip = self._rustup_env_snippet()
@@ -543,40 +683,39 @@ fi"""
             if hw.pp_size > 1
             else ""
         )
-        ppu_env = (
-            '-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo '
-            '-e TORCH_EXTENSIONS_DIR=/root/.cache/torch_extensions '
-            '-v "$HOME/evolith-rsi/container-cache/triton:/root/.triton" '
-            '-v "$HOME/evolith-rsi/container-cache/rtccache:/root/.rtccache" '
-            if is_ppu
-            else ""
-        )
+        backend_env = self._backend_docker_env(include_caches=True)
         worker_env = "".join(
             f"-e {shlex.quote(f'{k}={v}')} "
             for k, v in sorted(self.task.worker_env_overrides.items())
         )
-        shm_sz = "64g" if hw.dp_size > 1 else "32g"
-        cache_mkdir = (
-            'mkdir -p results "$HOME/evolith-rsi/container-cache/triton" '
-            '"$HOME/evolith-rsi/container-cache/rtccache" '
-            '"$HOME/evolith-rsi/container-cache/torch_extensions"'
-            if is_ppu
-            else 'mkdir -p results "$HOME/evolith-rsi/container-cache"'
-        )
+        shm_sz = "64g" if (hw.dp_size > 1 or is_ascend) else "32g"
+        if is_ppu:
+            cache_mkdir = (
+                'mkdir -p results "$HOME/evolith-rsi/container-cache/triton" '
+                '"$HOME/evolith-rsi/container-cache/rtccache" '
+                '"$HOME/evolith-rsi/container-cache/torch_extensions"'
+            )
+        elif is_ascend:
+            cache_mkdir = (
+                'mkdir -p results "$HOME/evolith-rsi/container-cache/ascend" '
+                '"$HOME/evolith-rsi/container-cache/torch_extensions"'
+            )
+        else:
+            cache_mkdir = 'mkdir -p results "$HOME/evolith-rsi/container-cache"'
         build_guard = (
             "if [ ! -x ./target/release/zstep ] && command -v cargo >/dev/null 2>&1; then"
-            if is_ppu
+            if is_non_nvidia
             else "if [ ! -x ./target/release/zstep ]; then"
         )
-        entrypoint_flag = "" if is_ppu else "--entrypoint bash "
-        shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
+        entrypoint_flag = "" if is_non_nvidia else "--entrypoint bash "
+        shell_cmd_prefix = "bash -lc" if is_non_nvidia else "-lc"
         cuda_slot_snip = (
             build_remote_flock_slot_snippet(
                 lock_dir=self.task.cuda_init_slot_dir,
                 stagger_s=self.task.cuda_init_slot_stagger_s,
                 slot_label=container_name,
             )
-            if self.task.enable_cuda_init_slot and not is_ppu
+            if self.task.enable_cuda_init_slot and not is_non_nvidia
             else ""
         )
         return f"""set -euo pipefail
@@ -600,7 +739,7 @@ fi
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  {pp_env}{ppu_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
+  {pp_env}{backend_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def _remote_run(self, candidate_id: str, stage: str) -> str:
@@ -637,20 +776,22 @@ fi
         container_name = self._container_name(source_dir, "gpu-probe")
         overlay_dir = f"/tmp/{container_name}-overlay"
         is_ppu = self._is_ppu()
-        py_bin = "/usr/local/bin/python3" if is_ppu else "/usr/bin/python3"
+        is_ascend = self._is_ascend()
+        is_non_nvidia = is_ppu or is_ascend
+        py_bin = "/usr/local/bin/python3" if is_ppu else ("python3" if is_ascend else "/usr/bin/python3")
         device_args = self._docker_device_args()
         overlay_snip = self._overlay_env_snippet(overlay_dir)
         sudo_pfx = self._sudo_shell_prefix()
-        ppu_env = "-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo " if is_ppu else ""
-        entrypoint_flag = "" if is_ppu else "--entrypoint bash "
-        shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
+        backend_env = self._backend_docker_env(include_caches=False)
+        entrypoint_flag = "" if is_non_nvidia else "--entrypoint bash "
+        shell_cmd_prefix = "bash -lc" if is_non_nvidia else "-lc"
         cuda_slot_snip = (
             build_remote_flock_slot_snippet(
                 lock_dir=self.task.cuda_init_slot_dir,
                 stagger_s=self.task.cuda_init_slot_stagger_s,
                 slot_label=container_name,
             )
-            if self.task.enable_cuda_init_slot and not is_ppu
+            if self.task.enable_cuda_init_slot and not is_non_nvidia
             else ""
         )
         inner_cmd = (
@@ -669,7 +810,7 @@ cd {shlex.quote(source_dir)}
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  {ppu_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
+  {backend_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def run_probe(
@@ -714,14 +855,16 @@ cd {shlex.quote(source_dir)}
         overlay_dir = f"/tmp/{container_name}-overlay"
         test_args = " ".join(shlex.quote(t) for t in tests)
         is_ppu = self._is_ppu()
-        py_bin = "/usr/local/bin/python3" if is_ppu else "/usr/bin/python3"
+        is_ascend = self._is_ascend()
+        is_non_nvidia = is_ppu or is_ascend
+        py_bin = "/usr/local/bin/python3" if is_ppu else ("python3" if is_ascend else "/usr/bin/python3")
         device_args = self._docker_device_args()
         rustup_snip = self._rustup_env_snippet()
         overlay_snip = self._overlay_env_snippet(overlay_dir)
         sudo_pfx = self._sudo_shell_prefix()
-        ppu_env = "-e ZSTEP_BACKEND=sail -e PCCL_SOCKET_IFNAME=lo " if is_ppu else ""
-        entrypoint_flag = "" if is_ppu else "--entrypoint bash "
-        shell_cmd_prefix = "bash -lc" if is_ppu else "-lc"
+        backend_env = self._backend_docker_env(include_caches=False)
+        entrypoint_flag = "" if is_non_nvidia else "--entrypoint bash "
+        shell_cmd_prefix = "bash -lc" if is_non_nvidia else "-lc"
         inner_cmd = (
             "set -euo pipefail\n"
             + 'trap \'rm -rf /dev/shm/zstep* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
@@ -746,7 +889,7 @@ fi
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  {ppu_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
+  {backend_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def gpu_smoke(self, candidate_id: str, source: Path) -> None:

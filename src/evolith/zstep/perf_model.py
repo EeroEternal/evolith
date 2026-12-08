@@ -340,7 +340,7 @@ class IterationTimeModel:
 
 @dataclass(frozen=True)
 class TopologySpec:
-    """Parallelism seed specification for multi-GPU topology evaluation (INF-1)."""
+    """Parallelism seed specification for multi-GPU/NPU topology evaluation (INF-1)."""
 
     name: str
     world_size: int = 8
@@ -348,10 +348,28 @@ class TopologySpec:
     pp_size: int = 1
     ep_size: int = 1
     async_pp_handoff: bool = False
+    dp_size: int = 1
+    moe_ep_overlaps_tp: bool = False
 
     def __post_init__(self) -> None:
-        if self.world_size < 1 or self.tp_size < 1 or self.pp_size < 1 or self.ep_size < 1:
+        if (
+            self.world_size < 1
+            or self.dp_size < 1
+            or self.tp_size < 1
+            or self.pp_size < 1
+            or self.ep_size < 1
+        ):
             raise ValueError("All parallelism degrees must be >= 1")
+        if self.dp_size > 1 or self.moe_ep_overlaps_tp:
+            if self.dp_size * self.tp_size * self.pp_size != self.world_size:
+                raise ValueError(
+                    f"Topology {self.name}: dp*tp*pp must equal world_size ({self.world_size})"
+                )
+            if self.ep_size > self.world_size or (self.world_size % self.ep_size) != 0:
+                raise ValueError(
+                    f"Topology {self.name}: ep_size ({self.ep_size}) must divide world_size ({self.world_size})"
+                )
+            return
         if self.pp_size > 1 and self.ep_size > 1:
             if self.tp_size * self.pp_size * self.ep_size != self.world_size:
                 raise ValueError(
@@ -375,7 +393,7 @@ class TopologySpec:
 
 @dataclass(frozen=True)
 class HardwareTopologyParams:
-    """PCIe/PXB 8-GPU & MoE architecture parameters for INF-1 topology ranking."""
+    """Multi-GPU/NPU interconnect & MoE architecture parameters for INF-1 topology ranking."""
 
     num_layers: int = 40
     allreduces_per_layer: int = 2
@@ -394,6 +412,11 @@ class HardwareTopologyParams:
     ep_all2all_bw_gbps: float = 24.0
     copy_engine_lat_us: float = 6.0
     copy_engine_p2p_bw_gbps: float = 48.0
+    dies_per_package: int = 1
+    sio_intra_package_bw_gbps: float | None = None
+    hccs_inter_package_bw_gbps: float | None = None
+    hccs_allreduce_lat_us_tp16: float = 48.0
+    dp_attn_kv_us_per_tok: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -430,6 +453,101 @@ def default_sm120_topology_seeds(world_size: int = 8) -> tuple[TopologySpec, ...
     )
 
 
+def default_ascend_910c_topology_seeds(world_size: int = 16) -> tuple[TopologySpec, ...]:
+    """Return canonical 16-die Ascend 910C (Atlas A3) DP-Attention + EP-MoE topology seeds."""
+    if world_size != 16:
+        return (
+            TopologySpec(
+                name=f"ascend_tp{world_size}_ep{world_size}",
+                world_size=world_size,
+                dp_size=1,
+                tp_size=world_size,
+                pp_size=1,
+                ep_size=world_size,
+                moe_ep_overlaps_tp=True,
+            ),
+        )
+    return (
+        TopologySpec(
+            name="ascend_dp2_tp8_ep16",
+            world_size=16,
+            dp_size=2,
+            tp_size=8,
+            pp_size=1,
+            ep_size=16,
+            moe_ep_overlaps_tp=True,
+        ),
+        TopologySpec(
+            name="ascend_dp4_tp4_ep16",
+            world_size=16,
+            dp_size=4,
+            tp_size=4,
+            pp_size=1,
+            ep_size=16,
+            moe_ep_overlaps_tp=True,
+        ),
+        TopologySpec(
+            name="ascend_tp16_ep16",
+            world_size=16,
+            dp_size=1,
+            tp_size=16,
+            pp_size=1,
+            ep_size=16,
+            moe_ep_overlaps_tp=True,
+        ),
+    )
+
+
+def default_ascend_910c_topology_params() -> HardwareTopologyParams:
+    """Calibrated 16-die Ascend 910C (Atlas A3 dual-die SIO + HCCS) roofline parameters."""
+    return HardwareTopologyParams(
+        num_layers=40,
+        allreduces_per_layer=2,
+        hidden_dim=5120,
+        moe_intermediate_full=2304,
+        dtype_bytes=2,
+        base_compute_us_per_tok=18.0,
+        active_weights_gb_per_layer=0.52,
+        gpu_hbm_bw_gbps=1600.0,
+        tp4_moe_gemm_speedup=1.15,
+        pcie_allreduce_lat_us_tp4=18.0,
+        pcie_allreduce_lat_us_tp8=28.0,
+        pcie_allreduce_bw_gbps_tp4=96.0,
+        pcie_allreduce_bw_gbps_tp8=64.0,
+        ep_all2all_lat_us=36.0,
+        ep_all2all_bw_gbps=52.0,
+        copy_engine_lat_us=8.0,
+        copy_engine_p2p_bw_gbps=96.0,
+        dies_per_package=2,
+        sio_intra_package_bw_gbps=200.0,
+        hccs_inter_package_bw_gbps=56.0,
+        hccs_allreduce_lat_us_tp16=48.0,
+        dp_attn_kv_us_per_tok=42.0,
+    )
+
+
+def effective_dual_die_collective_bw_gbps(
+    tp_size: int,
+    *,
+    dies_per_package: int,
+    sio_bw_gbps: float,
+    hccs_bw_gbps: float,
+) -> float:
+    """Compute effective collective ring bandwidth across intra-package SIO and inter-package HCCS."""
+    if tp_size <= 1:
+        return sio_bw_gbps
+    if dies_per_package <= 1 or tp_size <= dies_per_package:
+        return sio_bw_gbps
+    # In a dual-die ring spanning `packages = tp_size / dies_per_package`, one hop per
+    # package stays on high-speed SIO while package-crossing hops traverse HCCS.
+    intra_frac = float(dies_per_package - 1) / float(dies_per_package)
+    inter_frac = 1.0 - intra_frac
+    harmonic_bw = 1.0 / (intra_frac / sio_bw_gbps + inter_frac / hccs_bw_gbps)
+    packages = float(tp_size) / float(dies_per_package)
+    congestion = 1.0 + 0.08 * max(0.0, packages - 2.0)
+    return harmonic_bw / congestion
+
+
 def evaluate_parallel_topology(
     spec: TopologySpec,
     *,
@@ -438,34 +556,63 @@ def evaluate_parallel_topology(
     microbatches: int = 4,
     hw: HardwareTopologyParams | None = None,
 ) -> TopologyEvalResult:
-    """Evaluate step latency for `spec` on PCIe/PXB hardware (INF-1)."""
+    """Evaluate step latency for `spec` on PCIe/PXB or dual-die SIO/HCCS hardware (INF-1)."""
     if batch_tokens <= 0:
         raise ValueError("batch_tokens must be positive")
     if microbatches <= 0:
         raise ValueError("microbatches must be positive")
     cfg = hw if hw is not None else HardwareTopologyParams()
 
-    moe_width = max(1, cfg.moe_intermediate_full // spec.tp_size)
+    local_batch_tokens = float(batch_tokens) / float(spec.dp_size)
+    moe_width = max(
+        1,
+        cfg.moe_intermediate_full // (1 if spec.moe_ep_overlaps_tp else spec.tp_size),
+    )
     # Wider per-GPU MoE GEMM (e.g., I=576 at TP=4 vs I=288 at TP=8) raises Tensor Core utilization.
     gemm_eff = cfg.tp4_moe_gemm_speedup if moe_width >= (cfg.moe_intermediate_full // 4) else 1.0
     layers_per_stage = cfg.num_layers / float(spec.pp_size)
-    # Total per-stage compute scales with tokens / tp_size and layers / pp_size,
-    # floored by HBM weight-streaming time across `tp_size` GPUs (dominant on low-batch decode).
+    # Total per-stage compute scales with local DP tokens / tp_size and layers / pp_size,
+    # floored by HBM weight-streaming time across participating dies (dominant on low-batch decode).
     flop_us = (
-        float(batch_tokens)
+        local_batch_tokens
         * cfg.base_compute_us_per_tok
         * (8.0 / float(spec.tp_size))
         * (layers_per_stage / float(cfg.num_layers))
         / gemm_eff
     )
+    attn_dp_us = (
+        local_batch_tokens
+        * cfg.dp_attn_kv_us_per_tok
+        * (layers_per_stage / float(cfg.num_layers))
+    )
     stage_weight_gb = layers_per_stage * cfg.active_weights_gb_per_layer
-    hbm_bw_us = (stage_weight_gb / (float(spec.tp_size * spec.ep_size) * cfg.gpu_hbm_bw_gbps)) * 1e6
-    compute_us = max(flop_us, hbm_bw_us)
+    weight_shard_divisor = (
+        float(spec.tp_size) if spec.moe_ep_overlaps_tp else float(spec.tp_size * spec.ep_size)
+    )
+    hbm_bw_us = (stage_weight_gb / (weight_shard_divisor * cfg.gpu_hbm_bw_gbps)) * 1e6
+    compute_us = max(flop_us, hbm_bw_us) + attn_dp_us
 
-    payload_bytes = float(batch_tokens) * float(cfg.hidden_dim) * float(cfg.dtype_bytes)
-    is_tp4_or_smaller = spec.tp_size <= 4
-    ar_lat_us = cfg.pcie_allreduce_lat_us_tp4 if is_tp4_or_smaller else cfg.pcie_allreduce_lat_us_tp8
-    ar_bw_gbps = cfg.pcie_allreduce_bw_gbps_tp4 if is_tp4_or_smaller else cfg.pcie_allreduce_bw_gbps_tp8
+    payload_bytes = local_batch_tokens * float(cfg.hidden_dim) * float(cfg.dtype_bytes)
+    if (
+        cfg.sio_intra_package_bw_gbps is not None
+        and cfg.hccs_inter_package_bw_gbps is not None
+    ):
+        ar_bw_gbps = effective_dual_die_collective_bw_gbps(
+            spec.tp_size,
+            dies_per_package=cfg.dies_per_package,
+            sio_bw_gbps=cfg.sio_intra_package_bw_gbps,
+            hccs_bw_gbps=cfg.hccs_inter_package_bw_gbps,
+        )
+        if spec.tp_size <= 4:
+            ar_lat_us = cfg.pcie_allreduce_lat_us_tp4
+        elif spec.tp_size <= 8:
+            ar_lat_us = cfg.pcie_allreduce_lat_us_tp8
+        else:
+            ar_lat_us = cfg.hccs_allreduce_lat_us_tp16
+    else:
+        is_tp4_or_smaller = spec.tp_size <= 4
+        ar_lat_us = cfg.pcie_allreduce_lat_us_tp4 if is_tp4_or_smaller else cfg.pcie_allreduce_lat_us_tp8
+        ar_bw_gbps = cfg.pcie_allreduce_bw_gbps_tp4 if is_tp4_or_smaller else cfg.pcie_allreduce_bw_gbps_tp8
     ring_factor = 2.0 * (spec.tp_size - 1) / float(spec.tp_size) if spec.tp_size > 1 else 0.0
     per_ar_us = ar_lat_us + (ring_factor * payload_bytes) / (ar_bw_gbps * 1e3)
 
