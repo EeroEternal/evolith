@@ -419,13 +419,22 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     ascend_guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="ascend_910c")
     sm120_guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="sm120")
 
-    assert len(ascend_facts) >= 13
+    assert len(ascend_facts) >= 18
     assert all(bool(f.fingerprint.runtime_tags) for f in ascend_facts)
+    ascend_fact_subjects = {f.subject_key for f in ascend_facts}
+    assert {
+        "ascend_910c.aux_stream_concurrent_megamoe_hdc_fault",
+        "ascend_910c.cann_f32_large_scalar_compare_aicpu_fallback",
+        "ascend_910c.pure_aiv_indexer_topk512_and_relu_wsum_recipe",
+        "ascend_910c.mix_sparse_prefill_vs_ulysses_alltoall_crossover",
+        "ascend_910c.megamoe_large_mchunk_workspace_fault_dp4",
+    }.issubset(ascend_fact_subjects)
     ascend_guard_ids = {g.rule_id for g in ascend_guards}
     sm120_guard_ids = {g.rule_id for g in sm120_guards}
     expected_ascend_ids = {
         "DG-ASCEND910C-AIV-TASK-TYPE-01",
         "DG-ASCEND910C-AUX-AIV-CAP-01",
+        "DG-ASCEND910C-F32-LARGE-SCALAR-CMP-01",
         "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01",
         "DG-ASCEND910C-MEGAMOE-SHARED-01",
         "DG-ASCEND910C-MTE2V-DRAIN-01",
@@ -488,6 +497,25 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     )
     drain_guard = next(g for g in ascend_guards if g.rule_id == "DG-ASCEND910C-MTE2V-DRAIN-01")
     assert len(evaluate_guard_on_patch(drain_guard, bad_drain_patch)) == 1
+
+    bad_scalar_cmp_patch = (
+        "--- a/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
+        "+++ b/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
+        "@@ -3835,0 +3836,1 @@\n"
+        "+valid_pick = (top_c_i32 < comp_lens[:, None]) & (top_vals_sorted > -1.0e19)\n"
+    )
+    good_scalar_cmp_patch = (
+        "--- a/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
+        "+++ b/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
+        "@@ -3835,0 +3836,2 @@\n"
+        "+eps = 1e-20\n"
+        "+ext_idx.indexer_topk_slots_f32(scores_red, None, comp_lens, seq_ids, mla_bt, out)\n"
+    )
+    scalar_cmp_guard = next(
+        g for g in ascend_guards if g.rule_id == "DG-ASCEND910C-F32-LARGE-SCALAR-CMP-01"
+    )
+    assert len(evaluate_guard_on_patch(scalar_cmp_guard, bad_scalar_cmp_patch)) == 1
+    assert evaluate_guard_on_patch(scalar_cmp_guard, good_scalar_cmp_patch) == []
 
     ring = load_memory_ring(REPO_ROOT, hardware_arch="ascend_910c")
     assert "Ascend910_9362" in ring
