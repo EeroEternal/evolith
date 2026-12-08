@@ -3,6 +3,45 @@
   "guards": [
     {
       "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-AIV-TASK-TYPE-01",
+      "category": "execution_context",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.cpp"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "extern\\s+\"C\"\\s+__global__\\s+__aicore__\\s+void\\s+\\w+",
+      "unless_accompanied_by": "\\bKERNEL_TASK_TYPE_DEFAULT\\s*\\(\\s*KERNEL_TYPE_(?:AIV_ONLY|AIC_ONLY|MIX_AIC_1_2)\\s*\\)",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Adding an Ascend C __global__ __aicore__ kernel without an explicit KERNEL_TASK_TYPE_DEFAULT declaration",
+      "why_it_fails": "Inside mixed ascendc_library builds on Ascend 910C (dav-2201), omitting KERNEL_TASK_TYPE_DEFAULT relies on implicit compiler defaults and risks miscompiling pure-AIV or MIX entrypoints",
+      "canonical_fix": "Declare KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY); (or KERNEL_TYPE_AIC_ONLY / KERNEL_TYPE_MIX_AIC_1_2) at the start of every __global__ __aicore__ kernel",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
+      "positive_bad_snippet": "extern \"C\" __global__ __aicore__ void custom_kernel(GM_ADDR x) {\n    int32_t bid = AscendC::GetBlockIdx();\n}",
+      "negative_good_snippet": "extern \"C\" __global__ __aicore__ void custom_kernel(GM_ADDR x) {\n    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);\n    int32_t bid = AscendC::GetBlockIdx();\n}",
+      "source_failure_ids": [
+        "zstep-ascend910c-event-drain-audit"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.missing_kernel_task_type_default"
+      ],
+      "saved_gpu_hours_estimate": 1.5
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
       "rule_id": "DG-ASCEND910C-AUX-AIV-CAP-01",
       "category": "execution_context",
       "gpu_arch": "ascend_910c",
@@ -122,6 +161,46 @@
         "ascend_910c.megamoe_shared_expert_zeroing"
       ],
       "saved_gpu_hours_estimate": 4.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-MTE2V-DRAIN-01",
+      "category": "overwrite_war",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.cpp"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\bWaitFlag\\s*<\\s*(?:AscendC::)?HardEvent::MTE2_V\\s*>",
+      "unless_accompanied_by": "\\bHardEvent::(?:V_MTE2|MTE3_MTE2)\\b|\\bPipeBarrier\\s*<\\s*(?:AscendC::)?PIPE_ALL\\s*>|\\bSyncAll\\b",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Consuming an MTE2_V UB load in Ascend C without draining back to PIPE_MTE2 (V_MTE2 or MTE3_MTE2)",
+      "why_it_fails": "HardEvent::MTE3_V and PipeBarrier<PIPE_V> do not stall PIPE_MTE2 on Da Vinci cores, so iteration i+1 DataCopy overwrites UB while PIPE_V still reads iteration i (causing intermittent multi-row / NPUGraph corruption)",
+      "canonical_fix": "Emit SetFlag/WaitFlag<AscendC::HardEvent::V_MTE2> (or MTE3_MTE2) immediately after the final PIPE_V read of the MTE2-loaded UB buffer and before any early continue",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
+      "positive_bad_snippet": "for (int32_t r = bid; r < n; r += nb) {\n    AscendC::DataCopy(buf, srcG[r], 64);\n    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);\n    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);\n    AscendC::Cast(dst, buf, AscendC::RoundMode::CAST_NONE, 64);\n    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);\n    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);\n}",
+      "negative_good_snippet": "for (int32_t r = bid; r < n; r += nb) {\n    AscendC::DataCopy(buf, srcG[r], 64);\n    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);\n    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);\n    AscendC::Cast(dst, buf, AscendC::RoundMode::CAST_NONE, 64);\n    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);\n    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);\n}",
+      "source_failure_ids": [
+        "deepgemm-ascend-pr39-43-event-drain",
+        "zstep-ascend910c-mhc-splitk-v-mte2-hazard"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.mte2_v_loop_missing_v_mte2_drain"
+      ],
+      "saved_gpu_hours_estimate": 3.0
     },
     {
       "schema_version": "evolith.guard_spec.v2",

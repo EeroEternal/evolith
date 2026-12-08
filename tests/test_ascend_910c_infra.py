@@ -419,14 +419,16 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     ascend_guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="ascend_910c")
     sm120_guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="sm120")
 
-    assert len(ascend_facts) >= 12
+    assert len(ascend_facts) >= 13
     assert all(bool(f.fingerprint.runtime_tags) for f in ascend_facts)
     ascend_guard_ids = {g.rule_id for g in ascend_guards}
     sm120_guard_ids = {g.rule_id for g in sm120_guards}
     expected_ascend_ids = {
+        "DG-ASCEND910C-AIV-TASK-TYPE-01",
         "DG-ASCEND910C-AUX-AIV-CAP-01",
         "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01",
         "DG-ASCEND910C-MEGAMOE-SHARED-01",
+        "DG-ASCEND910C-MTE2V-DRAIN-01",
         "DG-ASCEND910C-UINT64-CEILDIV-01",
         "DG-ASCEND910C-UNPERMUTE-ABS-01",
         "DG-ASCEND910C-UVA-HOST-REG-01",
@@ -435,7 +437,8 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     assert "DG-PYTORCH-INT64-IDX-01" in ascend_guard_ids
     assert expected_ascend_ids.isdisjoint(sm120_guard_ids)
 
-    # Synthetic negative controls: uint64 CeilDiv & hardcoded 24 AIC blocks trigger Ring-1 guards
+    # Synthetic negative controls: uint64 CeilDiv, hardcoded 24 AIC blocks,
+    # missing KERNEL_TASK_TYPE_DEFAULT, and MTE2_V without V_MTE2 drain
     bad_patch = (
         "--- a/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
         "+++ b/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
@@ -459,6 +462,32 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     block_hits = evaluate_guard_on_patch(blocks_guard, bad_blocks_patch)
     assert len(block_hits) == 1
     assert "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01" in block_hits[0].message
+
+    bad_task_type_patch = (
+        "--- a/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "+++ b/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "@@ -50,0 +51,3 @@\n"
+        '+extern "C" __global__ __aicore__ void bad_kernel(GM_ADDR x) {\n'
+        "+    int32_t bid = AscendC::GetBlockIdx();\n"
+        "+}\n"
+    )
+    task_type_guard = next(
+        g for g in ascend_guards if g.rule_id == "DG-ASCEND910C-AIV-TASK-TYPE-01"
+    )
+    assert len(evaluate_guard_on_patch(task_type_guard, bad_task_type_patch)) == 1
+
+    bad_drain_patch = (
+        "--- a/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "+++ b/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "@@ -80,0 +81,5 @@\n"
+        "+for (int32_t r = bid; r < n; r += nb) {\n"
+        "+    AscendC::DataCopy(buf, srcG[r], 64);\n"
+        "+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);\n"
+        "+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);\n"
+        "+}\n"
+    )
+    drain_guard = next(g for g in ascend_guards if g.rule_id == "DG-ASCEND910C-MTE2V-DRAIN-01")
+    assert len(evaluate_guard_on_patch(drain_guard, bad_drain_patch)) == 1
 
     ring = load_memory_ring(REPO_ROOT, hardware_arch="ascend_910c")
     assert "Ascend910_9362" in ring
