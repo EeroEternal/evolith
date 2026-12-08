@@ -10,6 +10,7 @@ from evolith.targets.registry import (
 )
 from evolith.targets.zstep.ascend import (
     ASCEND_910C_DSV41_TARGET,
+    ASCEND_910C_QWEN38_FLASH_NEXT_TARGET,
     Ascend910CPolicy,
     AscendDieCpuBinding,
     build_ascend_a3_cpu_binding_plan,
@@ -24,6 +25,7 @@ from evolith.targets.zstep.sm120 import (
 
 __all__ = [
     "ASCEND_910C_DSV41_TARGET",
+    "ASCEND_910C_QWEN38_FLASH_NEXT_TARGET",
     "Ascend910CPolicy",
     "AscendDieCpuBinding",
     "EvolutionProfile",
