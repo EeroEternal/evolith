@@ -153,6 +153,40 @@ register_model_family(
 
 register_model_family(
     ModelFamilySpec(
+        name="qwen38_flash_next",
+        architecture="Qwen3.8-Flash-Next (48L GDN+QSA + H=2560 4-Stream HC + PLE + 512E Top-10 MoE + MTP-3)",
+        operator_families=(
+            "moe_experts",
+            "gdn_recurrent",
+            "qsa_sparse_attn",
+            "hyper_connections",
+            "ple_ngram_embedding",
+            "attn_qkv_o_proj",
+            "allreduce",
+            "lm_head",
+        ),
+        default_speculative_method="mtp",
+        default_num_spec_tokens=3,
+        page_block_tokens=16,
+        parity_prompt_ids=(248045, 8678, 198, 24342, 286),
+        attention_geometry=AttentionGeometrySpec(
+            attention_kind="hybrid_gdn_gqa",
+            qk_nope_head_dim=192,
+            qk_rope_head_dim=64,
+            v_head_dim=256,
+            has_compressed_kv_latent=False,
+        ),
+        primitive_ids=(
+            "norm.rmsnorm_gemma_unit_offset",
+            "rope.neox_half_rotary_fp32",
+            "hc4.widen_streams_4x",
+            "hc4.qwen_lowrank_gated",
+        ),
+    )
+)
+
+register_model_family(
+    ModelFamilySpec(
         name="hy_v4_flash",
         architecture="Tencent-Hunyuan Hy4-flash (iHC 4-Stream + Absorbed Sink MLA/SWA + Clamped Latent MoE + Engram + DFly2)",
         operator_families=(
