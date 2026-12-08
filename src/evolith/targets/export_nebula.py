@@ -5,11 +5,18 @@ from pathlib import Path
 import re
 from typing import Any
 
+from evolith.targets.zstep.ascend import Ascend910CPolicy
 from evolith.targets.zstep.sail import SailPolicy
 from evolith.targets.registry import EvolutionProfile, load_profile
 from evolith.targets.zstep.sm120 import Sm120Policy
 
-_RAW_ENV_KEY_RE = re.compile(r"^(?:ZSTEP|FLASHINFER|PRIMS)_[A-Z0-9_]+$")
+_RAW_ENV_KEY_RE = re.compile(
+    r"^(?:ZSTEP|FLASHINFER|PRIMS|HCCL|ASCEND|PYTORCH_NPU|TASK_QUEUE)_[A-Z0-9_]+$"
+)
+_BACKEND_BY_DOCKER: dict[str, str] = {
+    "sail": "sail",
+    "ascend": "ascend",
+}
 
 
 def export_profile_for_nebula(
@@ -35,7 +42,7 @@ def export_profile_for_nebula(
         )
 
     env_map: dict[str, str] = {
-        "ZSTEP_BACKEND": "sail" if profile.docker_backend == "sail" else "cuda",
+        "ZSTEP_BACKEND": _BACKEND_BY_DOCKER.get(profile.docker_backend, "cuda"),
     }
 
     policy_file: Path | None = policy_override_path
@@ -51,6 +58,19 @@ def export_profile_for_nebula(
             policy = SailPolicy.model_validate(raw_policy)
             for key, val in policy.to_worker_policy_dict().items():
                 env_map[f"ZSTEP_SAIL_{key.upper()}"] = str(val)
+        elif profile.docker_backend == "ascend" and raw_policy and all(
+            not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
+        ):
+            ascend_policy = Ascend910CPolicy.model_validate(raw_policy)
+            if (
+                profile_track == "lossless"
+                and ascend_policy.precision_track == "calibrated_lossy"
+            ):
+                raise ValueError(
+                    f"Lossy Ascend910CPolicy ({policy_file}) cannot be exported under "
+                    f"lossless profile {profile.name!r}"
+                )
+            env_map.update(ascend_policy.to_worker_env_dict())
         elif profile.docker_backend == "sm120" and raw_policy and all(
             not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
         ):

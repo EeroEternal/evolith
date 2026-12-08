@@ -8,6 +8,12 @@ from evolith.targets.registry import (
     load_profile,
     register_target,
 )
+from evolith.targets.zstep.ascend import (
+    ASCEND_910C_DSV41_TARGET,
+    Ascend910CPolicy,
+    AscendDieCpuBinding,
+    build_ascend_a3_cpu_binding_plan,
+)
 from evolith.targets.zstep.sail import SAIL_DSV41_TARGET, SailPolicy
 from evolith.targets.zstep.sm120 import (
     SM120_DSV41_TARGET,
@@ -17,6 +23,9 @@ from evolith.targets.zstep.sm120 import (
 )
 
 __all__ = [
+    "ASCEND_910C_DSV41_TARGET",
+    "Ascend910CPolicy",
+    "AscendDieCpuBinding",
     "EvolutionProfile",
     "SAIL_DSV41_TARGET",
     "SM120_DSV41_TARGET",
@@ -25,6 +34,7 @@ __all__ = [
     "SailPolicy",
     "Sm120Policy",
     "TargetRegistration",
+    "build_ascend_a3_cpu_binding_plan",
     "get_target",
     "list_targets",
     "load_profile",

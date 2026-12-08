@@ -286,10 +286,14 @@ def test_repository_knowledge_packs_are_valid_sorted_and_privacy_clean() -> None
 
     sm120_facts = load_knowledge_pack_facts(repo_root, hardware_arch="sm120")
     sail_facts = load_knowledge_pack_facts(repo_root, hardware_arch="sail_ppu")
+    ascend_facts = load_knowledge_pack_facts(repo_root, hardware_arch="ascend_910c")
     sm120_guards = load_knowledge_pack_guards(repo_root, hardware_arch="sm120")
+    ascend_guards = load_knowledge_pack_guards(repo_root, hardware_arch="ascend_910c")
     assert len(sm120_facts) >= 18
     assert len(sail_facts) >= 3
+    assert len(ascend_facts) >= 8
     assert len(sm120_guards) >= 4
+    assert len(ascend_guards) >= 5
 
     # Synthetic negative controls for `[Evolith-Priv-01]`:
     ip_addr = ".".join(["10", "23", "51", "105"])
