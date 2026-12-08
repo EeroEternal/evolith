@@ -419,12 +419,13 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     ascend_guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="ascend_910c")
     sm120_guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="sm120")
 
-    assert len(ascend_facts) >= 8
+    assert len(ascend_facts) >= 12
     assert all(bool(f.fingerprint.runtime_tags) for f in ascend_facts)
     ascend_guard_ids = {g.rule_id for g in ascend_guards}
     sm120_guard_ids = {g.rule_id for g in sm120_guards}
     expected_ascend_ids = {
         "DG-ASCEND910C-AUX-AIV-CAP-01",
+        "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01",
         "DG-ASCEND910C-MEGAMOE-SHARED-01",
         "DG-ASCEND910C-UINT64-CEILDIV-01",
         "DG-ASCEND910C-UNPERMUTE-ABS-01",
@@ -434,7 +435,7 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     assert "DG-PYTORCH-INT64-IDX-01" in ascend_guard_ids
     assert expected_ascend_ids.isdisjoint(sm120_guard_ids)
 
-    # Synthetic negative control: patch with uint64 CeilDiv in Ascend C triggers Ring-1 guard
+    # Synthetic negative controls: uint64 CeilDiv & hardcoded 24 AIC blocks trigger Ring-1 guards
     bad_patch = (
         "--- a/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
         "+++ b/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
@@ -445,6 +446,19 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     hits = evaluate_guard_on_patch(ceildiv_guard, bad_patch)
     assert len(hits) == 1
     assert "DG-ASCEND910C-UINT64-CEILDIV-01" in hits[0].message
+
+    bad_blocks_patch = (
+        "--- a/worker/zstep_worker/kernels_ascend/csrc/torch_bridge.cpp\n"
+        "+++ b/worker/zstep_worker/kernels_ascend/csrc/torch_bridge.cpp\n"
+        "@@ -20,0 +21,1 @@\n"
+        "+const uint32_t blocks = 24;\n"
+    )
+    blocks_guard = next(
+        g for g in ascend_guards if g.rule_id == "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01"
+    )
+    block_hits = evaluate_guard_on_patch(blocks_guard, bad_blocks_patch)
+    assert len(block_hits) == 1
+    assert "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01" in block_hits[0].message
 
     ring = load_memory_ring(REPO_ROOT, hardware_arch="ascend_910c")
     assert "Ascend910_9362" in ring

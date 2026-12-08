@@ -44,6 +44,47 @@
     },
     {
       "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01",
+      "category": "execution_context",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.cpp",
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.h",
+        "worker/zstep_worker/kernels_ascend/csrc/**/*.hpp"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\b(?:const\\s+)?(?:uint32_t|int32_t|int|uint64_t)\\s+(?:aic_blocks|cube_blocks|mix_blocks|num_aic_blocks|blocks)\\s*=\\s*(?:24|48)\\s*;",
+      "unless_accompanied_by": "\\bGetCoreNumAic\\b|\\bGetCoreNumAiv\\b|\\baic_cores\\b|\\baiv_cores\\b|\\bzstep_max_aiv\\b|\\bnum_aic\\b",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Hardcoding 24 AIC or 48 AIV kernel launch block count in Ascend 910C C++ launch code",
+      "why_it_fails": "Ascend 910C SKUs span binned core counts (20-AIC/40-AIV Ascend910_9362 vs 24-AIC/48-AIV Ascend910_9392); hardcoding 24 triggers a 20+4 two-wave tail stall on 9362",
+      "canonical_fix": "Query physical AIC/AIV core counts dynamically and decouple logical tile count from physical core count (e.g. blocks = std::min(logical_tiles, aic_cores))",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/csrc/torch_bridge.cpp",
+      "positive_bad_snippet": "const uint32_t blocks = 24;",
+      "negative_good_snippet": "const uint32_t blocks = std::min<uint32_t>(logical_tiles, aic_cores);",
+      "source_failure_ids": [
+        "flashmla-pr261-dav2201-hardcoded-blocks-24"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.hardcoded_aic_launch_blocks"
+      ],
+      "saved_gpu_hours_estimate": 2.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
       "rule_id": "DG-ASCEND910C-MEGAMOE-SHARED-01",
       "category": "initial_values",
       "gpu_arch": "ascend_910c",
