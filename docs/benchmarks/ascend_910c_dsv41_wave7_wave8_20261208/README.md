@@ -5,6 +5,9 @@
 - **硬件拓扑**：`16 × Huawei Ascend910_9392 Dies`（8 张双 Die 910C 卡，`24 AIC + 48 AIV / Die`，`192 MB L2`，`61.27 GiB` HBM/Die，HCCS 全互联 P2P，`CANN 9.3.0-beta.1`），实测覆盖 `DP=2 / TP=8 / EP=16` 与 `DP=4 / TP=4 / EP=16`
 - **模型与服务参数**：`DeepSeek-V4.1-Flash` W4A8（原生 Atlas A3 `MegaMoE W4A8` 位拆解偏移代数消去 + `FRACTAL_NZ` BF16 注意力 + `DSpark K=4` 3 层投机解码，`--spec-mixed-prefill`，`--no-enable-prefix-caching`，`--num-kv-pages 1024`，`--max-step-tokens 4096`，`--max-prefill-chunk 2048`）
 - **结构化数据**：[`ascend_910c_dsv41_wave7_wave8_20261208.json`](./ascend_910c_dsv41_wave7_wave8_20261208.json)
+- **四宫格矢量图**：[`ascend_910c_dsv41_wave7_wave8_20261208.svg`](./ascend_910c_dsv41_wave7_wave8_20261208.svg)
+
+![16× Huawei Ascend 910C DeepSeek-V4.1-Flash Wave-5 → Wave-8 实测演进](./ascend_910c_dsv41_wave7_wave8_20261208.svg)
 
 ---
 
