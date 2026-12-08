@@ -83,6 +83,46 @@
     },
     {
       "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND910C-F32-LARGE-SCALAR-CMP-01",
+      "category": "value_ranges",
+      "gpu_arch": "ascend_910c",
+      "file_globs": [
+        "worker/zstep_worker/models/deepseek_v41_ascend.py",
+        "worker/zstep_worker/kernels_ascend/**/*.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "(?:>=?|<=?)\\s*-?1(?:\\.0)?[eE](?:1[89]|[23]\\d)\\b",
+      "unless_accompanied_by": null,
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Comparing an NPU FP32 tensor against a large-magnitude FP64 literal (>= 1e18, e.g. > -1.0e19) on Ascend 910C hot paths",
+      "why_it_fails": "CANN 9.3.0-beta.1 falls back to AiCPU for FP32 scalar comparisons against large literals like -1.0e19 (2.72 ms/layer at [2048, 512], 350x slower than 7.8 us AI Core compares, costing ~21.8 ms across 8 indexer layers)",
+      "canonical_fix": "Fuse threshold filtering into a pure-AIV Ascend C kernel using AscendC::CompareScalar (e.g. dsv41_indexer_topk_slots_f32) rather than PyTorch FP32 > -1.0e19 comparisons",
+      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41_ascend.py",
+      "positive_bad_snippet": "valid_pick = (top_c_i32 < comp_lens[:, None]) & (top_vals_sorted > -1.0e19)",
+      "negative_good_snippet": "ext_idx.indexer_topk_slots_f32(scores_red, cand_arg, comp_lens, seq_ids, mla_bt, out)",
+      "source_failure_ids": [
+        "zstep-pr197-wave8-indexer-aicpu-cliff"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_910c.f32_large_scalar_compare_literal"
+      ],
+      "saved_gpu_hours_estimate": 2.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
       "rule_id": "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01",
       "category": "execution_context",
       "gpu_arch": "ascend_910c",
