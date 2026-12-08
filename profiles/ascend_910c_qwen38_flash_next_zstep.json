@@ -1,0 +1,16 @@
+{
+  "name": "ascend_910c_qwen38_flash_next_zstep",
+  "engine": "zstep",
+  "hardware": "huawei_ascend_910c",
+  "model_family": "qwen38_flash_next",
+  "approved_policy_path": null,
+  "docker": {
+    "backend": "ascend",
+    "dockerfile": "deploy/docker/Dockerfile.ascend"
+  },
+  "nebula": {
+    "engine_type": "zstep",
+    "speculative_method": "mtp",
+    "num_speculative_tokens": 3
+  }
+}
