@@ -61,6 +61,9 @@ class ProposalMetadata(BaseModel):
     hypothesis: str = "Focused runtime/kernel throughput optimization"
     niche_key: str = "(plane=auto,target=deepseek_v41)"
     patch_summary: str = ""
+    target_segment: str = ""
+    expected_cut_us: float | None = None
+    theoretical_floor_us: float | None = None
 
 
 class ScreenDecision(BaseModel):

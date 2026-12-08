@@ -681,3 +681,384 @@ def rank_parallel_topology_seeds(
     ]
     results.sort(key=lambda r: r.total_step_ms)
     return results
+
+
+@dataclass(frozen=True)
+class DeploymentConfig:
+    """Candidate serving deployment configuration for Pareto frontier search (P0-2).
+
+    `pd_uncached_threshold_tokens`:
+      - `None`: infinity (pure aggregated serving on `topology.world_size` GPUs).
+      - `0`: full P/D disaggregation (`prefill_gpus` + `decode_gpus`).
+      - `> 0`: hybrid home-server routing (prefill locally when uncached tokens <= threshold).
+    """
+
+    topology: TopologySpec
+    concurrency: int
+    pd_uncached_threshold_tokens: int | None = None
+    prefill_gpus: int = 0
+    decode_gpus: int = 0
+    draft_tokens: int = 0
+    acceptance_length: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.concurrency < 1:
+            raise ValueError("concurrency must be >= 1")
+        if self.acceptance_length < 1.0:
+            raise ValueError("acceptance_length must be >= 1.0")
+        if self.pd_uncached_threshold_tokens is not None and self.pd_uncached_threshold_tokens < 0:
+            raise ValueError("pd_uncached_threshold_tokens must be None or >= 0")
+        if self.prefill_gpus < 0 or self.decode_gpus < 0:
+            raise ValueError("prefill_gpus and decode_gpus must be >= 0")
+
+    @property
+    def is_disaggregated(self) -> bool:
+        return self.pd_uncached_threshold_tokens is not None and self.prefill_gpus > 0
+
+    @property
+    def effective_decode_gpus(self) -> int:
+        return self.decode_gpus if self.decode_gpus > 0 else self.topology.world_size
+
+    @property
+    def total_gpus(self) -> int:
+        if self.is_disaggregated:
+            return self.prefill_gpus + self.effective_decode_gpus
+        return self.topology.world_size
+
+
+@dataclass(frozen=True)
+class FrontierPoint:
+    """One predicted or measured point on the (interactivity, throughput/GPU) Pareto plane."""
+
+    config: DeploymentConfig
+    interactivity_tok_s_per_user: float
+    throughput_tok_s_per_gpu: float
+    p90_ttft_ms: float
+    p90_e2el_ms: float
+    is_measured: bool = False
+
+
+@dataclass(frozen=True)
+class CalibrationResidual:
+    """Residual diagnosis emitted after comparing a predicted deployment against real hardware."""
+
+    config: DeploymentConfig
+    predicted_interactivity: float
+    actual_interactivity: float
+    interactivity_rel_error: float
+    predicted_throughput_per_gpu: float
+    actual_throughput_per_gpu: float
+    throughput_rel_error: float
+    predicted_ttft_ms: float
+    actual_ttft_ms: float
+    ttft_rel_error: float
+    dominant_error_source: Literal[
+        "decode_step",
+        "prefill_or_ttft",
+        "comm_or_kv_transfer",
+        "calibrated_ok",
+    ]
+    diagnosis: str
+
+
+def compute_pareto_frontier(points: Sequence[FrontierPoint]) -> list[FrontierPoint]:
+    """Return non-dominated points on `(interactivity, throughput_per_gpu)`, sorted by interactivity."""
+    if not points:
+        return []
+    ordered = sorted(
+        points,
+        key=lambda p: (-p.interactivity_tok_s_per_user, -p.throughput_tok_s_per_gpu),
+    )
+    frontier_desc: list[FrontierPoint] = []
+    best_tput = -1.0
+    for pt in ordered:
+        if pt.throughput_tok_s_per_gpu > best_tput + 1e-12:
+            frontier_desc.append(pt)
+            best_tput = pt.throughput_tok_s_per_gpu
+    frontier_desc.reverse()
+    return frontier_desc
+
+
+def interpolated_frontier_throughput(
+    frontier: Sequence[FrontierPoint],
+    interactivity: float,
+) -> float | None:
+    """Linearly interpolate frontier throughput/GPU at `interactivity`, or None if beyond max."""
+    if not frontier:
+        return None
+    ordered = compute_pareto_frontier(frontier)
+    if interactivity > ordered[-1].interactivity_tok_s_per_user:
+        return None
+    if interactivity <= ordered[0].interactivity_tok_s_per_user:
+        return ordered[0].throughput_tok_s_per_gpu
+    for idx in range(len(ordered) - 1):
+        left = ordered[idx]
+        right = ordered[idx + 1]
+        if left.interactivity_tok_s_per_user <= interactivity <= right.interactivity_tok_s_per_user:
+            span = right.interactivity_tok_s_per_user - left.interactivity_tok_s_per_user
+            if span <= 1e-12:
+                return max(left.throughput_tok_s_per_gpu, right.throughput_tok_s_per_gpu)
+            frac = (interactivity - left.interactivity_tok_s_per_user) / span
+            return (
+                left.throughput_tok_s_per_gpu
+                + frac * (right.throughput_tok_s_per_gpu - left.throughput_tok_s_per_gpu)
+            )
+    return ordered[-1].throughput_tok_s_per_gpu
+
+
+def dominates_or_extends_frontier(
+    candidate: FrontierPoint,
+    frontier: Sequence[FrontierPoint],
+    *,
+    min_gain_ratio: float = 1.01,
+    max_ttft_ms: float | None = None,
+) -> bool:
+    """Return True if `candidate` beats/extends `frontier` while honoring `max_ttft_ms`."""
+    if max_ttft_ms is not None and candidate.p90_ttft_ms > max_ttft_ms:
+        return False
+    if not frontier:
+        return True
+    interp = interpolated_frontier_throughput(frontier, candidate.interactivity_tok_s_per_user)
+    if interp is None:
+        return True
+    return candidate.throughput_tok_s_per_gpu >= interp * min_gain_ratio
+
+
+class OnlineFrontierPredictor:
+    """Online residual-calibrated deployment predictor for Pareto frontier search (P0-2).
+
+    Implements the uSmith predict -> measure-frontier-beating -> residual-diagnosis ->
+    calibrate loop over `HardwareTopologyParams`, supporting continuous P/D routing
+    thresholds (`0` to `None`/infinity) and explicit TTFT gates.
+    """
+
+    def __init__(
+        self,
+        hw: HardwareTopologyParams | None = None,
+        *,
+        decode_scale: float = 1.0,
+        prefill_scale: float = 1.0,
+        kv_transfer_scale: float = 1.0,
+    ) -> None:
+        self.hw = hw if hw is not None else HardwareTopologyParams()
+        self.decode_scale = float(decode_scale)
+        self.prefill_scale = float(prefill_scale)
+        self.kv_transfer_scale = float(kv_transfer_scale)
+        self.history: list[CalibrationResidual] = []
+
+    def predict_deployment(
+        self,
+        config: DeploymentConfig,
+        *,
+        avg_uncached_prompt_tokens: int = 2048,
+        avg_cached_prompt_tokens: int = 16384,
+        avg_output_tokens: int = 512,
+        kv_bytes_per_token: float = 65536.0,
+    ) -> FrontierPoint:
+        """Predict interactivity, throughput/GPU, p90 TTFT, and p90 E2EL for `config`."""
+        if avg_uncached_prompt_tokens <= 0 or avg_output_tokens <= 0:
+            raise ValueError("Prompt and output token counts must be positive")
+
+        decode_batch_tokens = max(1, config.concurrency * (1 + config.draft_tokens))
+        decode_eval = evaluate_parallel_topology(
+            config.topology,
+            phase="decode",
+            batch_tokens=decode_batch_tokens,
+            microbatches=1,
+            hw=self.hw,
+        )
+        decode_step_ms = decode_eval.total_step_ms * self.decode_scale
+
+        prefill_eval = evaluate_parallel_topology(
+            config.topology,
+            phase="prefill",
+            batch_tokens=max(1, avg_uncached_prompt_tokens),
+            microbatches=max(1, min(4, config.concurrency)),
+            hw=self.hw,
+        )
+        prefill_step_ms = prefill_eval.total_step_ms * self.prefill_scale
+
+        use_disagg = (
+            config.is_disaggregated
+            and config.pd_uncached_threshold_tokens is not None
+            and avg_uncached_prompt_tokens > config.pd_uncached_threshold_tokens
+        )
+
+        if use_disagg:
+            # Disaggregated P/D: prefill runs on dedicated prefill GPUs without pausing decode,
+            # while KV cache pages transfer over P2P/fabric memory before decode starts.
+            total_kv_bytes = float(avg_uncached_prompt_tokens + avg_cached_prompt_tokens) * kv_bytes_per_token
+            kv_transfer_ms = (
+                (self.hw.copy_engine_lat_us / 1000.0)
+                + total_kv_bytes / (self.hw.copy_engine_p2p_bw_gbps * 1e6)
+            ) * self.kv_transfer_scale
+            # Queueing factor on prefill pool scales with concurrency / prefill_gpus.
+            prefill_queue = 1.0 + 0.15 * max(0.0, float(config.concurrency) / float(config.prefill_gpus) - 1.0)
+            p90_ttft_ms = prefill_step_ms * prefill_queue + kv_transfer_ms
+            effective_itl_ms = decode_step_ms / config.acceptance_length
+        else:
+            # Aggregated: prefill shares decode GPUs, introducing periodic prefill pauses
+            # amortized across output steps.
+            decode_steps_per_req = max(1.0, float(avg_output_tokens) / config.acceptance_length)
+            prefill_pause_per_decode_step_ms = (
+                prefill_step_ms * float(config.concurrency)
+            ) / max(1.0, decode_steps_per_req * float(config.concurrency))
+            # Aggregated queueing grows with concurrency.
+            p90_ttft_ms = prefill_step_ms * (1.0 + 0.25 * max(0, config.concurrency - 1))
+            effective_itl_ms = (
+                decode_step_ms + 0.20 * prefill_pause_per_decode_step_ms
+            ) / config.acceptance_length
+
+        interactivity = 1000.0 / max(effective_itl_ms, 1e-6)
+        decode_wall_ms = effective_itl_ms * float(avg_output_tokens)
+        p90_e2el_ms = p90_ttft_ms + decode_wall_ms
+
+        total_tokens_per_req = float(
+            avg_uncached_prompt_tokens + avg_cached_prompt_tokens + avg_output_tokens
+        )
+        # Throughput counts every GPU in the deployment (prefill GPUs included).
+        req_per_sec = float(config.concurrency) / max(p90_e2el_ms / 1000.0, 1e-6)
+        throughput_per_gpu = (req_per_sec * total_tokens_per_req) / float(config.total_gpus)
+
+        return FrontierPoint(
+            config=config,
+            interactivity_tok_s_per_user=round(interactivity, 3),
+            throughput_tok_s_per_gpu=round(throughput_per_gpu, 3),
+            p90_ttft_ms=round(p90_ttft_ms, 3),
+            p90_e2el_ms=round(p90_e2el_ms, 3),
+            is_measured=False,
+        )
+
+    def select_frontier_beating_candidates(
+        self,
+        candidates: Sequence[DeploymentConfig],
+        current_frontier: Sequence[FrontierPoint],
+        *,
+        avg_uncached_prompt_tokens: int = 2048,
+        avg_cached_prompt_tokens: int = 16384,
+        avg_output_tokens: int = 512,
+        max_ttft_ms: float | None = None,
+        min_gain_ratio: float = 1.01,
+        top_k: int = 4,
+    ) -> list[FrontierPoint]:
+        """Predict all candidates and return top-k expected to beat/extend `current_frontier`."""
+        scored: list[tuple[float, FrontierPoint]] = []
+        for cfg in candidates:
+            pred = self.predict_deployment(
+                cfg,
+                avg_uncached_prompt_tokens=avg_uncached_prompt_tokens,
+                avg_cached_prompt_tokens=avg_cached_prompt_tokens,
+                avg_output_tokens=avg_output_tokens,
+            )
+            if not dominates_or_extends_frontier(
+                pred,
+                current_frontier,
+                min_gain_ratio=min_gain_ratio,
+                max_ttft_ms=max_ttft_ms,
+            ):
+                continue
+            interp = interpolated_frontier_throughput(
+                current_frontier, pred.interactivity_tok_s_per_user
+            )
+            if interp is None or interp <= 0.0:
+                margin = 10.0 + pred.interactivity_tok_s_per_user / 1000.0
+            else:
+                margin = pred.throughput_tok_s_per_gpu / interp
+            scored.append((margin, pred))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [pt for _, pt in scored[:top_k]]
+
+    def record_measurement_and_calibrate(
+        self,
+        predicted: FrontierPoint,
+        actual: FrontierPoint,
+        *,
+        learning_rate: float = 0.5,
+        ok_tolerance: float = 0.08,
+    ) -> CalibrationResidual:
+        """Compare predicted vs. measured point, diagnose residual, and update online scales."""
+        if not 0.0 < learning_rate <= 1.0:
+            raise ValueError("learning_rate must be in (0, 1]")
+
+        int_rel = abs(predicted.interactivity_tok_s_per_user - actual.interactivity_tok_s_per_user) / max(
+            actual.interactivity_tok_s_per_user, 1e-6
+        )
+        tput_rel = abs(predicted.throughput_tok_s_per_gpu - actual.throughput_tok_s_per_gpu) / max(
+            actual.throughput_tok_s_per_gpu, 1e-6
+        )
+        ttft_rel = abs(predicted.p90_ttft_ms - actual.p90_ttft_ms) / max(actual.p90_ttft_ms, 1e-6)
+
+        # Ratio > 1 means actual latency was slower than predicted.
+        decode_lat_ratio = max(
+            0.25,
+            min(
+                4.0,
+                predicted.interactivity_tok_s_per_user
+                / max(actual.interactivity_tok_s_per_user, 1e-6),
+            ),
+        )
+        ttft_lat_ratio = max(
+            0.25,
+            min(4.0, actual.p90_ttft_ms / max(predicted.p90_ttft_ms, 1e-6)),
+        )
+
+        if max(int_rel, tput_rel, ttft_rel) <= ok_tolerance:
+            source: Literal[
+                "decode_step",
+                "prefill_or_ttft",
+                "comm_or_kv_transfer",
+                "calibrated_ok",
+            ] = "calibrated_ok"
+            diagnosis = (
+                f"Prediction within {ok_tolerance:.0%} tolerance "
+                f"(interactivity_err={int_rel:.1%}, tput_err={tput_rel:.1%}, ttft_err={ttft_rel:.1%})."
+            )
+        elif int_rel >= ttft_rel:
+            source = "decode_step"
+            self.decode_scale = max(
+                0.25, min(4.0, self.decode_scale * (decode_lat_ratio ** learning_rate))
+            )
+            diagnosis = (
+                f"Decode-step latency mismatch ({int_rel:.1%} interactivity error): "
+                f"calibrated decode_scale -> {self.decode_scale:.3f}."
+            )
+        elif actual.config.is_disaggregated:
+            source = "comm_or_kv_transfer"
+            self.kv_transfer_scale = max(
+                0.25, min(4.0, self.kv_transfer_scale * (ttft_lat_ratio ** learning_rate))
+            )
+            self.prefill_scale = max(
+                0.25, min(4.0, self.prefill_scale * (ttft_lat_ratio ** (0.5 * learning_rate)))
+            )
+            diagnosis = (
+                f"Disaggregated TTFT/KV-transfer mismatch ({ttft_rel:.1%} TTFT error): "
+                f"calibrated kv_transfer_scale -> {self.kv_transfer_scale:.3f}, "
+                f"prefill_scale -> {self.prefill_scale:.3f}."
+            )
+        else:
+            source = "prefill_or_ttft"
+            self.prefill_scale = max(
+                0.25, min(4.0, self.prefill_scale * (ttft_lat_ratio ** learning_rate))
+            )
+            diagnosis = (
+                f"Aggregated prefill/TTFT mismatch ({ttft_rel:.1%} TTFT error): "
+                f"calibrated prefill_scale -> {self.prefill_scale:.3f}."
+            )
+
+        residual = CalibrationResidual(
+            config=actual.config,
+            predicted_interactivity=predicted.interactivity_tok_s_per_user,
+            actual_interactivity=actual.interactivity_tok_s_per_user,
+            interactivity_rel_error=round(int_rel, 4),
+            predicted_throughput_per_gpu=predicted.throughput_tok_s_per_gpu,
+            actual_throughput_per_gpu=actual.throughput_tok_s_per_gpu,
+            throughput_rel_error=round(tput_rel, 4),
+            predicted_ttft_ms=predicted.p90_ttft_ms,
+            actual_ttft_ms=actual.p90_ttft_ms,
+            ttft_rel_error=round(ttft_rel, 4),
+            dominant_error_source=source,
+            diagnosis=diagnosis,
+        )
+        self.history.append(residual)
+        return residual

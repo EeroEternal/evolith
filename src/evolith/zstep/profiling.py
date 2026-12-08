@@ -17,6 +17,11 @@ from evolith.core.register_wall import (
 from evolith.core.topology import PrecisionTrack
 from evolith.hardware import HardwareSkillPack, resolve_hardware_by_arch, resolve_skill_pack
 from evolith.model_families import get_model_family
+from evolith.zstep.critical_path import (
+    CTACriticalPathMap,
+    format_cta_critical_path_card,
+    parse_cta_critical_path_payload,
+)
 from evolith.zstep.hardware import HardwareProfile as ZStepHardwareProfile
 
 CANONICAL_PHASE_IDS: tuple[str, ...] = (
@@ -1541,6 +1546,7 @@ def build_hardware_reflection_card(
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
     phase_map: StepPhaseMap | None = None,
     baseline_cache_dir: Path | None = None,
+    cta_critical_path: CTACriticalPathMap | None = None,
 ) -> str:
     """
     Extracts hardware & per-subsystem operator profiling evidence from zstep's
@@ -1806,6 +1812,17 @@ def build_hardware_reflection_card(
                 target_tau=target_tau_val,
             )
         lines.append(format_ceiling_model_card(ceiling_model))
+
+    effective_cta_map = cta_critical_path
+    if effective_cta_map is None:
+        cta_json = _safe_load_json(candidate_dir / "docs/benchmarks/cta_critical_path.json")
+        if cta_json and isinstance(cta_json.get("stamps"), list):
+            try:
+                effective_cta_map = parse_cta_critical_path_payload(cta_json)
+            except ValueError:
+                effective_cta_map = None
+    if effective_cta_map is not None and effective_cta_map.segments:
+        lines.append(format_cta_critical_path_card(effective_cta_map))
 
     if blocked_niches:
         lines.append(
