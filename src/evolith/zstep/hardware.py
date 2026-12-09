@@ -200,6 +200,42 @@ class ZStepDeploymentProfile(BaseModel):
 
 
 BUILTIN_HARDWARE_PROFILES: dict[str, ZStepDeploymentProfile] = {
+    "sm120-1x6000d-tp1": ZStepDeploymentProfile(
+        profile_id="sm120-1x6000d-tp1",
+        gpu_name="NVIDIA RTX 6000D",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=1,
+        tp_size=1,
+        pp_size=1,
+        numa_nodes=1,
+        vram_per_gpu_mib=85651,
+        interconnect="pcie_pxb_single_numa",
+    ),
+    "sm120-2x6000d-tp2": ZStepDeploymentProfile(
+        profile_id="sm120-2x6000d-tp2",
+        gpu_name="NVIDIA RTX 6000D",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=2,
+        tp_size=2,
+        pp_size=1,
+        numa_nodes=1,
+        vram_per_gpu_mib=85651,
+        interconnect="pcie_pxb_single_numa",
+    ),
+    "sm120-4x6000d-tp4": ZStepDeploymentProfile(
+        profile_id="sm120-4x6000d-tp4",
+        gpu_name="NVIDIA RTX 6000D",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=4,
+        tp_size=4,
+        pp_size=1,
+        numa_nodes=1,
+        vram_per_gpu_mib=85651,
+        interconnect="pcie_pxb_single_numa",
+    ),
     "sm120-8x6000d-tp8": ZStepDeploymentProfile(
         profile_id="sm120-8x6000d-tp8",
         gpu_name="NVIDIA RTX 6000D",
