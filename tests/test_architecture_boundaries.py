@@ -210,16 +210,9 @@ _ESCAPE_HATCH_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Exact-count ratchet for legacy `# noqa` / `# type: ignore` directives in `src/evolith/`.
-# Adding a new escape hatch fails immediately; removing an existing one fails until the
-# budget here is tightened downward (monotonic hardening, Issue #60 AN-2c).
-LEGACY_ESCAPE_HATCH_BUDGET: dict[str, int] = {
-    "cli_zstep.py": 1,
-    "zstep/composer.py": 8,
-    "zstep/dispatch_verifier.py": 1,
-    "zstep/gates.py": 6,
-    "zstep/trace_conformance.py": 3,
-}
+# Zero-budget ratchet for inline lint/type suppression directives (`noqa`, `type: ignore`, `pylint: disable`) in `src/evolith/`.
+# All legacy escape hatches have been eliminated; any new escape hatch fails immediately.
+LEGACY_ESCAPE_HATCH_BUDGET: dict[str, int] = {}
 
 
 def scan_escape_hatch_budget(

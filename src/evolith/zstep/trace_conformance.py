@@ -49,6 +49,22 @@ def _sha256_file(path: Path | None) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _coerce_float(value: object, default: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError(f"Expected numeric telemetry value, got {type(value).__name__}")
+    return float(value)
+
+
+def _coerce_int(value: object, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError(f"Expected integer telemetry value, got {type(value).__name__}")
+    return int(value)
+
+
 def verify_trace_conformance(
     parity_path: Path | None,
     metrics_path: Path | None = None,
@@ -475,9 +491,9 @@ def verify_trace_conformance(
         )
     else:
         samp_err: str | None = None
-        greedy_rate = float(sampling_audit.get("greedy_decode_graph_hit_rate", 1.0))  # type: ignore[arg-type]
-        samp_rate = float(sampling_audit.get("sampling_decode_graph_hit_rate", 1.0))  # type: ignore[arg-type]
-        redundant_argmax = int(sampling_audit.get("redundant_argmax_calls_on_sampling", 0))  # type: ignore[arg-type]
+        greedy_rate = _coerce_float(sampling_audit.get("greedy_decode_graph_hit_rate"), 1.0)
+        samp_rate = _coerce_float(sampling_audit.get("sampling_decode_graph_hit_rate"), 1.0)
+        redundant_argmax = _coerce_int(sampling_audit.get("redundant_argmax_calls_on_sampling"), 0)
         if not (math.isfinite(greedy_rate) and math.isfinite(samp_rate)):
             samp_err = (
                 f"Non-finite decode graph hit rates: greedy={greedy_rate!r}, sampling={samp_rate!r}"

@@ -43,7 +43,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         for key, val in extra_fields.items():
             if val is not None:
                 values[key] = val
-        task = ZStepRSITask(**values)  # type: ignore[arg-type]
+        task = ZStepRSITask.model_validate(values)
         if not propose_only and not task.remote_host.strip():
             raise typer.BadParameter(
                 "Remote GPU host is required unless --propose-only is set; "
