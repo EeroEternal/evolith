@@ -85,6 +85,18 @@ class VerificationDecision(BaseModel):
 class ZStepRSITask(BaseModel):
     project_root: Path
     source_repo: Path
+    mirror_xengine_repo: Path | None = Field(
+        default_factory=lambda: (
+            Path(v) if (v := os.environ.get("EVOLITH_XENGINE_REPO", "").strip()) else None
+        )
+    )
+    auto_sync_accepted_branches: bool = Field(
+        default_factory=lambda: (
+            os.environ.get("EVOLITH_AUTO_SYNC_ENGINES", "0").strip().lower()
+            in {"1", "true", "yes"}
+        )
+    )
+    auto_sync_branch_prefix: str = "evolith/accepted-"
     baseline_sha: str = "a36fab8"
     remote_user: str = Field(
         default_factory=lambda: os.environ.get("EVOLITH_ZSTEP_USER", "ubuntu")

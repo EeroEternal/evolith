@@ -48,6 +48,11 @@ from evolith.zstep.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
 )
+from evolith.zstep.dual_engine_sync import (
+    AutoBranchSyncResult,
+    export_dual_engine_patches,
+    sync_accepted_patch_to_worktree_branches,
+)
 from evolith.zstep.gate_promoter import run_evening_gate_promotion
 from evolith.zstep.gates import (
     build_gate_contract,
@@ -682,8 +687,49 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             self.archive.record_fact_accepted_outcomes(
                 getattr(self, "_last_injected_fact_ids", ())
             )
+            accepted_row = self.archive.get_candidate(candidate_id)
+            accepted_patch_raw = accepted_row.get("patch")
+            if isinstance(accepted_patch_raw, (bytes, bytearray, memoryview)):
+                accepted_patch_bytes = bytes(accepted_patch_raw)
+            elif isinstance(accepted_patch_raw, str):
+                accepted_patch_bytes = accepted_patch_raw.encode("utf-8")
+            else:
+                accepted_patch_bytes = b""
+            if accepted_patch_bytes.strip():
+                export_dual_engine_patches(
+                    candidate_id=candidate_id,
+                    zstep_patch=accepted_patch_bytes,
+                    evidence_dir=evidence_dir,
+                )
+                if eff_task.auto_sync_accepted_branches:
+                    if eff_task.mirror_xengine_repo is None:
+                        (evidence_dir / "dual-engine-branch-sync.json").write_text(
+                            AutoBranchSyncResult(
+                                candidate_id=candidate_id,
+                                branch_name=f"{eff_task.auto_sync_branch_prefix}{candidate_id}",
+                                synced=False,
+                                zstep_repo=str(eff_task.source_repo),
+                                xengine_repo="",
+                                error=(
+                                    "[Evolith-Sync-03] auto_sync_accepted_branches enabled but "
+                                    "`mirror_xengine_repo` is unset | Fix: set "
+                                    "`EVOLITH_XENGINE_REPO=/path/to/XEngine` or `task.mirror_xengine_repo`."
+                                ),
+                            ).model_dump_json(indent=2)
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                    else:
+                        sync_accepted_patch_to_worktree_branches(
+                            candidate_id=candidate_id,
+                            zstep_patch=accepted_patch_bytes,
+                            zstep_repo=eff_task.source_repo,
+                            xengine_repo=eff_task.mirror_xengine_repo,
+                            evidence_dir=evidence_dir,
+                            branch_prefix=eff_task.auto_sync_branch_prefix,
+                        )
             if eff_task.enable_second_order_distillation:
-                cand_row = self.archive.get_candidate(candidate_id) or {}
+                cand_row = accepted_row
                 hw = eff_task.resolved_hardware_profile()
                 dec_bytes = (evidence_dir / "decision.json").read_bytes()
                 raw_files = cand_row.get("changed_files")

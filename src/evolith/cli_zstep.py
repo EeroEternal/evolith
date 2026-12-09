@@ -1783,6 +1783,130 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         if not overall_ok:
             raise typer.Exit(code=1)
 
+    @app.command("zstep-sync-engines")
+    def zstep_sync_engines_cmd(
+        mode: str = typer.Option(
+            "sync-rev",
+            "--mode",
+            help="Operation mode: `sync-rev`, `promote-candidate`, or `check-drift`.",
+        ),
+        direction: str = typer.Option(
+            "zstep-to-xengine",
+            "--direction",
+            help="Sync direction for `sync-rev`: `zstep-to-xengine` or `xengine-to-zstep`.",
+        ),
+        zstep_repo: Path = typer.Option(
+            Path("../zstep"),
+            "--zstep-repo",
+            help="Path to the `zstep` repository.",
+        ),
+        xengine_repo: Path = typer.Option(
+            Path("../XEngine"),
+            "--xengine-repo",
+            help="Path to the `XEngine` repository.",
+        ),
+        rev: str = typer.Option(
+            "HEAD",
+            "--rev",
+            help="Git commit, range (e.g. `a..b`), or `WORKTREE` for `sync-rev`.",
+        ),
+        state_dir: Path | None = typer.Option(
+            None,
+            "--state-dir",
+            help="Evolith zstep archive state directory (required for `promote-candidate`).",
+        ),
+        candidate_id: str | None = typer.Option(
+            None,
+            "--candidate-id",
+            help="Cold-verified ACCEPTED candidate ID (required for `promote-candidate`).",
+        ),
+        branch: str | None = typer.Option(
+            None,
+            "--branch",
+            help="Optional target branch to create/checkout in both repos during promotion.",
+        ),
+        zstep_ref: str = typer.Option(
+            "HEAD",
+            "--zstep-ref",
+            help="Git ref in `zstep` for `check-drift`.",
+        ),
+        xengine_ref: str = typer.Option(
+            "HEAD",
+            "--xengine-ref",
+            help="Git ref in `XEngine` for `check-drift`.",
+        ),
+        dry_run: bool = typer.Option(
+            False,
+            "--dry-run",
+            help="Preview sync/promotion actions without mutating target repositories.",
+        ),
+        include_repo_specific: bool = typer.Option(
+            False,
+            "--include-repo-specific",
+            help="Also sync repo-specific files such as README.md / AGENTS.md.",
+        ),
+    ) -> None:
+        """Synchronize or promote verified optimizations across both `zstep` and `XEngine`."""
+        from evolith.zstep.archive import ZStepArchive
+        from evolith.zstep.dual_engine_sync import (
+            SyncDirection,
+            check_dual_engine_drift,
+            promote_accepted_candidate_to_engines,
+            sync_git_revision_between_engines,
+        )
+
+        if mode == "check-drift":
+            drift = check_dual_engine_drift(
+                zstep_repo=zstep_repo,
+                xengine_repo=xengine_repo,
+                zstep_ref=zstep_ref,
+                xengine_ref=xengine_ref,
+            )
+            console.print_json(drift.model_dump_json())
+            if not drift.in_sync:
+                raise typer.Exit(code=1)
+            return
+
+        if mode == "promote-candidate":
+            if state_dir is None or not candidate_id:
+                raise typer.BadParameter(
+                    "`--state-dir` and `--candidate-id` are required for `--mode promote-candidate`."
+                )
+            with ZStepArchive(state_dir) as archive:
+                report = promote_accepted_candidate_to_engines(
+                    archive=archive,
+                    candidate_id=candidate_id,
+                    zstep_repo=zstep_repo,
+                    xengine_repo=xengine_repo,
+                    branch=branch,
+                    dry_run=dry_run,
+                )
+            console.print_json(report.model_dump_json())
+            return
+
+        if mode == "sync-rev":
+            try:
+                dir_enum = SyncDirection(direction)
+            except ValueError as exc:
+                raise typer.BadParameter(
+                    f"Unknown direction `{direction}`; expected `zstep-to-xengine` or `xengine-to-zstep`."
+                ) from exc
+            report = sync_git_revision_between_engines(
+                zstep_repo=zstep_repo,
+                xengine_repo=xengine_repo,
+                rev=rev,
+                direction=dir_enum,
+                dry_run=dry_run,
+                include_repo_specific=include_repo_specific,
+            )
+            console.print_json(report.model_dump_json())
+            return
+
+        raise typer.BadParameter(
+            f"Unknown mode `{mode}`; expected `sync-rev`, `promote-candidate`, or `check-drift`."
+        )
+
+
 
 
 
