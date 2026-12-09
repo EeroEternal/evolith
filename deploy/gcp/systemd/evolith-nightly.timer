@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Evolith Nightly Control-Plane Check on GCP VM
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
