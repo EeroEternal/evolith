@@ -296,3 +296,41 @@ def test_repository_knowledge_packs_are_valid_sorted_and_privacy_clean() -> None
         for v in scan_privacy_leaks("error in /fast2/secret/run.py", "test")
     )
     assert scan_privacy_leaks("keep scan strictly inside `~/.cache/flashinfer`", "test") == []
+
+
+def scan_dual_track_aliases(files: dict[str, str]) -> list[str]:
+    """Reject top-level public symbol alias re-bindings (`Legacy = Canonical`) in `src/evolith/`."""
+    violations: list[str] = []
+    for rel_path, source in sorted(files.items()):
+        tree = ast.parse(source, filename=rel_path)
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Name)
+            ):
+                lhs = node.targets[0].id
+                rhs = node.value.id
+                if not lhs.startswith("_") and not rhs.startswith("_"):
+                    violations.append(
+                        f"[Evolith-Garden-01] {rel_path}:{node.lineno}: dual-track symbol alias "
+                        f"`{lhs} = {rhs}` | leaves superseded APIs for agents to imitate "
+                        f"| Fix: migrate callers directly to `{rhs}` and remove `{lhs}`."
+                    )
+    return violations
+
+
+def test_evolith_has_zero_dual_track_symbol_aliases() -> None:
+    files = {
+        path.relative_to(SRC_ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(SRC_ROOT.rglob("*.py"))
+    }
+    violations = scan_dual_track_aliases(files)
+    assert not violations, "Dual-track symbol alias violations:\n" + "\n".join(violations)
+
+    # Synthetic negative controls: public alias caught; private/value bindings allowed.
+    bad = "class AcceleratorSpec: pass\nHardwareProfile = AcceleratorSpec\n"
+    assert any("[Evolith-Garden-01]" in h for h in scan_dual_track_aliases({"hardware/reg.py": bad}))
+    good = "class AcceleratorSpec: pass\n_local = AcceleratorSpec\nLIMIT = 10\n"
+    assert scan_dual_track_aliases({"hardware/reg.py": good}) == []

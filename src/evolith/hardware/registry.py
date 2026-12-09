@@ -38,9 +38,6 @@ class AcceleratorSpec:
     microarch: RegisterMicroarchSpec = RegisterMicroarchSpec()
 
 
-# Backward-compatible alias for legacy callers importing `HardwareProfile` from `evolith.hardware`
-HardwareProfile = AcceleratorSpec
-
 _HARDWARE_REGISTRY: dict[str, AcceleratorSpec] = {}
 _ARCH_ALIASES: dict[str, str] = {}
 
@@ -59,17 +56,11 @@ def register_accelerator(
     return profile
 
 
-register_hardware = register_accelerator
-
-
 def get_accelerator(name: str) -> AcceleratorSpec:
     if name not in _HARDWARE_REGISTRY:
         available = sorted(_HARDWARE_REGISTRY)
         raise KeyError(f"Unknown hardware profile {name!r}; available: {available}")
     return _HARDWARE_REGISTRY[name]
-
-
-get_hardware = get_accelerator
 
 
 def resolve_accelerator_by_arch(arch_or_name: str) -> AcceleratorSpec:
@@ -93,18 +84,12 @@ def resolve_accelerator_by_arch(arch_or_name: str) -> AcceleratorSpec:
     )
 
 
-resolve_hardware_by_arch = resolve_accelerator_by_arch
-
-
 def list_accelerators() -> list[AcceleratorSpec]:
     return [_HARDWARE_REGISTRY[k] for k in sorted(_HARDWARE_REGISTRY)]
 
 
-list_hardware = list_accelerators
-
-
-register_hardware(
-    HardwareProfile(
+register_accelerator(
+    AcceleratorSpec(
         name="nvidia_sm120",
         vendor="nvidia",
         arch="sm_120",
@@ -140,8 +125,8 @@ register_hardware(
     aliases=("sm120", "sm_120a", "sm120a", "cuda"),
 )
 
-register_hardware(
-    HardwareProfile(
+register_accelerator(
+    AcceleratorSpec(
         name="nvidia_sm100",
         vendor="nvidia",
         arch="sm_100",
@@ -174,8 +159,8 @@ register_hardware(
     aliases=("sm100", "sm_100a", "sm100a"),
 )
 
-register_hardware(
-    HardwareProfile(
+register_accelerator(
+    AcceleratorSpec(
         name="nvidia_sm90",
         vendor="nvidia",
         arch="sm_90",
@@ -208,8 +193,8 @@ register_hardware(
     aliases=("sm90", "sm_90a", "sm90a"),
 )
 
-register_hardware(
-    HardwareProfile(
+register_accelerator(
+    AcceleratorSpec(
         name="thead_ppu_zw810e",
         vendor="thead",
         arch="ppu_zw810e",
@@ -240,8 +225,8 @@ register_hardware(
     aliases=("sail", "ppu001", "zw810e"),
 )
 
-register_hardware(
-    HardwareProfile(
+register_accelerator(
+    AcceleratorSpec(
         name="amd_rocm_gfx950",
         vendor="amd",
         arch="gfx950",
@@ -273,8 +258,8 @@ register_hardware(
     aliases=("rocm", "mi350x", "gfx942", "mi300x"),
 )
 
-register_hardware(
-    HardwareProfile(
+register_accelerator(
+    AcceleratorSpec(
         name="apple_metal_m4",
         vendor="apple",
         arch="apple_m4",
@@ -371,8 +356,8 @@ def resolve_ascend_910c_variant(
     )
 
 
-register_hardware(
-    HardwareProfile(
+register_accelerator(
+    AcceleratorSpec(
         name="huawei_ascend_910c",
         vendor="huawei",
         arch="ascend_910c",

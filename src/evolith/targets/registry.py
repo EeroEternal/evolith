@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from evolith.hardware import HardwareProfile, get_hardware
+from evolith.hardware import AcceleratorSpec, get_accelerator
 from evolith.model_families import ModelFamilySpec, get_model_family
 from evolith.targets.base import TargetRegistration
 
@@ -14,7 +14,7 @@ _TARGET_REGISTRY: dict[tuple[str, str, str], TargetRegistration] = {}
 
 def register_target(reg: TargetRegistration) -> TargetRegistration:
     # Validate orthogonal axes exist in their registries.
-    get_hardware(reg.hardware)
+    get_accelerator(reg.hardware)
     get_model_family(reg.model_family)
     _TARGET_REGISTRY[(reg.engine, reg.hardware, reg.model_family)] = reg
     return reg
@@ -38,7 +38,7 @@ class EvolutionProfile:
 
     name: str
     engine: str
-    hardware: HardwareProfile
+    hardware: AcceleratorSpec
     model_family: ModelFamilySpec
     target: TargetRegistration
     approved_policy_path: str | None
@@ -56,7 +56,7 @@ def load_profile(path: Path) -> EvolutionProfile:
         raise ValueError(f"Profile {path} must contain a JSON object")
 
     engine = str(raw["engine"])
-    hw = get_hardware(str(raw["hardware"]))
+    hw = get_accelerator(str(raw["hardware"]))
     mf = get_model_family(str(raw["model_family"]))
     target = get_target(engine, hw.name, mf.name)
 

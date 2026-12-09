@@ -1,4 +1,4 @@
-"""HardwareProfile & BenchmarkProfile abstraction for multi-GPU Evolith × zstep.
+"""ZStepDeploymentProfile & BenchmarkProfile abstraction for multi-GPU Evolith × zstep.
 
 Decouples Evolith's RSI loop, formal resource bounds, reflection cards, and remote
 runner from hardcoded `8× RTX 6000D (SM120, TP=8)` assumptions so campaigns can
@@ -198,16 +198,9 @@ class ZStepDeploymentProfile(BaseModel):
         """Resolve the canonical `AcceleratorSpec` from `evolith.hardware`."""
         return resolve_accelerator_by_arch(self.gpu_arch)
 
-    def canonical_hardware_spec(self) -> AcceleratorSpec:
-        """Bridge zstep's deployment preset to the orthogonal `evolith.hardware` registry."""
-        return self.canonical_accelerator_spec()
 
-
-HardwareProfile = ZStepDeploymentProfile
-
-
-BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
-    "sm120-8x6000d-tp8": HardwareProfile(
+BUILTIN_HARDWARE_PROFILES: dict[str, ZStepDeploymentProfile] = {
+    "sm120-8x6000d-tp8": ZStepDeploymentProfile(
         profile_id="sm120-8x6000d-tp8",
         gpu_name="NVIDIA RTX 6000D",
         gpu_arch="sm120",
@@ -219,7 +212,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         vram_per_gpu_mib=85651,
         interconnect="pcie_pxb_dual_numa",
     ),
-    "sm120-8x6000d-pp2tp4": HardwareProfile(
+    "sm120-8x6000d-pp2tp4": ZStepDeploymentProfile(
         profile_id="sm120-8x6000d-pp2tp4",
         gpu_name="NVIDIA RTX 6000D",
         gpu_arch="sm120",
@@ -232,7 +225,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         interconnect="pcie_pxb_dual_numa",
         decode_pipeline_1f1b=True,
     ),
-    "sm120-8x6000d-dp2tp4": HardwareProfile(
+    "sm120-8x6000d-dp2tp4": ZStepDeploymentProfile(
         profile_id="sm120-8x6000d-dp2tp4",
         gpu_name="NVIDIA RTX 6000D",
         gpu_arch="sm120",
@@ -245,7 +238,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         vram_per_gpu_mib=85651,
         interconnect="pcie_pxb_single_numa",
     ),
-    "sm120-8x5090-tp8": HardwareProfile(
+    "sm120-8x5090-tp8": ZStepDeploymentProfile(
         profile_id="sm120-8x5090-tp8",
         gpu_name="NVIDIA GeForce RTX 5090",
         gpu_arch="sm120",
@@ -260,7 +253,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         max_pp1_pxb_bytes=160 * 1024 * 1024,
         max_pp2_pxb_bytes=256 * 1024 * 1024,
     ),
-    "sm90-8xh100-tp8": HardwareProfile(
+    "sm90-8xh100-tp8": ZStepDeploymentProfile(
         profile_id="sm90-8xh100-tp8",
         gpu_name="NVIDIA H100 80GB HBM3",
         gpu_arch="sm90",
@@ -277,7 +270,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         max_pp1_pxb_bytes=384 * 1024 * 1024,
         max_pp2_pxb_bytes=512 * 1024 * 1024,
     ),
-    "sm100-8xb200-tp8": HardwareProfile(
+    "sm100-8xb200-tp8": ZStepDeploymentProfile(
         profile_id="sm100-8xb200-tp8",
         gpu_name="NVIDIA B200",
         gpu_arch="sm100",
@@ -294,7 +287,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         max_pp1_pxb_bytes=512 * 1024 * 1024,
         max_pp2_pxb_bytes=768 * 1024 * 1024,
     ),
-    "ppu-8xzw810e-tp8": HardwareProfile(
+    "ppu-8xzw810e-tp8": ZStepDeploymentProfile(
         profile_id="ppu-8xzw810e-tp8",
         gpu_name="T-Head PPU-ZW810E",
         gpu_arch="ppu_zw810e",
@@ -311,7 +304,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         max_pp1_pxb_bytes=384 * 1024 * 1024,
         max_pp2_pxb_bytes=512 * 1024 * 1024,
     ),
-    "ascend-16x910c-tp16": HardwareProfile(
+    "ascend-16x910c-tp16": ZStepDeploymentProfile(
         profile_id="ascend-16x910c-tp16",
         gpu_name="Huawei Ascend 910C (16-Die)",
         gpu_arch="ascend_910c",
@@ -329,7 +322,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         max_pp1_pxb_bytes=384 * 1024 * 1024,
         max_pp2_pxb_bytes=512 * 1024 * 1024,
     ),
-    "ascend-16x910c-dp2tp8-ep16": HardwareProfile(
+    "ascend-16x910c-dp2tp8-ep16": ZStepDeploymentProfile(
         profile_id="ascend-16x910c-dp2tp8-ep16",
         gpu_name="Huawei Ascend 910C (16-Die DP2xTP8+EP16)",
         gpu_arch="ascend_910c",
@@ -348,7 +341,7 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         max_pp1_pxb_bytes=384 * 1024 * 1024,
         max_pp2_pxb_bytes=512 * 1024 * 1024,
     ),
-    "ascend-16x910c-dp4tp4-ep16": HardwareProfile(
+    "ascend-16x910c-dp4tp4-ep16": ZStepDeploymentProfile(
         profile_id="ascend-16x910c-dp4tp4-ep16",
         gpu_name="Huawei Ascend 910C (16-Die DP4xTP4+EP16)",
         gpu_arch="ascend_910c",
@@ -370,19 +363,21 @@ BUILTIN_HARDWARE_PROFILES: dict[str, HardwareProfile] = {
 }
 
 
-def resolve_hardware_profile(profile_key: str, *, state_dir: Path | None = None) -> HardwareProfile:
+def resolve_hardware_profile(
+    profile_key: str, *, state_dir: Path | None = None
+) -> ZStepDeploymentProfile:
     key = profile_key.strip().lower()
     if state_dir is not None and key in ("auto", "probed"):
         probed = state_dir / "hardware-profile.json"
         if probed.is_file():
-            return HardwareProfile.model_validate_json(probed.read_text(encoding="utf-8"))
+            return ZStepDeploymentProfile.model_validate_json(probed.read_text(encoding="utf-8"))
         if key == "auto":
             return BUILTIN_HARDWARE_PROFILES["sm120-8x6000d-tp8"]
     if key in BUILTIN_HARDWARE_PROFILES:
         return BUILTIN_HARDWARE_PROFILES[key]
     p = Path(profile_key).expanduser()
     if p.is_file():
-        return HardwareProfile.model_validate_json(p.read_text(encoding="utf-8"))
+        return ZStepDeploymentProfile.model_validate_json(p.read_text(encoding="utf-8"))
     valid = ", ".join(["auto", *BUILTIN_HARDWARE_PROFILES])
     raise ValueError(f"Unknown hardware profile `{profile_key}`; valid presets: {valid}")
 
@@ -400,7 +395,7 @@ def infer_hardware_profile_from_probe(
     topo_text: str,
     *,
     prefer_pp2_on_dual_socket_pcie: bool = True,
-) -> HardwareProfile:
+) -> ZStepDeploymentProfile:
     """Parse `nvidia-smi --query-gpu=index,name,memory.total,compute_cap` + `topo -m` output."""
     rows = [ln.strip() for ln in nvidia_smi_csv.splitlines() if ln.strip()]
     if not rows:
@@ -460,7 +455,7 @@ def infer_hardware_profile_from_probe(
     pp2_pxb = 256 * 1024 * 1024 if vram_mib < 40000 else 384 * 1024 * 1024
     overlay = "scripts/prepare_sm120_overlay.sh" if arch == "sm120" else ""
 
-    return HardwareProfile(
+    return ZStepDeploymentProfile(
         profile_id=profile_id,
         gpu_name=gpu_name,
         gpu_arch=arch,
@@ -484,8 +479,8 @@ def infer_ascend_hardware_profile_from_probe(
     npu_smi_info: str,
     *,
     dp_size: int = 2,
-) -> HardwareProfile:
-    """Parse `npu-smi info` output into a canonical Ascend 910C `HardwareProfile`."""
+) -> ZStepDeploymentProfile:
+    """Parse `npu-smi info` output into a canonical Ascend 910C `ZStepDeploymentProfile`."""
     import re
 
     die_records: list[tuple[str, int]] = []
@@ -518,7 +513,7 @@ def infer_ascend_hardware_profile_from_probe(
         cc = "910c"
 
     topo_tag = f"dp{eff_dp}tp{tp_size}-ep{world_size}" if eff_dp > 1 else f"tp{tp_size}"
-    return HardwareProfile(
+    return ZStepDeploymentProfile(
         profile_id=f"ascend-{world_size}x910c-{topo_tag}",
         gpu_name=f"Huawei {soc_name} ({world_size}-Die)",
         gpu_arch="ascend_910c",

@@ -13,7 +13,7 @@ from evolith.core.register_wall import (
     recommend_attention_register_strategy,
 )
 from evolith.core.topology import PrecisionTrack
-from evolith.hardware import get_hardware, list_hardware, resolve_hardware_by_arch
+from evolith.hardware import get_accelerator, list_accelerators, resolve_accelerator_by_arch
 from evolith.model_families import (
     AttentionGeometrySpec,
     ModelFamilySpec,
@@ -30,10 +30,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_hardware_model_and_target_registries() -> None:
-    hw_names = {h.name for h in list_hardware()}
+    hw_names = {h.name for h in list_accelerators()}
     assert {"nvidia_sm120", "thead_ppu_zw810e"}.issubset(hw_names)
-    assert get_hardware("thead_ppu_zw810e").docker_backend == "sail"
-    assert get_hardware("nvidia_sm120").docker_backend == "sm120"
+    assert get_accelerator("thead_ppu_zw810e").docker_backend == "sail"
+    assert get_accelerator("nvidia_sm120").docker_backend == "sm120"
 
     mf_names = {m.name for m in list_model_families()}
     assert {"deepseek_v41", "qwen35_moe", "qwen4_moe"}.issubset(mf_names)
@@ -137,13 +137,13 @@ def test_cli_profiles_and_export_nebula(tmp_path: Path) -> None:
 
 def test_unknown_hardware_raises_clear_error() -> None:
     with pytest.raises(KeyError, match="Unknown hardware profile"):
-        get_hardware("nonexistent_gpu")
+        get_accelerator("nonexistent_gpu")
 
 
 def test_orthogonal_microarch_attention_geometry_and_register_strategy() -> None:
-    sm120 = resolve_hardware_by_arch("sm_120a")
-    sm100 = resolve_hardware_by_arch("sm100")
-    sail = resolve_hardware_by_arch("sail")
+    sm120 = resolve_accelerator_by_arch("sm_120a")
+    sm100 = resolve_accelerator_by_arch("sm100")
+    sail = resolve_accelerator_by_arch("sail")
     assert sm120.name == "nvidia_sm120"
     assert sm120.microarch.has_tensor_memory is False
     assert sm100.microarch.has_tensor_memory is True
@@ -151,7 +151,7 @@ def test_orthogonal_microarch_attention_geometry_and_register_strategy() -> None
 
     # Every zstep hardware preset bridges cleanly to canonical evolith.hardware
     for preset in BUILTIN_HARDWARE_PROFILES.values():
-        assert preset.canonical_hardware_spec().arch
+        assert preset.canonical_accelerator_spec().arch
 
     dsv41 = get_model_family("deepseek_v41")
     qwen35 = get_model_family("qwen35_moe")

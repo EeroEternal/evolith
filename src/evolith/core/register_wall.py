@@ -1,6 +1,6 @@
 """Hardware-orthogonal compiler register/spill auditing & pipeline priors (`evolith.core`).
 
-Connects `evolith.hardware` (`HardwareProfile.microarch`), `evolith.model_families`
+Connects `evolith.hardware` (`AcceleratorSpec.microarch`), `evolith.model_families`
 (`ModelFamilySpec.attention_geometry`), and `evolith.core.topology` (`PrecisionTrack`)
 to enforce local-memory zero-spill gates and select architecture- & head-dimension-accurate
 register-recycling strategies without hardcoding SM120 assumptions onto `TMEM` (`sm_100`)
@@ -15,7 +15,7 @@ import re
 from pydantic import BaseModel, Field
 
 from evolith.core.topology import PrecisionTrack
-from evolith.hardware import HardwareProfile, resolve_hardware_by_arch
+from evolith.hardware import AcceleratorSpec, resolve_accelerator_by_arch
 from evolith.model_families import ModelFamilySpec
 
 REGISTER_RECYCLING_PRIORS_CATALOG: dict[str, str] = {
@@ -81,13 +81,13 @@ _USED_RE = re.compile(
 )
 
 
-def _coerce_hardware(hardware: HardwareProfile | str | None) -> HardwareProfile | None:
+def _coerce_hardware(hardware: AcceleratorSpec | str | None) -> AcceleratorSpec | None:
     if hardware is None:
         return None
-    if isinstance(hardware, HardwareProfile):
+    if isinstance(hardware, AcceleratorSpec):
         return hardware
     try:
-        return resolve_hardware_by_arch(hardware)
+        return resolve_accelerator_by_arch(hardware)
     except KeyError:
         return None
 
@@ -123,7 +123,7 @@ class KernelRegisterAudit(BaseModel):
     def has_local_memory_spill(self) -> bool:
         return self.total_spill_bytes() > 0
 
-    def resolved_hardware(self) -> HardwareProfile | None:
+    def resolved_hardware(self) -> AcceleratorSpec | None:
         return _coerce_hardware(self.arch_tag)
 
     def needs_register_recycling(self, *, high_watermark: float = 0.85) -> bool:
@@ -145,7 +145,7 @@ def parse_ptxas_verbose_log(
     threads_per_cta: int = 384,
     sm_register_capacity: int | None = None,
     has_sequential_dual_mma: bool = False,
-    hardware: HardwareProfile | str | None = None,
+    hardware: AcceleratorSpec | str | None = None,
 ) -> tuple[KernelRegisterAudit, ...]:
     """Parse `nvcc --ptxas-options=-v` / CuTe-DSL `ptxas info` output into structured audits."""
     hw_default = _coerce_hardware(hardware) or _coerce_hardware(default_arch)
@@ -229,7 +229,7 @@ def evaluate_register_spill_gate(
 
 
 def recommend_attention_register_strategy(
-    hardware: HardwareProfile | str,
+    hardware: AcceleratorSpec | str,
     model_family: ModelFamilySpec,
     *,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
@@ -274,7 +274,7 @@ def format_register_wall_guidance(
     audits: Sequence[KernelRegisterAudit],
     *,
     high_watermark: float = 0.85,
-    hardware: HardwareProfile | str | None = None,
+    hardware: AcceleratorSpec | str | None = None,
     model_family: ModelFamilySpec | None = None,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
 ) -> tuple[str, ...]:

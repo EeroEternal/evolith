@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from evolith.cli import app
 from evolith.hardware import (
     format_skill_pack_prompt,
-    get_hardware,
+    get_accelerator,
     list_skill_packs,
     resolve_skill_pack,
 )
@@ -231,8 +231,8 @@ def test_p1_campaigns_resolve_and_auto_select() -> None:
 
 def test_p2_hardware_skill_packs_dropin_and_multi_vendor_kineto(tmp_path: Path) -> None:
     # Built-in multi-vendor coverage in both registry and skill packs
-    assert get_hardware("amd_rocm_gfx950").vendor == "amd"
-    assert get_hardware("apple_metal_m4").vendor == "apple"
+    assert get_accelerator("amd_rocm_gfx950").vendor == "amd"
+    assert get_accelerator("apple_metal_m4").vendor == "apple"
 
     sm120 = resolve_skill_pack("sm120-8x6000d-tp8")
     sail = resolve_skill_pack("ppu-8xzw810e-tp8")
@@ -397,7 +397,7 @@ def test_ascend_910c_16die_profile_skill_pack_and_explicit_capability_gaps(
 ) -> None:
     from evolith.zstep.hardware import resolve_hardware_profile
 
-    assert get_hardware("huawei_ascend_910c").default_world_size == 16
+    assert get_accelerator("huawei_ascend_910c").default_world_size == 16
     hw = resolve_hardware_profile("ascend-16x910c-tp16")
     assert hw.world_size == 16
     assert hw.tp_size == 16
