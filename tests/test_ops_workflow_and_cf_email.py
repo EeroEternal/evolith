@@ -217,15 +217,26 @@ def test_promote_and_publish_workflows_fail_closed_and_dispatch_email(tmp_path: 
     )
     assert "not found" in res_missing.error
 
-    # 2. Publish wrapper runs repo publisher script and dispatches dry-run email.
-    fake_repo = tmp_path / "zstep_fake"
+    # 2. Publish wrapper rejects `zstep` (public Docker images must target XEngine).
+    bad_engine = run_publish_workflow(
+        repo_root=tmp_path,
+        engine="zstep",
+        backend="sail-overlay",
+        tag="v1.6.2",
+        registry="ghcr.io/ex",
+    )
+    assert bad_engine.status == "FAILED"
+    assert "Evolith-Publish-01" in bad_engine.error
+
+    # 3. Publish wrapper runs XEngine publisher script and dispatches dry-run email.
+    fake_repo = tmp_path / "xengine_fake"
     scripts_dir = fake_repo / "scripts"
     scripts_dir.mkdir(parents=True)
     pub_script = scripts_dir / "publish_release_image.py"
     pub_script.write_text(
         "import json\n"
         "print(json.dumps({'status': 'DRY_RUN_VALIDATED', 'plan': {"
-        "'image_ref': 'ghcr.io/ex/zstep:v1.6.2-sail-overlay', "
+        "'image_ref': 'ghcr.io/ex/xengine:v1.6.2-sail-overlay', "
         "'mirror_ref': '', 'git_sha': '1234567890abcdef'}}))\n",
         encoding="utf-8",
     )
@@ -239,7 +250,6 @@ def test_promote_and_publish_workflows_fail_closed_and_dispatch_email(tmp_path: 
     )
     pub_res = run_publish_workflow(
         repo_root=fake_repo,
-        engine="zstep",
         backend="sail-overlay",
         tag="v1.6.2",
         registry="ghcr.io/ex",
@@ -248,8 +258,9 @@ def test_promote_and_publish_workflows_fail_closed_and_dispatch_email(tmp_path: 
         email_config=cfg,
         python_executable=sys.executable,
     )
+    assert pub_res.engine == "xengine"
     assert pub_res.status == "DRY_RUN_VALIDATED"
-    assert pub_res.image_ref == "ghcr.io/ex/zstep:v1.6.2-sail-overlay"
+    assert pub_res.image_ref == "ghcr.io/ex/xengine:v1.6.2-sail-overlay"
     assert pub_res.email_receipt is not None
     assert pub_res.email_receipt.dry_run is True
 

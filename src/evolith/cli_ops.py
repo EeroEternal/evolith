@@ -110,12 +110,21 @@ def register_ops(app: typer.Typer, console: Console) -> None:
 
     @app.command("ops-publish")
     def ops_publish_cmd(
-        repo: Path = typer.Option(..., help="Path to zstep or XEngine repository root."),
-        engine: str = typer.Option("zstep", help="Engine name: zstep or xengine."),
+        repo: Path = typer.Option(
+            Path(os.environ.get("EVOLITH_XENGINE_REPO", "/opt/evolith-ops/repos/XEngine")),
+            help="Path to XEngine repository root (public Docker builds use XEngine).",
+        ),
+        engine: str = typer.Option("xengine", help="Public Docker image engine (must be xengine)."),
         backend: str = typer.Option(..., help="Public backend: sm120, ascend, or sail-overlay."),
         tag: str = typer.Option(..., help="Immutable semver release tag (e.g. v1.6.2)."),
-        registry: str = typer.Option("ghcr.io/eeroeternal", help="Primary public OCI registry prefix."),
-        mirror_registry: str = typer.Option("", help="Optional secondary public registry mirror."),
+        registry: str = typer.Option(
+            os.environ.get("EVOLITH_PUBLIC_REGISTRY", "ghcr.io/eeroeternal"),
+            help="Primary public OCI registry prefix.",
+        ),
+        mirror_registry: str = typer.Option(
+            os.environ.get("EVOLITH_MIRROR_REGISTRY", ""),
+            help="Optional secondary public registry mirror.",
+        ),
         base_image: str = typer.Option("", help="Digest-pinned BASE_IMAGE (@sha256:...) for runtime images."),
         soc_version: str = typer.Option("Ascend910_9392", help="Ascend SoC for AOT build."),
         push: bool = typer.Option(False, "--push", help="Push image to public registry (requires --confirm-publish)."),

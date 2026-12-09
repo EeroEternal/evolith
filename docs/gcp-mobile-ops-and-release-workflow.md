@@ -80,10 +80,10 @@ evo-promote \
   --xengine-repo /opt/evolith-ops/repos/XEngine \
   --run-ci --open-pr --notify
 
-# 4. After reviewing & merging PRs and tagging vX.Y.Z, dry-run then explicitly publish public Docker image + email receipt
+# 4. After reviewing & merging PRs and tagging vX.Y.Z on XEngine, dry-run then publish XEngine Docker image + email receipt
 evo-publish \
-  --repo /opt/evolith-ops/repos/zstep \
-  --engine zstep \
+  --repo /opt/evolith-ops/repos/XEngine \
+  --engine xengine \
   --backend sm120 \
   --tag v1.6.2 \
   --registry ghcr.io/<org> \
@@ -93,4 +93,4 @@ evo-publish \
 # Add `--push --confirm-publish --sign --sbom` after verifying the dry-run plan.
 ```
 
-> **License Boundary Reminder**: Public registries accept `--backend sm120`, `--backend ascend`, and MIT-only `--backend sail-overlay` (`FROM scratch`). Full vendor SAIL images (`Dockerfile.sail`) are rejected fail-closed by `scripts/publish_release_image.py`.
+> **Public Image & License Boundary**: Public Docker images are built and published strictly from **`XEngine`** (`ghcr.io/<org>/xengine:<tag>-<backend>`, never `zstep`). Public registries accept `--backend sm120`, `--backend ascend`, and MIT-only `--backend sail-overlay` (`FROM scratch`). Full vendor SAIL images (`Dockerfile.sail`) are rejected fail-closed by `XEngine/scripts/publish_release_image.py`.

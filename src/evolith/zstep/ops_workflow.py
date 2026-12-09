@@ -456,10 +456,10 @@ def run_promote_workflow(
 def run_publish_workflow(
     *,
     repo_root: Path,
-    engine: str,
     backend: str,
     tag: str,
     registry: str,
+    engine: str = "xengine",
     mirror_registry: str = "",
     base_image: str = "",
     soc_version: str = "Ascend910_9392",
@@ -473,7 +473,19 @@ def run_publish_workflow(
     email_config: CloudflareEmailConfig | None = None,
     python_executable: str = "python3",
 ) -> PublishWorkflowResult:
-    """Execute `scripts/publish_release_image.py` and optionally email the release receipt."""
+    """Execute `XEngine`'s `scripts/publish_release_image.py` and optionally email receipt."""
+    if engine != "xengine":
+        return PublishWorkflowResult(
+            engine=engine,
+            backend=backend,
+            tag=tag,
+            status="FAILED",
+            error=(
+                f"[Evolith-Publish-01] Public Docker publishing targets `xengine` only (got {engine!r}) "
+                "| evolith evolves on zstep and syncs to XEngine before Docker packaging "
+                "| Fix: run `evo-promote` to sync to XEngine and pass `--engine xengine --repo $EVOLITH_XENGINE_REPO`."
+            ),
+        )
     script = repo_root / "scripts" / "publish_release_image.py"
     if not script.is_file():
         return PublishWorkflowResult(
