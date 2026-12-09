@@ -7,7 +7,7 @@ from typing import Annotated
 
 import typer
 
-from evolith.hardware import list_hardware
+from evolith.hardware import list_accelerators
 from evolith.lab.contracts import refusal
 from evolith.model_families import list_model_families
 from evolith.targets import list_targets, load_profile
@@ -41,7 +41,7 @@ def register_targets(app: typer.Typer) -> None:
                 )
         _emit(
             {
-                "hardware": [asdict(h) for h in list_hardware()],
+                "hardware": [asdict(h) for h in list_accelerators()],
                 "model_families": [asdict(m) for m in list_model_families()],
                 "targets": [asdict(t) for t in list_targets()],
                 "profiles": loaded_profiles,

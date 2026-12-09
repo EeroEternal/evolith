@@ -15,14 +15,14 @@ from evolith.core.register_wall import (
     recommend_attention_register_strategy,
 )
 from evolith.core.topology import PrecisionTrack
-from evolith.hardware import HardwareSkillPack, resolve_hardware_by_arch, resolve_skill_pack
+from evolith.hardware import HardwareSkillPack, resolve_accelerator_by_arch, resolve_skill_pack
 from evolith.model_families import get_model_family
 from evolith.zstep.critical_path import (
     CTACriticalPathMap,
     format_cta_critical_path_card,
     parse_cta_critical_path_payload,
 )
-from evolith.zstep.hardware import HardwareProfile as ZStepHardwareProfile
+from evolith.zstep.hardware import ZStepDeploymentProfile
 
 CANONICAL_PHASE_IDS: tuple[str, ...] = (
     "collectives",
@@ -335,9 +335,9 @@ def compute_step_ceiling_model(
 ) -> StepCeilingModel:
     """Compute the 3-factor Roofline Ceiling Cost Model from a measured `StepPhaseMap`."""
     try:
-        microarch = resolve_hardware_by_arch(hardware_arch).microarch
+        microarch = resolve_accelerator_by_arch(hardware_arch).microarch
     except KeyError:
-        microarch = resolve_hardware_by_arch("sm120").microarch
+        microarch = resolve_accelerator_by_arch("sm120").microarch
 
     bw_peak = float(peak_hbm_bw_gb_s) if peak_hbm_bw_gb_s is not None else microarch.peak_hbm_bw_gb_s
     tflops_peak = (
@@ -1541,7 +1541,7 @@ def build_hardware_reflection_card(
     blocked_niches: dict[str, list[str]] | None = None,
     candidate_screen_metrics: Path | None = None,
     *,
-    hardware_profile: ZStepHardwareProfile | None = None,
+    hardware_profile: ZStepDeploymentProfile | None = None,
     model_type: str = "deepseek_v41",
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
     phase_map: StepPhaseMap | None = None,
@@ -1571,7 +1571,7 @@ def build_hardware_reflection_card(
     lines: list[str] = [header]
 
     try:
-        hw_spec = resolve_hardware_by_arch(arch_tag)
+        hw_spec = resolve_accelerator_by_arch(arch_tag)
     except KeyError:
         hw_spec = None
     try:
