@@ -139,6 +139,17 @@ def _has_parity_or_crash_failure(reason: str) -> bool:
     return any(tok in low for tok in _PARITY_OR_CRASH_TOKENS)
 
 
+@dataclass(frozen=True)
+class _EligibleSteppingStone:
+    candidate_id: str
+    upstream_sha: str
+    files: tuple[str, ...]
+    gain: float
+    patch_text: str
+    changed_lines: int
+    hypothesis: str
+
+
 def find_orthogonal_stepping_stone_pairs(
     archive: ZStepArchive,
     *,
@@ -151,7 +162,7 @@ def find_orthogonal_stepping_stone_pairs(
 ) -> list[SteppingStonePair]:
     """Return ranked orthogonal near-miss positive candidate pairs from `archive`."""
     active_surface = surface or default_zstep_surface()
-    eligible: list[dict[str, object]] = []
+    eligible: list[_EligibleSteppingStone] = []
     for row in archive.list_candidates():
         if str(row.get("status")) != CandidateStatus.VERIFY_REJECTED.value:
             continue
@@ -173,48 +184,50 @@ def find_orthogonal_stepping_stone_pairs(
         files = _parse_changed_files(row.get("changed_files"), patch_bytes)
         if not files:
             continue
-        eligible.append({**row, "_files": files, "_gain": gain})
+        eligible.append(
+            _EligibleSteppingStone(
+                candidate_id=str(row["candidate_id"]),
+                upstream_sha=row_up,
+                files=files,
+                gain=gain,
+                patch_text=patch_bytes.decode("utf-8", errors="replace"),
+                changed_lines=int(row.get("changed_lines") or 0),
+                hypothesis=str(row.get("hypothesis") or ""),
+            )
+        )
 
     pairs: list[SteppingStonePair] = []
     for i in range(len(eligible)):
         for j in range(i + 1, len(eligible)):
             a = eligible[i]
             b = eligible[j]
-            fa = set(a["_files"])  # type: ignore[arg-type]
-            fb = set(b["_files"])  # type: ignore[arg-type]
-            if not fa.isdisjoint(fb):
+            if not set(a.files).isdisjoint(b.files):
                 continue
             if enforce_resource_closure:
                 ok_orth, _why = are_patches_closure_orthogonal(
                     active_surface,
-                    left_files=tuple(a["_files"]),  # type: ignore[arg-type]
-                    right_files=tuple(b["_files"]),  # type: ignore[arg-type]
-                    left_patch_text=bytes(a.get("patch") or b"").decode(
-                        "utf-8", errors="replace"
-                    ),
-                    right_patch_text=bytes(b.get("patch") or b"").decode(
-                        "utf-8", errors="replace"
-                    ),
+                    left_files=a.files,
+                    right_files=b.files,
+                    left_patch_text=a.patch_text,
+                    right_patch_text=b.patch_text,
                 )
                 if not ok_orth:
                     continue
-            ga = float(a["_gain"])  # type: ignore[arg-type]
-            gb = float(b["_gain"])  # type: ignore[arg-type]
-            est = (1.0 + ga) * (1.0 + gb) - 1.0
+            est = (1.0 + a.gain) * (1.0 + b.gain) - 1.0
             pairs.append(
                 SteppingStonePair(
-                    left_id=str(a["candidate_id"]),
-                    right_id=str(b["candidate_id"]),
+                    left_id=a.candidate_id,
+                    right_id=b.candidate_id,
                     parent_id=parent_id,
-                    upstream_sha=upstream_sha or str(a.get("upstream_sha") or ""),
-                    left_gain=ga,
-                    right_gain=gb,
+                    upstream_sha=upstream_sha or a.upstream_sha,
+                    left_gain=a.gain,
+                    right_gain=b.gain,
                     additive_gain_estimate=est,
-                    combined_loc=int(a.get("changed_lines") or 0) + int(b.get("changed_lines") or 0),
-                    left_files=tuple(a["_files"]),  # type: ignore[arg-type]
-                    right_files=tuple(b["_files"]),  # type: ignore[arg-type]
-                    left_hypothesis=str(a.get("hypothesis") or ""),
-                    right_hypothesis=str(b.get("hypothesis") or ""),
+                    combined_loc=a.changed_lines + b.changed_lines,
+                    left_files=a.files,
+                    right_files=b.files,
+                    left_hypothesis=a.hypothesis,
+                    right_hypothesis=b.hypothesis,
                 )
             )
     pairs.sort(key=lambda p: p.additive_gain_estimate, reverse=True)

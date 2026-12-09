@@ -203,15 +203,14 @@ def run_local_gates(candidate_dir: Path, task: ZStepRSITask, evidence_dir: Path)
 
     for index, (command, custom_env) in enumerate(commands):
         tool_tag = Path(command[0]).name
-        run_kwargs: dict[str, object] = {
-            "cwd": candidate_dir,
-            "text": True,
-            "capture_output": True,
-            "timeout": task.local_timeout_sec,
-        }
-        if custom_env is not None:
-            run_kwargs["env"] = custom_env
-        result = subprocess.run(command, **run_kwargs)  # type: ignore[arg-type]
+        result = subprocess.run(
+            command,
+            cwd=candidate_dir,
+            text=True,
+            capture_output=True,
+            timeout=task.local_timeout_sec,
+            env=custom_env,
+        )
         (evidence_dir / f"local-{index:02d}-{tool_tag}.log").write_text(
             result.stdout + result.stderr, encoding="utf-8"
         )
@@ -1033,6 +1032,12 @@ def verify_gate_contract(
     return active_sha
 
 
+def _contract_float(value: object, *, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError(f"Gate contract field `{key}` must be numeric, got {type(value).__name__}")
+    return float(value)
+
+
 def validate_monotonic_gate_contract(
     previous_contract: dict[str, object],
     next_contract: dict[str, object],
@@ -1048,8 +1053,8 @@ def validate_monotonic_gate_contract(
     # Lower-bounded thresholds (must not decrease)
     for key in ("repeats", "min_geomean_gain", "min_paired_se_z"):
         if key in previous_contract and key in next_contract:
-            prev_v = float(previous_contract[key])  # type: ignore[arg-type]
-            next_v = float(next_contract[key])  # type: ignore[arg-type]
+            prev_v = _contract_float(previous_contract[key], key=key)
+            next_v = _contract_float(next_contract[key], key=key)
             if next_v < prev_v:
                 violations.append(f"gate relaxed `{key}` from {prev_v} to {next_v}")
 
@@ -1063,8 +1068,8 @@ def validate_monotonic_gate_contract(
         "max_cross_mode_logit_drift",
     ):
         if key in previous_contract and key in next_contract:
-            prev_v = float(previous_contract[key])  # type: ignore[arg-type]
-            next_v = float(next_contract[key])  # type: ignore[arg-type]
+            prev_v = _contract_float(previous_contract[key], key=key)
+            next_v = _contract_float(next_contract[key], key=key)
             if next_v > prev_v:
                 violations.append(f"gate relaxed `{key}` from {prev_v} to {next_v}")
 
@@ -1075,7 +1080,7 @@ def validate_monotonic_gate_contract(
         if prev_raw is not None:
             if next_raw is None:
                 violations.append(f"gate removed hard ceiling `{key}` (was {prev_raw})")
-            elif float(next_raw) > float(prev_raw):  # type: ignore[arg-type]
+            elif _contract_float(next_raw, key=key) > _contract_float(prev_raw, key=key):
                 violations.append(f"gate relaxed hard ceiling `{key}` from {prev_raw} to {next_raw}")
 
     prev_track = str(previous_contract.get("precision_track") or "").strip().lower()

@@ -73,7 +73,7 @@ def _extract_literal_assigns(tree: ast.Module, target_names: set[str] | frozense
 
 def _compile_isolated_selector(
     tree: ast.Module, fn_name: str, constants: dict[str, object]
-) -> Callable[[int, int], int] | None:
+) -> Callable[[int, int], object] | None:
     fn_node = next(
         (
             node
@@ -110,11 +110,17 @@ def _compile_isolated_selector(
     ns: dict[str, object] = {"__builtins__": dict(_SAFE_BUILTINS), **constants}
     exec(compile(mod, filename=f"<dispatch:{fn_name}>", mode="exec"), ns)
     fn = ns.get(fn_name)
-    return fn if callable(fn) else None  # type: ignore[return-value]
+    if not callable(fn):
+        return None
+
+    def _selector(num_seqs: int, max_bucket: int) -> object:
+        return fn(num_seqs, max_bucket)
+
+    return _selector
 
 
 def verify_bucket_selector_exhaustively(
-    selector: Callable[[int, int], int],
+    selector: Callable[[int, int], object],
     ladder: tuple[int, ...],
     label: str,
     max_cap: int = 128,
