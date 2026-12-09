@@ -702,7 +702,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     evidence_dir=evidence_dir,
                 )
                 if eff_task.auto_sync_accepted_branches:
-                    if eff_task.mirror_xengine_repo is None:
+                    mirror_xengine = eff_task.resolved_mirror_xengine_repo()
+                    if mirror_xengine is None:
                         (evidence_dir / "dual-engine-branch-sync.json").write_text(
                             AutoBranchSyncResult(
                                 candidate_id=candidate_id,
@@ -712,8 +713,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                                 xengine_repo="",
                                 error=(
                                     "[Evolith-Sync-03] auto_sync_accepted_branches enabled but "
-                                    "`mirror_xengine_repo` is unset | Fix: set "
-                                    "`EVOLITH_XENGINE_REPO=/path/to/XEngine` or `task.mirror_xengine_repo`."
+                                    "neither `mirror_xengine_repo` nor sibling `../XEngine/.git` "
+                                    "was found | Fix: set `EVOLITH_XENGINE_REPO=/path/to/XEngine`, "
+                                    "place `XEngine` alongside `zstep`, or set "
+                                    "`EVOLITH_AUTO_SYNC_ENGINES=0`."
                                 ),
                             ).model_dump_json(indent=2)
                             + "\n",
@@ -724,7 +727,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             candidate_id=candidate_id,
                             zstep_patch=accepted_patch_bytes,
                             zstep_repo=eff_task.source_repo,
-                            xengine_repo=eff_task.mirror_xengine_repo,
+                            xengine_repo=mirror_xengine,
                             evidence_dir=evidence_dir,
                             branch_prefix=eff_task.auto_sync_branch_prefix,
                         )

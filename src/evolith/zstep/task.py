@@ -92,8 +92,8 @@ class ZStepRSITask(BaseModel):
     )
     auto_sync_accepted_branches: bool = Field(
         default_factory=lambda: (
-            os.environ.get("EVOLITH_AUTO_SYNC_ENGINES", "0").strip().lower()
-            in {"1", "true", "yes"}
+            os.environ.get("EVOLITH_AUTO_SYNC_ENGINES", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
         )
     )
     auto_sync_branch_prefix: str = "evolith/accepted-"
@@ -392,3 +392,12 @@ class ZStepRSITask(BaseModel):
         if public & hidden:
             raise ValueError("screen and verify tier labels must be disjoint")
         return self
+
+    def resolved_mirror_xengine_repo(self) -> Path | None:
+        """Return explicit `mirror_xengine_repo` or auto-discovered sibling `../XEngine`."""
+        if self.mirror_xengine_repo is not None:
+            return self.mirror_xengine_repo
+        sibling = self.source_repo.resolve().parent / "XEngine"
+        if (sibling / ".git").exists():
+            return sibling
+        return None
