@@ -80,12 +80,12 @@ def test_export_and_promote_accepted_candidate_dual_engine(tmp_path: Path) -> No
     _init_git_repo(z_repo, {z_file: base_z})
     _init_git_repo(x_repo, {x_file: base_x})
 
-    # Generate a real git diff in zstep.
+    # Generate a real git diff in zstep (hermetic against user ~/.gitconfig diff prefix settings).
     (z_repo / z_file).write_text(
         'BACKEND_KEY = "ZSTEP_BACKEND"\nDEFAULT_VAL = 2\nEXTRA_KEY = "ZSTEP_FAST"\n',
         encoding="utf-8",
     )
-    patch_text = _git(z_repo, "diff")
+    patch_text = _git(z_repo, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff")
     _git(z_repo, "checkout", "--", z_file)
 
     # Verify export_dual_engine_patches receipt.
@@ -194,7 +194,9 @@ def test_worktree_branch_sync_preserves_active_worktrees_and_is_atomic(tmp_path:
         'BACKEND_KEY = "ZSTEP_BACKEND"\nDEFAULT_VAL = 9\nNEW_FLAG = "ZSTEP_AUTO"\n',
         encoding="utf-8",
     )
-    patch_bytes = _git(z_repo, "diff").encode("utf-8")
+    patch_bytes = _git(
+        z_repo, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff"
+    ).encode("utf-8")
     _git(z_repo, "checkout", "--", z_file)
 
     # Simulate an active user feature branch with uncommitted dirty edits in zstep.
@@ -248,4 +250,51 @@ def test_worktree_branch_sync_preserves_active_worktrees_and_is_atomic(tmp_path:
     assert "evolith/accepted-cand-003" not in _git(x_repo, "branch", "--list")
     assert len(_git(z_repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
     assert len(_git(x_repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+
+
+def test_patch_export_and_worktree_sync_handle_noprefix_and_mnemonic_prefix(tmp_path: Path) -> None:
+    """Regression test for hosts with `diff.noprefix=true` or `diff.mnemonicPrefix=true`."""
+    z_file = "worker/zstep_worker/env_config.py"
+    x_file = "worker/xengine_worker/env_config.py"
+    base_z = 'BACKEND_KEY = "ZSTEP_BACKEND"\nDEFAULT_VAL = 1\n'
+    base_x = transform_engine_text(base_z, SyncDirection.ZSTEP_TO_XENGINE, rel_path=z_file)
+
+    for idx, git_diff_flags in enumerate(
+        (
+            ("-c", "diff.noprefix=true", "-c", "diff.mnemonicPrefix=false"),
+            ("-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=true"),
+        )
+    ):
+        case_dir = tmp_path / f"case_{idx}"
+        z_repo = case_dir / "zstep"
+        x_repo = case_dir / "XEngine"
+        _init_git_repo(z_repo, {z_file: base_z})
+        _init_git_repo(x_repo, {x_file: base_x})
+
+        (z_repo / z_file).write_text(
+            'BACKEND_KEY = "ZSTEP_BACKEND"\nDEFAULT_VAL = 7\nPREFIX_OK = "ZSTEP_YES"\n',
+            encoding="utf-8",
+        )
+        patch_text = _git(z_repo, *git_diff_flags, "diff")
+        _git(z_repo, "checkout", "--", z_file)
+
+        ev_dir = case_dir / "evidence"
+        bundle = export_dual_engine_patches(f"cand-pfx-{idx}", patch_text.encode("utf-8"), ev_dir)
+        assert bundle.changed_files_zstep == (z_file,)
+        assert bundle.changed_files_xengine == (x_file,)
+        assert transform_unified_patch(
+            transform_unified_patch(patch_text, SyncDirection.ZSTEP_TO_XENGINE),
+            SyncDirection.XENGINE_TO_ZSTEP,
+        ) == patch_text
+
+        res = sync_accepted_patch_to_worktree_branches(
+            candidate_id=f"cand-pfx-{idx}",
+            zstep_patch=patch_text.encode("utf-8"),
+            zstep_repo=z_repo,
+            xengine_repo=x_repo,
+            evidence_dir=ev_dir,
+        )
+        assert res.synced is True, res.error
+        assert 'PREFIX_OK = "XENGINE_YES"' in _git(x_repo, "show", f"{res.branch_name}:{x_file}")
+
 

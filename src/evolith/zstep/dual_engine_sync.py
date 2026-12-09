@@ -359,20 +359,52 @@ def transform_engine_text(text: str, direction: SyncDirection, rel_path: str = "
     return _apply_special_post_rules(work, direction, dst_rel)
 
 
+_GIT_DIFF_PREFIXES: tuple[str, ...] = ("a/", "b/", "i/", "w/", "c/", "o/", "1/", "2/")
+
+
+def _split_diff_path_prefix(raw_path: str) -> tuple[str, str]:
+    """Split a git diff header path into `(prefix, repo_rel_path)`.
+
+    Handles default (`a/`/`b/`), `diff.mnemonicPrefix=true` (`i/`/`w/`/`c/`/`o/`),
+    and `diff.noprefix=true` (empty prefix) headers while leaving `/dev/null` intact.
+    """
+    cleaned = raw_path.strip()
+    if cleaned == "/dev/null":
+        return ("", "/dev/null")
+    for prefix in _GIT_DIFF_PREFIXES:
+        if cleaned.startswith(prefix):
+            return (prefix, cleaned[len(prefix) :])
+    return ("", cleaned)
+
+
+def _patch_uses_noprefix(patch_text: str) -> bool:
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line[len("diff --git ") :].split(" ", 1)
+            if len(parts) == 2:
+                left_pfx, _ = _split_diff_path_prefix(parts[0])
+                right_pfx, _ = _split_diff_path_prefix(parts[1])
+                return not left_pfx and not right_pfx
+        if line.startswith("+++ ") and not line.startswith("+++ /dev/null"):
+            pfx, _ = _split_diff_path_prefix(line[4:])
+            return not pfx
+    return False
+
+
 def _extract_patch_files(patch_text: str) -> tuple[str, ...]:
     files: list[str] = []
     seen: set[str] = set()
     for line in patch_text.splitlines():
-        if line.startswith("diff --git a/"):
-            parts = line.split(" ")
-            if len(parts) >= 4 and parts[3].startswith("b/"):
-                rel = parts[3][2:]
-                if rel not in seen:
+        if line.startswith("diff --git "):
+            parts = line[len("diff --git ") :].split(" ", 1)
+            if len(parts) == 2:
+                _, rel = _split_diff_path_prefix(parts[1])
+                if rel and rel != "/dev/null" and rel not in seen:
                     seen.add(rel)
                     files.append(rel)
-        elif line.startswith("+++ b/"):
-            rel = line[6:].strip()
-            if rel and rel not in seen:
+        elif line.startswith("+++ "):
+            _, rel = _split_diff_path_prefix(line[4:])
+            if rel and rel != "/dev/null" and rel not in seen:
                 seen.add(rel)
                 files.append(rel)
     return tuple(files)
@@ -383,26 +415,34 @@ def transform_unified_patch(patch_text: str, direction: SyncDirection) -> str:
     out_lines: list[str] = []
     cur_rel = ""
     for raw_line in patch_text.splitlines(keepends=True):
-        if raw_line.startswith("diff --git a/"):
+        if raw_line.startswith("diff --git "):
             newline = "\n" if raw_line.endswith("\n") else ""
-            body = raw_line.rstrip("\r\n")
-            m = re.match(r"^diff --git a/(.+) b/(.+)$", body)
-            if m:
-                cur_rel = m.group(2)
-                a_mapped = map_engine_rel_path(m.group(1), direction)
-                b_mapped = map_engine_rel_path(m.group(2), direction)
-                out_lines.append(f"diff --git a/{a_mapped} b/{b_mapped}{newline}")
+            body = raw_line[len("diff --git ") :].rstrip("\r\n")
+            parts = body.split(" ", 1)
+            if len(parts) == 2:
+                a_pfx, a_rel = _split_diff_path_prefix(parts[0])
+                b_pfx, b_rel = _split_diff_path_prefix(parts[1])
+                cur_rel = b_rel
+                a_mapped = map_engine_rel_path(a_rel, direction) if a_rel != "/dev/null" else a_rel
+                b_mapped = map_engine_rel_path(b_rel, direction) if b_rel != "/dev/null" else b_rel
+                out_lines.append(f"diff --git {a_pfx}{a_mapped} {b_pfx}{b_mapped}{newline}")
                 continue
-        if raw_line.startswith("--- a/"):
+        if raw_line.startswith("--- "):
             newline = "\n" if raw_line.endswith("\n") else ""
-            src = raw_line[6:].rstrip("\r\n")
-            out_lines.append(f"--- a/{map_engine_rel_path(src, direction)}{newline}")
+            pfx, src = _split_diff_path_prefix(raw_line[4:].rstrip("\r\n"))
+            if src == "/dev/null":
+                out_lines.append(raw_line)
+            else:
+                out_lines.append(f"--- {pfx}{map_engine_rel_path(src, direction)}{newline}")
             continue
-        if raw_line.startswith("+++ b/"):
+        if raw_line.startswith("+++ "):
             newline = "\n" if raw_line.endswith("\n") else ""
-            src = raw_line[6:].rstrip("\r\n")
-            cur_rel = src
-            out_lines.append(f"+++ b/{map_engine_rel_path(src, direction)}{newline}")
+            pfx, src = _split_diff_path_prefix(raw_line[4:].rstrip("\r\n"))
+            if src == "/dev/null":
+                out_lines.append(raw_line)
+            else:
+                cur_rel = src
+                out_lines.append(f"+++ {pfx}{map_engine_rel_path(src, direction)}{newline}")
             continue
         if raw_line.startswith("rename from "):
             newline = "\n" if raw_line.endswith("\n") else ""
@@ -478,13 +518,14 @@ def _git_bytes(repo: Path, *args: str) -> bytes:
 
 
 def _git_apply_patch(repo: Path, patch_bytes: bytes, *, check_only: bool) -> None:
+    strip_flag = "-p0" if _patch_uses_noprefix(patch_bytes.decode("utf-8", errors="replace")) else "-p1"
     with tempfile.NamedTemporaryFile(suffix=".patch", delete=False) as tmp:
         tmp.write(patch_bytes)
         tmp_path = Path(tmp.name)
     try:
-        cmd = ["git", "-C", str(repo), "apply", "--3way"]
+        cmd = ["git", "-C", str(repo), "apply", strip_flag, "--3way"]
         if check_only:
-            cmd = ["git", "-C", str(repo), "apply", "--check"]
+            cmd = ["git", "-C", str(repo), "apply", strip_flag, "--check"]
         cmd.append(str(tmp_path))
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
