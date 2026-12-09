@@ -48,6 +48,7 @@ from evolith.zstep.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
 )
+from evolith.zstep.dual_engine_sync import export_dual_engine_patches
 from evolith.zstep.gate_promoter import run_evening_gate_promotion
 from evolith.zstep.gates import (
     build_gate_contract,
@@ -682,8 +683,22 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             self.archive.record_fact_accepted_outcomes(
                 getattr(self, "_last_injected_fact_ids", ())
             )
+            accepted_row = self.archive.get_candidate(candidate_id)
+            accepted_patch_raw = accepted_row.get("patch")
+            if isinstance(accepted_patch_raw, (bytes, bytearray, memoryview)):
+                accepted_patch_bytes = bytes(accepted_patch_raw)
+            elif isinstance(accepted_patch_raw, str):
+                accepted_patch_bytes = accepted_patch_raw.encode("utf-8")
+            else:
+                accepted_patch_bytes = b""
+            if accepted_patch_bytes.strip():
+                export_dual_engine_patches(
+                    candidate_id=candidate_id,
+                    zstep_patch=accepted_patch_bytes,
+                    evidence_dir=evidence_dir,
+                )
             if eff_task.enable_second_order_distillation:
-                cand_row = self.archive.get_candidate(candidate_id) or {}
+                cand_row = accepted_row
                 hw = eff_task.resolved_hardware_profile()
                 dec_bytes = (evidence_dir / "decision.json").read_bytes()
                 raw_files = cand_row.get("changed_files")

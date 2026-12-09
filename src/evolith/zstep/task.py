@@ -85,6 +85,11 @@ class VerificationDecision(BaseModel):
 class ZStepRSITask(BaseModel):
     project_root: Path
     source_repo: Path
+    mirror_xengine_repo: Path | None = Field(
+        default_factory=lambda: (
+            Path(v) if (v := os.environ.get("EVOLITH_XENGINE_REPO", "").strip()) else None
+        )
+    )
     baseline_sha: str = "a36fab8"
     remote_user: str = Field(
         default_factory=lambda: os.environ.get("EVOLITH_ZSTEP_USER", "ubuntu")
