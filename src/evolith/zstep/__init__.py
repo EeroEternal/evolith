@@ -77,6 +77,7 @@ from evolith.zstep.divide_conquer import (
     run_divide_and_conquer_round,
 )
 from evolith.zstep.dual_engine_sync import (
+    AutoBranchSyncResult,
     DUAL_ENGINE_SYNC_SCHEMA_VERSION,
     DualEngineDriftReport,
     DualEnginePatchBundle,
@@ -87,6 +88,7 @@ from evolith.zstep.dual_engine_sync import (
     export_dual_engine_patches,
     map_engine_rel_path,
     promote_accepted_candidate_to_engines,
+    sync_accepted_patch_to_worktree_branches,
     sync_git_revision_between_engines,
     transform_engine_text,
     transform_unified_patch,
@@ -261,6 +263,7 @@ __all__ = [
     "validate_proposal_against_critical_path",
     "verify_step_graph",
     "walk_cta_critical_path",
+    "AutoBranchSyncResult",
     "DUAL_ENGINE_SYNC_SCHEMA_VERSION",
     "DualEngineDriftReport",
     "DualEnginePatchBundle",
@@ -271,6 +274,7 @@ __all__ = [
     "export_dual_engine_patches",
     "map_engine_rel_path",
     "promote_accepted_candidate_to_engines",
+    "sync_accepted_patch_to_worktree_branches",
     "sync_git_revision_between_engines",
     "transform_engine_text",
     "transform_unified_patch",

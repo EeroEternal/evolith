@@ -50,6 +50,9 @@ limits.
   review, load `.agents/skills/pstack-engineering/SKILL.md`.
 - **Dual-Engine Promotion (`zstep` ↔ `XEngine`)**: Evolith evolves against the
   canonical `zstep` engine and automatically emits paired `candidate.zstep.patch`
-  and `candidate.xengine.patch` receipts for every `ACCEPTED` winner. Use
+  and `candidate.xengine.patch` receipts for every `ACCEPTED` winner. Set
+  `EVOLITH_AUTO_SYNC_ENGINES=1` and `EVOLITH_XENGINE_REPO=<path>` to also
+  auto-create isolated `evolith/accepted-<id>` worktree branches in both repos
+  without touching active working trees or `main`, or use
   `evolith zstep-sync-engines` (`--mode promote-candidate`, `sync-rev`, or
   `check-drift`) to keep `zstep` and `XEngine` synchronized without drift.

@@ -17,6 +17,7 @@ from evolith.zstep.dual_engine_sync import (
     export_dual_engine_patches,
     map_engine_rel_path,
     promote_accepted_candidate_to_engines,
+    sync_accepted_patch_to_worktree_branches,
     sync_git_revision_between_engines,
     transform_engine_text,
     transform_unified_patch,
@@ -173,3 +174,78 @@ def test_sync_git_revision_and_drift_check(tmp_path: Path) -> None:
 
     drift_restored = check_dual_engine_drift(z_repo, x_repo)
     assert drift_restored.in_sync is True
+
+
+def test_worktree_branch_sync_preserves_active_worktrees_and_is_atomic(tmp_path: Path) -> None:
+    z_repo = tmp_path / "zstep"
+    x_repo = tmp_path / "XEngine"
+    z_file = "worker/zstep_worker/env_config.py"
+    x_file = "worker/xengine_worker/env_config.py"
+    base_z = 'BACKEND_KEY = "ZSTEP_BACKEND"\nDEFAULT_VAL = 1\n'
+    base_x = transform_engine_text(base_z, SyncDirection.ZSTEP_TO_XENGINE, rel_path=z_file)
+
+    _init_git_repo(z_repo, {z_file: base_z})
+    _init_git_repo(x_repo, {x_file: base_x})
+    z_main_before = _git(z_repo, "rev-parse", "main").strip()
+    x_main_before = _git(x_repo, "rev-parse", "main").strip()
+
+    # Build a clean patch against main.
+    (z_repo / z_file).write_text(
+        'BACKEND_KEY = "ZSTEP_BACKEND"\nDEFAULT_VAL = 9\nNEW_FLAG = "ZSTEP_AUTO"\n',
+        encoding="utf-8",
+    )
+    patch_bytes = _git(z_repo, "diff").encode("utf-8")
+    _git(z_repo, "checkout", "--", z_file)
+
+    # Simulate an active user feature branch with uncommitted dirty edits in zstep.
+    _git(z_repo, "checkout", "-b", "feat/user-wip")
+    dirty_text = 'BACKEND_KEY = "ZSTEP_BACKEND"\nUSER_WIP = True\n'
+    (z_repo / z_file).write_text(dirty_text, encoding="utf-8")
+
+    ev_dir = tmp_path / "evidence" / "cand-002"
+    result = sync_accepted_patch_to_worktree_branches(
+        candidate_id="cand-002",
+        zstep_patch=patch_bytes,
+        zstep_repo=z_repo,
+        xengine_repo=x_repo,
+        evidence_dir=ev_dir,
+    )
+    assert result.synced is True
+    assert result.branch_name == "evolith/accepted-cand-002"
+    assert result.zstep_commit_sha and result.xengine_commit_sha
+    assert (ev_dir / "dual-engine-branch-sync.json").is_file()
+
+    # User's active branch, dirty edits, and both `main` branches are completely untouched.
+    assert _git(z_repo, "branch", "--show-current").strip() == "feat/user-wip"
+    assert (z_repo / z_file).read_text(encoding="utf-8") == dirty_text
+    assert _git(z_repo, "rev-parse", "main").strip() == z_main_before
+    assert _git(x_repo, "rev-parse", "main").strip() == x_main_before
+
+    # New branches contain the exact transformed commits, and zero temp worktrees linger.
+    z_branch_content = _git(z_repo, "show", f"{result.branch_name}:{z_file}")
+    x_branch_content = _git(x_repo, "show", f"{result.branch_name}:{x_file}")
+    assert 'NEW_FLAG = "ZSTEP_AUTO"' in z_branch_content
+    assert 'NEW_FLAG = "XENGINE_AUTO"' in x_branch_content
+    assert len(_git(z_repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+    assert len(_git(x_repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+
+    # Atomic fail-closed check: conflicting XEngine main rolls back cleanly with no half-created branch.
+    (x_repo / x_file).write_text('COMPLETELY_DIFFERENT = 42\n', encoding="utf-8")
+    _git(x_repo, "add", "-A")
+    _git(x_repo, "commit", "-m", "conflict")
+
+    ev_dir_fail = tmp_path / "evidence" / "cand-003"
+    fail_res = sync_accepted_patch_to_worktree_branches(
+        candidate_id="cand-003",
+        zstep_patch=patch_bytes,
+        zstep_repo=z_repo,
+        xengine_repo=x_repo,
+        evidence_dir=ev_dir_fail,
+    )
+    assert fail_res.synced is False
+    assert "[Evolith-Sync-02]" in fail_res.error
+    assert "evolith/accepted-cand-003" not in _git(z_repo, "branch", "--list")
+    assert "evolith/accepted-cand-003" not in _git(x_repo, "branch", "--list")
+    assert len(_git(z_repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+    assert len(_git(x_repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+

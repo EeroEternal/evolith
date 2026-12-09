@@ -225,6 +225,20 @@ class DualEngineDriftReport(BaseModel):
     drifted_files: tuple[str, ...] = Field(default_factory=tuple)
 
 
+class AutoBranchSyncResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: Literal["evolith.dual_engine_sync.v1"] = DUAL_ENGINE_SYNC_SCHEMA_VERSION
+    candidate_id: str
+    branch_name: str
+    synced: bool
+    zstep_repo: str
+    zstep_commit_sha: str = ""
+    xengine_repo: str
+    xengine_commit_sha: str = ""
+    error: str = ""
+
+
 def is_binary_path(rel_path: str) -> bool:
     lower = rel_path.lower()
     return any(lower.endswith(suf) for suf in BINARY_SUFFIXES)
@@ -730,7 +744,185 @@ def check_dual_engine_drift(
     )
 
 
+def _sanitize_branch_suffix(candidate_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", candidate_id.strip()).strip("-.")
+    return cleaned or "candidate"
+
+
+def _resolve_base_ref(repo: Path, preferred: str = "main") -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", preferred],
+        capture_output=True,
+        text=True,
+    )
+    return preferred if proc.returncode == 0 else "HEAD"
+
+
+def _branch_exists(repo: Path, branch_name: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{branch_name}"],
+        capture_output=True,
+    )
+    return proc.returncode == 0
+
+
+def sync_accepted_patch_to_worktree_branches(
+    *,
+    candidate_id: str,
+    zstep_patch: bytes,
+    zstep_repo: Path,
+    xengine_repo: Path,
+    evidence_dir: Path,
+    branch_prefix: str = "evolith/accepted-",
+    zstep_base_ref: str = "main",
+    xengine_base_ref: str = "main",
+) -> AutoBranchSyncResult:
+    """Atomically apply an ACCEPTED patch onto isolated worktree branches in both repos.
+
+    Never modifies the user's checked-out working tree, never modifies `main`, and never pushes.
+    Fail-closed: verifies `git apply --check` in both worktrees before creating commits; rolls
+    back newly created branches on error and always cleans up temporary worktrees.
+    """
+    z_root = zstep_repo.resolve()
+    x_root = xengine_repo.resolve()
+    branch_name = f"{branch_prefix}{_sanitize_branch_suffix(candidate_id)}"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    receipt_path = evidence_dir / "dual-engine-branch-sync.json"
+
+    def _finish(result: AutoBranchSyncResult) -> AutoBranchSyncResult:
+        receipt_path.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        return result
+
+    if not (z_root / ".git").exists():
+        return _finish(
+            AutoBranchSyncResult(
+                candidate_id=candidate_id,
+                branch_name=branch_name,
+                synced=False,
+                zstep_repo=str(z_root),
+                xengine_repo=str(x_root),
+                error=f"[Evolith-Sync-03] zstep_repo is not a git repository: {z_root}",
+            )
+        )
+    if not (x_root / ".git").exists():
+        return _finish(
+            AutoBranchSyncResult(
+                candidate_id=candidate_id,
+                branch_name=branch_name,
+                synced=False,
+                zstep_repo=str(z_root),
+                xengine_repo=str(x_root),
+                error=f"[Evolith-Sync-03] xengine_repo is not a git repository: {x_root}",
+            )
+        )
+
+    z_text = zstep_patch.decode("utf-8")
+    x_bytes = transform_unified_patch(z_text, SyncDirection.ZSTEP_TO_XENGINE).encode("utf-8")
+
+    z_base = _resolve_base_ref(z_root, zstep_base_ref)
+    x_base = _resolve_base_ref(x_root, xengine_base_ref)
+    z_had_branch = _branch_exists(z_root, branch_name)
+    x_had_branch = _branch_exists(x_root, branch_name)
+
+    with tempfile.TemporaryDirectory(prefix="evolith-dual-wt-") as tmp_root:
+        z_wt = Path(tmp_root) / "zstep-wt"
+        x_wt = Path(tmp_root) / "xengine-wt"
+        z_wt_added = False
+        x_wt_added = False
+        try:
+            _git(z_root, "worktree", "add", "--detach", str(z_wt), z_base)
+            z_wt_added = True
+            _git(x_root, "worktree", "add", "--detach", str(x_wt), x_base)
+            x_wt_added = True
+
+            # Atomic pre-flight: both patches must apply cleanly before either repo commits.
+            _git_apply_patch(z_wt, zstep_patch, check_only=True)
+            _git_apply_patch(x_wt, x_bytes, check_only=True)
+
+            _git(z_wt, "checkout", "-B", branch_name)
+            _git_apply_patch(z_wt, zstep_patch, check_only=False)
+            _git(z_wt, "add", "-A")
+            _git(
+                z_wt,
+                "-c",
+                "user.name=Evolith Coordinator",
+                "-c",
+                "user.email=evolith@local.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                f"evolith: apply ACCEPTED candidate {candidate_id}",
+            )
+            z_sha = _git(z_wt, "rev-parse", "--short=7", "HEAD").strip()
+
+            _git(x_wt, "checkout", "-B", branch_name)
+            _git_apply_patch(x_wt, x_bytes, check_only=False)
+            _git(x_wt, "add", "-A")
+            _git(
+                x_wt,
+                "-c",
+                "user.name=Evolith Coordinator",
+                "-c",
+                "user.email=evolith@local.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                f"evolith: apply ACCEPTED candidate {candidate_id}",
+            )
+            x_sha = _git(x_wt, "rev-parse", "--short=7", "HEAD").strip()
+
+            return _finish(
+                AutoBranchSyncResult(
+                    candidate_id=candidate_id,
+                    branch_name=branch_name,
+                    synced=True,
+                    zstep_repo=str(z_root),
+                    zstep_commit_sha=z_sha,
+                    xengine_repo=str(x_root),
+                    xengine_commit_sha=x_sha,
+                )
+            )
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            err_msg = str(exc)
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                err_msg = f"{exc}: {exc.stderr.strip()}"
+            return _finish(
+                AutoBranchSyncResult(
+                    candidate_id=candidate_id,
+                    branch_name=branch_name,
+                    synced=False,
+                    zstep_repo=str(z_root),
+                    xengine_repo=str(x_root),
+                    error=err_msg,
+                )
+            )
+        finally:
+            if z_wt_added:
+                subprocess.run(
+                    ["git", "-C", str(z_root), "worktree", "remove", "--force", str(z_wt)],
+                    capture_output=True,
+                )
+            if x_wt_added:
+                subprocess.run(
+                    ["git", "-C", str(x_root), "worktree", "remove", "--force", str(x_wt)],
+                    capture_output=True,
+                )
+            # Clean up any half-created branch if the receipt recorded synced=False.
+            if receipt_path.is_file() and '"synced": false' in receipt_path.read_text(encoding="utf-8"):
+                if not z_had_branch and _branch_exists(z_root, branch_name):
+                    subprocess.run(
+                        ["git", "-C", str(z_root), "branch", "-D", branch_name],
+                        capture_output=True,
+                    )
+                if not x_had_branch and _branch_exists(x_root, branch_name):
+                    subprocess.run(
+                        ["git", "-C", str(x_root), "branch", "-D", branch_name],
+                        capture_output=True,
+                    )
+
+
 __all__ = [
+    "AutoBranchSyncResult",
     "DUAL_ENGINE_SYNC_SCHEMA_VERSION",
     "DualEngineDriftReport",
     "DualEnginePatchBundle",
@@ -743,6 +935,7 @@ __all__ = [
     "export_dual_engine_patches",
     "map_engine_rel_path",
     "promote_accepted_candidate_to_engines",
+    "sync_accepted_patch_to_worktree_branches",
     "sync_git_revision_between_engines",
     "transform_engine_text",
     "transform_unified_patch",
