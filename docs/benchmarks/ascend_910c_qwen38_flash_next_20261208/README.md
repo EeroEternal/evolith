@@ -52,8 +52,31 @@
 | 512 | `528.5` | `579.7` | **`1.10×`** |
 | 1024 | `761.6` | `787.4` | **`1.03×`** |
 
-## 5. Key Engineering Wins (`EeroEternal/zstep#207`)
+## 5. High-Concurrency Scaling (`EeroEternal/zstep#210`)
+
+Extended decode NPUGraph buckets (`96, 128, 192, 256`), verify NPUGraph buckets (`96, 128`), compact `save_stride=4` (reclaiming ~7.25 GiB/die HBM), and default `mtp_max_batch_size=128`:
+
+| Topology & Concurrency | Aggregate Output (`agg_out_tps`) | Per-User (`tok/s`) | Notes |
+| :--- | ---: | ---: | :--- |
+| **8-Die TP=8 `c=256`** | **`3,316.8 tok/s`** | `13.0 tok/s` | Full NPUGraph decode (`86%` HBM/die) |
+| **16-Die `2 × TP=8` `c=512`** | **`6,714.7 tok/s`** | `13.1 tok/s` | Linear 2× scaling across 16 dies |
+
+## 6. Long-Context & Multi-Turn Agent (`EeroEternal/zstep#211`)
+
+Added **Hybrid APC** (`--enable-prefix-caching` with GDN/PLE/QSA recurrent checkpoints + single-kernel `batch_rollback_states` restore + MTP-3 APC continuity), `--apc-gdn-node-tokens 256|512|1024`, and `c=16` long-context verify/MTP + `c=64` long-context decode NPUGraphs (8-Die TP=8, MTP-3, `max_model_len=32768`):
+
+| Workload | APC OFF (Baseline) | APC ON (`node=256`) | APC ON (`node=512`) | Improvement |
+| :--- | ---: | ---: | ---: | ---: |
+| **8k 4-Turn Agent — Avg Turn 2..4 TTFT** | `704.3 ms` | **`140.5 ms`** | **`134.6 ms`** | **`5.0× – 5.2×` faster** |
+| **8k 4-Turn Agent — Total 4-Turn E2E** | `4,686.1 ms` | **`2,821.5 ms`** | `3,015.5 ms` | **`-39.8%` E2E** |
+| **16k 4-Turn Agent — Turn 1 vs Turn 2..4 TTFT** | `1,591.8 ms` | **`181.0 ms`** | — | **`8.8×` faster TTFT** |
+| **16k 4-Turn Agent — Total 4-Turn E2E** | `~8,500 ms` | **`4,454.0 ms`** | — | **`~1.9×` faster E2E** |
+| **8k Shared-Prefix Concurrent Agents (`c=16`)** | `~11,500 ms` med TTFT | **`576.9 ms`** med TTFT, **`508.1 tok/s`** agg | — | **`~20×` faster TTFT** |
+| **24k Cold Long-Context (`c=1`)** | `11,456 pf_tok/s`, `191.2 dec_tok/s` | `10,052 pf_tok/s`, **`191.4 dec_tok/s`** | `10,623 pf_tok/s`, **`192.8 dec_tok/s`** | Decode maintained |
+
+## 7. Key Engineering Wins (`zstep#207`, `#210`, `#211`)
 
 1. **GDN `conv1d` `CHUNK=256` fix**: Resolved silent truncation of channels `1024..1279` when `conv_dim=1280` (`1280 / 512 = 2`), restoring full greedy parity with `vllm-ascend` BF16 and doubling decode AIV parallelism.
 2. **Single-kernel MIX W8A8 MoE + in-kernel HCCS P2P AllReduce (`KT=128/256`, `max_tokens=1024`)**: Generalized `qwen4_mix_w8a8_moe` to `H=2560, I=640, top_k=10` and extended single-launch prefill capacity to `T=1024` (4× lower expert weight read amplification with zero weight duplication).
-3. **MTP `save_slots` HBM trim**: Reduced `save_slots` from `max_seqs * 8` to `min(max_seqs, mtp_max_batch_size) * 8`, reclaiming ~7 GiB/die HBM (`92% -> 81%`).
+3. **Compact `save_stride=4` + High-Concurrency NPUGraphs (`#210`)**: Reclaimed ~7.25 GiB/die HBM and extended NPUGraphs to `c=256` decode / `c=128` verify, reaching `6,714.7 tok/s` on 16-Die (`c=512`).
+4. **Hybrid APC + Long-Context Concurrent Agent NPUGraphs (`#211`)**: Enabled full 5-state recurrent prefix caching with MTP-3 continuity and expanded long-context verify/MTP NPUGraphs to `c=16` (`c=64` decode).
