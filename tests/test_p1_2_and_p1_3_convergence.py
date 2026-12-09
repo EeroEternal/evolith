@@ -51,6 +51,15 @@ def test_p1_2_accelerator_and_topology_composition_across_all_profiles() -> None
     assert resolve_accelerator_by_arch("sm_120a").name == "nvidia_sm120"
     assert resolve_accelerator_by_arch("zw810e").name == "thead_ppu_zw810e"
     assert resolve_accelerator_by_arch("ascend_910c").name == "huawei_ascend_910c"
+    for pid, ws in (
+        ("sm120-1x6000d-tp1", 1),
+        ("sm120-2x6000d-tp2", 2),
+        ("sm120-4x6000d-tp4", 4),
+        ("sm120-8x6000d-tp8", 8),
+    ):
+        assert pid in BUILTIN_HARDWARE_PROFILES
+        assert BUILTIN_HARDWARE_PROFILES[pid].world_size == ws
+        assert BUILTIN_HARDWARE_PROFILES[pid].tp_size == ws
 
     for prof_id, deploy in BUILTIN_HARDWARE_PROFILES.items():
         assert isinstance(deploy, ZStepDeploymentProfile)
