@@ -49,10 +49,11 @@ limits.
   diff inspection alone. For complex refactors, gardening, or adversarial
   review, load `.agents/skills/pstack-engineering/SKILL.md`.
 - **Dual-Engine Promotion (`zstep` ↔ `XEngine`)**: Evolith evolves against the
-  canonical `zstep` engine and automatically emits paired `candidate.zstep.patch`
-  and `candidate.xengine.patch` receipts for every `ACCEPTED` winner. Set
-  `EVOLITH_AUTO_SYNC_ENGINES=1` and `EVOLITH_XENGINE_REPO=<path>` to also
-  auto-create isolated `evolith/accepted-<id>` worktree branches in both repos
-  without touching active working trees or `main`, or use
-  `evolith zstep-sync-engines` (`--mode promote-candidate`, `sync-rev`, or
+  canonical `zstep` engine, automatically emits paired `candidate.zstep.patch`
+  and `candidate.xengine.patch` receipts for every `ACCEPTED` winner, and has
+  `EVOLITH_AUTO_SYNC_ENGINES=1` **enabled by default** (auto-discovering sibling
+  `../XEngine` or `EVOLITH_XENGINE_REPO`) to immediately create isolated
+  `evolith/accepted-<id>` worktree branches in both repos without touching
+  active working trees or `main` (opt out via `EVOLITH_AUTO_SYNC_ENGINES=0`).
+  Use `evolith zstep-sync-engines` (`--mode promote-candidate`, `sync-rev`, or
   `check-drift`) to keep `zstep` and `XEngine` synchronized without drift.

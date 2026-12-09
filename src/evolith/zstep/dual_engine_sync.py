@@ -112,8 +112,10 @@ DIR_PREFIX_MAP_X2Z: tuple[tuple[str, str], ...] = tuple(
 
 REPO_SPECIFIC_PATHS: frozenset[str] = frozenset(
     {
+        ".zstep-sync-sha",
         "README.md",
         "AGENTS.md",
+        "scripts/auto_sync_from_zstep.sh",
         "scripts/ci_linux.sh",
         "scripts/sync_engine.py",
         "scripts/sync_engine.sh",
@@ -301,6 +303,24 @@ def _apply_special_post_rules(text: str, direction: SyncDirection, dst_rel: str)
             '"docs" / "19-support-matrix-and-dependencies.md"',
             '"docs" / "guides" / "support-matrix.md"',
         )
+        for var, stem in (("dsv41_dir", "xengine_dsv41_cfg_"), ("qwen4_dir", "xengine_qwen4_apc_")):
+            work = work.replace(
+                f"    let {var} =\n"
+                f'        TempModelDir(std::env::temp_dir().join(format!("{stem}{{}}", std::process::id())));',
+                f"    let {var} = TempModelDir(\n"
+                f'        std::env::temp_dir().join(format!("{stem}{{}}", std::process::id())),\n'
+                f"    );",
+            )
+        work = work.replace(
+            '        Err(err) => return Err(format!("invalid XENGINE_GIT_SHA environment variable: {err}")),',
+            "        Err(err) => {\n"
+            '            return Err(format!(\n'
+            '                "invalid XENGINE_GIT_SHA environment variable: {err}"\n'
+            "            ));\n"
+            "        }",
+        )
+        if dst_rel == "docs/guides/support-matrix.md":
+            work = work.replace("(../worker/", "(../../worker/")
         if (
             dst_rel == "crates/xe-server/src/lib.rs"
             and SERDE_ALIAS_MARKER not in work

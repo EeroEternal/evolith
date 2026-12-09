@@ -298,3 +298,31 @@ def test_patch_export_and_worktree_sync_handle_noprefix_and_mnemonic_prefix(tmp_
         assert 'PREFIX_OK = "XENGINE_YES"' in _git(x_repo, "show", f"{res.branch_name}:{x_file}")
 
 
+def test_task_default_enables_auto_sync_and_discovers_sibling_xengine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evolith.zstep.task import ZStepRSITask
+
+    monkeypatch.delenv("EVOLITH_AUTO_SYNC_ENGINES", raising=False)
+    monkeypatch.delenv("EVOLITH_XENGINE_REPO", raising=False)
+
+    z_repo = tmp_path / "zstep"
+    x_repo = tmp_path / "XEngine"
+    _init_git_repo(z_repo, {"README.md": "# zstep\n"})
+
+    # Enabled by default; returns None when no sibling XEngine/.git exists.
+    t_no_sibling = ZStepRSITask(project_root=tmp_path, source_repo=z_repo)
+    assert t_no_sibling.auto_sync_accepted_branches is True
+    assert t_no_sibling.resolved_mirror_xengine_repo() is None
+
+    # Auto-discovers sibling ../XEngine when it is a git repo.
+    _init_git_repo(x_repo, {"README.md": "# XEngine\n"})
+    assert t_no_sibling.resolved_mirror_xengine_repo() == x_repo.resolve()
+
+    # Explicit opt-out via EVOLITH_AUTO_SYNC_ENGINES=0.
+    monkeypatch.setenv("EVOLITH_AUTO_SYNC_ENGINES", "0")
+    t_disabled = ZStepRSITask(project_root=tmp_path, source_repo=z_repo)
+    assert t_disabled.auto_sync_accepted_branches is False
+
+
+
