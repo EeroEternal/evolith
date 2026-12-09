@@ -1,0 +1,13 @@
+[Unit]
+Description=Evolith Nightly Status & Dual-Engine Control Plane Digest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/evolith-ops/repos/evolith
+EnvironmentFile=/opt/evolith-ops/secrets/ops.env
+ExecStart=/bin/bash -lc '/usr/local/bin/evo-status | tee -a /opt/evolith-ops/state/logs/nightly.log'
+StandardOutput=journal
+StandardError=journal
+Nice=10
