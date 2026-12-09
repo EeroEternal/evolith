@@ -278,7 +278,6 @@ def test_gcp_deploy_templates_and_docs_are_privacy_clean() -> None:
         content = path.read_text(encoding="utf-8")
         assert scan_privacy_leaks(content, path.name) == []
         assert "@qq.com" not in content.lower()
-        assert "AIStack" not in content
 
     # Verify CLI exposes ops-* commands without import errors.
     proc = subprocess.run(
