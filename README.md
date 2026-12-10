@@ -12,6 +12,14 @@ changes, independently verify, retain only an approved successor, and repeat.
 Correctness and measurement gates are not evolvable rewards. See
 [AGENTS.md](AGENTS.md).
 
+## Related Repositories & Archives
+
+- **Self-Evolving Optimizer (this repo)**: [`EeroEternal/evolith`](https://github.com/EeroEternal/evolith)
+- **Independent Evaluator & `Receipt v1` Judge**: [`EeroEternal/evalith`](https://github.com/EeroEternal/evalith)
+- **Serving Engines**: [`EeroEternal/zstep`](https://github.com/EeroEternal/zstep) · [`EeroEternal/XEngine`](https://github.com/EeroEternal/XEngine)
+- **Evolith RSI Evidence Archive (Google Drive)**: https://drive.google.com/drive/folders/1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0
+- **Evalith Full Benchmark Archive (Google Drive)**: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
+
 ## Implemented scope
 
 - **L0:** separate candidate worker processes with timeouts, strict parameter
