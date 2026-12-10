@@ -107,13 +107,13 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             None,
             "--hw-profile",
             envvar="EVOLITH_ZSTEP_HW_PROFILE",
-            help="Hardware profile ('auto', 'sm120-8x6000d-pp2tp4', 'sm120-8x6000d-tp8', 'sm120-8x5090-tp8', 'sm90-8xh100-tp8').",
+            help="Hardware profile ('auto', 'sm120-1x5090-tp1', 'sm120-4x5090-tp4', 'sm120-8x5090-tp8', 'sm120-8x5090-dp2tp4', 'sm120-8x6000d-tp8', 'sm90-8xh100-tp8').",
         ),
         bench_profile: str | None = typer.Option(
             None,
             "--bench-profile",
             envvar="EVOLITH_ZSTEP_BENCH_PROFILE",
-            help="Benchmark tier profile ('custom', 'short-throughput', 'longctx-agent').",
+            help="Benchmark tier profile ('custom', 'short-throughput', 'longctx-agent', 'qwen4-5090-tp1', 'qwen4-5090-multi').",
         ),
         sudo: bool = typer.Option(
             False,
@@ -271,13 +271,13 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             None,
             "--hw-profile",
             envvar="EVOLITH_ZSTEP_HW_PROFILE",
-            help="Hardware profile ('auto', 'sm120-8x6000d-pp2tp4', 'sm120-8x6000d-tp8', 'sm120-8x5090-tp8', 'sm90-8xh100-tp8').",
+            help="Hardware profile ('auto', 'sm120-1x5090-tp1', 'sm120-4x5090-tp4', 'sm120-8x5090-tp8', 'sm120-8x5090-dp2tp4', 'sm120-8x6000d-tp8', 'sm90-8xh100-tp8').",
         ),
         bench_profile: str | None = typer.Option(
             None,
             "--bench-profile",
             envvar="EVOLITH_ZSTEP_BENCH_PROFILE",
-            help="Benchmark tier profile ('custom', 'short-throughput', 'longctx-agent').",
+            help="Benchmark tier profile ('custom', 'short-throughput', 'longctx-agent', 'qwen4-5090-tp1', 'qwen4-5090-multi').",
         ),
         sudo: bool = typer.Option(
             False,

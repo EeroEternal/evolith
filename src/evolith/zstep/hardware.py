@@ -140,6 +140,41 @@ BUILTIN_BENCHMARK_PROFILES: dict[str, BenchmarkProfile] = {
             "TASK_QUEUE_ENABLE": "1",
         },
     ),
+    "qwen4-5090-tp1": BenchmarkProfile(
+        profile_id="qwen4-5090-tp1",
+        description="Single-card RTX 5090 (32 GiB SM120, TP=1) Qwen4 MTP-3 serving ladder with PLE host offload",
+        screen_tiers="in512_c1_s:1:8:512:64;in512_c8_s:8:24:512:64",
+        verify_tiers=(
+            "in512_c1_v:1:8:512:128;in512_c4_v:4:16:512:128;"
+            "in512_c16_v:16:32:512:128;in1024_c8_v:8:24:1024:128"
+        ),
+        regime_phase="speculative",
+        num_kv_pages=512,
+        max_pages_per_seq=128,
+        max_step_tokens=2048,
+        env_overrides={
+            "ZSTEP_SPEC_METHOD": "mtp",
+            "ZSTEP_NUM_SPEC_TOKENS": "3",
+            "ZSTEP_QWEN4_PLE_OFFLOAD": "on",
+        },
+    ),
+    "qwen4-5090-multi": BenchmarkProfile(
+        profile_id="qwen4-5090-multi",
+        description="Multi-card RTX 5090 (TP=2/4/8 or DP=2xTP=4, 32 GiB/GPU SM120) Qwen4 MTP-3 serving ladder",
+        screen_tiers="in512_c1_s:1:8:512:64;in512_c32_s:32:64:512:64",
+        verify_tiers=(
+            "in512_c1_v:1:8:512:128;in512_c16_v:16:48:512:256;"
+            "in512_c64_v:64:128:512:256;in1024_c32_v:32:96:1024:256"
+        ),
+        regime_phase="speculative",
+        num_kv_pages=1536,
+        max_pages_per_seq=256,
+        max_step_tokens=4096,
+        env_overrides={
+            "ZSTEP_SPEC_METHOD": "mtp",
+            "ZSTEP_NUM_SPEC_TOKENS": "3",
+        },
+    ),
 }
 
 
@@ -274,6 +309,51 @@ BUILTIN_HARDWARE_PROFILES: dict[str, ZStepDeploymentProfile] = {
         vram_per_gpu_mib=85651,
         interconnect="pcie_pxb_single_numa",
     ),
+    "sm120-1x5090-tp1": ZStepDeploymentProfile(
+        profile_id="sm120-1x5090-tp1",
+        gpu_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=1,
+        tp_size=1,
+        pp_size=1,
+        numa_nodes=1,
+        vram_per_gpu_mib=32607,
+        interconnect="pcie_pxb_single_numa",
+        max_single_pxb_bytes=128 * 1024 * 1024,
+        max_pp1_pxb_bytes=160 * 1024 * 1024,
+        max_pp2_pxb_bytes=256 * 1024 * 1024,
+    ),
+    "sm120-2x5090-tp2": ZStepDeploymentProfile(
+        profile_id="sm120-2x5090-tp2",
+        gpu_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=2,
+        tp_size=2,
+        pp_size=1,
+        numa_nodes=1,
+        vram_per_gpu_mib=32607,
+        interconnect="pcie_pxb_single_numa",
+        max_single_pxb_bytes=128 * 1024 * 1024,
+        max_pp1_pxb_bytes=160 * 1024 * 1024,
+        max_pp2_pxb_bytes=256 * 1024 * 1024,
+    ),
+    "sm120-4x5090-tp4": ZStepDeploymentProfile(
+        profile_id="sm120-4x5090-tp4",
+        gpu_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=4,
+        tp_size=4,
+        pp_size=1,
+        numa_nodes=1,
+        vram_per_gpu_mib=32607,
+        interconnect="pcie_pxb_single_numa",
+        max_single_pxb_bytes=128 * 1024 * 1024,
+        max_pp1_pxb_bytes=160 * 1024 * 1024,
+        max_pp2_pxb_bytes=256 * 1024 * 1024,
+    ),
     "sm120-8x5090-tp8": ZStepDeploymentProfile(
         profile_id="sm120-8x5090-tp8",
         gpu_name="NVIDIA GeForce RTX 5090",
@@ -285,6 +365,38 @@ BUILTIN_HARDWARE_PROFILES: dict[str, ZStepDeploymentProfile] = {
         numa_nodes=2,
         vram_per_gpu_mib=32607,
         interconnect="pcie_pxb_dual_numa",
+        max_single_pxb_bytes=128 * 1024 * 1024,
+        max_pp1_pxb_bytes=160 * 1024 * 1024,
+        max_pp2_pxb_bytes=256 * 1024 * 1024,
+    ),
+    "sm120-8x5090-pp2tp4": ZStepDeploymentProfile(
+        profile_id="sm120-8x5090-pp2tp4",
+        gpu_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=8,
+        tp_size=4,
+        pp_size=2,
+        numa_nodes=2,
+        vram_per_gpu_mib=32607,
+        interconnect="pcie_pxb_dual_numa",
+        decode_pipeline_1f1b=True,
+        max_single_pxb_bytes=128 * 1024 * 1024,
+        max_pp1_pxb_bytes=160 * 1024 * 1024,
+        max_pp2_pxb_bytes=256 * 1024 * 1024,
+    ),
+    "sm120-8x5090-dp2tp4": ZStepDeploymentProfile(
+        profile_id="sm120-8x5090-dp2tp4",
+        gpu_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        compute_capability="12.0",
+        world_size=8,
+        dp_size=2,
+        tp_size=4,
+        pp_size=1,
+        numa_nodes=2,
+        vram_per_gpu_mib=32607,
+        interconnect="pcie_pxb_single_numa",
         max_single_pxb_bytes=128 * 1024 * 1024,
         max_pp1_pxb_bytes=160 * 1024 * 1024,
         max_pp2_pxb_bytes=256 * 1024 * 1024,
@@ -457,8 +569,13 @@ def infer_hardware_profile_from_probe(
     has_sys = "\tSYS" in topo_text or " SYS " in topo_text
     has_pxb = "\tPXB" in topo_text or " PXB " in topo_text
 
-    if has_nvlink:
-        interconnect: Literal["pcie_pxb_dual_numa", "pcie_pxb_single_numa", "nvswitch", "pcie_sys"] = "nvswitch"
+    if world_size == 1:
+        interconnect: Literal["pcie_pxb_dual_numa", "pcie_pxb_single_numa", "nvswitch", "pcie_sys"] = (
+            "pcie_pxb_single_numa"
+        )
+        numa_nodes = 1
+    elif has_nvlink:
+        interconnect = "nvswitch"
         numa_nodes = 2 if has_sys else 1
     elif has_pxb and has_sys:
         interconnect = "pcie_pxb_dual_numa"

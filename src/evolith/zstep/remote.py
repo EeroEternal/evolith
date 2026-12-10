@@ -148,7 +148,7 @@ class ZStepRemoteRunner:
     def _expected_gpu_ids(self) -> list[str]:
         raw = self.task.gpu_devices.strip()
         hw = self.task.resolved_hardware_profile()
-        if self._is_ascend() and raw == "0,1,2,3,4,5,6,7" and hw.world_size != 8:
+        if raw == "0,1,2,3,4,5,6,7" and hw.world_size != 8:
             return [str(i) for i in range(hw.world_size)]
         ids = [tok.strip() for tok in raw.split(",") if tok.strip()]
         return ids or [str(i) for i in range(hw.world_size)]
@@ -451,7 +451,8 @@ fi"""
     def _docker_gpus_spec(self) -> str:
         # Docker's `--gpus` uses CSV key=val parsing; comma-separated device IDs
         # must carry literal inner double quotes (`"device=0,1,..."`).
-        return shlex.quote(f'"device={self.task.gpu_devices}"')
+        device_csv = ",".join(self._expected_gpu_ids())
+        return shlex.quote(f'"device={device_csv}"')
 
     def _docker_device_args(self) -> str:
         if self._is_ascend():
@@ -529,7 +530,8 @@ fi"""
             f"--num-kv-pages {self.task.num_kv_pages} "
             f"--max-step-tokens {self.task.max_step_tokens} "
             f"--max-decoder-rows {self.task.max_step_tokens} "
-            f"--max-pages-per-seq {self.task.max_pages_per_seq} --ready-timeout-secs 900 --step-timeout-secs 180"
+            f"--max-pages-per-seq {self.task.max_pages_per_seq} --ready-timeout-secs 900 --step-timeout-secs 180 "
+            f"--heartbeat-timeout-ms {self.task.heartbeat_timeout_ms}"
         )
         from evolith.core.topology import PrecisionTrack
 
