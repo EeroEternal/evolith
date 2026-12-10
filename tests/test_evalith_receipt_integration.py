@@ -1,0 +1,248 @@
+"""Integration tests for Evolith consuming Evalith Receipt v1 (`evalith.receipt.v1`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from evolith.cli import app
+from evolith.core.evalith_receipt import (
+    EvalithColdJitFinding,
+    EvalithEngineFingerprint,
+    EvalithGateCaseResult,
+    EvalithGateSuiteResult,
+    EvalithReceiptV1,
+    EvalithRegressionPolicy,
+    EvalithScenarioMetrics,
+    EvalithVerdictStatus,
+    adjudicate_evalith_receipt,
+    load_evalith_receipt,
+)
+from evolith.zstep.archive import ZStepArchive
+from evolith.zstep.evalith_bridge import ingest_evalith_receipt_into_archive
+from evolith.zstep.task import CandidateStatus
+
+_SAMPLE_ZSTEP_PATCH = b"""diff --git a/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py b/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
+--- a/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
++++ b/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
+@@ -1,2 +1,2 @@
+-BLOCK_V = 64
++BLOCK_V = 32
+"""
+
+
+def _receipt(
+    *,
+    run_id: str,
+    version: str,
+    tps: float,
+    ttft: float,
+    tpot: float,
+    gate_passed: bool = True,
+    cold_jit: bool = False,
+    notes: str = "",
+) -> EvalithReceiptV1:
+    return EvalithReceiptV1(
+        run_id=run_id,
+        created_at_utc="2026-12-10T09:00:00+00:00",
+        suite_id="qwen4_plan1_plan2",
+        fingerprint=EvalithEngineFingerprint(
+            engine="zstep",
+            version=version,
+            model="Qwen/Qwen4-35B-A3B",
+            hardware="ppu-zw810e",
+            tp_size=2,
+        ),
+        gates=EvalithGateSuiteResult(
+            passed=gate_passed,
+            cases=[
+                EvalithGateCaseResult(
+                    case_id="needle_4k_repeated_cold",
+                    kind="needle_repeated_cold",
+                    passed=gate_passed,
+                    prompt_tokens=4822,
+                    cached_tokens=0,
+                    reason="" if gate_passed else "missing '739184'",
+                )
+            ],
+            failed_case_ids=[] if gate_passed else ["needle_4k_repeated_cold"],
+        ),
+        scenarios=[
+            EvalithScenarioMetrics(
+                scenario_id="p1_32k_0pct_c16",
+                title="Plan1 32K / 0% / C16",
+                num_requests=16,
+                completed_requests=16,
+                avg_input_tokens=32648.0,
+                avg_cached_tokens=0.0,
+                total_output_tokens=16384,
+                ttft_mean_ms=ttft,
+                ttft_p50_ms=ttft,
+                ttft_p90_ms=ttft,
+                ttft_p99_ms=ttft,
+                tpot_mean_ms=tpot,
+                tpot_p90_ms=tpot,
+                tpot_p99_ms=tpot,
+                itl_p99_ms=tpot,
+                output_tps=tps,
+                wall_s=40.0,
+                completion_rate=1.0,
+            )
+        ],
+        cold_jit_findings=(
+            [
+                EvalithColdJitFinding(
+                    scenario_id="p1_8k_0pct_c31",
+                    cold_ttft_ms=8941.8,
+                    warm_ttft_ms=5126.5,
+                    ratio=1.74,
+                    message="Cold pass TTFT was 1.74x slower than warm pass.",
+                )
+            ]
+            if cold_jit
+            else []
+        ),
+        notes=notes,
+    )
+
+
+def test_evalith_receipt_load_enforces_privacy(tmp_path: Path) -> None:
+    ip = ".".join(["10", "255", "0", "42"])
+    dirty = _receipt(run_id="priv1", version="dev", tps=300.0, ttft=1000.0, tpot=10.0, notes=f"host {ip}")
+    p = tmp_path / "dirty.json"
+    p.write_text(dirty.model_dump_json(), encoding="utf-8")
+    with pytest.raises(ValueError, match="Evolith-Evalith-Priv-01"):
+        load_evalith_receipt(p, enforce_privacy=True)
+
+    clean = _receipt(run_id="clean1", version="v1.6.5", tps=373.1, ttft=16970.8, tpot=25.39)
+    p2 = tmp_path / "clean.json"
+    p2.write_text(clean.model_dump_json(), encoding="utf-8")
+    loaded = load_evalith_receipt(p2, enforce_privacy=True)
+    assert loaded.schema_version == "evalith.receipt.v1"
+    assert loaded.run_id == "clean1"
+
+
+def test_ingest_accepted_updates_archive_incumbent_and_dual_engine_patches(tmp_path: Path) -> None:
+    inc = _receipt(run_id="inc1", version="v1.6.4", tps=204.5, ttft=37833.0, tpot=39.91)
+    cand = _receipt(
+        run_id="cand1",
+        version="v1.6.5",
+        tps=373.1,
+        ttft=16970.8,
+        tpot=25.39,
+        cold_jit=True,
+    )
+    comp = _receipt(run_id="comp1", version="vllm-0.34", tps=316.3, ttft=20892.0, tpot=27.06)
+
+    db_path = tmp_path / "archive.sqlite"
+    ev_root = tmp_path / "evidence"
+    with ZStepArchive(db_path) as archive:
+        res = ingest_evalith_receipt_into_archive(
+            archive,
+            cand,
+            evidence_root=ev_root,
+            incumbent=inc,
+            competitor=comp,
+            patch_bytes=_SAMPLE_ZSTEP_PATCH,
+            hypothesis="Block-16 IEEE WY + arbitrary misaligned APC saver",
+            auto_sync_engines=False,
+        )
+        assert res.verdict.status == EvalithVerdictStatus.ACCEPTED
+        assert res.archive_status == CandidateStatus.ACCEPTED.value
+        assert res.verdict.geomean_gain > 0.8
+        assert len(res.verdict.cold_jit_warnings) == 1
+        assert Path(res.zstep_patch_path).is_file()
+        assert Path(res.xengine_patch_path).is_file()
+        assert "xengine_worker" in Path(res.xengine_patch_path).read_text(encoding="utf-8")
+
+        row = archive.get_candidate(res.candidate_id)
+        assert row["status"] == CandidateStatus.ACCEPTED.value
+        assert row["origin"] == "evalith"
+        current_inc = archive.current_incumbent()
+        assert current_inc is not None and current_inc["candidate_id"] == res.candidate_id
+
+
+def test_ingest_rejected_on_gate_failure_preserves_append_only_lineage(tmp_path: Path) -> None:
+    inc = _receipt(run_id="inc1", version="v1.6.4", tps=204.5, ttft=37833.0, tpot=39.91)
+    # Even +150% faster TPS must be REJECTED if repeated-key needle gate fails.
+    bad_gate = _receipt(
+        run_id="neumann-bad",
+        version="bad",
+        tps=510.0,
+        ttft=9000.0,
+        tpot=15.0,
+        gate_passed=False,
+    )
+    regressed = _receipt(
+        run_id="reg-bad",
+        version="reg",
+        tps=180.0,
+        ttft=42000.0,
+        tpot=44.0,
+        gate_passed=True,
+    )
+
+    db_path = tmp_path / "archive.sqlite"
+    ev_root = tmp_path / "evidence"
+    with ZStepArchive(db_path) as archive:
+        res_gate = ingest_evalith_receipt_into_archive(
+            archive,
+            bad_gate,
+            evidence_root=ev_root,
+            incumbent=inc,
+            patch_bytes=_SAMPLE_ZSTEP_PATCH,
+            auto_sync_engines=False,
+        )
+        assert res_gate.verdict.status == EvalithVerdictStatus.REJECTED
+        assert res_gate.archive_status == CandidateStatus.VERIFY_REJECTED.value
+        assert res_gate.zstep_patch_path == ""
+        assert "needle_4k_repeated_cold" in res_gate.verdict.failure_summary()
+
+        res_reg = ingest_evalith_receipt_into_archive(
+            archive,
+            regressed,
+            evidence_root=ev_root,
+            incumbent=inc,
+            policy=EvalithRegressionPolicy(max_tps_regression_pct=3.0),
+            auto_sync_engines=False,
+        )
+        assert res_reg.verdict.status == EvalithVerdictStatus.REJECTED
+        assert archive.current_incumbent() is None
+        mem = archive.compressed_lineage_memory()
+        assert "needle_4k_repeated_cold" in mem
+
+
+def test_evalith_ingest_cli_end_to_end(tmp_path: Path) -> None:
+    inc = _receipt(run_id="inc_cli", version="v1.6.4", tps=204.5, ttft=37833.0, tpot=39.91)
+    cand = _receipt(run_id="cand_cli", version="v1.6.5", tps=373.1, ttft=16970.8, tpot=25.39)
+    inc_p = tmp_path / "inc.json"
+    cand_p = tmp_path / "cand.json"
+    patch_p = tmp_path / "cand.patch"
+    inc_p.write_text(inc.model_dump_json(), encoding="utf-8")
+    cand_p.write_text(cand.model_dump_json(), encoding="utf-8")
+    patch_p.write_bytes(_SAMPLE_ZSTEP_PATCH)
+
+    v = adjudicate_evalith_receipt(cand, incumbent=inc)
+    assert v.status == EvalithVerdictStatus.ACCEPTED
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "evalith-ingest",
+            str(cand_p),
+            "--incumbent",
+            str(inc_p),
+            "--patch",
+            str(patch_p),
+            "--archive-db",
+            str(tmp_path / "db.sqlite"),
+            "--evidence-root",
+            str(tmp_path / "ev"),
+            "--no-auto-sync-engines",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert '"ACCEPTED"' in res.output

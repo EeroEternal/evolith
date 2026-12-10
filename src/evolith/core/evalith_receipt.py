@@ -1,0 +1,347 @@
+"""Evalith Receipt v1 (`evalith.receipt.v1`) consumer contract, adjudicator, and CLI bridge.
+
+Decouples Evolith (the optimizer) from Evalith (the independent evaluator) via the
+frozen `evalith.receipt.v1` JSON wire contract without requiring torch/CUDA or tight
+Python-level coupling.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import shutil
+import subprocess
+from enum import Enum
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from evolith.core.knowledge import scan_privacy_leaks
+
+
+class EvalithVerdictStatus(str, Enum):
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
+class EvalithEngineFingerprint(BaseModel):
+    engine: str = Field(min_length=1)
+    version: str = "unknown"
+    model: str = Field(min_length=1)
+    hardware: str = "unknown"
+    tp_size: int = Field(default=1, ge=1)
+    extra_flags: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+
+class EvalithGateCaseResult(BaseModel):
+    case_id: str
+    kind: str
+    passed: bool
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    elapsed_s: float = 0.0
+    reason: str = ""
+    sample_excerpt: str = ""
+
+
+class EvalithGateSuiteResult(BaseModel):
+    passed: bool
+    cases: list[EvalithGateCaseResult] = Field(default_factory=list)
+    failed_case_ids: list[str] = Field(default_factory=list)
+
+
+class EvalithScenarioMetrics(BaseModel):
+    scenario_id: str
+    title: str
+    num_requests: int
+    completed_requests: int
+    avg_input_tokens: float
+    avg_cached_tokens: float
+    total_output_tokens: int
+    ttft_mean_ms: float
+    ttft_p50_ms: float
+    ttft_p90_ms: float
+    ttft_p99_ms: float
+    tpot_mean_ms: float
+    tpot_p90_ms: float
+    tpot_p99_ms: float
+    itl_p99_ms: float
+    output_tps: float
+    wall_s: float
+    completion_rate: float
+
+
+class EvalithColdJitFinding(BaseModel):
+    scenario_id: str
+    cold_ttft_ms: float
+    warm_ttft_ms: float
+    ratio: float
+    message: str
+
+
+class EvalithReceiptV1(BaseModel):
+    """Frozen `evalith.receipt.v1` wire contract produced by external Evalith runs."""
+
+    schema_version: Literal["evalith.receipt.v1"] = "evalith.receipt.v1"
+    evalith_version: str = "0.1.0"
+    run_id: str
+    created_at_utc: str = ""
+    suite_id: str
+    fingerprint: EvalithEngineFingerprint
+    gates: EvalithGateSuiteResult
+    scenarios: list[EvalithScenarioMetrics] = Field(default_factory=list)
+    cold_jit_findings: list[EvalithColdJitFinding] = Field(default_factory=list)
+    notes: str = ""
+
+    def scenario_map(self) -> dict[str, EvalithScenarioMetrics]:
+        return {s.scenario_id: s for s in self.scenarios}
+
+    def contract_sha256(self) -> str:
+        payload = f"{self.schema_version}:{self.evalith_version}:{self.suite_id}:{self.fingerprint.model}:{self.fingerprint.hardware}:tp={self.fingerprint.tp_size}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class EvalithRegressionPolicy(BaseModel):
+    max_tps_regression_pct: float = Field(default=3.0, ge=0.0)
+    max_ttft_regression_pct: float = Field(default=5.0, ge=0.0)
+    max_tpot_regression_pct: float = Field(default=5.0, ge=0.0)
+    min_weighted_tps_gain_pct: float = Field(default=1.0, ge=0.0)
+    min_completion_rate: float = Field(default=0.99, gt=0.0, le=1.0)
+    require_gates_pass: bool = True
+
+
+class EvalithScenarioDelta(BaseModel):
+    scenario_id: str
+    title: str
+    candidate_ttft_ms: float
+    candidate_tpot_ms: float
+    candidate_tps: float
+    incumbent_ttft_ms: float | None = None
+    incumbent_tpot_ms: float | None = None
+    incumbent_tps: float | None = None
+    vs_incumbent_ttft_pct: float | None = None
+    vs_incumbent_tpot_pct: float | None = None
+    vs_incumbent_tps_pct: float | None = None
+    competitor_ttft_ms: float | None = None
+    competitor_tpot_ms: float | None = None
+    competitor_tps: float | None = None
+    vs_competitor_tps_pct: float | None = None
+    regressed: bool = False
+    regression_reasons: list[str] = Field(default_factory=list)
+
+
+class EvalithVerdictV1(BaseModel):
+    """Evolith admission decision derived strictly from verified Evalith Receipt v1 artifacts."""
+
+    schema_version: Literal["evalith.verdict.v1"] = "evalith.verdict.v1"
+    status: EvalithVerdictStatus
+    geomean_gain: float = 0.0
+    weighted_tps_gain_pct: float | None = None
+    gates_passed: bool
+    reasons: list[str] = Field(default_factory=list)
+    cold_jit_warnings: list[EvalithColdJitFinding] = Field(default_factory=list)
+    deltas: list[EvalithScenarioDelta] = Field(default_factory=list)
+
+    def metric_delta_summary(self) -> str:
+        parts: list[str] = []
+        if self.weighted_tps_gain_pct is not None:
+            parts.append(f"tps={self.weighted_tps_gain_pct:+.2f}%")
+        if self.geomean_gain != 0.0:
+            parts.append(f"geomean={self.geomean_gain:+.2%}")
+        if self.cold_jit_warnings:
+            parts.append(f"cold_jit={len(self.cold_jit_warnings)}")
+        return ", ".join(parts) if parts else self.status.value
+
+    def failure_summary(self) -> str:
+        if self.status == EvalithVerdictStatus.ACCEPTED:
+            return ""
+        return "; ".join(self.reasons) if self.reasons else f"evalith status={self.status.value}"
+
+
+def _pct_change(new: float, old: float | None) -> float | None:
+    if old is None or old <= 0.0:
+        return None
+    return round(((new - old) / old) * 100.0, 2)
+
+
+def load_evalith_receipt(path: Path, *, enforce_privacy: bool = True) -> EvalithReceiptV1:
+    """Load, schema-validate, and optionally privacy-scan an `evalith.receipt.v1` JSON file."""
+    raw = path.read_text(encoding="utf-8")
+    if enforce_privacy:
+        leaks = scan_privacy_leaks(raw, str(path))
+        if leaks:
+            raise ValueError(
+                "[Evolith-Evalith-Priv-01] Unsanitized Evalith receipt rejected | "
+                f"violations: {'; '.join(leaks)} | "
+                "Fix: scrub receipt via `evalith scrub-check` before ingesting into Evolith."
+            )
+    return EvalithReceiptV1.model_validate_json(raw)
+
+
+def adjudicate_evalith_receipt(
+    candidate: EvalithReceiptV1,
+    *,
+    incumbent: EvalithReceiptV1 | None = None,
+    competitor: EvalithReceiptV1 | None = None,
+    policy: EvalithRegressionPolicy | None = None,
+    scenario_weights: dict[str, float] | None = None,
+) -> EvalithVerdictV1:
+    """Adjudicate a candidate ReceiptV1 against incumbent/competitor under Evolith rules."""
+    pol = policy or EvalithRegressionPolicy()
+    weights = scenario_weights or {}
+    inc_map = incumbent.scenario_map() if incumbent is not None else {}
+    comp_map = competitor.scenario_map() if competitor is not None else {}
+
+    reasons: list[str] = []
+    deltas: list[EvalithScenarioDelta] = []
+    any_regression = False
+
+    if pol.require_gates_pass and not candidate.gates.passed:
+        reasons.append(
+            f"Evalith correctness/APC gate failed: {', '.join(candidate.gates.failed_case_ids)}"
+        )
+
+    weighted_num = 0.0
+    weighted_den = 0.0
+    tps_ratios: list[float] = []
+
+    for sc in candidate.scenarios:
+        inc = inc_map.get(sc.scenario_id)
+        comp = comp_map.get(sc.scenario_id)
+
+        inc_ttft_pct = _pct_change(sc.ttft_mean_ms, inc.ttft_mean_ms if inc else None)
+        inc_tpot_pct = _pct_change(sc.tpot_mean_ms, inc.tpot_mean_ms if inc else None)
+        inc_tps_pct = _pct_change(sc.output_tps, inc.output_tps if inc else None)
+        comp_tps_pct = _pct_change(sc.output_tps, comp.output_tps if comp else None)
+
+        reg_reasons: list[str] = []
+        if sc.completion_rate < pol.min_completion_rate:
+            reg_reasons.append(
+                f"completion_rate={sc.completion_rate:.3f} < {pol.min_completion_rate:.3f}"
+            )
+        if inc_tps_pct is not None and inc_tps_pct < -pol.max_tps_regression_pct:
+            reg_reasons.append(
+                f"TPS regressed {inc_tps_pct:+.2f}% (limit -{pol.max_tps_regression_pct:.1f}%)"
+            )
+        if inc_ttft_pct is not None and inc_ttft_pct > pol.max_ttft_regression_pct:
+            reg_reasons.append(
+                f"TTFT regressed {inc_ttft_pct:+.2f}% (limit +{pol.max_ttft_regression_pct:.1f}%)"
+            )
+        if inc_tpot_pct is not None and inc_tpot_pct > pol.max_tpot_regression_pct:
+            reg_reasons.append(
+                f"TPOT regressed {inc_tpot_pct:+.2f}% (limit +{pol.max_tpot_regression_pct:.1f}%)"
+            )
+
+        if reg_reasons:
+            any_regression = True
+            reasons.append(f"{sc.scenario_id}: {'; '.join(reg_reasons)}")
+
+        if inc is not None and inc.output_tps > 0.0 and sc.output_tps > 0.0:
+            w = weights.get(sc.scenario_id, 1.0)
+            if inc_tps_pct is not None:
+                weighted_num += w * inc_tps_pct
+                weighted_den += w
+            tps_ratios.append(sc.output_tps / inc.output_tps)
+
+        deltas.append(
+            EvalithScenarioDelta(
+                scenario_id=sc.scenario_id,
+                title=sc.title,
+                candidate_ttft_ms=sc.ttft_mean_ms,
+                candidate_tpot_ms=sc.tpot_mean_ms,
+                candidate_tps=sc.output_tps,
+                incumbent_ttft_ms=inc.ttft_mean_ms if inc else None,
+                incumbent_tpot_ms=inc.tpot_mean_ms if inc else None,
+                incumbent_tps=inc.output_tps if inc else None,
+                vs_incumbent_ttft_pct=inc_ttft_pct,
+                vs_incumbent_tpot_pct=inc_tpot_pct,
+                vs_incumbent_tps_pct=inc_tps_pct,
+                competitor_ttft_ms=comp.ttft_mean_ms if comp else None,
+                competitor_tpot_ms=comp.tpot_mean_ms if comp else None,
+                competitor_tps=comp.output_tps if comp else None,
+                vs_competitor_tps_pct=comp_tps_pct,
+                regressed=bool(reg_reasons),
+                regression_reasons=reg_reasons,
+            )
+        )
+
+    weighted_tps_gain = (
+        round(weighted_num / weighted_den, 2) if weighted_den > 0.0 else None
+    )
+    geomean_gain = (
+        round(math.exp(sum(math.log(r) for r in tps_ratios) / len(tps_ratios)) - 1.0, 4)
+        if tps_ratios
+        else 0.0
+    )
+
+    if (pol.require_gates_pass and not candidate.gates.passed) or any_regression:
+        status = EvalithVerdictStatus.REJECTED
+    elif incumbent is None:
+        status = (
+            EvalithVerdictStatus.ACCEPTED
+            if candidate.gates.passed
+            else EvalithVerdictStatus.REJECTED
+        )
+        if not reasons:
+            reasons.append("Gates passed; accepted without incumbent baseline.")
+    elif weighted_tps_gain is None:
+        status = EvalithVerdictStatus.INCONCLUSIVE
+        reasons.append("No overlapping scenarios between candidate and incumbent receipts.")
+    elif weighted_tps_gain >= pol.min_weighted_tps_gain_pct:
+        status = EvalithVerdictStatus.ACCEPTED
+        reasons.append(
+            f"Weighted TPS gain {weighted_tps_gain:+.2f}% (geomean {geomean_gain:+.2%}) "
+            "with zero regressions and 100% Evalith gate pass."
+        )
+    else:
+        status = EvalithVerdictStatus.REJECTED
+        reasons.append(
+            f"Weighted TPS gain {weighted_tps_gain:+.2f}% < required {pol.min_weighted_tps_gain_pct:.1f}%."
+        )
+
+    return EvalithVerdictV1(
+        status=status,
+        geomean_gain=geomean_gain,
+        weighted_tps_gain_pct=weighted_tps_gain,
+        gates_passed=candidate.gates.passed,
+        reasons=reasons,
+        cold_jit_warnings=list(candidate.cold_jit_findings),
+        deltas=deltas,
+    )
+
+
+def resolve_evalith_executable(evalith_bin: str = "evalith") -> str:
+    """Resolve the `evalith` CLI binary path or raise actionable installation guidance."""
+    resolved = shutil.which(evalith_bin)
+    if resolved is None:
+        raise FileNotFoundError(
+            f"[Evolith-Evalith-CLI-01] `{evalith_bin}` binary not found in PATH | "
+            "why: Evolith delegates live benchmarking to the standalone Evalith judge | "
+            "Fix: install Evalith (`pip install -e ~/github/evalith`) or pass --evalith-bin."
+        )
+    return resolved
+
+
+def run_evalith_subprocess(
+    args: list[str],
+    *,
+    receipt_out: Path,
+    evalith_bin: str = "evalith",
+    timeout_s: int = 3600,
+) -> tuple[int, str, EvalithReceiptV1 | None]:
+    """Execute `evalith <args>` and load the resulting ReceiptV1 if written."""
+    exe = resolve_evalith_executable(evalith_bin)
+    cmd = [exe, *args]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    output = (proc.stdout + "\n" + proc.stderr).strip()
+    receipt = load_evalith_receipt(receipt_out) if receipt_out.is_file() else None
+    return proc.returncode, output, receipt
