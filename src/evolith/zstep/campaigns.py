@@ -322,11 +322,11 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
     ),
     CampaignSpec(
         campaign_id="t2-6-qwen4-sm120-mtp-qsa",
-        aliases=("t2-6", "qwen4-sm120", "qwen4-6000d"),
+        aliases=("t2-6", "qwen4-sm120", "qwen4-6000d", "qwen4-5090"),
         priority_rank="T2-6",
-        title="Qwen4-35B-A3B SM120 TP=8 HC/PLE Fusion, QSA Sparse Decode & MTP Verify Graph",
+        title="Qwen4-35B-A3B SM120 Single/Multi-GPU (TP=1/2/4/8, DP=2xTP=4) HC/PLE Fusion, QSA & MTP Verify Graph",
         plane=EvolutionPlane.L1_KERNEL,
-        expected_gain="1.8x ~ 3.2x MTP speculative decode & long-context QSA throughput on 8x RTX 6000D",
+        expected_gain="1.8x ~ 3.2x MTP speculative decode & long-context QSA throughput on SM120 (RTX 6000D / RTX 5090)",
         primary_niche_key="(plane=l1_kernel,focus=qwen4_sm120_mtp_qsa_and_hc)",
         allowed_roots=(
             "worker/zstep_worker/models/qwen4_sm120.py",
@@ -339,21 +339,23 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
         complexity_free_lines=180,
         max_changed_lines=380,
         blueprint=(
-            "[Active Campaign T2-6 Blueprint — Qwen4-35B-A3B SM120 TP=8 & MTP Evolution]\n"
-            "  - Verified Invariants on 8x NVIDIA RTX 6000D (SM120, TP=8 BF16 + 1-Layer QSA MTP):\n"
+            "[Active Campaign T2-6 Blueprint — Qwen4-35B-A3B SM120 Single/Multi-GPU & MTP Evolution]\n"
+            "  - Verified Invariants on SM120 (RTX 6000D 84 GiB / RTX 5090 32 GiB; TP=1/2/4/8 & DP=2xTP=4 + 1-Layer QSA MTP):\n"
             "    1. 4-Stream Hyper-Connection Rounding: fuse `combine_and_mix_norm` across layers 1..38 "
             "(never across layer 0 -> layer 1 PLE!), rounding post-combine `hyper` to BF16 BEFORE "
             "computing `GroupedGemmaRMSNorm` variance.\n"
             "    2. PLE Layer 1 (`16` n-gram heads, `9`-frame dilated conv1d): clamp `t2` to `eos_id` "
-            "iff `prev1 == eos_id` (never on current `t0`), keep TP=8 vocab-sharded lookup + `shm_v5_pxb` "
-            "AllReduce inside decode/verify CUDA Graphs, and commit intermediate verify snapshots in O(1).\n"
+            "iff `prev1 == eos_id` (never on current `t0`), enable host-offloaded PLE (`ZSTEP_QWEN4_PLE_OFFLOAD=on`) "
+            "for single-GPU `TP=1`, keep vocab-sharded lookup + `shm_v5_pxb` AllReduce inside decode/verify CUDA Graphs "
+            "for `TP=2/4/8`, and commit intermediate verify snapshots in O(1).\n"
             "    3. GDN Sigmoid Output Gate: use `output_gate_type='sigmoid'` (`normed * sigmoid(z)`) in "
             "SM120 cluster-2 / vhead512 / prefill CUDA kernels with FP32 `[4, 128, 128]` `[V, K]` state.\n"
             "    4. QSA Block-4 Sparse Attention & MTP (`K=3 -> W=4`): dense exact fast-path for `L <= 2051`, "
             "Block-4 mean -> BF16 -> GemmaRMSNorm(128) -> RoPE(4*b) + ReLU Top-512 + open tail for `L > 2051`, "
             "ungrouped full-8192 `GemmaRMSNorm` on `mtp.pre_fc_norm_hidden`, and GPU-only verify rollback.\n"
-            "    5. Sampling Orthogonality: keep decode & verify CUDA Graphs active when `temperature > 0` "
-            "or structured/tool constraints are active; run `sample_tp8_logits` post-replay."
+            "    5. RTX 5090 32 GiB VRAM Budget & Sampling Orthogonality: bound PXB scratch (`<=128/160 MiB`) and "
+            "KV pages (`qwen4-5090-tp1` / `qwen4-5090-multi`); keep decode & verify CUDA Graphs active when "
+            "`temperature > 0` or structured/tool constraints are active; run `sample_tp8_logits` post-replay."
         ),
         target_bottlenecks=(
             "qwen4_sm120_hc_ple",

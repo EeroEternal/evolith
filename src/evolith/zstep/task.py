@@ -194,6 +194,7 @@ class ZStepRSITask(BaseModel):
     num_kv_pages: int = Field(default=2560, ge=64)
     max_pages_per_seq: int = Field(default=256, ge=16)
     max_step_tokens: int = Field(default=4096, ge=192)
+    heartbeat_timeout_ms: int = Field(default=120_000, ge=1000)
     worker_env_overrides: dict[str, str] = Field(default_factory=dict)
     keep_remote_stage: bool = False
     enable_cuda_init_slot: bool = False
