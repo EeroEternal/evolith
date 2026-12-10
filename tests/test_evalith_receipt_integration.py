@@ -13,6 +13,7 @@ from evolith.core.evalith_receipt import (
     EvalithEngineFingerprint,
     EvalithGateCaseResult,
     EvalithGateSuiteResult,
+    EvalithLogprobDriftResult,
     EvalithReceiptV1,
     EvalithRegressionPolicy,
     EvalithScenarioMetrics,
@@ -212,6 +213,41 @@ def test_ingest_rejected_on_gate_failure_preserves_append_only_lineage(tmp_path:
         assert archive.current_incumbent() is None
         mem = archive.compressed_lineage_memory()
         assert "needle_4k_repeated_cold" in mem
+
+
+def test_logprob_drift_failure_forces_rejected_even_when_gates_and_tps_pass(tmp_path: Path) -> None:
+    inc = _receipt(run_id="inc_lp", version="v1.6.5", tps=300.0, ttft=15000.0, tpot=20.0)
+    drifted = _receipt(run_id="fp8_drift", version="fp8-bad", tps=480.0, ttft=10000.0, tpot=13.0).model_copy(
+        update={
+            "logprob_drift": EvalithLogprobDriftResult(
+                passed=False,
+                num_prompts=4,
+                num_tokens_compared=128,
+                exact_top1_match_rate=0.72,
+                mean_js_divergence=0.065,
+                max_token_kl=0.58,
+                mean_abs_logprob_diff=0.41,
+                reason="mean_js_divergence=0.06500 > 0.02000",
+            )
+        }
+    )
+    verdict = adjudicate_evalith_receipt(drifted, incumbent=inc)
+    assert verdict.status == EvalithVerdictStatus.REJECTED
+    assert "logprob drift failed" in verdict.failure_summary()
+
+    with ZStepArchive(tmp_path / "lp_archive.sqlite") as archive:
+        ing = ingest_evalith_receipt_into_archive(
+            archive,
+            drifted,
+            evidence_root=tmp_path / "ev",
+            incumbent=inc,
+            patch_bytes=_SAMPLE_ZSTEP_PATCH,
+            auto_sync_engines=False,
+        )
+        assert ing.verdict.status == EvalithVerdictStatus.REJECTED
+        assert ing.archive_status == CandidateStatus.VERIFY_REJECTED.value
+        assert ing.zstep_patch_path == ""
+        assert "mean_js_divergence" in archive.compressed_lineage_memory()
 
 
 def test_evalith_ingest_cli_end_to_end(tmp_path: Path) -> None:
