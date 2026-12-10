@@ -82,11 +82,24 @@ class EvalithColdJitFinding(BaseModel):
     message: str
 
 
+class EvalithLogprobDriftResult(BaseModel):
+    """Token distribution drift metrics emitted by Evalith v0.2.0 `logprob-probe`."""
+
+    passed: bool
+    num_prompts: int = 0
+    num_tokens_compared: int = 0
+    exact_top1_match_rate: float = 1.0
+    mean_js_divergence: float = 0.0
+    max_token_kl: float = 0.0
+    mean_abs_logprob_diff: float = 0.0
+    reason: str = ""
+
+
 class EvalithReceiptV1(BaseModel):
     """Frozen `evalith.receipt.v1` wire contract produced by external Evalith runs."""
 
     schema_version: Literal["evalith.receipt.v1"] = "evalith.receipt.v1"
-    evalith_version: str = "0.1.0"
+    evalith_version: str = "0.2.0"
     run_id: str
     created_at_utc: str = ""
     suite_id: str
@@ -94,6 +107,7 @@ class EvalithReceiptV1(BaseModel):
     gates: EvalithGateSuiteResult
     scenarios: list[EvalithScenarioMetrics] = Field(default_factory=list)
     cold_jit_findings: list[EvalithColdJitFinding] = Field(default_factory=list)
+    logprob_drift: EvalithLogprobDriftResult | None = None
     notes: str = ""
 
     def scenario_map(self) -> dict[str, EvalithScenarioMetrics]:
@@ -111,6 +125,7 @@ class EvalithRegressionPolicy(BaseModel):
     min_weighted_tps_gain_pct: float = Field(default=1.0, ge=0.0)
     min_completion_rate: float = Field(default=0.99, gt=0.0, le=1.0)
     require_gates_pass: bool = True
+    require_logprob_drift_pass: bool = True
 
 
 class EvalithScenarioDelta(BaseModel):
@@ -203,6 +218,15 @@ def adjudicate_evalith_receipt(
         reasons.append(
             f"Evalith correctness/APC gate failed: {', '.join(candidate.gates.failed_case_ids)}"
         )
+    logprob_failed = (
+        pol.require_logprob_drift_pass
+        and candidate.logprob_drift is not None
+        and not candidate.logprob_drift.passed
+    )
+    if logprob_failed and candidate.logprob_drift is not None:
+        reasons.append(
+            f"Evalith logprob drift failed: {candidate.logprob_drift.reason or 'distribution drift exceeded threshold'}"
+        )
 
     weighted_num = 0.0
     weighted_den = 0.0
@@ -277,7 +301,7 @@ def adjudicate_evalith_receipt(
         else 0.0
     )
 
-    if (pol.require_gates_pass and not candidate.gates.passed) or any_regression:
+    if (pol.require_gates_pass and not candidate.gates.passed) or logprob_failed or any_regression:
         status = EvalithVerdictStatus.REJECTED
     elif incumbent is None:
         status = (
