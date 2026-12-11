@@ -86,7 +86,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         proposer: str = typer.Option(
             "kimi",
             "--proposer",
-            help="Proposer backend: 'kimi' (CLI agent) or 'openai' (self-hosted zstep/Nebula OpenAI endpoint).",
+            help="Proposer backend: 'kimi', 'agy' (Antigravity CLI), 'openai', or 'gemini'.",
         ),
         proposer_api_base: str | None = typer.Option(
             None,

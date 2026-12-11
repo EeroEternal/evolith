@@ -33,6 +33,7 @@ _ALLOWED_PROPOSER_ENV: frozenset[str] = frozenset(
         "XDG_DATA_HOME",
         "KIMI_BASE_URL",
         "KIMI_MODEL_NAME",
+        "AGY_ADC_AUTH",
     }
 )
 _PROPOSAL_JSON_RE = re.compile(r"EVOLITH_PROPOSAL_JSON\s*:\s*(\{.*\})")
@@ -135,6 +136,61 @@ class KimiCodeProposer:
         output = log_path.read_text(encoding="utf-8", errors="replace")
         if returncode:
             raise RuntimeError(f"Kimi proposer exited {returncode}")
+        return output
+
+
+class AgyCodeProposer:
+    """Headless Antigravity CLI (`agy -p`) proposer for autonomous ZStep RSI rounds."""
+
+    def __init__(self, task: ZStepRSITask, executable: str = "agy") -> None:
+        self.task = task
+        self.executable = executable
+
+    def _build_cmd(self, prompt: str) -> list[str]:
+        cmd = [
+            self.executable,
+            "-p",
+            prompt,
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "text",
+            "--print-timeout",
+            f"{self.task.local_timeout_sec}s",
+        ]
+        model = (self.task.proposer_model or "").strip()
+        if model and model != "DeepSeek-V4.1-Flash":
+            cmd.extend(["--model", model])
+        return cmd
+
+    def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
+        import signal
+
+        env = _build_safe_proposer_env()
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        log_path = evidence_dir / "proposer.log"
+        with log_path.open("w", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(
+                self._build_cmd(prompt),
+                cwd=candidate_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                text=True,
+            )
+            try:
+                returncode = proc.wait(timeout=self.task.local_timeout_sec + 30)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait(timeout=5)
+                raise
+        output = log_path.read_text(encoding="utf-8", errors="replace")
+        if returncode:
+            raise RuntimeError(f"Agy proposer exited {returncode}")
         return output
 
 
@@ -632,14 +688,16 @@ class GeminiProposer:
 
 def build_proposer(
     task: ZStepRSITask,
-) -> KimiCodeProposer | OpenAICompatibleProposer | GeminiProposer:
+) -> KimiCodeProposer | AgyCodeProposer | OpenAICompatibleProposer | GeminiProposer:
     backend = task.proposer_backend.strip().lower()
     if backend == "kimi":
         return KimiCodeProposer(task)
+    if backend == "agy":
+        return AgyCodeProposer(task)
     if backend == "openai":
         return OpenAICompatibleProposer(task)
     if backend == "gemini":
         return GeminiProposer(task)
     raise ValueError(
-        f"Unknown proposer_backend `{task.proposer_backend}`; expected 'kimi', 'openai', or 'gemini'"
+        f"Unknown proposer_backend `{task.proposer_backend}`; expected 'kimi', 'agy', 'openai', or 'gemini'"
     )
