@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from evolith.zstep.proposer import (
+    AgyCodeProposer,
     GeminiProposer,
     KimiCodeProposer,
     OpenAICompatibleProposer,
@@ -445,4 +446,38 @@ def test_apply_search_replace_multiple_blocks_under_single_file_header(tmp_path:
     count = apply_search_replace_blocks(tmp_path, response)
     assert count == 2
     assert py_file.read_text(encoding="utf-8") == "A = 10\nB = 2\nC = 30\n"
+
+
+def test_agy_code_proposer_builds_safe_headless_cmd_and_scrubs_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path('agy_inv.json').write_text(json.dumps({'args': sys.argv[1:], 'cf': os.environ.get('CF_EMAIL_API_TOKEN'), 'ssh': os.environ.get('SSHPASS')}))\n"
+        "print('EVOLITH_PROPOSAL_JSON: {\"hypothesis\": \"Agy opt\", \"niche_key\": \"(plane=l1_kernel)\", \"patch_summary\": \"ok\"}')\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("CF_EMAIL_API_TOKEN", "do-not-leak")
+    monkeypatch.setenv("SSHPASS", "do-not-leak")
+
+    task = make_task(tmp_path, proposer_backend="agy")
+    built = build_proposer(task)
+    assert isinstance(built, AgyCodeProposer)
+
+    cand_dir = tmp_path / "cand"
+    cand_dir.mkdir()
+    out = AgyCodeProposer(task, executable=str(fake_agy)).propose(cand_dir, "Optimize Qwen4", tmp_path / "ev-agy")
+    assert "Agy opt" in out
+    inv = json.loads((cand_dir / "agy_inv.json").read_text(encoding="utf-8"))
+    assert inv["args"][:4] == ["-p", "Optimize Qwen4", "--dangerously-skip-permissions", "--output-format"]
+    assert "--model" not in inv["args"]
+    assert inv["cf"] is None and inv["ssh"] is None
+
+    custom_task = make_task(tmp_path, proposer_backend="agy", proposer_model="gemini-4-neon")
+    custom_cmd = AgyCodeProposer(custom_task, executable=str(fake_agy))._build_cmd("Prompt")
+    assert "--model" in custom_cmd and "gemini-4-neon" in custom_cmd
 
