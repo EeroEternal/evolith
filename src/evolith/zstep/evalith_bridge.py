@@ -1,4 +1,4 @@
-"""Bridge connecting Evalith Receipt v1 judgments into Evolith ZStepArchive & dual-engine sync."""
+"""Bridge connecting Evalith Receipt v1 judgments into Evolith ZStepArchive, Trajectory v1, & Drive sync."""
 
 from __future__ import annotations
 
@@ -15,17 +15,24 @@ from evolith.core.evalith_receipt import (
     EvalithVerdictV1,
     adjudicate_evalith_receipt,
 )
+from evolith.core.trajectory import (
+    build_trajectory_record,
+    save_trajectory_record,
+)
 from evolith.models import EvolutionPlane
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.dual_engine_sync import (
     export_dual_engine_patches,
     sync_accepted_patch_to_worktree_branches,
 )
+from evolith.zstep.gdrive_sync import GDriveBenchmarkSync
 from evolith.zstep.task import CandidateStatus
+
+DEFAULT_EVOLITH_GDRIVE_FOLDER_ID = "1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0"
 
 
 class EvalithArchiveIngestion(BaseModel):
-    """Structured result of ingesting an Evalith Receipt v1 into Evolith lineage."""
+    """Structured result of ingesting an Evalith Receipt v1 into Evolith lineage & Trajectory v1."""
 
     candidate_id: str
     verdict: EvalithVerdictV1
@@ -33,10 +40,17 @@ class EvalithArchiveIngestion(BaseModel):
     evidence_dir: str
     receipt_path: str
     verdict_path: str
+    trajectory_path: str = ""
+    trajectory_ledger_path: str = ""
+    scalar_reward: float = 0.0
+    parent_candidate_id: str | None = None
     zstep_patch_path: str = ""
     xengine_patch_path: str = ""
     auto_synced_branches: list[str] = Field(default_factory=list)
     auto_sync_warning: str = ""
+    gdrive_folder_url: str = ""
+    gdrive_synced_files: list[str] = Field(default_factory=list)
+    gdrive_sync_warning: str = ""
 
 
 def _extract_patch_stats(patch_bytes: bytes) -> tuple[int, list[str]]:
@@ -68,13 +82,23 @@ def ingest_evalith_receipt_into_archive(
     candidate_id: str | None = None,
     patch_bytes: bytes = b"",
     hypothesis: str = "",
+    reasoning_trace: str = "",
+    bottleneck_summary: str = "",
+    file_contexts: dict[str, str] | None = None,
+    parent_candidate_id: str | None = None,
+    repair_of_failure: str = "",
     upstream_sha: str = "",
     plane: EvolutionPlane = EvolutionPlane.L1_KERNEL,
     auto_sync_engines: bool | None = None,
     zstep_repo: Path | None = None,
     xengine_repo: Path | None = None,
+    trajectory_ledger_path: Path | None = None,
+    sync_gdrive: bool = False,
+    gdrive_folder_id: str | None = None,
+    gdrive_campaign_folder: str = "evolith_evalith_trajectories",
+    gdrive_syncer: GDriveBenchmarkSync | None = None,
 ) -> EvalithArchiveIngestion:
-    """Adjudicate an Evalith ReceiptV1, archive lineage/evidence, and optionally sync dual engines."""
+    """Adjudicate ReceiptV1, archive lineage/TrajectoryV1, and optionally sync dual engines & Drive."""
     verdict = adjudicate_evalith_receipt(
         candidate,
         incumbent=incumbent,
@@ -105,14 +129,18 @@ def ingest_evalith_receipt_into_archive(
     ).hexdigest()[:16]
     fp = candidate.fingerprint
     niche_key = f"(plane={plane.value},hw={fp.hardware},tp={fp.tp_size},model={fp.model})"
-    parent_id = archive.current_parent(upstream_sha=upstream_sha or None)
+    resolved_parent = (
+        parent_candidate_id
+        if parent_candidate_id is not None
+        else archive.current_parent(upstream_sha=upstream_sha or None)
+    )
     generation = archive.next_generation()
     gate_sha = candidate.contract_sha256()
 
     archive.start_candidate(
         candidate_id=cid,
         generation=generation,
-        parent_id=parent_id,
+        parent_id=resolved_parent,
         patch=patch_bytes,
         source_hash=source_hash,
         plane=plane,
@@ -131,6 +159,7 @@ def ingest_evalith_receipt_into_archive(
     xengine_patch_path = ""
     auto_synced_branches: list[str] = []
     auto_sync_warning = ""
+    attempted_patch_path: Path | None = None
 
     if verdict.status == EvalithVerdictStatus.ACCEPTED:
         archive.accept_candidate(
@@ -191,6 +220,71 @@ def ingest_evalith_receipt_into_archive(
             metric_delta=verdict.metric_delta_summary(),
         )
         archive_status = CandidateStatus.VERIFY_REJECTED.value
+        if patch_bytes:
+            attempted_patch_path = ev_dir / "attempted.zstep.patch"
+            attempted_patch_path.write_bytes(patch_bytes)
+
+    # Always bind (State, Action, Receipt/Verdict, Parent) into trajectory.v1.json + trajectories.jsonl.
+    resolved_ledger = trajectory_ledger_path or (evidence_root.resolve() / "trajectories.jsonl")
+    traj = build_trajectory_record(
+        candidate_id=cid,
+        receipt=candidate,
+        verdict=verdict,
+        patch_bytes=patch_bytes,
+        changed_files=changed_files,
+        changed_lines=changed_lines,
+        hypothesis=hypothesis,
+        reasoning_trace=reasoning_trace,
+        bottleneck_summary=bottleneck_summary,
+        file_contexts=file_contexts,
+        upstream_sha=upstream_sha or fp.version,
+        plane=plane.value,
+        incumbent_run_id=incumbent.run_id if incumbent is not None else None,
+        competitor_run_id=competitor.run_id if competitor is not None else None,
+        parent_candidate_id=parent_candidate_id,
+        repair_of_failure=repair_of_failure,
+    )
+    traj_path = save_trajectory_record(
+        traj,
+        ev_dir,
+        ledger_path=resolved_ledger,
+        enforce_privacy=True,
+    )
+
+    gdrive_folder_url = ""
+    gdrive_synced_files: list[str] = []
+    gdrive_sync_warning = ""
+    if sync_gdrive or gdrive_syncer is not None:
+        try:
+            folder_id = (
+                gdrive_folder_id
+                or os.environ.get("EVOLITH_GDRIVE_FOLDER_ID", "").strip()
+                or DEFAULT_EVOLITH_GDRIVE_FOLDER_ID
+            )
+            syncer = gdrive_syncer or GDriveBenchmarkSync(folder_id)
+            patch_for_drive = (
+                Path(zstep_patch_path)
+                if zstep_patch_path
+                else attempted_patch_path
+            )
+            rep = syncer.sync_candidate_evidence(
+                candidate_id=cid,
+                evidence_dir=ev_dir,
+                campaign_folder_name=gdrive_campaign_folder,
+                patch_path=patch_for_drive,
+            )
+            campaign_id = syncer.ensure_subfolder(gdrive_campaign_folder, syncer.root_folder_id)
+            l_up, l_upd = syncer.sync_directory(
+                Path("/nonexistent"),
+                campaign_id,
+                extra_files=(resolved_ledger,),
+            )
+            gdrive_folder_url = rep.folder_url
+            gdrive_synced_files = sorted(
+                [*rep.uploaded_files, *rep.updated_files, *l_up, *l_upd]
+            )
+        except Exception as exc:
+            gdrive_sync_warning = str(exc)
 
     return EvalithArchiveIngestion(
         candidate_id=cid,
@@ -199,8 +293,15 @@ def ingest_evalith_receipt_into_archive(
         evidence_dir=str(ev_dir),
         receipt_path=str(cand_receipt_path),
         verdict_path=str(verdict_path),
+        trajectory_path=str(traj_path),
+        trajectory_ledger_path=str(resolved_ledger),
+        scalar_reward=traj.feedback.scalar_reward,
+        parent_candidate_id=parent_candidate_id,
         zstep_patch_path=zstep_patch_path,
         xengine_patch_path=xengine_patch_path,
         auto_synced_branches=auto_synced_branches,
         auto_sync_warning=auto_sync_warning,
+        gdrive_folder_url=gdrive_folder_url,
+        gdrive_synced_files=gdrive_synced_files,
+        gdrive_sync_warning=gdrive_sync_warning,
     )

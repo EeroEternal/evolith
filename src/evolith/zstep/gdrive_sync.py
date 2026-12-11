@@ -9,8 +9,9 @@ import subprocess
 import time
 from typing import Any, Callable
 
-_STATISTICAL_SUFFIXES = frozenset({".json", ".csv", ".tsv", ".md", ".patch", ".txt"})
+_STATISTICAL_SUFFIXES = frozenset({".json", ".jsonl", ".csv", ".tsv", ".md", ".patch", ".txt"})
 _TRANSIENT_MARKERS = (
+    "429",
     "500",
     "502",
     "503",
@@ -21,6 +22,7 @@ _TRANSIENT_MARKERS = (
     "connection reset",
     "temporarily unavailable",
     "rate limit",
+    "ratelimitexceeded",
     "quota exceeded",
 )
 
