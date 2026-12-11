@@ -82,16 +82,30 @@ class EvalithColdJitFinding(BaseModel):
     message: str
 
 
+class EvalithTelemetryAnomaly(BaseModel):
+    """Streaming telemetry defect flagged by Evalith v0.4.0 (e.g., TPOT_NEAR_ZERO)."""
+
+    scenario_id: str
+    code: Literal["TPOT_NEAR_ZERO", "TTFT_DOMINATES_WALL", "ZERO_OUTPUT_TOKENS"]
+    message: str
+    source: Literal["candidate", "incumbent", "competitor"] = "candidate"
+
+
 class EvalithLogprobDriftResult(BaseModel):
-    """Token distribution drift metrics emitted by Evalith v0.2.0 `logprob-probe`."""
+    """Token distribution drift metrics emitted by Evalith `logprob-probe`."""
 
     passed: bool
+    mode: Literal["free_running", "teacher_forced"] = "free_running"
     num_prompts: int = 0
     num_tokens_compared: int = 0
     exact_top1_match_rate: float = 1.0
     mean_js_divergence: float = 0.0
     max_token_kl: float = 0.0
     mean_abs_logprob_diff: float = 0.0
+    prefix_aligned_tokens: int = 0
+    prefix_mean_js_divergence: float = 0.0
+    prefix_max_token_kl: float = 0.0
+    cascading_drift_detected: bool = False
     reason: str = ""
 
 
@@ -99,7 +113,7 @@ class EvalithReceiptV1(BaseModel):
     """Frozen `evalith.receipt.v1` wire contract produced by external Evalith runs."""
 
     schema_version: Literal["evalith.receipt.v1"] = "evalith.receipt.v1"
-    evalith_version: str = "0.2.0"
+    evalith_version: str = "0.4.0"
     run_id: str
     created_at_utc: str = ""
     suite_id: str
@@ -107,6 +121,7 @@ class EvalithReceiptV1(BaseModel):
     gates: EvalithGateSuiteResult
     scenarios: list[EvalithScenarioMetrics] = Field(default_factory=list)
     cold_jit_findings: list[EvalithColdJitFinding] = Field(default_factory=list)
+    telemetry_anomalies: list[EvalithTelemetryAnomaly] = Field(default_factory=list)
     logprob_drift: EvalithLogprobDriftResult | None = None
     notes: str = ""
 
@@ -122,10 +137,14 @@ class EvalithRegressionPolicy(BaseModel):
     max_tps_regression_pct: float = Field(default=3.0, ge=0.0)
     max_ttft_regression_pct: float = Field(default=5.0, ge=0.0)
     max_tpot_regression_pct: float = Field(default=5.0, ge=0.0)
+    max_itl_p99_regression_pct: float = Field(default=25.0, ge=0.0)
+    min_itl_p99_gate_ms: float = Field(default=50.0, ge=0.0)
+    max_itl_p99_absolute_ms: float | None = Field(default=None, gt=0.0)
     min_weighted_tps_gain_pct: float = Field(default=1.0, ge=0.0)
     min_completion_rate: float = Field(default=0.99, gt=0.0, le=1.0)
     require_gates_pass: bool = True
     require_logprob_drift_pass: bool = True
+    reject_telemetry_anomalies: bool = True
 
 
 class EvalithScenarioDelta(BaseModel):
@@ -133,15 +152,19 @@ class EvalithScenarioDelta(BaseModel):
     title: str
     candidate_ttft_ms: float
     candidate_tpot_ms: float
+    candidate_itl_p99_ms: float = 0.0
     candidate_tps: float
     incumbent_ttft_ms: float | None = None
     incumbent_tpot_ms: float | None = None
+    incumbent_itl_p99_ms: float | None = None
     incumbent_tps: float | None = None
     vs_incumbent_ttft_pct: float | None = None
     vs_incumbent_tpot_pct: float | None = None
+    vs_incumbent_itl_p99_pct: float | None = None
     vs_incumbent_tps_pct: float | None = None
     competitor_ttft_ms: float | None = None
     competitor_tpot_ms: float | None = None
+    competitor_itl_p99_ms: float | None = None
     competitor_tps: float | None = None
     vs_competitor_tps_pct: float | None = None
     regressed: bool = False
@@ -158,6 +181,7 @@ class EvalithVerdictV1(BaseModel):
     gates_passed: bool
     reasons: list[str] = Field(default_factory=list)
     cold_jit_warnings: list[EvalithColdJitFinding] = Field(default_factory=list)
+    telemetry_anomalies: list[EvalithTelemetryAnomaly] = Field(default_factory=list)
     deltas: list[EvalithScenarioDelta] = Field(default_factory=list)
 
     def metric_delta_summary(self) -> str:
@@ -228,6 +252,12 @@ def adjudicate_evalith_receipt(
             f"Evalith logprob drift failed: {candidate.logprob_drift.reason or 'distribution drift exceeded threshold'}"
         )
 
+    cand_anomalies = list(candidate.telemetry_anomalies)
+    if pol.reject_telemetry_anomalies and cand_anomalies:
+        any_regression = True
+        codes = ", ".join(f"{a.scenario_id}:{a.code}" for a in cand_anomalies)
+        reasons.append(f"Evalith candidate telemetry anomaly detected ({codes})")
+
     weighted_num = 0.0
     weighted_den = 0.0
     tps_ratios: list[float] = []
@@ -238,6 +268,7 @@ def adjudicate_evalith_receipt(
 
         inc_ttft_pct = _pct_change(sc.ttft_mean_ms, inc.ttft_mean_ms if inc else None)
         inc_tpot_pct = _pct_change(sc.tpot_mean_ms, inc.tpot_mean_ms if inc else None)
+        inc_itl_pct = _pct_change(sc.itl_p99_ms, inc.itl_p99_ms if inc else None)
         inc_tps_pct = _pct_change(sc.output_tps, inc.output_tps if inc else None)
         comp_tps_pct = _pct_change(sc.output_tps, comp.output_tps if comp else None)
 
@@ -258,6 +289,25 @@ def adjudicate_evalith_receipt(
             reg_reasons.append(
                 f"TPOT regressed {inc_tpot_pct:+.2f}% (limit +{pol.max_tpot_regression_pct:.1f}%)"
             )
+        if (
+            inc is not None
+            and inc_itl_pct is not None
+            and sc.itl_p99_ms >= pol.min_itl_p99_gate_ms
+            and inc.itl_p99_ms >= pol.min_itl_p99_gate_ms
+            and inc_itl_pct > pol.max_itl_p99_regression_pct
+        ):
+            reg_reasons.append(
+                f"ITL p99 regressed {inc_itl_pct:+.2f}% "
+                f"({inc.itl_p99_ms:.1f}ms -> {sc.itl_p99_ms:.1f}ms, "
+                f"limit +{pol.max_itl_p99_regression_pct:.1f}%)"
+            )
+        if (
+            pol.max_itl_p99_absolute_ms is not None
+            and sc.itl_p99_ms > pol.max_itl_p99_absolute_ms
+        ):
+            reg_reasons.append(
+                f"ITL p99={sc.itl_p99_ms:.1f}ms exceeds cap {pol.max_itl_p99_absolute_ms:.1f}ms"
+            )
 
         if reg_reasons:
             any_regression = True
@@ -276,15 +326,19 @@ def adjudicate_evalith_receipt(
                 title=sc.title,
                 candidate_ttft_ms=sc.ttft_mean_ms,
                 candidate_tpot_ms=sc.tpot_mean_ms,
+                candidate_itl_p99_ms=sc.itl_p99_ms,
                 candidate_tps=sc.output_tps,
                 incumbent_ttft_ms=inc.ttft_mean_ms if inc else None,
                 incumbent_tpot_ms=inc.tpot_mean_ms if inc else None,
+                incumbent_itl_p99_ms=inc.itl_p99_ms if inc else None,
                 incumbent_tps=inc.output_tps if inc else None,
                 vs_incumbent_ttft_pct=inc_ttft_pct,
                 vs_incumbent_tpot_pct=inc_tpot_pct,
+                vs_incumbent_itl_p99_pct=inc_itl_pct,
                 vs_incumbent_tps_pct=inc_tps_pct,
                 competitor_ttft_ms=comp.ttft_mean_ms if comp else None,
                 competitor_tpot_ms=comp.tpot_mean_ms if comp else None,
+                competitor_itl_p99_ms=comp.itl_p99_ms if comp else None,
                 competitor_tps=comp.output_tps if comp else None,
                 vs_competitor_tps_pct=comp_tps_pct,
                 regressed=bool(reg_reasons),
@@ -333,6 +387,7 @@ def adjudicate_evalith_receipt(
         gates_passed=candidate.gates.passed,
         reasons=reasons,
         cold_jit_warnings=list(candidate.cold_jit_findings),
+        telemetry_anomalies=cand_anomalies,
         deltas=deltas,
     )
 
