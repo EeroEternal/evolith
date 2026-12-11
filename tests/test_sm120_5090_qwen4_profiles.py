@@ -157,3 +157,9 @@ def test_remote_runner_gpu_slicing_for_5090_single_and_multi_gpu(tmp_path: Path)
     assert "CUDA_VISIBLE_DEVICES=0,1,2,3" in dp2tp4_script
     assert "CUDA_VISIBLE_DEVICES=4,5,6,7" in dp2tp4_script
     assert "--world-size 4 " in dp2tp4_script
+
+
+def test_zstep_task_image_honors_env_override(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("EVOLITH_ZSTEP_IMAGE", "vllm/vllm-openai:v0.33.0")
+    task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "zstep")
+    assert task.image == "vllm/vllm-openai:v0.33.0"
