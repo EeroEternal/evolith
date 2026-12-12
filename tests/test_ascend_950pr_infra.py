@@ -85,3 +85,17 @@ def test_ascend_950pr_docker_device_args_omit_devmm_svm(tmp_path: Path) -> None:
     assert "--device=/dev/davinci_manager" in args
     assert "--device=/dev/hisi_hdc" in args
     assert "/dev/devmm_svm" not in args
+
+
+def test_parse_npu_smi_info_supports_ascend_950pr_idle_and_busy() -> None:
+    sample = (
+        _sample_npu_smi_950pr(4)
+        + "\n| NPU ID | Process id | Process name | Process memory(MB) | Process id in container |\n"
+        + "| No running processes found in NPU 0 |\n"
+        + "| No running processes found in NPU 1 |\n"
+        + "| 2 | 12345 | VLLMWorker_TP | 71200 | 99 |\n"
+        + "| 3 | 12346 | VLLMWorker_TP | 71200 | 100 |\n"
+    )
+    total_by_die, proc_mem_by_die = ZStepRemoteRunner._parse_npu_smi_info(sample)
+    assert total_by_die == {"0": 86016, "1": 86016, "2": 86016, "3": 86016}
+    assert proc_mem_by_die == {"0": 0, "1": 0, "2": 71200, "3": 71200}
