@@ -1,0 +1,16 @@
+{
+  "name": "ascend_950pr_dsv41_zstep",
+  "engine": "zstep",
+  "hardware": "huawei_ascend_950pr",
+  "model_family": "deepseek_v41",
+  "approved_policy_path": null,
+  "docker": {
+    "backend": "ascend",
+    "dockerfile": "deploy/docker/Dockerfile.ascend"
+  },
+  "nebula": {
+    "engine_type": "zstep",
+    "speculative_method": "dspark",
+    "num_speculative_tokens": 4
+  }
+}

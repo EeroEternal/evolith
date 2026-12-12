@@ -400,3 +400,44 @@ register_accelerator(
         "atlas_a3",
     ),
 )
+
+register_accelerator(
+    AcceleratorSpec(
+        name="huawei_ascend_950pr",
+        vendor="huawei",
+        arch="ascend_950pr",
+        runtime="cann-9.2+hccl+ascendc",
+        interconnect="hccs_8npu",
+        default_world_size=8,
+        docker_backend="ascend",
+        cache_env_vars=(
+            "ASCEND_CACHE_PATH",
+            "TORCH_EXTENSIONS_DIR",
+            "PYTORCH_NPU_ALLOC_CONF",
+        ),
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=65536,
+            max_regs_per_thread=256,
+            warpgroup_setmaxnreg_cap=None,
+            has_tensor_memory=False,
+            mma_execution_model="ascend_arch35_cube_fp8_nz",
+            spill_audit_tool="msprof",
+            pipeline_priors=(
+                "arch35_28aic_56aiv_112mb_l2",
+                "megamoe_shared_expert_fusion",
+                "acl_graph_zero_host_sync",
+                "bf16_nz_wq_b_wo_a_over_w8a8",
+            ),
+            peak_hbm_bw_gb_s=3200.0,
+            peak_dense_bf16_tflops=1000.0,
+        ),
+    ),
+    aliases=(
+        "950pr",
+        "ascend950pr",
+        "ascend950pr_957c",
+        "ascend950",
+        "npu_950",
+        "atlas_a5",
+    ),
+)

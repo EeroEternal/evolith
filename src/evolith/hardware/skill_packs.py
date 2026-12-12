@@ -374,6 +374,57 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             ),
         },
     ),
+    "huawei_ascend_950pr": HardwareSkillPack(
+        pack_id="huawei_ascend_950pr",
+        display_name="Huawei Ascend 950PR (Atlas A5 / arch35, 28 AIC / 56 AIV, 84 GiB HBM)",
+        vendor="huawei",
+        arch_aliases=(
+            "ascend_950pr",
+            "950pr",
+            "ascend950pr",
+            "ascend950pr_957c",
+            "ascend950",
+            "npu_950",
+            "huawei_ascend_950pr",
+            "atlas_a5",
+        ),
+        kernel_backend_dir="worker/zstep_worker/kernels_ascend",
+        profiler_tools=(
+            "msprof / torch_npu.profiler (Level1 + PipeUtilization kernel_details.csv)",
+            "ZSTEP_ASCEND_OBSERVE_PATH (zero-overhead per-bucket verify/prefill/spec telemetry)",
+            "npu-smi info (single-die 84 GiB HBM per NPU, 28 AIC / 56 AIV)",
+        ),
+        alignment_sweet_spots=(
+            "Single-die package (1 die per NPU, 84 GiB HBM, 28 AIC / 56 AIV, 112 MB L2): prefer TP=2/4 for Qwen4-35B and TP=8 or DP=2xTP=4/EP=8 for DeepSeek-V4.1-Flash.",
+            "56 AIV cores exceed the 48-AIV threshold: BF16 FRACTAL_NZ `wq_b/wo_a` is preferred over W8A8 attention (`ZSTEP_ASCEND_W8A8_ATTN=auto` resolves to disabled).",
+            "Ascend 950 (`arch35`) supports `aclnnMegaMoe` shared-expert fusion (`mega_moe_supports_shared_fusion('Ascend950PR_957c') == True`) and native FP8/MXFP8 pipelines.",
+        ),
+        kernel_writing_guidelines=(
+            "Build AOT Ascend C libraries with host arch awareness (`x86_64-linux` or `aarch64-linux` CANN paths) and `--soc Ascend950PR_957c`.",
+            "Keep full-layer `NPUGraph` buckets free of host `.item()`/`.cpu()` syncs and register all new env knobs in `AscendRuntimeConfig` (`ZStep-AST-08`).",
+            "Never substitute 910C, SM120, or PPU-ZW810E benchmark numbers when 950PR hardware evidence is absent.",
+        ),
+        known_pitfalls=(
+            "Ascend 950PR hosts do not expose `/dev/devmm_svm`; mount only `/dev/davinci<id>`, `/dev/davinci_manager`, `/dev/hisi_hdc`, and `/usr/local/Ascend/driver`.",
+            "Do not assume `aarch64-linux` CANN layout on x86_64 Ascend 950PR servers; resolve `${CMAKE_SYSTEM_PROCESSOR}-linux` or `x86_64-linux`.",
+        ),
+        extra_guard_rules=(
+            "decode_graph_sampling_orthogonality",
+            "explicit_capability_gap_gate",
+        ),
+        phase_kernel_patterns={
+            "collectives": ("hccl", "hccs", "allreduce", "allgather", "reduce_scatter"),
+            "moe_gemm": ("megamoe", "aclnnmegamoe", "grouped_matmul", "quantmatmul", "cube_gemm"),
+            "mla_swa_attn": ("flash_attention_score", "sparse_flash_attention", "mla_npu", "npu_topk"),
+            "epilogue_norm": ("npu_rms_norm", "npu_swiglu", "npu_rotary", "npu_quant"),
+        },
+        phase_roots_override={
+            "collectives": ("worker/zstep_worker/kernels_ascend/hccl_collectives.py",),
+            "moe_gemm": ("worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",),
+            "mla_swa_attn": ("worker/zstep_worker/models/deepseek_v41_ascend.py",),
+            "epilogue_norm": ("worker/zstep_worker/kernels_ascend/qwen4_ascend_ops.py",),
+        },
+    ),
 }
 
 

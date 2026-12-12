@@ -341,9 +341,10 @@ fi"""
                     f"{(smi.stderr + smi.stdout).strip()}"
                 )
             hw = self.task.resolved_hardware_profile()
+            default_dp = 1 if "950" in smi.stdout else 2
             profile = infer_ascend_hardware_profile_from_probe(
                 smi.stdout,
-                dp_size=hw.dp_size if hw.dp_size > 1 else 2,
+                dp_size=hw.dp_size if hw.dp_size > 1 else default_dp,
             )
             out_path = self.task.project_root / ".evolith/zstep-rsi/hardware-profile.json"
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -456,10 +457,16 @@ fi"""
 
     def _docker_device_args(self) -> str:
         if self._is_ascend():
+            hw = self.task.resolved_hardware_profile()
             devs = " ".join(f"--device=/dev/davinci{idx}" for idx in self._expected_gpu_ids())
+            ctrl_devs = (
+                "--device=/dev/davinci_manager --device=/dev/hisi_hdc "
+                if hw.gpu_arch.startswith("ascend_950")
+                else "--device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc "
+            )
             return (
                 "--ulimit memlock=-1:-1 "
-                "--device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc "
+                f"{ctrl_devs}"
                 "-v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro "
                 "-v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro "
                 f"{devs}"
