@@ -221,17 +221,30 @@ fi"""
         card_chips: list[tuple[int, int, int]] = []
         proc_rows: list[tuple[int, int, int]] = []
         in_proc_table = False
+        pending_single_npu_id: int | None = None
         for line in output.splitlines():
             if "Process id" in line and "Process name" in line:
                 in_proc_table = True
                 continue
             if not in_proc_table:
+                m_hdr_950 = re.match(r"^\|\s*(\d+)\s*\|\s*(?:Ascend)?950\S*\s*\|", line)
+                if m_hdr_950:
+                    pending_single_npu_id = int(m_hdr_950.group(1))
+                    continue
                 m_chip = re.match(r"^\|\s*(\d+)\s+(\d+)\s+\|", line)
+                m_chip_950 = re.match(
+                    r"^\|\s*\|\s*\|\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.\d+\s*\|",
+                    line,
+                )
                 m_hbm = re.search(r"(\d+)\s*/\s*(\d+)\s*\|$", line)
                 if m_chip and m_hbm:
                     card_chips.append(
                         (int(m_chip.group(1)), int(m_chip.group(2)), int(m_hbm.group(2)))
                     )
+                    pending_single_npu_id = None
+                elif m_chip_950 and m_hbm and pending_single_npu_id is not None:
+                    card_chips.append((pending_single_npu_id, 0, int(m_hbm.group(2))))
+                    pending_single_npu_id = None
             else:
                 if "No running processes found" in line:
                     continue
@@ -242,6 +255,15 @@ fi"""
                 if m_proc:
                     proc_rows.append(
                         (int(m_proc.group(1)), int(m_proc.group(2)), int(m_proc.group(4)))
+                    )
+                    continue
+                m_proc_950 = re.match(
+                    r"^\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*\S+\s*\|\s*(\d+)\s*\|",
+                    line,
+                )
+                if m_proc_950:
+                    proc_rows.append(
+                        (int(m_proc_950.group(1)), 0, int(m_proc_950.group(3)))
                     )
 
         total_by_die: dict[str, int] = {}
