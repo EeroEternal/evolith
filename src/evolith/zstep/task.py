@@ -182,6 +182,10 @@ class ZStepRSITask(BaseModel):
     enable_tier0_prescreen: bool = False
     workbench_rpc_endpoint: str = ""
     tier0_min_speedup: float = Field(default=1.005, gt=0.0)
+    enable_zstep_hot_reload: bool = False
+    zstep_hot_reload_admin_url: str = ""
+    zstep_hot_reload_public_url: str = ""
+    zstep_hot_reload_api_key: str = ""
     stall_gate_contract_path: Path | None = None
     require_policy_execution_evidence: bool = False
     policy_target_ops: tuple[str, ...] = ()
@@ -281,6 +285,10 @@ class ZStepRSITask(BaseModel):
     def hot_screen_agreement_path(self) -> Path:
         return self.state_dir / "hot_screen_agreement.jsonl"
 
+    @property
+    def dead_symbols_path(self) -> Path:
+        return self.state_dir / "dead_symbols.json"
+
     def resolved_hardware_profile(self):
         from evolith.zstep.hardware import resolve_hardware_profile
 
@@ -359,6 +367,21 @@ class ZStepRSITask(BaseModel):
             parse_rpc_endpoint(self.workbench_rpc_endpoint)
             if "enable_tier0_prescreen" not in self.model_fields_set:
                 self.enable_tier0_prescreen = True
+
+        if self.zstep_hot_reload_admin_url.strip():
+            from evolith.core.zstep_hot_reload import normalize_http_base_url
+
+            self.zstep_hot_reload_admin_url = normalize_http_base_url(
+                self.zstep_hot_reload_admin_url
+            )
+            if "enable_zstep_hot_reload" not in self.model_fields_set:
+                self.enable_zstep_hot_reload = True
+        if self.zstep_hot_reload_public_url.strip():
+            from evolith.core.zstep_hot_reload import normalize_http_base_url
+
+            self.zstep_hot_reload_public_url = normalize_http_base_url(
+                self.zstep_hot_reload_public_url
+            )
 
         if (
             self.shadow_traffic_jsonl is not None
