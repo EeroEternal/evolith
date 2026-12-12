@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +17,13 @@ from evolith.core.envelope import (
     synthesize_capability_unlock_rfcs,
 )
 from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
+from evolith.core.zstep_hot_reload import (
+    DeadSymbolBlacklist,
+    ZStepHotReloadClient,
+    ZStepHotReloadClientProtocol,
+    classify_zstep_patch_from_archive,
+    run_resident_hot_reload_screen,
+)
 from evolith.core.knowledge import (
     FactLedger,
     InvalidationFingerprint,
@@ -135,6 +143,9 @@ class ZStepRSILoop:
         proposer_factory: ProposerFactory | None = None,
         judge_callback: JudgeCallback | None = None,
         hot_screen_client: HotScreenClientProtocol | None = None,
+        hot_reload_client: ZStepHotReloadClientProtocol | None = None,
+        hot_reload_probe_fn: Callable[[], tuple[bool, str]] | None = None,
+        hot_reload_bench_fn: Callable[[], tuple[bool, dict[str, Any], str]] | None = None,
     ) -> None:
         self.task = task
         self.workspace = workspace or ZStepWorkspace(task)
@@ -145,6 +156,9 @@ class ZStepRSILoop:
         self.proposer_factory = proposer_factory
         self.judge_callback = judge_callback
         self.hot_screen_client = hot_screen_client
+        self.hot_reload_client = hot_reload_client
+        self.hot_reload_probe_fn = hot_reload_probe_fn
+        self.hot_reload_bench_fn = hot_reload_bench_fn
 
     def _resolve_hot_screen_client(
         self, active_task: ZStepRSITask
@@ -154,6 +168,92 @@ class ZStepRSILoop:
         if active_task.workbench_rpc_endpoint.strip():
             return HotScreenRpcClient.from_endpoint(active_task.workbench_rpc_endpoint)
         return None
+
+    def _resolve_hot_reload_client(
+        self, active_task: ZStepRSITask
+    ) -> ZStepHotReloadClientProtocol | None:
+        if self.hot_reload_client is not None:
+            return self.hot_reload_client
+        if active_task.zstep_hot_reload_admin_url.strip():
+            return ZStepHotReloadClient(
+                active_task.zstep_hot_reload_admin_url,
+                api_key=active_task.zstep_hot_reload_api_key,
+            )
+        return None
+
+    def _dead_symbol_blacklist(self, active_task: ZStepRSITask) -> DeadSymbolBlacklist:
+        hw_id = active_task.resolved_hardware_profile().profile_id
+        scenario_key = f"{hw_id}|{active_task.benchmark_profile}"
+        return DeadSymbolBlacklist(active_task.dead_symbols_path, scenario_key=scenario_key)
+
+    def _run_resident_hot_reload_gate(
+        self,
+        candidate_id: str,
+        patch_stats: PatchStats,
+        baseline_archive: Path,
+        candidate_dir: Path,
+        evidence_dir: Path,
+        active_task: ZStepRSITask,
+    ) -> None:
+        if not active_task.enable_zstep_hot_reload and self.hot_reload_client is None:
+            return
+        plan = classify_zstep_patch_from_archive(
+            patch_stats.changed_files, baseline_archive, candidate_dir
+        )
+        (evidence_dir / "hot-reload-plan.json").write_text(
+            json.dumps(
+                {
+                    "tier": plan.tier.value,
+                    "recapture_graphs": plan.recapture_graphs,
+                    "modules": [m.module_name for m in plan.modules],
+                    "changed_symbol_tags": list(plan.changed_symbol_tags),
+                    "cold_reasons": list(plan.cold_reasons),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        blacklist = self._dead_symbol_blacklist(active_task)
+        blocked_syms = blacklist.check_plan(plan)
+        if blocked_syms:
+            self.archive.update_stage(
+                candidate_id,
+                "screen",
+                metric_delta="hot_reload[dead_symbol_blocked]",
+            )
+            raise ScreenRejectedError(
+                f"[Evolith-DeadSym-01] All edited symbols {list(blocked_syms)} are in the "
+                "dead-symbol blacklist (0 runtime/graph calls) | "
+                "Fix: target an active profiled hotpath symbol."
+            )
+        client = self._resolve_hot_reload_client(active_task)
+        if client is None or not plan.is_hot_eligible:
+            return
+        result = run_resident_hot_reload_screen(
+            candidate_id,
+            plan,
+            client=client,
+            blacklist=blacklist,
+            probe_fn=self.hot_reload_probe_fn,
+            bench_fn=self.hot_reload_bench_fn,
+        )
+        (evidence_dir / "hot-reload-screen.json").write_text(
+            result.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if not result.passed and not result.fallback_to_cold:
+            tag = (
+                "dead_edit"
+                if result.dead_edit_detected
+                else ("dead_blocked" if result.dead_symbol_blocked else "rejected")
+            )
+            self.archive.update_stage(
+                candidate_id,
+                "screen",
+                metric_delta=f"hot_reload[{tag}]",
+            )
+            raise ScreenRejectedError("; ".join(result.reasons))
 
     def _make_worker_proposer(self, worker_task: ZStepRSITask) -> Any:
         if self.proposer_factory is not None:
@@ -1352,6 +1452,17 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     costs.finish(CandidateStatus.PROPOSED.value)
                     statuses.append(CandidateStatus.PROPOSED)
                     continue
+                if active_task.enable_zstep_hot_reload or self.hot_reload_client is not None:
+                    stage = "screen"
+                    costs.begin("zstep_hot_reload")
+                    self._run_resident_hot_reload_gate(
+                        candidate_id,
+                        patch_stats,
+                        baseline_archive,
+                        candidate_dir,
+                        evidence_dir,
+                        active_task,
+                    )
                 stage = "preflight"
                 costs.begin("preflight")
                 self.remote.preflight()
@@ -1476,6 +1587,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             cold_validation_winner=(final_status == CandidateStatus.ACCEPTED),
                             correctness_agreed=(tier0_hot_parity_ok == cold_parity_ok),
                         )
+                    )
+                if final_status == CandidateStatus.ACCEPTED and (
+                    active_task.enable_zstep_hot_reload or self.hot_reload_client is not None
+                ):
+                    self._dead_symbol_blacklist(active_task).clear_on_incumbent_advance(
+                        candidate_id
                     )
                 costs.finish(final_status.value)
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)

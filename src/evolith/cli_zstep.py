@@ -175,6 +175,18 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             max=3,
             help="Maximum surgical repair child attempts per promising single-boundary failure (default: 1).",
         ),
+        hot_reload_admin_url: str | None = typer.Option(
+            None,
+            "--hot-reload-admin-url",
+            envvar="EVOLITH_ZSTEP_HOT_RELOAD_ADMIN_URL",
+            help="Optional resident `zstep serve --enable-hot-reload` admin URL (e.g. http://127.0.0.1:18592).",
+        ),
+        hot_reload_public_url: str | None = typer.Option(
+            None,
+            "--hot-reload-public-url",
+            envvar="EVOLITH_ZSTEP_HOT_RELOAD_PUBLIC_URL",
+            help="Optional resident `zstep serve` public URL paired with --hot-reload-admin-url.",
+        ),
     ) -> None:
         """Run isolated zstep source evolution; no deployment or upstream commit occurs."""
         from evolith.zstep.archive import ZStepArchive
@@ -208,6 +220,8 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 "fanout_max_fix_attempts": fanout_fix_attempts,
                 "enable_tree_search": not no_tree_search,
                 "max_repairs_per_candidate": max_repairs,
+                "zstep_hot_reload_admin_url": hot_reload_admin_url,
+                "zstep_hot_reload_public_url": hot_reload_public_url,
             },
         )
         with ZStepArchive(task.state_dir / "archive.sqlite3") as archive:
