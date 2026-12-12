@@ -42,6 +42,8 @@ from typing import Any
 import uuid
 
 SLOT_CLASS_RANK: dict[str, int] = {
+    "hot_reload": 0,
+    "hot_screen": 0,
     "cold_verify": 0,
     "final": 0,
     "confirm": 1,
@@ -430,13 +432,21 @@ def effective_rank(waiter: Mapping[str, Any], now: float, aging_s: float) -> int
     return max(0, rank)
 
 
+def _estimated_duration(waiter: Mapping[str, Any]) -> float:
+    raw = waiter.get("estimated_duration_s")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) >= 0.0:
+        return float(raw)
+    return float("inf")
+
+
 def queue_order(state: Mapping[str, Any], now: float, aging_s: float) -> list[str]:
-    """Return waiter IDs in service order: effective priority rank, then arrival time."""
+    """Return waiter IDs in service order: effective rank, SJF estimated duration, arrival time."""
     waiters = state.get("waiters", {})
     return sorted(
         waiters,
         key=lambda wid: (
             effective_rank(waiters[wid], now, aging_s),
+            _estimated_duration(waiters[wid]),
             float(waiters[wid].get("since") or 0.0),
             wid,
         ),
@@ -476,6 +486,7 @@ def acquire_cuda_slot(
     *,
     kind: str = "short",
     hold_max_s: float | None = None,
+    estimated_duration_s: float | None = None,
     owner_pid: int | None = None,
     config: CudaSlotConfig | None = None,
     lock_dir: str | None = None,
@@ -519,6 +530,8 @@ def acquire_cuda_slot(
         "since": t0,
         "owner": owner,
     }
+    if estimated_duration_s is not None and float(estimated_duration_s) >= 0.0:
+        waiter_entry["estimated_duration_s"] = float(estimated_duration_s)
     try:
         while True:
             if owner != my_pid and not alive_fn(owner, owner_start):
