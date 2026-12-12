@@ -219,9 +219,54 @@ ASCEND_910C_QWEN38_FLASH_NEXT_TARGET = register_target(
     )
 )
 
+ASCEND_950PR_DSV41_TARGET = register_target(
+    TargetRegistration(
+        engine="zstep",
+        hardware="huawei_ascend_950pr",
+        model_family="deepseek_v41",
+        supported_operator_families=(
+            "moe_experts",
+            "sparse_attn",
+            "mhc_mixes",
+            "hccs_p2p_collectives",
+            "attn_qkv_o_proj",
+            "engram_compressor_indexer",
+            "lm_head",
+        ),
+        evolution_mode="hybrid",
+        entrypoint="evolith.zstep.loop",
+        supported_precision_tracks=("lossless", "calibrated_lossy"),
+        policy_schema="Ascend910CPolicy",
+    )
+)
+
+ASCEND_950PR_QWEN4_TARGET = register_target(
+    TargetRegistration(
+        engine="zstep",
+        hardware="huawei_ascend_950pr",
+        model_family="qwen4_moe",
+        supported_operator_families=(
+            "moe_experts",
+            "gdn_recurrent",
+            "qsa_sparse_attn",
+            "hyper_connections",
+            "ple_ngram_embedding",
+            "attn_qkv_o_proj",
+            "allreduce",
+            "lm_head",
+        ),
+        evolution_mode="hybrid",
+        entrypoint="evolith.zstep.loop",
+        supported_precision_tracks=("lossless", "calibrated_lossy"),
+        policy_schema="Ascend910CPolicy",
+    )
+)
+
 __all__ = [
     "ASCEND_910C_DSV41_TARGET",
     "ASCEND_910C_QWEN38_FLASH_NEXT_TARGET",
+    "ASCEND_950PR_DSV41_TARGET",
+    "ASCEND_950PR_QWEN4_TARGET",
     "Ascend910CPolicy",
     "AscendDieCpuBinding",
     "build_ascend_a3_cpu_binding_plan",

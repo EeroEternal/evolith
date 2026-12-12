@@ -1,0 +1,16 @@
+{
+  "name": "ascend_950pr_qwen4_zstep",
+  "engine": "zstep",
+  "hardware": "huawei_ascend_950pr",
+  "model_family": "qwen4_moe",
+  "approved_policy_path": null,
+  "docker": {
+    "backend": "ascend",
+    "dockerfile": "deploy/docker/Dockerfile.ascend"
+  },
+  "nebula": {
+    "engine_type": "zstep",
+    "speculative_method": "mtp",
+    "num_speculative_tokens": 3
+  }
+}
