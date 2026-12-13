@@ -16,7 +16,10 @@ from pathlib import Path
 import re
 
 from evolith.core.knowledge import FactLedger, InvalidationFingerprint
-from evolith.core.knowledge_packs import render_knowledge_packs_with_ids
+from evolith.core.knowledge_packs import (
+    render_benchmark_priors_section,
+    render_knowledge_packs_with_ids,
+)
 from evolith.hardware.skill_packs import format_skill_pack_prompt, resolve_skill_pack
 
 _DEFAULT_WATCHED_STACK_FILES: tuple[str, ...] = (
@@ -71,8 +74,11 @@ def infer_runtime_tags_from_task(
         m_triton = _TRITON_TAG_RE.search(image)
         if m_triton is not None:
             tags["triton"] = m_triton.group(1)
-    if "sail" in gpu_arch.strip().lower() or "ppu" in gpu_arch.strip().lower():
+    low_arch = gpu_arch.strip().lower()
+    if "sail" in low_arch or "ppu" in low_arch:
         tags["backend"] = "sail"
+    elif "ascend" in low_arch or "950pr" in low_arch or "910c" in low_arch:
+        tags["backend"] = "ascend"
     if extra_tags:
         for k, v in extra_tags.items():
             if k.strip() and v.strip():
@@ -186,12 +192,30 @@ def load_memory_ring_with_ids(
     if capsules_section:
         header_sections.append(capsules_section)
 
+    # 1a. Verified single-run hardware benchmark priors (`knowledge_packs/*/benchmark_priors.json`)
+    used_after_capsules = len(capsules_section) + 2 if capsules_section else 0
+    priors_budget = min(1400, max(0, fact_budget - used_after_capsules))
+    priors_section = ""
+    if priors_budget >= 250:
+        priors_section = render_benchmark_priors_section(
+            project_root,
+            hardware_arch=hardware_arch,
+            active_fingerprint=active_fingerprint,
+            model_family=model_family,
+            max_chars=priors_budget,
+        )
+        if priors_section:
+            header_sections.append(priors_section)
+
     # 1b. Epoch-Frozen Distilled FactLedger Snapshot (100% byte-stable within an epoch for APC prefix hits)
     if knowledge_dir is not None:
         eff_fp = active_fingerprint
         if eff_fp is None and hardware_arch:
             eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
-        used_pack = len(capsules_section) + 2 if capsules_section else 0
+        used_pack = (
+            (len(capsules_section) + 2 if capsules_section else 0)
+            + (len(priors_section) + 2 if priors_section else 0)
+        )
         rem_budget = max(400, fact_budget - used_pack)
         frozen_section = FactLedger(knowledge_dir).render_frozen_prefix_section(
             allowed_roots=allowed_roots,

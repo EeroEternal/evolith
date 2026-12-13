@@ -998,6 +998,7 @@ def parse_ascend_msprof_kernel_csv(
     source: str = "msprof_kernel_csv",
     skill_pack: HardwareSkillPack | None = None,
     num_steps: int | None = None,
+    inferred_num_steps: int | None = None,
     cpu_wall_ms: float | None = None,
 ) -> StepPhaseMap | None:
     """Parse CANN `msprof` / `torch_npu.profiler` `kernel_details.csv` into a `StepPhaseMap`."""
@@ -1067,8 +1068,10 @@ def parse_ascend_msprof_kernel_csv(
 
     if num_steps is not None and num_steps > 0:
         step_div = float(num_steps)
-    elif len(seen_step_ids) > 1:
+    elif len(seen_step_ids) >= 1:
         step_div = float(len(seen_step_ids))
+    elif inferred_num_steps is not None and inferred_num_steps > 0:
+        step_div = float(inferred_num_steps)
     else:
         step_div = 1.0
     union_us = _merge_interval_union_us(intervals) if intervals else sum(bucket_us.values())
@@ -1249,35 +1252,60 @@ def _extract_positive_steps_from_payload(payload: Any) -> int | None:
 
 def _infer_profile_num_steps(
     csv_path: Path,
-    *,
-    baseline_cache_dir: Path | None = None,
-    baseline_screen_metrics: Path | None = None,
 ) -> int | None:
-    """Resolve measured step count for multi-step `msprof` CSV ingestion."""
-    candidates: list[Path] = [
-        csv_path.with_suffix(".meta.json"),
-        csv_path.with_suffix(".json"),
-        csv_path.parent / "msprof_meta.json",
-        csv_path.parent / "zstep_obs.json",
-    ]
-    if baseline_cache_dir is not None and baseline_cache_dir.is_dir():
-        for pattern in ("*msprof*meta*.json", "*obs*.json", "*telemetry*.json"):
-            candidates.extend(
-                sorted(
-                    baseline_cache_dir.glob(pattern),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-            )
-    if baseline_screen_metrics is not None and baseline_screen_metrics.is_file():
-        candidates.append(baseline_screen_metrics)
+    """Resolve measured step count strictly from co-sampled companion metadata for `csv_path`.
 
-    for meta_path in candidates:
+    Never globs arbitrary `*obs*.json` / `*telemetry*.json` or `baseline_screen_metrics` in shared
+    directories, preventing unrelated multi-step experiments from dividing `csv_path` durations.
+    """
+    stem_sidecars: tuple[Path, ...] = (
+        csv_path.with_suffix(".meta.json"),
+        Path(f"{csv_path}.meta.json"),
+        csv_path.parent / f"{csv_path.stem}_meta.json",
+        csv_path.parent / f"{csv_path.stem}_obs.json",
+    )
+    for meta_path in stem_sidecars:
         if not meta_path.is_file():
             continue
-        found = _extract_positive_steps_from_payload(_safe_load_json(meta_path))
+        payload = _safe_load_json(meta_path)
+        if isinstance(payload, dict):
+            ref_csv = payload.get("csv_file") or payload.get("trace_csv") or payload.get("profile_csv")
+            if isinstance(ref_csv, str) and ref_csv.strip() and Path(ref_csv).name != csv_path.name:
+                continue
+        found = _extract_positive_steps_from_payload(payload)
         if found is not None:
             return found
+
+    if csv_path.name in ("kernel_details.csv", "msprof_kernel_details.csv"):
+        try:
+            csv_mtime = csv_path.stat().st_mtime
+        except OSError:
+            return None
+        for shared_name in ("msprof_meta.json", "zstep_obs.json"):
+            meta_path = csv_path.parent / shared_name
+            if not meta_path.is_file():
+                continue
+            try:
+                if abs(meta_path.stat().st_mtime - csv_mtime) > 120.0:
+                    continue
+            except OSError:
+                continue
+            payload = _safe_load_json(meta_path)
+            if isinstance(payload, dict):
+                ref_csv = (
+                    payload.get("csv_file")
+                    or payload.get("trace_csv")
+                    or payload.get("profile_csv")
+                )
+                if (
+                    isinstance(ref_csv, str)
+                    and ref_csv.strip()
+                    and Path(ref_csv).name != csv_path.name
+                ):
+                    continue
+            found = _extract_positive_steps_from_payload(payload)
+            if found is not None:
+                return found
     return None
 
 
@@ -1354,17 +1382,13 @@ def build_step_phase_map(
             csv_text = csv_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        inferred_steps = _infer_profile_num_steps(
-            csv_path,
-            baseline_cache_dir=baseline_cache_dir,
-            baseline_screen_metrics=baseline_screen_metrics,
-        )
+        inferred_steps = _infer_profile_num_steps(csv_path)
         parsed_csv = parse_ascend_msprof_kernel_csv(
             csv_text,
             kernel_backend_dir=eff_kdir,
             source=f"msprof:{csv_path.name}",
             skill_pack=skill_pack,
-            num_steps=inferred_steps,
+            inferred_num_steps=inferred_steps,
         )
         if parsed_csv is not None:
             return parsed_csv

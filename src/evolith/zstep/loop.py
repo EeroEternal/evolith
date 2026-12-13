@@ -424,7 +424,7 @@ class ZStepRSILoop:
             candidate_dir,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
-            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+            topology_key=hw.canonical_topology_key(),
             watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
             runtime_tags=infer_runtime_tags_from_task(
                 task.image, gpu_arch=hw.gpu_arch
@@ -856,7 +856,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     fingerprint=InvalidationFingerprint(
                         gpu_arch=hw.gpu_arch,
                         interconnect=hw.interconnect,
-                        topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+                        topology_key=hw.canonical_topology_key(),
                         runtime_tags=infer_runtime_tags_from_task(
                             eff_task.image, gpu_arch=hw.gpu_arch
                         ),
@@ -1677,7 +1677,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             candidate_dir,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
-            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+            topology_key=hw.canonical_topology_key(),
             watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
             runtime_tags=infer_runtime_tags_from_task(
                 active_task.image, gpu_arch=hw.gpu_arch
@@ -1711,7 +1711,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             eff_task.upstream_dir if eff_task.upstream_dir.is_dir() else None,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
-            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+            topology_key=hw.canonical_topology_key(),
             runtime_tags=infer_runtime_tags_from_task(
                 eff_task.image, gpu_arch=hw.gpu_arch
             ),
@@ -1753,7 +1753,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
-            topology_key=f"pp{hw.pp_size}_tp{hw.tp_size}",
+            topology_key=hw.canonical_topology_key(),
             runtime_tags=infer_runtime_tags_from_task(
                 self.task.image, gpu_arch=hw.gpu_arch
             ),

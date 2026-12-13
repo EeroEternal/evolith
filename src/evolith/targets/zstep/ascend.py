@@ -157,11 +157,11 @@ class Ascend910CPolicy(StrictModel):
             "ZSTEP_BACKEND": "ascend",
             "ZSTEP_ASCEND_DP_SIZE": str(self.dp_size),
             "ZSTEP_ASCEND_ENABLE_ASCENDC_OPS": str(int(self.enable_ascendc_ops)),
-            "ZSTEP_ASCEND_MEGAMOE": str(int(self.enable_megamoe)),
-            "ZSTEP_ASCEND_MEGAMOE_W4A8": str(int(self.enable_megamoe_w4a8)),
+            "ZSTEP_ASCEND_MEGA_MOE": str(int(self.enable_megamoe)),
+            "ZSTEP_ASCEND_MEGA_W4A8": str(int(self.enable_megamoe_w4a8)),
             "ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION": "0",
             "ZSTEP_ASCEND_W8A8_ATTN": self.resolved_w8a8_attn(),
-            "ZSTEP_ASCEND_WEIGHT_NZ": str(int(self.enable_weight_nz)),
+            "ZSTEP_ASCEND_USE_NZ_WEIGHTS": str(int(self.enable_weight_nz)),
             "ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD": str(int(self.enable_engram_cpu_offload)),
             "PYTORCH_NPU_ALLOC_CONF": self.pytorch_npu_alloc_conf,
             "TASK_QUEUE_ENABLE": str(self.task_queue_enable),
@@ -195,7 +195,6 @@ class Ascend950PRPolicy(StrictModel):
     enable_megamoe_shared_fusion: bool = True
     enable_native_mxfp8_dense: bool = True
     enable_native_mxfp4_gmm: bool = True
-    enable_ccu_ep8_sp_moe: bool = True
     hccl_op_expansion_mode: Literal["AIV", "CCU_SCHED", "CCU_MS", "AI_CPU"] = "AIV"
     sparse_attn_backend: Literal["auto", "eager_bf16", "ascendc"] = "auto"
     w8a8_attn: Literal["auto", "on", "off"] = "off"
@@ -209,7 +208,7 @@ class Ascend950PRPolicy(StrictModel):
     enable_kv_turboquant_4bit: bool = False
     pytorch_npu_alloc_conf: str = "expandable_segments:True"
     task_queue_enable: Literal[0, 1, 2] = 1
-    hccl_buffsize_mb: int = Field(default=256, ge=128, le=2048)
+    hccl_buffsize_mb: int = Field(default=128, ge=128, le=2048)
     cpu_binding_mode: Literal["global_slice", "off"] = "global_slice"
 
     @model_validator(mode="after")
@@ -239,7 +238,6 @@ class Ascend950PRPolicy(StrictModel):
             "enable_megamoe_shared_fusion": int(self.enable_megamoe_shared_fusion),
             "enable_native_mxfp8_dense": int(self.enable_native_mxfp8_dense),
             "enable_native_mxfp4_gmm": int(self.enable_native_mxfp4_gmm),
-            "enable_ccu_ep8_sp_moe": int(self.enable_ccu_ep8_sp_moe),
             "hccl_op_expansion_mode": self.hccl_op_expansion_mode,
             "sparse_attn_backend": self.sparse_attn_backend,
             "w8a8_attn": self.resolved_w8a8_attn(),
@@ -264,16 +262,15 @@ class Ascend950PRPolicy(StrictModel):
             "ZSTEP_ASCEND_DP_SIZE": str(self.dp_size),
             "ZSTEP_ASCEND_EP_SIZE": str(self.ep_size),
             "ZSTEP_ASCEND_ENABLE_ASCENDC_OPS": str(int(self.enable_ascendc_ops)),
-            "ZSTEP_ASCEND_MEGAMOE": str(int(self.enable_megamoe)),
-            "ZSTEP_ASCEND_MEGAMOE_W4A8": str(int(self.enable_megamoe_w4a8)),
-            "ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION": str(int(self.enable_megamoe_shared_fusion)),
+            "ZSTEP_ASCEND_MEGA_MOE": str(int(self.enable_megamoe)),
+            "ZSTEP_ASCEND_MEGA_W4A8": str(int(self.enable_megamoe_w4a8)),
+            "ZSTEP_ASCEND_MEGA_SHARED_FUSION": str(int(self.enable_megamoe_shared_fusion)),
             "ZSTEP_ASCEND_MXFP8_DENSE": str(int(self.enable_native_mxfp8_dense)),
             "ZSTEP_ASCEND_MXFP4_GMM": str(int(self.enable_native_mxfp4_gmm)),
-            "ZSTEP_ASCEND_CCU_EP8_SP_MOE": str(int(self.enable_ccu_ep8_sp_moe)),
             "ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE": self.hccl_op_expansion_mode,
             "ZSTEP_ASCEND_SPARSE_ATTN_BACKEND": self.sparse_attn_backend,
             "ZSTEP_ASCEND_W8A8_ATTN": self.resolved_w8a8_attn(),
-            "ZSTEP_ASCEND_WEIGHT_NZ": str(int(self.enable_weight_nz)),
+            "ZSTEP_ASCEND_USE_NZ_WEIGHTS": str(int(self.enable_weight_nz)),
             "ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD": str(int(self.enable_engram_cpu_offload)),
             "ZSTEP_MAX_PREFILL_CHUNK": str(self.max_prefill_chunk),
             "ZSTEP_NUM_SPEC_TOKENS": str(self.num_speculative_tokens),
@@ -281,6 +278,8 @@ class Ascend950PRPolicy(StrictModel):
             "TASK_QUEUE_ENABLE": str(self.task_queue_enable),
             "HCCL_BUFFSIZE": str(self.hccl_buffsize_mb),
         }
+        if self.num_speculative_tokens == 0:
+            env_map["ZSTEP_SPEC_METHOD"] = "none"
         if self.max_spec_batch_size > 0:
             env_map["ZSTEP_MAX_SPEC_BATCH_SIZE"] = str(self.max_spec_batch_size)
         if self.aux_stream_aiv_cap is not None:
@@ -345,7 +344,6 @@ ASCEND_950PR_DSV41_TARGET = register_target(
             "sparse_attn",
             "mhc_mixes",
             "hccs_p2p_collectives",
-            "ccu_ep8_collectives",
             "mxfp8_mxfp4_quant",
             "attn_qkv_o_proj",
             "engram_compressor_indexer",
@@ -369,7 +367,6 @@ ASCEND_950PR_QWEN4_TARGET = register_target(
             "qsa_sparse_attn",
             "hyper_connections",
             "ple_ngram_embedding",
-            "ccu_ep8_collectives",
             "mxfp8_mxfp4_quant",
             "attn_qkv_o_proj",
             "allreduce",
