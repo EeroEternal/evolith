@@ -1,0 +1,76 @@
+{
+  "schema_version": "evolith.benchmark_priors.v1",
+  "gpu_arch": "ascend_950pr",
+  "soc": "Ascend950PR_957c",
+  "cann_version": "9.2.1",
+  "aic_cores": 28,
+  "aiv_cores": 56,
+  "hbm_gib_per_die": 80,
+  "topology": {
+    "world_size": 8,
+    "interconnect": "ub_2x4_sys",
+    "dp_size": 2,
+    "tp_size": 4,
+    "ep_size": 8
+  },
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "evalith_suite": "dsv41_ascend_950pr_h2h",
+  "incumbent_receipts": {
+    "wave16_dprs_tpar": {
+      "run_id": "f6450c7a30",
+      "receipt_sha256": "9b2c3275b9e82a66f63a98f2684e9d26834e5e525dc3003a0d70903715f81f24",
+      "gates_passed": "7/7"
+    },
+    "wave17b_triton_mxfp8_dspark": {
+      "run_id": "c9bdaa3299",
+      "receipt_sha256": "5e643281f93753519d31734c25d49f00999a312671ddd82d9c738c559cc54060",
+      "gates_passed": "7/7"
+    },
+    "wave18_max_spec_b16": {
+      "run_id": "a41f382587",
+      "receipt_sha256": "7d7fd3f84c3d11f37bbd144d3fc08d7b4db8e9383bc64c81815bb5d93e3dc0c7",
+      "gates_passed": "7/7"
+    },
+    "wave18b_dspark_k3": {
+      "run_id": "5372d83d06",
+      "receipt_sha256": "2205a360ebe03f885224f410d3f0cbb69af1037f12e5379354f54c92e0471f08",
+      "gates_passed": "7/7"
+    }
+  },
+  "measured_baselines": {
+    "zstep_wave17b": {
+      "b1_tps": 125.4,
+      "b1_ttft_ms": 85.3,
+      "b1_tpot_ms": 7.67,
+      "b1_p99_itl_ms": 20.8,
+      "c10_tps": 660.0,
+      "c10_tpot_ms": 12.27,
+      "c10_p99_itl_ms": 32.7,
+      "c32_tps": 1376.6,
+      "c32_ttft_ms": 625.1,
+      "c32_p99_itl_ms": 49.6,
+      "c64_tps": 1832.9,
+      "c64_p99_itl_ms": 70.5,
+      "l4k_tps": 198.9,
+      "l4k_ttft_ms": 1802.8,
+      "l4k_p99_itl_ms": 28.1,
+      "l32k_apc90_tps": 151.7,
+      "l32k_apc90_ttft_ms": 980.2,
+      "l32k_apc90_tpot_ms": 8.72,
+      "needle_4k_cold_s": 1.35,
+      "needle_32k_cold_s": 7.84,
+      "eager_prefill_chunk2048_ms": 668.6,
+      "spec_alpha_k4": 0.377
+    },
+    "vllm_ascend_v0_30_0_a5": {
+      "gates_passed": "4/7",
+      "apc_gates_failed": 3,
+      "b1_tps": 109.0,
+      "c10_tps": 674.6,
+      "c32_tps": 1590.3,
+      "c64_tps": 2179.8,
+      "l4k_tps": 228.8,
+      "l32k_apc90_tps": 49.4
+    }
+  }
+}

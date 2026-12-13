@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from evolith.targets.zstep.ascend import Ascend910CPolicy
+from evolith.targets.zstep.ascend import Ascend910CPolicy, Ascend950PRPolicy
 from evolith.targets.zstep.sail import SailPolicy
 from evolith.targets.registry import EvolutionProfile, load_profile
 from evolith.targets.zstep.sm120 import Sm120Policy
@@ -61,16 +61,28 @@ def export_profile_for_nebula(
         elif profile.docker_backend == "ascend" and raw_policy and all(
             not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
         ):
-            ascend_policy = Ascend910CPolicy.model_validate(raw_policy)
-            if (
-                profile_track == "lossless"
-                and ascend_policy.precision_track == "calibrated_lossy"
-            ):
-                raise ValueError(
-                    f"Lossy Ascend910CPolicy ({policy_file}) cannot be exported under "
-                    f"lossless profile {profile.name!r}"
-                )
-            env_map.update(ascend_policy.to_worker_env_dict())
+            if profile.target.policy_schema == "Ascend950PRPolicy":
+                ascend_950_policy = Ascend950PRPolicy.model_validate(raw_policy)
+                if (
+                    profile_track == "lossless"
+                    and ascend_950_policy.precision_track == "calibrated_lossy"
+                ):
+                    raise ValueError(
+                        f"Lossy Ascend950PRPolicy ({policy_file}) cannot be exported under "
+                        f"lossless profile {profile.name!r}"
+                    )
+                env_map.update(ascend_950_policy.to_worker_env_dict())
+            else:
+                ascend_policy = Ascend910CPolicy.model_validate(raw_policy)
+                if (
+                    profile_track == "lossless"
+                    and ascend_policy.precision_track == "calibrated_lossy"
+                ):
+                    raise ValueError(
+                        f"Lossy Ascend910CPolicy ({policy_file}) cannot be exported under "
+                        f"lossless profile {profile.name!r}"
+                    )
+                env_map.update(ascend_policy.to_worker_env_dict())
         elif profile.docker_backend == "sm120" and raw_policy and all(
             not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
         ):

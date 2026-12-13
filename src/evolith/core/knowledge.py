@@ -63,6 +63,8 @@ def _canonical_arch_family(raw_arch: str) -> str:
         return "sm90"
     if "sail" in low or "ppu" in low or "zw810" in low:
         return "sail_ppu"
+    if "950" in low or "arch35" in low or "dav_3510" in low or "atlas_a5" in low:
+        return "ascend_950pr"
     if "ascend" in low or "910c" in low or "cann" in low:
         return "ascend_910c"
     if "gfx" in low or "rocm" in low:

@@ -1017,6 +1017,7 @@ def parse_ascend_msprof_kernel_csv(
     bucket_us: dict[str, float] = {}
     bucket_counts: dict[str, int] = {}
     intervals: list[tuple[float, float]] = []
+    seen_step_ids: set[str] = set()
     min_ts: float | None = None
     max_end: float | None = None
     total_ops = 0
@@ -1027,6 +1028,11 @@ def parse_ascend_msprof_kernel_csv(
         name = str(row.get("Name") or row.get("Op Name") or row.get("Kernel Name") or "").strip()
         if not name:
             continue
+        raw_step = row.get("Step ID") or row.get("Step Id") or row.get("step_id")
+        if raw_step is not None:
+            step_tok = str(raw_step).strip()
+            if step_tok and step_tok.lower() not in ("-", "n/a", "none", "null"):
+                seen_step_ids.add(step_tok)
         raw_dur = (
             row.get("Duration(us)")
             or row.get("Task Duration(us)")
@@ -1059,7 +1065,12 @@ def parse_ascend_msprof_kernel_csv(
     if not bucket_us or total_ops == 0:
         return None
 
-    step_div = float(num_steps) if (num_steps is not None and num_steps > 0) else 1.0
+    if num_steps is not None and num_steps > 0:
+        step_div = float(num_steps)
+    elif len(seen_step_ids) > 1:
+        step_div = float(len(seen_step_ids))
+    else:
+        step_div = 1.0
     union_us = _merge_interval_union_us(intervals) if intervals else sum(bucket_us.values())
     gpu_active_ms: float | None = (union_us / 1000.0) / step_div
 
@@ -1207,6 +1218,69 @@ def _build_phase_map_from_subsystem_audits(
     )
 
 
+def _extract_positive_steps_from_payload(payload: Any) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in ("num_steps", "profiled_steps", "steps"):
+        raw = payload.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    counts = payload.get("counts")
+    if isinstance(counts, dict) and counts:
+        total = sum(
+            v for v in counts.values() if isinstance(v, int) and not isinstance(v, bool) and v > 0
+        )
+        if total > 0:
+            return total
+    cases = payload.get("cases")
+    if isinstance(cases, list):
+        total_cases = sum(
+            int(c["steps"])
+            for c in cases
+            if isinstance(c, dict)
+            and isinstance(c.get("steps"), int)
+            and not isinstance(c.get("steps"), bool)
+            and int(c["steps"]) > 0
+        )
+        if total_cases > 0:
+            return total_cases
+    return None
+
+
+def _infer_profile_num_steps(
+    csv_path: Path,
+    *,
+    baseline_cache_dir: Path | None = None,
+    baseline_screen_metrics: Path | None = None,
+) -> int | None:
+    """Resolve measured step count for multi-step `msprof` CSV ingestion."""
+    candidates: list[Path] = [
+        csv_path.with_suffix(".meta.json"),
+        csv_path.with_suffix(".json"),
+        csv_path.parent / "msprof_meta.json",
+        csv_path.parent / "zstep_obs.json",
+    ]
+    if baseline_cache_dir is not None and baseline_cache_dir.is_dir():
+        for pattern in ("*msprof*meta*.json", "*obs*.json", "*telemetry*.json"):
+            candidates.extend(
+                sorted(
+                    baseline_cache_dir.glob(pattern),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+            )
+    if baseline_screen_metrics is not None and baseline_screen_metrics.is_file():
+        candidates.append(baseline_screen_metrics)
+
+    for meta_path in candidates:
+        if not meta_path.is_file():
+            continue
+        found = _extract_positive_steps_from_payload(_safe_load_json(meta_path))
+        if found is not None:
+            return found
+    return None
+
+
 def build_step_phase_map(
     candidate_dir: Path,
     *,
@@ -1280,11 +1354,17 @@ def build_step_phase_map(
             csv_text = csv_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        inferred_steps = _infer_profile_num_steps(
+            csv_path,
+            baseline_cache_dir=baseline_cache_dir,
+            baseline_screen_metrics=baseline_screen_metrics,
+        )
         parsed_csv = parse_ascend_msprof_kernel_csv(
             csv_text,
             kernel_backend_dir=eff_kdir,
             source=f"msprof:{csv_path.name}",
             skill_pack=skill_pack,
+            num_steps=inferred_steps,
         )
         if parsed_csv is not None:
             return parsed_csv

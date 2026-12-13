@@ -1,0 +1,120 @@
+{
+  "schema_version": "evolith.guard_registry.v1",
+  "guards": [
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND950PR-DEVMM-SVM-MOUNT-01",
+      "category": "execution_context",
+      "gpu_arch": "ascend_950pr",
+      "file_globs": [
+        "src/evolith/zstep/**/*.py",
+        "deploy/**/*.py",
+        "deploy/**/*.sh"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "--device(?:=|\\s+)/dev/devmm_svm\\b",
+      "unless_accompanied_by": "\\b910c\\b|\\barch22\\b",
+      "hotpath_fn_prefixes": [
+        "_docker",
+        "build_",
+        "run_",
+        "launch"
+      ],
+      "violated_invariant": "Mounting /dev/devmm_svm unconditionally on Huawei Ascend 950PR containers",
+      "why_it_fails": "Ascend 950PR (arch35 / HDK 25.7+) hosts do not expose /dev/devmm_svm, causing docker run to abort before worker startup",
+      "canonical_fix": "Mount only /dev/davinci<id>, /dev/davinci_manager, /dev/hisi_hdc, and /usr/local/Ascend/driver on Ascend 950PR",
+      "positive_bad_file": "src/evolith/zstep/remote.py",
+      "positive_bad_snippet": "def _docker_device_args():\n    return ['--device=/dev/devmm_svm']",
+      "negative_good_snippet": "def _docker_device_args():\n    return ['--device=/dev/davinci_manager', '--device=/dev/hisi_hdc']",
+      "source_failure_ids": [
+        "ascend950pr-docker-devmm-svm-missing"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_950pr.docker_devmm_svm_absent"
+      ],
+      "saved_gpu_hours_estimate": 1.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND950PR-LIGHTNING-INDEXER-COMPILE-01",
+      "category": "execution_context",
+      "gpu_arch": "ascend_950pr",
+      "file_globs": [
+        "worker/zstep_worker/models/deepseek_v41_ascend.py",
+        "worker/zstep_worker/kernels_ascend/**/*.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\bnpu_lightning_indexer\\s*\\(",
+      "unless_accompanied_by": "\\bZSTEP_ASCEND_EXPERIMENTAL_LIGHTNING_INDEXER\\b",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_"
+      ],
+      "violated_invariant": "Dispatching torch_npu.npu_lightning_indexer unconditionally on Ascend 950PR serving hot paths",
+      "why_it_fails": "CANN 9.2.1 aclnnLightningIndexer on dav_3510 triggers ~600 ms first-call tiling compiles per unique (B, T, bt_width) shape, regressing L32K APC90 (123.8 -> 107.1 tok/s) and eager:prefill (753.5 -> 775.9 ms)",
+      "canonical_fix": "Use MXFP8 wq_b + Triton triton_indexer_relu_wsum_bf16 + topk without aclnnLightningIndexer on CANN 9.2.1 950PR",
+      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41_ascend.py",
+      "positive_bad_snippet": "def _run_compressor_and_indexer():\n    idx = torch_npu.npu_lightning_indexer(q, k, weights)",
+      "negative_good_snippet": "def _run_compressor_and_indexer():\n    triton_indexer_relu_wsum_bf16(raw_sc, w_idx, scores_out, weight_scale=scale)",
+      "source_failure_ids": [
+        "zstep-950pr-wave14a-lightning-indexer-regression"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_950pr.aclnn_lightning_indexer_compile_regression"
+      ],
+      "saved_gpu_hours_estimate": 2.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-ASCEND950PR-UNPERMUTE-NEGATIVE-IDX-NAN-01",
+      "category": "indices_offsets",
+      "gpu_arch": "ascend_950pr",
+      "file_globs": [
+        "worker/zstep_worker/kernels_ascend/**/*.py",
+        "worker/zstep_worker/models/deepseek_v41_ascend.py"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\bnpu_moe_token_unpermute\\s*\\([^#\\n]*\\bexpanded_row_idx\\b",
+      "unless_accompanied_by": "\\bnot\\s+use_ep_slice\\b|\\btriton_moe_unpermute_ep\\b|\\bsafe_eri\\b",
+      "hotpath_fn_prefixes": [
+        "execute",
+        "launch",
+        "finish",
+        "step",
+        "_step",
+        "forward",
+        "draft",
+        "_draft",
+        "verify",
+        "_verify",
+        "_run_",
+        "dsv41_moe_forward"
+      ],
+      "violated_invariant": "Calling npu_moe_token_unpermute directly with EP-sliced expanded_row_idx containing -1 sentinel indices on Ascend 950PR",
+      "why_it_fails": "On Ascend 950PR (dav_3510), npu_moe_init_routing_v2 writes -1 into expanded_row_idx for non-local EP experts, and npu_moe_token_unpermute produces NaNs on negative indices",
+      "canonical_fix": "Dispatch EP-sliced MoE unpermute through fused 1-pass triton_moe_unpermute_ep (which skips idx < 0 in registers) or clamp negative indices to a zeroed padding row",
+      "positive_bad_file": "worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",
+      "positive_bad_snippet": "def dsv41_moe_forward():\n    y = torch_npu.npu_moe_token_unpermute(y_sorted, expanded_row_idx, probs=topk_w)",
+      "negative_good_snippet": "def dsv41_moe_forward():\n    triton_moe_unpermute_ep(y_sorted, expanded_row_idx, topk_w, out)",
+      "source_failure_ids": [
+        "zstep-950pr-wave1-ep-unpermute-nan"
+      ],
+      "supersedes_fact_subjects": [
+        "ascend_950pr.ep_unpermute_negative_index_nan"
+      ],
+      "saved_gpu_hours_estimate": 3.0
+    }
+  ]
+}

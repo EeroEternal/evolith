@@ -47,6 +47,7 @@ _PACK_DIR_BY_CANONICAL_ARCH: dict[str, str] = {
     "sm90": "nvidia_sm90",
     "sail_ppu": "sail_ppu",
     "ascend_910c": "ascend_910c",
+    "ascend_950pr": "ascend_950pr",
     "rocm": "amd_rocm",
 }
 

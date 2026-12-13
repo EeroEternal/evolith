@@ -176,6 +176,122 @@ class Ascend910CPolicy(StrictModel):
         return env_map
 
 
+class Ascend950PRPolicy(StrictModel):
+    """Bounded, typed Huawei Ascend 950PR (Atlas A5 / arch35 / CANN 9.2+) runtime policy.
+
+    Separates 950PR (`dav_3510`, 28 AIC / 56 AIV, 84 GiB HBM, native MXFP8/MXFP4,
+    Hardware `CCU_SCHED`) from inherited 910C (`arch22`) restrictions while preserving
+    all 910C safeguards on `Ascend910CPolicy`.
+    """
+
+    version: Literal[1] = 1
+    precision_track: Literal["lossless", "calibrated_lossy"] = "lossless"
+    soc_variant: Literal["auto", "ascend950pr_957c"] = "auto"
+    dp_size: Literal[1, 2, 4] = 2
+    ep_size: Literal[1, 2, 4, 8, 16] = 8
+    enable_ascendc_ops: bool = True
+    enable_megamoe: bool = True
+    enable_megamoe_w4a8: bool = True
+    enable_megamoe_shared_fusion: bool = True
+    enable_native_mxfp8_dense: bool = True
+    enable_native_mxfp4_gmm: bool = True
+    enable_ccu_ep8_sp_moe: bool = True
+    hccl_op_expansion_mode: Literal["AIV", "CCU_SCHED", "CCU_MS", "AI_CPU"] = "AIV"
+    sparse_attn_backend: Literal["auto", "eager_bf16", "ascendc"] = "auto"
+    w8a8_attn: Literal["auto", "on", "off"] = "off"
+    aux_stream_aiv_cap: int | None = Field(default=None, ge=8, le=48)
+    max_prefill_chunk: int = Field(default=2048, ge=256, le=8192)
+    max_spec_batch_size: int = Field(default=0, ge=0, le=256)
+    num_speculative_tokens: int = Field(default=4, ge=0, le=7)
+    enable_weight_nz: bool = True
+    enable_engram_cpu_offload: bool = False
+    enable_kv_c8_quant: bool = False
+    enable_kv_turboquant_4bit: bool = False
+    pytorch_npu_alloc_conf: str = "expandable_segments:True"
+    task_queue_enable: Literal[0, 1, 2] = 1
+    hccl_buffsize_mb: int = Field(default=256, ge=128, le=2048)
+    cpu_binding_mode: Literal["global_slice", "off"] = "global_slice"
+
+    @model_validator(mode="after")
+    def _enforce_ascend_950pr_invariants(self) -> Ascend950PRPolicy:
+        if (
+            self.enable_kv_c8_quant or self.enable_kv_turboquant_4bit
+        ) and self.precision_track != "calibrated_lossy":
+            raise ValueError(
+                "Lossy KV quantization (enable_kv_c8_quant / enable_kv_turboquant_4bit) "
+                "requires precision_track='calibrated_lossy'"
+            )
+        return self
+
+    def resolved_w8a8_attn(self) -> str:
+        if self.w8a8_attn != "auto":
+            return self.w8a8_attn
+        return "off"
+
+    def to_worker_policy_dict(self) -> dict[str, int | str | bool]:
+        out: dict[str, int | str | bool] = {
+            "soc_variant": self.soc_variant,
+            "dp_size": self.dp_size,
+            "ep_size": self.ep_size,
+            "enable_ascendc_ops": int(self.enable_ascendc_ops),
+            "enable_megamoe": int(self.enable_megamoe),
+            "enable_megamoe_w4a8": int(self.enable_megamoe_w4a8),
+            "enable_megamoe_shared_fusion": int(self.enable_megamoe_shared_fusion),
+            "enable_native_mxfp8_dense": int(self.enable_native_mxfp8_dense),
+            "enable_native_mxfp4_gmm": int(self.enable_native_mxfp4_gmm),
+            "enable_ccu_ep8_sp_moe": int(self.enable_ccu_ep8_sp_moe),
+            "hccl_op_expansion_mode": self.hccl_op_expansion_mode,
+            "sparse_attn_backend": self.sparse_attn_backend,
+            "w8a8_attn": self.resolved_w8a8_attn(),
+            "max_prefill_chunk": self.max_prefill_chunk,
+            "max_spec_batch_size": self.max_spec_batch_size,
+            "num_speculative_tokens": self.num_speculative_tokens,
+            "enable_weight_nz": int(self.enable_weight_nz),
+            "enable_engram_cpu_offload": int(self.enable_engram_cpu_offload),
+            "enable_kv_c8_quant": int(self.enable_kv_c8_quant),
+            "enable_kv_turboquant_4bit": int(self.enable_kv_turboquant_4bit),
+            "task_queue_enable": self.task_queue_enable,
+            "hccl_buffsize_mb": self.hccl_buffsize_mb,
+            "cpu_binding_mode": self.cpu_binding_mode,
+        }
+        if self.aux_stream_aiv_cap is not None:
+            out["aux_stream_aiv_cap"] = self.aux_stream_aiv_cap
+        return out
+
+    def to_worker_env_dict(self) -> dict[str, str]:
+        env_map: dict[str, str] = {
+            "ZSTEP_BACKEND": "ascend",
+            "ZSTEP_ASCEND_DP_SIZE": str(self.dp_size),
+            "ZSTEP_ASCEND_EP_SIZE": str(self.ep_size),
+            "ZSTEP_ASCEND_ENABLE_ASCENDC_OPS": str(int(self.enable_ascendc_ops)),
+            "ZSTEP_ASCEND_MEGAMOE": str(int(self.enable_megamoe)),
+            "ZSTEP_ASCEND_MEGAMOE_W4A8": str(int(self.enable_megamoe_w4a8)),
+            "ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION": str(int(self.enable_megamoe_shared_fusion)),
+            "ZSTEP_ASCEND_MXFP8_DENSE": str(int(self.enable_native_mxfp8_dense)),
+            "ZSTEP_ASCEND_MXFP4_GMM": str(int(self.enable_native_mxfp4_gmm)),
+            "ZSTEP_ASCEND_CCU_EP8_SP_MOE": str(int(self.enable_ccu_ep8_sp_moe)),
+            "ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE": self.hccl_op_expansion_mode,
+            "ZSTEP_ASCEND_SPARSE_ATTN_BACKEND": self.sparse_attn_backend,
+            "ZSTEP_ASCEND_W8A8_ATTN": self.resolved_w8a8_attn(),
+            "ZSTEP_ASCEND_WEIGHT_NZ": str(int(self.enable_weight_nz)),
+            "ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD": str(int(self.enable_engram_cpu_offload)),
+            "ZSTEP_MAX_PREFILL_CHUNK": str(self.max_prefill_chunk),
+            "ZSTEP_NUM_SPEC_TOKENS": str(self.num_speculative_tokens),
+            "PYTORCH_NPU_ALLOC_CONF": self.pytorch_npu_alloc_conf,
+            "TASK_QUEUE_ENABLE": str(self.task_queue_enable),
+            "HCCL_BUFFSIZE": str(self.hccl_buffsize_mb),
+        }
+        if self.max_spec_batch_size > 0:
+            env_map["ZSTEP_MAX_SPEC_BATCH_SIZE"] = str(self.max_spec_batch_size)
+        if self.aux_stream_aiv_cap is not None:
+            env_map["ZSTEP_ASCEND_AUX_AIV_CAP"] = str(self.aux_stream_aiv_cap)
+        if self.enable_kv_c8_quant:
+            env_map["ZSTEP_ASCEND_KV_C8_QUANT"] = "1"
+        if self.enable_kv_turboquant_4bit:
+            env_map["ZSTEP_ASCEND_KV_TURBOQUANT_4BIT"] = "1"
+        return env_map
+
+
 ASCEND_910C_DSV41_TARGET = register_target(
     TargetRegistration(
         engine="zstep",
@@ -229,6 +345,8 @@ ASCEND_950PR_DSV41_TARGET = register_target(
             "sparse_attn",
             "mhc_mixes",
             "hccs_p2p_collectives",
+            "ccu_ep8_collectives",
+            "mxfp8_mxfp4_quant",
             "attn_qkv_o_proj",
             "engram_compressor_indexer",
             "lm_head",
@@ -236,7 +354,7 @@ ASCEND_950PR_DSV41_TARGET = register_target(
         evolution_mode="hybrid",
         entrypoint="evolith.zstep.loop",
         supported_precision_tracks=("lossless", "calibrated_lossy"),
-        policy_schema="Ascend910CPolicy",
+        policy_schema="Ascend950PRPolicy",
     )
 )
 
@@ -251,6 +369,8 @@ ASCEND_950PR_QWEN4_TARGET = register_target(
             "qsa_sparse_attn",
             "hyper_connections",
             "ple_ngram_embedding",
+            "ccu_ep8_collectives",
+            "mxfp8_mxfp4_quant",
             "attn_qkv_o_proj",
             "allreduce",
             "lm_head",
@@ -258,7 +378,7 @@ ASCEND_950PR_QWEN4_TARGET = register_target(
         evolution_mode="hybrid",
         entrypoint="evolith.zstep.loop",
         supported_precision_tracks=("lossless", "calibrated_lossy"),
-        policy_schema="Ascend910CPolicy",
+        policy_schema="Ascend950PRPolicy",
     )
 )
 
@@ -268,6 +388,7 @@ __all__ = [
     "ASCEND_950PR_DSV41_TARGET",
     "ASCEND_950PR_QWEN4_TARGET",
     "Ascend910CPolicy",
+    "Ascend950PRPolicy",
     "AscendDieCpuBinding",
     "build_ascend_a3_cpu_binding_plan",
 ]
