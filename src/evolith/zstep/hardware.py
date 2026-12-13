@@ -273,6 +273,16 @@ class ZStepDeploymentProfile(BaseModel):
         """Resolve the canonical `AcceleratorSpec` from `evolith.hardware`."""
         return resolve_accelerator_by_arch(self.gpu_arch)
 
+    def canonical_topology_key(self) -> str:
+        """Return the canonical `InvalidationFingerprint.topology_key` for this deployment."""
+        if self.pp_size == 1 and self.dp_size > 1 and self.ep_size > 1:
+            return f"dp{self.dp_size}_tp{self.tp_size}_ep{self.ep_size}"
+        if self.pp_size == 1 and self.dp_size > 1:
+            return f"dp{self.dp_size}_tp{self.tp_size}"
+        if self.pp_size == 1 and self.ep_size > 1:
+            return f"tp{self.tp_size}_ep{self.ep_size}"
+        return f"pp{self.pp_size}_tp{self.tp_size}"
+
 
 BUILTIN_HARDWARE_PROFILES: dict[str, ZStepDeploymentProfile] = {
     "sm120-1x6000d-tp1": ZStepDeploymentProfile(

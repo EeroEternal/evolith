@@ -55,6 +55,8 @@ class FactFreshness(str, Enum):
 
 def _canonical_arch_family(raw_arch: str) -> str:
     low = raw_arch.strip().lower().replace("-", "_")
+    if "gfx" in low or "rocm" in low:
+        return "rocm"
     if "sm120" in low or "sm_120" in low or "rtx6000d" in low or "rtx5090" in low:
         return "sm120"
     if "sm100" in low or "sm_100" in low or "b200" in low or "gb200" in low:
@@ -63,10 +65,17 @@ def _canonical_arch_family(raw_arch: str) -> str:
         return "sm90"
     if "sail" in low or "ppu" in low or "zw810" in low:
         return "sail_ppu"
+    if (
+        "950pr" in low
+        or "ascend950" in low
+        or "ascend_950" in low
+        or "arch35" in low
+        or "dav_3510" in low
+        or "atlas_a5" in low
+    ):
+        return "ascend_950pr"
     if "ascend" in low or "910c" in low or "cann" in low:
         return "ascend_910c"
-    if "gfx" in low or "rocm" in low:
-        return "rocm"
     return low
 
 

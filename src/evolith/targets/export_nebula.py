@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from evolith.targets.zstep.ascend import Ascend910CPolicy
+from evolith.targets.zstep.ascend import Ascend910CPolicy, Ascend950PRPolicy
 from evolith.targets.zstep.sail import SailPolicy
 from evolith.targets.registry import EvolutionProfile, load_profile
 from evolith.targets.zstep.sm120 import Sm120Policy
@@ -44,6 +44,9 @@ def export_profile_for_nebula(
     env_map: dict[str, str] = {
         "ZSTEP_BACKEND": _BACKEND_BY_DOCKER.get(profile.docker_backend, "cuda"),
     }
+    policy_num_spec_tokens: int | None = None
+    policy_max_spec_batch_size: int | None = None
+    policy_max_prefill_chunk: int | None = None
 
     policy_file: Path | None = policy_override_path
     if policy_file is None and profile.approved_policy_path:
@@ -61,16 +64,31 @@ def export_profile_for_nebula(
         elif profile.docker_backend == "ascend" and raw_policy and all(
             not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
         ):
-            ascend_policy = Ascend910CPolicy.model_validate(raw_policy)
-            if (
-                profile_track == "lossless"
-                and ascend_policy.precision_track == "calibrated_lossy"
-            ):
-                raise ValueError(
-                    f"Lossy Ascend910CPolicy ({policy_file}) cannot be exported under "
-                    f"lossless profile {profile.name!r}"
-                )
-            env_map.update(ascend_policy.to_worker_env_dict())
+            if profile.target.policy_schema == "Ascend950PRPolicy":
+                ascend_950_policy = Ascend950PRPolicy.model_validate(raw_policy)
+                if (
+                    profile_track == "lossless"
+                    and ascend_950_policy.precision_track == "calibrated_lossy"
+                ):
+                    raise ValueError(
+                        f"Lossy Ascend950PRPolicy ({policy_file}) cannot be exported under "
+                        f"lossless profile {profile.name!r}"
+                    )
+                env_map.update(ascend_950_policy.to_worker_env_dict())
+                policy_num_spec_tokens = ascend_950_policy.num_speculative_tokens
+                policy_max_spec_batch_size = ascend_950_policy.max_spec_batch_size
+                policy_max_prefill_chunk = ascend_950_policy.max_prefill_chunk
+            else:
+                ascend_policy = Ascend910CPolicy.model_validate(raw_policy)
+                if (
+                    profile_track == "lossless"
+                    and ascend_policy.precision_track == "calibrated_lossy"
+                ):
+                    raise ValueError(
+                        f"Lossy Ascend910CPolicy ({policy_file}) cannot be exported under "
+                        f"lossless profile {profile.name!r}"
+                    )
+                env_map.update(ascend_policy.to_worker_env_dict())
         elif profile.docker_backend == "sm120" and raw_policy and all(
             not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
         ):
@@ -91,6 +109,27 @@ def export_profile_for_nebula(
                         f"Unknown or malformed policy override key {key!r} in {policy_file}"
                     )
                 env_map[key] = str(val)
+            if "ZSTEP_NUM_SPEC_TOKENS" in env_map:
+                parsed_spec = int(env_map["ZSTEP_NUM_SPEC_TOKENS"])
+                if not 0 <= parsed_spec <= 7:
+                    raise ValueError(
+                        f"ZSTEP_NUM_SPEC_TOKENS must be in 0..=7, got {parsed_spec}"
+                    )
+                policy_num_spec_tokens = parsed_spec
+            if "ZSTEP_MAX_SPEC_BATCH_SIZE" in env_map:
+                parsed_batch = int(env_map["ZSTEP_MAX_SPEC_BATCH_SIZE"])
+                if parsed_batch < 0:
+                    raise ValueError(
+                        f"ZSTEP_MAX_SPEC_BATCH_SIZE must be >= 0, got {parsed_batch}"
+                    )
+                policy_max_spec_batch_size = parsed_batch
+            if "ZSTEP_MAX_PREFILL_CHUNK" in env_map:
+                parsed_chunk = int(env_map["ZSTEP_MAX_PREFILL_CHUNK"])
+                if parsed_chunk <= 0:
+                    raise ValueError(
+                        f"ZSTEP_MAX_PREFILL_CHUNK must be > 0, got {parsed_chunk}"
+                    )
+                policy_max_prefill_chunk = parsed_chunk
 
     output_dir.mkdir(parents=True, exist_ok=True)
     policy_env_path = output_dir / "policy.env"
@@ -107,15 +146,28 @@ def export_profile_for_nebula(
         str(profile.model_family.page_block_tokens),
         "--enable-prefix-caching",
     ]
-    if profile.nebula_speculative_method != "none":
+    if policy_max_prefill_chunk is not None and policy_max_prefill_chunk > 0:
+        extra_args.extend(["--max-prefill-chunk", str(policy_max_prefill_chunk)])
+
+    effective_spec_method = profile.nebula_speculative_method
+    if env_map.get("ZSTEP_SPEC_METHOD", "").strip().lower() == "none":
+        effective_spec_method = "none"
+    effective_num_spec_tokens = (
+        policy_num_spec_tokens
+        if policy_num_spec_tokens is not None
+        else profile.nebula_num_spec_tokens
+    )
+    if effective_spec_method != "none" and effective_num_spec_tokens > 0:
         extra_args.extend(
             [
                 "--speculative-method",
-                profile.nebula_speculative_method,
+                effective_spec_method,
                 "--num-speculative-tokens",
-                str(profile.nebula_num_spec_tokens),
+                str(effective_num_spec_tokens),
             ]
         )
+        if policy_max_spec_batch_size is not None and policy_max_spec_batch_size > 0:
+            extra_args.extend(["--max-spec-batch-size", str(policy_max_spec_batch_size)])
 
     deployment = {
         "profile": profile.name,

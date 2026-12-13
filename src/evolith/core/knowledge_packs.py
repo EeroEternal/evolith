@@ -20,6 +20,10 @@ import fnmatch
 import hashlib
 import json
 from pathlib import Path
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from evolith.core.guard_dsl import (
     DeclarativeGuardSpec,
@@ -40,6 +44,94 @@ from evolith.core.knowledge import (
 KNOWLEDGE_PACKS_DIRNAME = "knowledge_packs"
 FACTS_JSONL_FILENAME = "facts.jsonl"
 GUARDS_JSON_FILENAME = "guards.json"
+BENCHMARK_PRIORS_FILENAME = "benchmark_priors.json"
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class BenchmarkPriorRun(BaseModel):
+    """Single unmixed hardware benchmark execution receipt (`1 run_id == 1 receipt_sha256`)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_key: str = Field(min_length=1)
+    engine: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
+    receipt_sha256: str
+    gates_passed: str = Field(min_length=1)
+    is_incumbent: bool = False
+    config_summary: str = ""
+    metrics: dict[str, float | int] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_single_run_receipt(self) -> BenchmarkPriorRun:
+        if not _SHA256_HEX_RE.match(self.receipt_sha256):
+            raise ValueError(
+                f"[Evolith-KDG-11] Invalid `receipt_sha256` `{self.receipt_sha256}` on `{self.run_key}` | "
+                "every benchmark prior run must anchor to one 64-hex SHA-256 execution receipt | "
+                "Fix: compute `hashlib.sha256(receipt_bytes).hexdigest()` for the single run."
+            )
+        if not self.metrics:
+            raise ValueError(
+                f"[Evolith-KDG-11] Empty `metrics` on `{self.run_key}` (`run_id={self.run_id}`) | "
+                "benchmark prior entries must carry measured scalar metrics | "
+                "Fix: populate single-run scenario metrics from the receipt JSON."
+            )
+        return self
+
+
+class HardwareBenchmarkPriors(BaseModel):
+    """Structured single-run hardware benchmark priors stored in `knowledge_packs/<arch>/benchmark_priors.json`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["evolith.benchmark_priors.v1"] = "evolith.benchmark_priors.v1"
+    gpu_arch: str = Field(min_length=1)
+    soc: str = ""
+    cann_version: str = ""
+    aic_cores: int = Field(default=0, ge=0)
+    aiv_cores: int = Field(default=0, ge=0)
+    hbm_gib_per_die: int = Field(default=0, ge=0)
+    interconnect: str = ""
+    topology_key: str = ""
+    model_family: str = ""
+    model: str = ""
+    evalith_suite: str = ""
+    runs: tuple[BenchmarkPriorRun, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_priors_integrity(self) -> HardwareBenchmarkPriors:
+        run_keys = [r.run_key for r in self.runs]
+        if len(run_keys) != len(set(run_keys)):
+            raise ValueError(
+                f"[Evolith-KDG-11] Duplicate `run_key` in `benchmark_priors.json`: {run_keys} | "
+                "each measured experiment must occupy a distinct key | "
+                "Fix: assign a unique `run_key` per experimental receipt."
+            )
+        run_ids = [r.run_id for r in self.runs]
+        if len(run_ids) != len(set(run_ids)):
+            raise ValueError(
+                f"[Evolith-KDG-11] Duplicate `run_id` in `benchmark_priors.json`: {run_ids} | "
+                "reusing a single receipt across multiple rows obscures single-run provenance | "
+                "Fix: keep one `BenchmarkPriorRun` per `run_id`."
+            )
+        incumbents = [r.run_key for r in self.runs if r.is_incumbent]
+        if len(incumbents) > 1:
+            raise ValueError(
+                f"[Evolith-KDG-11] Multiple `is_incumbent=True` runs {incumbents} in `benchmark_priors.json` | "
+                "incumbent baselines must come from a single unmixed execution receipt | "
+                "Fix: mark only the single active incumbent receipt `is_incumbent=True`."
+            )
+        leaks = scan_privacy_leaks(
+            json.dumps(self.model_dump(mode="json"), sort_keys=True),
+            "HardwareBenchmarkPriors",
+        )
+        if leaks:
+            raise ValueError(leaks[0])
+        return self
+
+    def incumbent_run(self) -> BenchmarkPriorRun | None:
+        return next((r for r in self.runs if r.is_incumbent), None)
 
 _PACK_DIR_BY_CANONICAL_ARCH: dict[str, str] = {
     "sm120": "nvidia_sm120",
@@ -47,6 +139,7 @@ _PACK_DIR_BY_CANONICAL_ARCH: dict[str, str] = {
     "sm90": "nvidia_sm90",
     "sail_ppu": "sail_ppu",
     "ascend_910c": "ascend_910c",
+    "ascend_950pr": "ascend_950pr",
     "rocm": "amd_rocm",
 }
 
@@ -112,6 +205,112 @@ def load_knowledge_pack_guards(
             if guard.applies_to_arch(hardware_arch):
                 by_id.setdefault(guard.rule_id, guard)
     return tuple(by_id[k] for k in sorted(by_id))
+
+
+def load_knowledge_pack_benchmark_priors(
+    project_root: Path,
+    *,
+    hardware_arch: str | None = None,
+    model_family: str | None = None,
+) -> tuple[HardwareBenchmarkPriors, ...]:
+    """Load verified single-run `HardwareBenchmarkPriors` from matching `knowledge_packs/*/benchmark_priors.json`."""
+    priors_list: list[HardwareBenchmarkPriors] = []
+    norm_mf = (model_family or "").strip().lower()
+    for pack_dir in discover_knowledge_pack_dirs(project_root, hardware_arch=hardware_arch):
+        priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
+        if not priors_path.is_file():
+            continue
+        priors = HardwareBenchmarkPriors.model_validate_json(
+            priors_path.read_text(encoding="utf-8")
+        )
+        if (
+            norm_mf
+            and priors.model_family.strip()
+            and priors.model_family.strip().lower() != norm_mf
+        ):
+            continue
+        priors_list.append(priors)
+    return tuple(priors_list)
+
+
+def _format_prior_run_metrics(metrics: dict[str, float | int]) -> str:
+    ordered_keys = (
+        ("B1", "b1_tps"),
+        ("C10", "c10_tps"),
+        ("C32", "c32_tps"),
+        ("C64", "c64_tps"),
+        ("L4K", "l4k_tps"),
+        ("L32K_APC90", "l32k_apc90_tps"),
+    )
+    parts: list[str] = []
+    for label, key in ordered_keys:
+        val = metrics.get(key)
+        if isinstance(val, (int, float)):
+            parts.append(f"{label}={float(val):.1f}")
+    if not parts:
+        for key in sorted(metrics)[:6]:
+            parts.append(f"{key}={metrics[key]}")
+    return ", ".join(parts)
+
+
+def render_benchmark_priors_section(
+    project_root: Path,
+    *,
+    hardware_arch: str | None = None,
+    active_fingerprint: InvalidationFingerprint | None = None,
+    model_family: str | None = None,
+    max_chars: int = 1600,
+) -> str:
+    """Render APC-deterministic single-run benchmark priors for the RSI proposer prompt."""
+    if max_chars <= 0:
+        return ""
+    priors_tuple = load_knowledge_pack_benchmark_priors(
+        project_root,
+        hardware_arch=hardware_arch,
+        model_family=model_family,
+    )
+    if not priors_tuple:
+        return ""
+
+    lines: list[str] = [
+        "[Verified Single-Run Hardware Benchmark Priors (`knowledge_packs/*/benchmark_priors.json`)]"
+    ]
+    used = len(lines[0])
+    for priors in priors_tuple:
+        topo_note = ""
+        if active_fingerprint is not None:
+            a_topo = active_fingerprint.topology_key.strip().lower()
+            p_topo = priors.topology_key.strip().lower()
+            if a_topo and p_topo and a_topo != p_topo:
+                topo_note = f" [TOPOLOGY_NOTE: prior={p_topo}, active={a_topo}]"
+        hdr = (
+            f"- Target `{priors.gpu_arch}`"
+            + (f" (`{priors.soc}`)" if priors.soc else "")
+            + (f" topo=`{priors.topology_key}`" if priors.topology_key else "")
+            + (f" model=`{priors.model or priors.model_family}`" if (priors.model or priors.model_family) else "")
+            + topo_note
+        )
+        if used + len(hdr) + 1 > max_chars:
+            break
+        lines.append(hdr)
+        used += len(hdr) + 1
+        for run in priors.runs:
+            role = (
+                "INCUMBENT"
+                if run.is_incumbent
+                else ("EXTERNAL_REF" if run.engine != "zstep" else "ABLATION")
+            )
+            metric_str = _format_prior_run_metrics(run.metrics)
+            cfg_tail = f" | {run.config_summary}" if run.config_summary else ""
+            bullet = (
+                f"  * [{role}] `{run.run_key}` (`run_id={run.run_id}`, gates={run.gates_passed}): "
+                f"{metric_str} tok/s{cfg_tail}"
+            )
+            if used + len(bullet) + 1 > max_chars:
+                break
+            lines.append(bullet)
+            used += len(bullet) + 1
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def render_knowledge_packs_with_ids(
@@ -199,6 +398,14 @@ def render_knowledge_packs_markdown(
             lines.append(
                 f"- **`{g.rule_id}`**{arch_tag} [{g.category}]: {g.violated_invariant} -> Fix: {g.canonical_fix}"
             )
+    priors_md = render_benchmark_priors_section(
+        project_root,
+        hardware_arch=hardware_arch,
+        active_fingerprint=eff_fp,
+        max_chars=100_000,
+    )
+    if priors_md:
+        lines.extend(["", "## Single-Run Benchmark Priors (`benchmark_priors.json`)", "", priors_md])
     return "\n".join(lines) + "\n"
 
 
@@ -407,6 +614,26 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                     f"[Evolith-KDG-08] {rel_facts}: lines must be deduplicated and strictly sorted by `fact_id` | "
                     "unsorted JSONL breaks APC prefix determinism and causes Git merge churn | "
                     "Fix: rewrite pack via `export_facts_to_knowledge_pack`."
+                )
+
+        priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
+        if priors_path.is_file():
+            raw_priors = priors_path.read_text(encoding="utf-8")
+            rel_priors = priors_path.relative_to(project_root).as_posix()
+            violations.extend(scan_privacy_leaks(raw_priors, rel_priors))
+            try:
+                priors = HardwareBenchmarkPriors.model_validate_json(raw_priors)
+                if pack_dir.name != "common" and _canonical_arch_family(
+                    priors.gpu_arch
+                ) != _canonical_arch_family(pack_dir.name):
+                    violations.append(
+                        f"[Evolith-KDG-11] {rel_priors}: `gpu_arch={priors.gpu_arch}` mismatches pack `{pack_dir.name}` | "
+                        "benchmark priors would load under the wrong hardware target | "
+                        f"Fix: align `gpu_arch` with `{pack_dir.name}`."
+                    )
+            except Exception as exc:
+                violations.append(
+                    f"[Evolith-KDG-11] {rel_priors}: invalid HardwareBenchmarkPriors ({exc})"
                 )
 
     return violations
