@@ -178,6 +178,24 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
         Ascend950PRPolicy(aux_stream_aiv_cap=52)
     with pytest.raises(ValueError, match="calibrated_lossy"):
         Ascend950PRPolicy(precision_track="lossless", enable_kv_c8_quant=True)
+    with pytest.raises(ValueError, match="must both be > 0"):
+        Ascend950PRPolicy(spec_high_batch_threshold=40)
+    with pytest.raises(ValueError, match="must be <= num_speculative_tokens"):
+        Ascend950PRPolicy(
+            num_speculative_tokens=4,
+            spec_high_batch_threshold=40,
+            spec_high_batch_tokens=5,
+        )
+
+    p950_dyn = Ascend950PRPolicy(
+        num_speculative_tokens=4,
+        spec_high_batch_threshold=40,
+        spec_high_batch_tokens=2,
+    )
+    env_dyn = p950_dyn.to_worker_env_dict()
+    assert env_dyn["ZSTEP_NUM_SPEC_TOKENS"] == "4"
+    assert env_dyn["ZSTEP_SPEC_HIGH_BATCH_THRESHOLD"] == "40"
+    assert env_dyn["ZSTEP_SPEC_HIGH_BATCH_TOKENS"] == "2"
 
     profile_path = repo_root / "profiles" / "ascend_950pr_dsv41_zstep.json"
     policy_file = tmp_path / "ascend950_policy.json"
@@ -231,6 +249,37 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
     assert "--num-speculative-tokens" not in nospec_manifest["extra_args"]
     assert "--max-spec-batch-size" not in nospec_manifest["extra_args"]
     assert nospec_manifest["env"]["ZSTEP_SPEC_METHOD"] == "none"
+
+    dyn_file = tmp_path / "ascend950_dynspec.json"
+    dyn_file.write_text(p950_dyn.model_dump_json(), encoding="utf-8")
+    out_dyn = tmp_path / "nebula_950pr_dynspec"
+    export_profile_for_nebula(
+        profile_path,
+        image="zstep:ascend-950pr-cann92",
+        model_uid="deepseek-v4.1-flash",
+        model_dir="/models/DeepSeek-V4.1-Flash",
+        output_dir=out_dyn,
+        policy_override_path=dyn_file,
+        repo_root=repo_root,
+    )
+    dyn_manifest = json.loads((out_dyn / "nebula-deployment.json").read_text(encoding="utf-8"))
+    assert dyn_manifest["extra_args"] == [
+        "--world-size",
+        "8",
+        "--page-block-tokens",
+        "128",
+        "--enable-prefix-caching",
+        "--max-prefill-chunk",
+        "2048",
+        "--speculative-method",
+        "dspark",
+        "--num-speculative-tokens",
+        "4",
+        "--spec-high-batch-threshold",
+        "40",
+        "--spec-high-batch-tokens",
+        "2",
+    ]
 
     lossy_file = tmp_path / "ascend950_lossy.json"
     lossy_file.write_text(
@@ -287,10 +336,10 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert verify_repository_knowledge_packs(repo_root) == []
 
     facts_950 = load_knowledge_pack_facts(repo_root, hardware_arch="ascend_950pr")
-    assert len(facts_950) == 6
+    assert len(facts_950) == 7
     assert all(f.fingerprint.gpu_arch == "ascend_950pr" for f in facts_950)
 
-    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 6/6 facts ACTIVE
+    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 7/7 facts ACTIVE
     hw_dp2 = resolve_hardware_profile("ascend-8x950pr-dp2tp4-ep8")
     assert hw_dp2.canonical_topology_key() == "dp2_tp4_ep8"
     active_fp = build_zstep_invalidation_fingerprint(
@@ -303,22 +352,23 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         ),
     )
     freshness_list = [evaluate_fact_freshness(f, active_fp)[0] for f in facts_950]
-    assert freshness_list == [FactFreshness.ACTIVE] * 6
+    assert freshness_list == [FactFreshness.ACTIVE] * 7
 
     # Verify single-run benchmark_priors.json schema, single-incumbent invariant, and Memory Ring wiring
     priors_tuple = load_knowledge_pack_benchmark_priors(
         repo_root, hardware_arch="ascend_950pr", model_family="deepseek_v41"
     )
     assert len(priors_tuple) == 1
+    assert len(priors_tuple[0].runs) == 8
     incumbent = priors_tuple[0].incumbent_run()
     assert incumbent is not None
-    assert incumbent.run_id == "c9bdaa3299"
-    assert incumbent.metrics["b1_tps"] == 125.4
-    assert incumbent.metrics["c10_tps"] == 621.0
-    assert incumbent.metrics["c32_tps"] == 1376.6
-    assert incumbent.metrics["c64_tps"] == 1740.0
-    assert incumbent.metrics["l4k_tps"] == 191.9
-    assert incumbent.metrics["l32k_apc90_tps"] == 121.8
+    assert incumbent.run_id == "e50ba75bf9"
+    assert incumbent.metrics["b1_tps"] == 131.4
+    assert incumbent.metrics["c10_tps"] == 637.3
+    assert incumbent.metrics["c32_tps"] == 1319.2
+    assert incumbent.metrics["c64_tps"] == 1896.0
+    assert incumbent.metrics["l4k_tps"] == 201.8
+    assert incumbent.metrics["l32k_apc90_tps"] == 102.2
 
     bad_raw = priors_tuple[0].model_dump(mode="json")
     bad_raw["runs"][0]["is_incumbent"] = True
@@ -331,10 +381,10 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         active_fingerprint=active_fp,
         model_family="deepseek_v41",
     )
-    assert len(injected_ids) == 6
+    assert len(injected_ids) == 7
     assert "[Verified Single-Run Hardware Benchmark Priors" in ring_text
-    assert "run_id=c9bdaa3299" in ring_text
-    assert "B1=125.4" in ring_text
+    assert "run_id=e50ba75bf9" in ring_text
+    assert "B1=131.4" in ring_text
 
     guards_950 = load_knowledge_pack_guards(repo_root, hardware_arch="ascend_950pr")
     rule_ids = {g.rule_id for g in guards_950}

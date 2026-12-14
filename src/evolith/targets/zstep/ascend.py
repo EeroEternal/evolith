@@ -202,6 +202,8 @@ class Ascend950PRPolicy(StrictModel):
     max_prefill_chunk: int = Field(default=2048, ge=256, le=8192)
     max_spec_batch_size: int = Field(default=0, ge=0, le=256)
     num_speculative_tokens: int = Field(default=4, ge=0, le=7)
+    spec_high_batch_threshold: int = Field(default=0, ge=0, le=256)
+    spec_high_batch_tokens: int = Field(default=0, ge=0, le=7)
     enable_weight_nz: bool = True
     enable_engram_cpu_offload: bool = False
     enable_kv_c8_quant: bool = False
@@ -220,6 +222,19 @@ class Ascend950PRPolicy(StrictModel):
                 "Lossy KV quantization (enable_kv_c8_quant / enable_kv_turboquant_4bit) "
                 "requires precision_track='calibrated_lossy'"
             )
+        if (self.spec_high_batch_threshold > 0) != (self.spec_high_batch_tokens > 0):
+            raise ValueError(
+                "spec_high_batch_threshold and spec_high_batch_tokens must both be > 0 when enabled"
+            )
+        if self.spec_high_batch_tokens > 0:
+            if self.num_speculative_tokens == 0:
+                raise ValueError(
+                    "spec_high_batch_tokens requires num_speculative_tokens > 0"
+                )
+            if self.spec_high_batch_tokens > self.num_speculative_tokens:
+                raise ValueError(
+                    "spec_high_batch_tokens must be <= num_speculative_tokens"
+                )
         return self
 
     def resolved_w8a8_attn(self) -> str:
@@ -244,6 +259,8 @@ class Ascend950PRPolicy(StrictModel):
             "max_prefill_chunk": self.max_prefill_chunk,
             "max_spec_batch_size": self.max_spec_batch_size,
             "num_speculative_tokens": self.num_speculative_tokens,
+            "spec_high_batch_threshold": self.spec_high_batch_threshold,
+            "spec_high_batch_tokens": self.spec_high_batch_tokens,
             "enable_weight_nz": int(self.enable_weight_nz),
             "enable_engram_cpu_offload": int(self.enable_engram_cpu_offload),
             "enable_kv_c8_quant": int(self.enable_kv_c8_quant),
@@ -282,6 +299,9 @@ class Ascend950PRPolicy(StrictModel):
             env_map["ZSTEP_SPEC_METHOD"] = "none"
         if self.max_spec_batch_size > 0:
             env_map["ZSTEP_MAX_SPEC_BATCH_SIZE"] = str(self.max_spec_batch_size)
+        if self.spec_high_batch_threshold > 0 and self.spec_high_batch_tokens > 0:
+            env_map["ZSTEP_SPEC_HIGH_BATCH_THRESHOLD"] = str(self.spec_high_batch_threshold)
+            env_map["ZSTEP_SPEC_HIGH_BATCH_TOKENS"] = str(self.spec_high_batch_tokens)
         if self.aux_stream_aiv_cap is not None:
             env_map["ZSTEP_ASCEND_AUX_AIV_CAP"] = str(self.aux_stream_aiv_cap)
         if self.enable_kv_c8_quant:
