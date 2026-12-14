@@ -294,7 +294,11 @@ def render_benchmark_priors_section(
             break
         lines.append(hdr)
         used += len(hdr) + 1
-        for run in priors.runs:
+        ordered_runs = sorted(
+            priors.runs,
+            key=lambda r: (0 if r.is_incumbent else (1 if r.engine != "zstep" else 2)),
+        )
+        for run in ordered_runs:
             role = (
                 "INCUMBENT"
                 if run.is_incumbent

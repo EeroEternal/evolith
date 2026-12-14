@@ -47,6 +47,8 @@ def export_profile_for_nebula(
     policy_num_spec_tokens: int | None = None
     policy_max_spec_batch_size: int | None = None
     policy_max_prefill_chunk: int | None = None
+    policy_spec_high_batch_threshold: int | None = None
+    policy_spec_high_batch_tokens: int | None = None
 
     policy_file: Path | None = policy_override_path
     if policy_file is None and profile.approved_policy_path:
@@ -78,6 +80,8 @@ def export_profile_for_nebula(
                 policy_num_spec_tokens = ascend_950_policy.num_speculative_tokens
                 policy_max_spec_batch_size = ascend_950_policy.max_spec_batch_size
                 policy_max_prefill_chunk = ascend_950_policy.max_prefill_chunk
+                policy_spec_high_batch_threshold = ascend_950_policy.spec_high_batch_threshold
+                policy_spec_high_batch_tokens = ascend_950_policy.spec_high_batch_tokens
             else:
                 ascend_policy = Ascend910CPolicy.model_validate(raw_policy)
                 if (
@@ -130,6 +134,20 @@ def export_profile_for_nebula(
                         f"ZSTEP_MAX_PREFILL_CHUNK must be > 0, got {parsed_chunk}"
                     )
                 policy_max_prefill_chunk = parsed_chunk
+            if "ZSTEP_SPEC_HIGH_BATCH_THRESHOLD" in env_map:
+                parsed_thr = int(env_map["ZSTEP_SPEC_HIGH_BATCH_THRESHOLD"])
+                if parsed_thr < 0:
+                    raise ValueError(
+                        f"ZSTEP_SPEC_HIGH_BATCH_THRESHOLD must be >= 0, got {parsed_thr}"
+                    )
+                policy_spec_high_batch_threshold = parsed_thr
+            if "ZSTEP_SPEC_HIGH_BATCH_TOKENS" in env_map:
+                parsed_hbt = int(env_map["ZSTEP_SPEC_HIGH_BATCH_TOKENS"])
+                if not 0 <= parsed_hbt <= 7:
+                    raise ValueError(
+                        f"ZSTEP_SPEC_HIGH_BATCH_TOKENS must be in 0..=7, got {parsed_hbt}"
+                    )
+                policy_spec_high_batch_tokens = parsed_hbt
 
     output_dir.mkdir(parents=True, exist_ok=True)
     policy_env_path = output_dir / "policy.env"
@@ -168,6 +186,20 @@ def export_profile_for_nebula(
         )
         if policy_max_spec_batch_size is not None and policy_max_spec_batch_size > 0:
             extra_args.extend(["--max-spec-batch-size", str(policy_max_spec_batch_size)])
+        if (
+            policy_spec_high_batch_threshold is not None
+            and policy_spec_high_batch_tokens is not None
+            and policy_spec_high_batch_threshold > 0
+            and policy_spec_high_batch_tokens > 0
+        ):
+            extra_args.extend(
+                [
+                    "--spec-high-batch-threshold",
+                    str(policy_spec_high_batch_threshold),
+                    "--spec-high-batch-tokens",
+                    str(policy_spec_high_batch_tokens),
+                ]
+            )
 
     deployment = {
         "profile": profile.name,
