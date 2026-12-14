@@ -18,7 +18,7 @@ _BACKEND_BY_DOCKER: dict[str, str] = {
     "sail": "sail",
     "ascend": "ascend",
 }
-_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_FALSY_OR_UNSET_ENV_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 _LOSSLESS_FORBIDDEN_BOOL_ENV_KEYS: tuple[str, ...] = (
     "ZSTEP_ASCEND_KV_FP8",
     "ZSTEP_ASCEND_KV_C8_QUANT",
@@ -30,6 +30,11 @@ _LOSSLESS_FORBIDDEN_BOOL_ENV_KEYS: tuple[str, ...] = (
 _LOSSLESS_ALLOWED_KV_CACHE_DTYPES: frozenset[str] = frozenset(
     {"", "auto", "bf16", "bfloat16", "fp16", "float16"}
 )
+
+
+def _is_worker_truthy_env_flag(raw_value: str) -> bool:
+    """Match worker `_parse_flag` semantics (`val.strip().lower() not in ('', '0', 'false', 'no', 'off')`)."""
+    return raw_value.strip().lower() not in _FALSY_OR_UNSET_ENV_VALUES
 
 
 def _enforce_lossless_and_target_env_invariants(
@@ -44,7 +49,7 @@ def _enforce_lossless_and_target_env_invariants(
             "ZSTEP_ASCEND_MEGA_SHARED_FUSION",
             "ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION",
         ):
-            if env_map.get(shared_key, "").strip().lower() in _TRUTHY_ENV_VALUES:
+            if _is_worker_truthy_env_flag(env_map.get(shared_key, "")):
                 raise ValueError(
                     f"[Evolith-Policy-910C-01] Raw override `{shared_key}={env_map[shared_key]!r}` "
                     f"({policy_file}) is forbidden on Ascend 910C profile {profile.name!r} | "
@@ -55,7 +60,7 @@ def _enforce_lossless_and_target_env_invariants(
         return
     for lossy_key in _LOSSLESS_FORBIDDEN_BOOL_ENV_KEYS:
         raw_val = env_map.get(lossy_key, "").strip()
-        if raw_val.lower() in _TRUTHY_ENV_VALUES:
+        if _is_worker_truthy_env_flag(raw_val):
             raise ValueError(
                 f"[Evolith-Precision-01] Lossy environment knob `{lossy_key}={raw_val!r}` "
                 f"({policy_file}) is forbidden under lossless profile {profile.name!r} | "
@@ -124,8 +129,10 @@ def export_profile_for_nebula(
             policy = SailPolicy.model_validate(raw_policy)
             for key, val in policy.to_worker_policy_dict().items():
                 env_map[f"ZSTEP_SAIL_{key.upper()}"] = str(val)
-        elif profile.docker_backend == "ascend" and raw_policy and all(
-            not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
+        elif (
+            profile.docker_backend == "ascend"
+            and raw_policy
+            and all(not _RAW_ENV_KEY_RE.match(k) for k in raw_policy)
         ):
             if profile.target.policy_schema == "Ascend950PRPolicy":
                 ascend_950_policy = Ascend950PRPolicy.model_validate(raw_policy)
@@ -154,14 +161,13 @@ def export_profile_for_nebula(
                         f"lossless profile {profile.name!r}"
                     )
                 env_map.update(ascend_policy.to_worker_env_dict())
-        elif profile.docker_backend == "sm120" and raw_policy and all(
-            not _RAW_ENV_KEY_RE.match(k) for k in raw_policy
+        elif (
+            profile.docker_backend == "sm120"
+            and raw_policy
+            and all(not _RAW_ENV_KEY_RE.match(k) for k in raw_policy)
         ):
             sm120_policy = Sm120Policy.model_validate(raw_policy)
-            if (
-                profile_track == "lossless"
-                and sm120_policy.precision_track == "calibrated_lossy"
-            ):
+            if profile_track == "lossless" and sm120_policy.precision_track == "calibrated_lossy":
                 raise ValueError(
                     f"Lossy Sm120Policy ({policy_file}) cannot be exported under "
                     f"lossless profile {profile.name!r}"
@@ -177,23 +183,17 @@ def export_profile_for_nebula(
             if "ZSTEP_NUM_SPEC_TOKENS" in env_map:
                 parsed_spec = int(env_map["ZSTEP_NUM_SPEC_TOKENS"])
                 if not 0 <= parsed_spec <= 7:
-                    raise ValueError(
-                        f"ZSTEP_NUM_SPEC_TOKENS must be in 0..=7, got {parsed_spec}"
-                    )
+                    raise ValueError(f"ZSTEP_NUM_SPEC_TOKENS must be in 0..=7, got {parsed_spec}")
                 policy_num_spec_tokens = parsed_spec
             if "ZSTEP_MAX_SPEC_BATCH_SIZE" in env_map:
                 parsed_batch = int(env_map["ZSTEP_MAX_SPEC_BATCH_SIZE"])
                 if parsed_batch < 0:
-                    raise ValueError(
-                        f"ZSTEP_MAX_SPEC_BATCH_SIZE must be >= 0, got {parsed_batch}"
-                    )
+                    raise ValueError(f"ZSTEP_MAX_SPEC_BATCH_SIZE must be >= 0, got {parsed_batch}")
                 policy_max_spec_batch_size = parsed_batch
             if "ZSTEP_MAX_PREFILL_CHUNK" in env_map:
                 parsed_chunk = int(env_map["ZSTEP_MAX_PREFILL_CHUNK"])
                 if parsed_chunk <= 0:
-                    raise ValueError(
-                        f"ZSTEP_MAX_PREFILL_CHUNK must be > 0, got {parsed_chunk}"
-                    )
+                    raise ValueError(f"ZSTEP_MAX_PREFILL_CHUNK must be > 0, got {parsed_chunk}")
                 policy_max_prefill_chunk = parsed_chunk
             if "ZSTEP_SPEC_HIGH_BATCH_THRESHOLD" in env_map:
                 parsed_thr = int(env_map["ZSTEP_SPEC_HIGH_BATCH_THRESHOLD"])

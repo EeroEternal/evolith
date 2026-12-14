@@ -373,6 +373,7 @@
       "receipt_sha256": "69fa7c597eee6b35ebcb1f204060e0380fa913f9d7854bebb7903b828e1eefb7",
       "gates_passed": "7/7",
       "is_incumbent": false,
+      "previous_incumbent_run_key": "zstep_wave16_dprs_tpar",
       "config_summary": "Ablation: Wave 20 + eager-prefill-gated (rows>=512) 1/4-SYS hierarchical collectives + triton_swa_mla_kv_gather under HCCL AIV (C10=684.1, C64=2022.6, L4K=217.3 tok/s, 32K cold=6.03s, spec_alpha=0.4605)",
       "metrics": {
         "b1_tps": 124.3,
@@ -795,6 +796,7 @@
       "receipt_sha256": "4f3d83d96a846eb906a218cc964c9c996df1a24f18c944bb8707ef5f0b7fc062",
       "gates_passed": "7/7",
       "is_incumbent": false,
+      "previous_incumbent_run_key": "zstep_wave20c_prefill_hiersys_kvgather_aiv",
       "config_summary": "Paired Repeat 2 (Wave 23, 24/24 metric sweep vs vllm-ascend): Wave 23 CCU_SCHED auto-default + 1-pass Triton router_topk_pack_mxfp8 + B<=32 triton_swa_mla_kv_gather(copy_mla=0) + MXFP8 dspark_main_proj/mtp_wkv_fused + 2.5/4.5ms coalesce (C32=1654.2 [15.71ms TPOT], C64=2378.1 [54.5ms p99], L4K=263.9 [8.76ms TPOT], 32K cold=4.83s)",
       "metrics": {
         "b1_tps": 131.7,
