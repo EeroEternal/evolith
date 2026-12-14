@@ -169,8 +169,6 @@ class Ascend910CPolicy(StrictModel):
         }
         if self.aux_stream_aiv_cap is not None:
             env_map["ZSTEP_ASCEND_AUX_AIV_CAP"] = str(self.aux_stream_aiv_cap)
-        if self.enable_kv_c8_quant:
-            env_map["ZSTEP_ASCEND_KV_C8_QUANT"] = "1"
         if self.enable_kv_turboquant_4bit:
             env_map["ZSTEP_ASCEND_KV_TURBOQUANT_4BIT"] = "1"
         return env_map
@@ -230,13 +228,9 @@ class Ascend950PRPolicy(StrictModel):
             )
         if self.spec_high_batch_tokens > 0:
             if self.num_speculative_tokens == 0:
-                raise ValueError(
-                    "spec_high_batch_tokens requires num_speculative_tokens > 0"
-                )
+                raise ValueError("spec_high_batch_tokens requires num_speculative_tokens > 0")
             if self.spec_high_batch_tokens > self.num_speculative_tokens:
-                raise ValueError(
-                    "spec_high_batch_tokens must be <= num_speculative_tokens"
-                )
+                raise ValueError("spec_high_batch_tokens must be <= num_speculative_tokens")
         return self
 
     def resolved_w8a8_attn(self) -> str:
@@ -295,6 +289,8 @@ class Ascend950PRPolicy(StrictModel):
             "ZSTEP_ASCEND_W8A8_ATTN": self.resolved_w8a8_attn(),
             "ZSTEP_ASCEND_USE_NZ_WEIGHTS": str(int(self.enable_weight_nz)),
             "ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD": str(int(self.enable_engram_cpu_offload)),
+            "ZSTEP_ASCEND_KV_C8_QUANT": str(int(self.enable_kv_c8_quant)),
+            "ZSTEP_ASCEND_KV_FP8": str(int(self.enable_kv_c8_quant)),
             "ZSTEP_MAX_PREFILL_CHUNK": str(self.max_prefill_chunk),
             "ZSTEP_NUM_SPEC_TOKENS": str(self.num_speculative_tokens),
             "PYTORCH_NPU_ALLOC_CONF": self.pytorch_npu_alloc_conf,
@@ -310,8 +306,6 @@ class Ascend950PRPolicy(StrictModel):
             env_map["ZSTEP_SPEC_HIGH_BATCH_TOKENS"] = str(self.spec_high_batch_tokens)
         if self.aux_stream_aiv_cap is not None:
             env_map["ZSTEP_ASCEND_AUX_AIV_CAP"] = str(self.aux_stream_aiv_cap)
-        if self.enable_kv_c8_quant:
-            env_map["ZSTEP_ASCEND_KV_C8_QUANT"] = "1"
         if self.enable_kv_turboquant_4bit:
             env_map["ZSTEP_ASCEND_KV_TURBOQUANT_4BIT"] = "1"
         return env_map
