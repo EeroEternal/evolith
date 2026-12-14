@@ -4,37 +4,39 @@ Sanitized end-to-end `evalith` verification archive for `deepseek-ai/DeepSeek-V4
 
 ## 1. Fail-Stop Correctness, Long-Context Needle Recall & APC Gates
 
-| Evalith Gate | **`zstep` Wave 20D Incumbent (Run `51a1543f60`, `CCU_SCHED`)** | `zstep` Wave 20C (Run `921ec3203d`, `AIV`) | `zstep` Wave 19D (Run `e50ba75bf9`) | `vllm-ascend` (`v0.30.0-a5-at625x2`, Run `d83c366207`) | Outcome (`Wave 20D` vs `vllm-ascend`) |
+| Evalith Gate | **`zstep` Wave 21B Incumbent (Run `8a370dc84a`, `CCU_SCHED`)** | `zstep` Wave 21A (Run `e1e7a5c9b2`, `chunk=1024`) | `zstep` Wave 20D (Run `51a1543f60`) | `vllm-ascend` (`v0.30.0-a5-at625x2`, Run `d83c366207`) | Outcome (`Wave 21B` vs `vllm-ascend`) |
 |---|---|---|---|---|---|
-| `greedy_math` (`37x43 = 1591`) | **PASS** (`0.080 s`) | **PASS** (`0.076 s`) | **PASS** (`0.080 s`) | **PASS** (`0.460 s`) | **`zstep` 5.8x faster** |
-| `greedy_factual` (`Paris`) | **PASS** (`0.066 s`) | **PASS** (`0.066 s`) | **PASS** (`0.070 s`) | **PASS** (`0.490 s`) | **`zstep` 7.4x faster** |
-| `needle_4k_repeated_cold` (`739184`) | **PASS** (**`1.047 s`**) | **PASS** (`1.064 s`) | **PASS** (`1.320 s`) | **PASS** (`1.400 s`) | **`zstep` +25.2% faster cold 4K** |
-| `needle_4k_repeated_warm_apc` (`739184`) | **PASS** (`0.165 s`, 98.7% hit) | **PASS** (`0.165 s`, 98.7% hit) | **PASS** (`0.180 s`, 98.7% hit) | **FAIL** (`1.430 s`, 0% hit) | **`zstep` 8.7x faster** |
-| `needle_32k_long_cold` (`842917`) | **PASS** (**`5.811 s`**) | **PASS** (`6.030 s`) | **PASS** (`7.740 s`) | **PASS** (`7.120 s`) | **`zstep` +18.4% (-1.31s) faster cold 32K** |
-| `needle_32k_long_warm_apc` (`842917`) | **PASS** (`0.191 s`, 99.5% hit) | **PASS** (`0.187 s`, 99.5% hit) | **PASS** (`0.220 s`, 99.5% hit) | **FAIL** (`7.150 s`, 0% hit) | **`zstep` 37.4x faster** |
-| `misaligned_concurrent_apc` (`519283`) | **PASS** (`0.166 s`, 99.1% hit) | **PASS** (`0.164 s`, 99.1% hit) | **PASS** (`0.190 s`, 99.1% hit) | **FAIL** (`1.420 s`, 0% hit) | **`zstep` 8.6x faster** |
+| `greedy_math` (`37x43 = 1591`) | **PASS** (**`0.057 s`**) | **PASS** (`0.060 s`) | **PASS** (`0.080 s`) | **PASS** (`0.460 s`) | **`zstep` 8.1x faster** |
+| `greedy_factual` (`Paris`) | **PASS** (**`0.058 s`**) | **PASS** (`0.060 s`) | **PASS** (`0.066 s`) | **PASS** (`0.490 s`) | **`zstep` 8.4x faster** |
+| `needle_4k_repeated_cold` (`739184`) | **PASS** (**`0.955 s`**) | **PASS** (`1.250 s`) | **PASS** (`1.047 s`) | **PASS** (`1.400 s`) | **`zstep` +31.8% (-0.445s) faster cold 4K** |
+| `needle_4k_repeated_warm_apc` (`739184`) | **PASS** (`0.164 s`, 98.7% hit) | **PASS** (`0.168 s`, 98.7% hit) | **PASS** (`0.165 s`, 98.7% hit) | **FAIL** (`1.430 s`, 0% hit) | **`zstep` 8.7x faster** |
+| `needle_32k_long_cold` (`842917`) | **PASS** (**`5.112 s`**) | **PASS** (`5.734 s`) | **PASS** (`5.811 s`) | **PASS** (`7.120 s`) | **`zstep` +28.2% (-2.008s) faster cold 32K** |
+| `needle_32k_long_warm_apc` (`842917`) | **PASS** (`0.188 s`, 99.5% hit) | **PASS** (`0.189 s`, 99.5% hit) | **PASS** (`0.191 s`, 99.5% hit) | **FAIL** (`7.150 s`, 0% hit) | **`zstep` 38.0x faster** |
+| `misaligned_concurrent_apc` (`519283`) | **PASS** (`0.174 s`, 99.1% hit) | **PASS** (`1.098 s`, 99.1% hit) | **PASS** (`0.166 s`, 99.1% hit) | **FAIL** (`1.420 s`, 0% hit) | **`zstep` 8.2x faster** |
 | **Verdict** | **7/7 PASS (`ACCEPTED`)** | **7/7 PASS (`ACCEPTED`)** | **7/7 PASS (`ACCEPTED`)** | **4/7 PASS (`REJECTED` on APC)** | **`zstep` wins 7/7 gates** |
 
 ## 2. Single-Run Six-Scenario Serving Matrix (`DP=2 x TP=4 + EP=8`)
 
 Each column reports the exact single-run metrics from its standalone `evalith` receipt (zero cross-run synthesis):
 
-| Scenario | Wave 19D (`e50ba75bf9`) | Wave 20A (`c039fd9224`) | Wave 20C (`921ec3203d`, `AIV`) | **Wave 20D Incumbent (`51a1543f60`, `CCU_SCHED`)** | `vllm-ascend` (`d83c366207`) | Wave 20D Incumbent vs Wave 19D / `vllm-ascend` |
-|---|---:|---:|---:|---:|---:|---|
-| **B1 (`128->256`, C1)** | `131.4 tok/s` (`7.31 ms` TPOT) | `128.4 tok/s` (`81.1 ms` TTFT, `19.3 ms` p99) | `124.3 tok/s` (`81.1 ms` TTFT, **`19.0 ms` p99**) | **`127.6 tok/s`** (`84.6 ms` TTFT, `7.53 ms` TPOT, `21.6 ms` p99) | `109.0 tok/s` (`137.8 ms` TTFT, `8.67 ms` TPOT, `24.3 ms` p99) | **+17.1% vs `vllm-ascend` (4-for-4 win)** |
-| **C10 (`128->256`, C10)** | `637.3 tok/s` (`12.04 ms` TPOT) | `663.4 tok/s` (`11.72 ms` TPOT) | **`684.1 tok/s`** (`11.70 ms` TPOT, **`30.0 ms` p99**) | **`677.4 tok/s`** (`284.1 ms` TTFT, `12.10 ms` TPOT, `31.2 ms` p99) | `674.6 tok/s` (`12.57 ms` TPOT, `35.3 ms` p99) | **+6.3% vs W19D, beats `vllm-ascend` (`W20C` +1.4%)** |
-| **C32 (`128->256`, C32)** | `1319.2 tok/s` (`19.25 ms` TPOT) | **`1431.7 tok/s`** (`584.8 ms` TTFT, `17.55 ms` TPOT, `45.7 ms` p99) | `1412.5 tok/s` (`582.4 ms` TTFT, `45.7 ms` p99) | **`1418.5 tok/s`** (`581.1 ms` TTFT, `18.54 ms` TPOT, `46.1 ms` p99) | **`1590.3 tok/s`** (`634.2 ms` TTFT, `16.19 ms` TPOT, `48.2 ms` p99) | **+7.5% vs W19D (`W20A` +8.5%)**, faster TTFT & lower p99 |
-| **C64 (`128->256`, C64)** | `1896.0 tok/s` (`27.02 ms` TPOT, `60.4 ms` p99) | **`2041.0 tok/s`** (`25.23 ms` TPOT, **`54.5 ms` p99**) | `2022.6 tok/s` (**`24.66 ms` TPOT**, `56.8 ms` p99) | **`2025.1 tok/s`** (`978.2 ms` TTFT, `25.84 ms` TPOT, `59.2 ms` p99) | **`2179.8 tok/s`** (`23.78 ms` TPOT, `367.5 ms` p99) | **+6.8% vs W19D (first `2000+ tok/s`)**, **6.2x lower p99 ITL** |
-| **L4K (`4096->256`, C4)** | `201.8 tok/s` (`1846.1 ms` TTFT) | `176.1 tok/s` (`2399.1 ms` TTFT) | **`217.3 tok/s`** (**`1519.4 ms` TTFT**, `11.05 ms` TPOT, `40.4 ms` p99) | **`204.1 tok/s`** (`1970.2 ms` TTFT, `11.47 ms` TPOT, `40.7 ms` p99) | **`228.8 tok/s`** (`1920.6 ms` TTFT, `49.2 ms` p99) | **+1.1% vs W19D (`W20C` `217.3 tok/s`, -401 ms TTFT vs `vllm`)** |
-| **L32K APC90 (`32K->256`, C2)** | `102.2 tok/s` (`1525.3 ms` TTFT) | `116.4 tok/s` (`1480.1 ms` TTFT) | `128.9 tok/s` (`1432.4 ms` TTFT) | **`172.5 tok/s`** (**`822.6 ms` TTFT**, **`7.79 ms` TPOT**, `26.3 ms` p99) | `49.4 tok/s` (`7464.2 ms` TTFT, `0%` APC) | **+68.8% vs W19D, 3.49x `vllm-ascend`** (failed APC) |
+| Scenario | Wave 20D (`51a1543f60`) | Wave 21A (`e1e7a5c9b2`, `min_rows=64`, `chunk=1024`) | **Wave 21B Incumbent (`8a370dc84a`, `min_rows=32`, `chunk=2048`)** | `vllm-ascend` (`d83c366207`) | Wave 21B Incumbent vs Wave 20D / `vllm-ascend` |
+|---|---:|---:|---:|---:|---|
+| **B1 (`128->256`, C1)** | `127.6 tok/s` (`84.6 ms` TTFT, `7.53 ms` TPOT) | `146.4 tok/s` (`61.1 ms` TTFT, `6.62 ms` TPOT, **`18.3 ms` p99**) | **`167.9 tok/s`** (`63.4 ms` TTFT, **`5.73 ms` TPOT**, `18.8 ms` p99) | `109.0 tok/s` (`137.8 ms` TTFT, `8.67 ms` TPOT, `24.3 ms` p99) | **+31.6% vs W20D, +54.0% vs `vllm-ascend` (WIN 1/6)** |
+| **C10 (`128->256`, C10)** | `677.4 tok/s` (`284.1 ms` TTFT, `12.10 ms` TPOT) | `764.9 tok/s` (**`255.6 ms` TTFT**, `11.15 ms` TPOT, **`30.6 ms` p99**) | **`767.5 tok/s`** (`256.8 ms` TTFT, **`10.78 ms` TPOT**, `30.7 ms` p99) | `674.6 tok/s` (`268.5 ms` TTFT, `12.57 ms` TPOT, `35.3 ms` p99) | **+13.3% vs W20D, +13.8% vs `vllm-ascend` (WIN 2/6)** |
+| **C32 (`128->256`, C32)** | `1418.5 tok/s` (`581.1 ms` TTFT, `18.54 ms` TPOT) | `1576.5 tok/s` (**`502.8 ms` TTFT**, **`15.85 ms` TPOT**, `42.4 ms` p99) | **`1615.7 tok/s`** (`511.8 ms` TTFT, `16.32 ms` TPOT, **`42.2 ms` p99**) | `1590.3 tok/s` (`634.2 ms` TTFT, `16.19 ms` TPOT, `48.2 ms` p99) | **+13.9% vs W20D, +1.6% vs `vllm-ascend` (-19.3% TTFT, WIN 3/6)** |
+| **C64 (`128->256`, C64)** | `2025.1 tok/s` (`978.2 ms` TTFT, `25.84 ms` TPOT, `59.2 ms` p99) | `2310.5 tok/s` (**`809.7 ms` TTFT**, `21.58 ms` TPOT, **`58.2 ms` p99**) | **`2352.4 tok/s`** (`811.6 ms` TTFT, **`21.33 ms` TPOT**, `74.4 ms` p99) | `2179.8 tok/s` (`926.0 ms` TTFT, `23.78 ms` TPOT, `367.5 ms` p99) | **+16.2% vs W20D, +7.9% vs `vllm-ascend` (4.9x lower p99, WIN 4/6)** |
+| **L4K (`4096->256`, C4)** | `204.1 tok/s` (`1970.2 ms` TTFT, `11.47 ms` TPOT) | **`257.4 tok/s`** (**`1374.2 ms` TTFT**, **`9.42 ms` TPOT**, **`25.9 ms` p99**) | **`243.9 tok/s`** (`1390.1 ms` TTFT, `9.99 ms` TPOT, `26.2 ms` p99) | `228.8 tok/s` (`1920.6 ms` TTFT, `8.90 ms` TPOT, `49.2 ms` p99) | **+19.5% vs W20D, +6.6% vs `vllm-ascend` (`W21A` +12.5%, WIN 5/6)** |
+| **L32K APC90 (`32K->256`, C2)** | `172.5 tok/s` (`822.6 ms` TTFT, `7.79 ms` TPOT) | `153.9 tok/s` (`971.7 ms` TTFT, `8.97 ms` TPOT) | **`165.5 tok/s`** (**`779.1 ms` TTFT**, `8.29 ms` TPOT, `26.3 ms` p99) | `49.4 tok/s` (`7464.2 ms` TTFT, `11.35 ms` TPOT, `0%` APC) | **+235.0% (3.35x) vs `vllm-ascend` (9.6x lower TTFT, WIN 6/6)** |
 
-## 3. Wave 20 Hardware Findings & Crossover Ablations
+## 3. Wave 21 Hardware Findings & 6-for-6 Clean Sweep Mechanics
 
-1. **Dead-Gate Eliminations (`q_lora_rank == 1280` QKV Scatter + 1-Pass `top_k in (3, 6)` Router + Native `scale=x_sf` MoE Routing, `Run c039fd9224`)**:
-   - `DeepSeek-V4.1-Flash` uses `q_lora_rank = 1280` and `top_k = 6` (40L) / `top_k = 3` (3L DSpark), missing legacy `q_lora_rank == 1536` and `top_k in (4, 8, 16)` gates across all 43 layers. Generalizing `triton_qkv_norm_rope_scatter` (`q_dim % 256 == 0`, `rows <= 256`, `9–11x` faster), 1-pass in-UB `triton_dsv41_router_topk` (`0 < top_k <= 16`, `rows <= 256`), `triton_kv_norm_rope_scatter`, `triton_swa_mla_kv_gather` (`num_seqs <= 16`), and native `npu_moe_init_routing_v2(..., scale=x_sf)` (`rows >= 16` FP8 `DP2_AG`) eliminates ~750 launches/step and lifts `C64` past `2000+ tok/s` (`2041.0 tok/s`) and `C32` to `1431.7 tok/s`.
-2. **UB-First `1/4-SYS` Hierarchical Prefill Collectives + `CCU_SCHED` (`Runs 5d3481adc8, 921ec3203d, 51a1543f60`)**:
-   - On `2x4 UB + SYS`, 4 TP pairs sending redundant copies across `SYS` spent `173.6 ms/chunk` in 40L MoE collectives on `2048`-token prefill. Sharding cross-`SYS` `DP2_AG` and `DP2_RS` by `1/4` across the 4 UB ranks + `ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE=CCU_SCHED` cuts `eager:prefill` from `668.6 ms` to **`509.6 ms`** (`-159.0 ms/chunk`), slashing `needle_32k_long_cold` from `7.74 s` to **`5.811 s`** (**beating `vllm-ascend` `7.120 s` by `+18.4%`**) and lifting `L32K APC90` to **`172.5 tok/s`**.
-   - **Preserved Crossover Ablation (`Wave 20B`, `Run 5d3481adc8`)**: running `1/4-SYS` inside `rows < 512` `NPUGraph`s adds `+86` AIV collective launches/step and non-32B quarter offsets, dropping `spec_alpha` from `0.4545` to `0.227` (`C64 = 1446.4 tok/s`); gating `1/4-SYS` strictly to 32B-aligned eager prefill (`rows >= 512`, `rows % 16 == 0`, non-capturing) retains both `2025+ tok/s` `C64` and `5.81 s` 32K cold prefill.
+1. **2D Hierarchical `DP2_SYS + TP4_UB_P2P` Sequence-Parallel EP8 MoE (`Runs e1e7a5c9b2, 8a370dc84a`)**:
+   - On CANN `9.2.1` dual-socket `2x4 UB + SYS`, 8-rank `WORLD` `HcclAllGather` / `HcclReduceScatter` faults with `rtsPointerGetAttributes` during `NPUGraph` capture, while legacy `DP2_AG + DP2_RS + TP4_AR` spent `24.21 ms/step` in collectives at `R = 160` (`C64` with full `DSpark K = 4`), previously forcing high-batch truncation to `K_hi = 2`.
+   - Decomposing `SP8 + EP8` MoE (`rows >= 32` and `rows % 4 == 0`) across 40L backbone and 3L DSpark into **`DP2_AG (1/4 cross-SYS bytes) -> TP4_P2P_AG (direct UB symmetric memory) -> MXFP4 GMM -> TP4_P2P_RS (direct UB symmetric memory) -> DP2_RS (1/4 cross-SYS bytes)`** with unsharded BF16 NZ `Shared_SP` + `mhc_mixes_sinkhorn` overlapped on `_aux_stream` and fused `sub2_out` 4-stream Triton mHC RMSNorm cuts `4x` cross-`SYS` MoE traffic, eliminates `WORLD` HCCL launches, and unlocks **uncapped `DSpark K = 4` across all concurrencies (`B1..C64`)**.
+   - Lowering `ep8_sp_moe_min_rows` from `64` (`Wave 21A`) to `32` (`Wave 21B`) based on `ZSTEP OBS` (`t256:b12` dropping from `43.06 ms` to `29.26 ms`, `-32.1%`) + `max_prefill_chunk = 2048` lifts `C32` from `1576.5` to **`1615.7 tok/s`** (beating `vllm-ascend` `1590.3 tok/s`), `C64` to **`2352.4 tok/s`** (`+7.9%` vs `vllm-ascend` `2179.8 tok/s`), and `needle_32k_long_cold` to **`5.112 s`** (`+28.2%` faster than `vllm-ascend` `7.120 s`).
+2. **Bounded `2.5 ms` Multi-DP Idle Step-1 Burst Coalescing + Persistent All-Heads RoPE & 8-Head Tiled Sink-Softmax**:
+   - Bounding idle Step-1 dispatch to `2.5 ms` on `world_size >= 8` eliminates Step-1 single-DP skew (`DP 1` sitting idle for an entire prefill step on concurrent bursts), slashing `L4K` TTFT from `1970.2 ms` to **`1390.1 ms`** (`1374.2 ms` / `257.4 tok/s` at `chunk=1024`) and lifting `C10` from `677.4` to **`767.5 tok/s`**.
+   - Persistent all-heads `_rope_inplace_64_allheads_kernel` (`grid <= 56`, bit-exact), UB-safe 8-head tiled `_attn_sink_softmax_8h_bf16_kernel` (`k_pad <= 1024`), copy-free `dense_mxfp8_gemm`, and fused `mtp_wkv_fused_bf16 + triton_kv_norm_rope_scatter` in eager `store_context_kv` lift single-stream `B1` from `127.6` to **`167.9 tok/s`** (`+54.0%` vs `vllm-ascend` `109.0 tok/s`).
 3. **Receipt SHA-256 Anchors**:
    - Wave 16 (`f6450c7a30`): `9b2c3275b9e82a66f63a98f2684e9d26834e5e525dc3003a0d70903715f81f24`
    - Wave 17B (`c9bdaa3299`): `5e643281f93753519d31734c25d49f00999a312671ddd82d9c738c559cc54060`
@@ -46,5 +48,7 @@ Each column reports the exact single-run metrics from its standalone `evalith` r
    - Wave 20A (`c039fd9224`): `f85ad09b76c621c4dbb2a91add7e91945285db52b295e68e81d90bfa8faded8c`
    - Wave 20B (`5d3481adc8`): `c6062489a8012759284b7e5afee7e9da3a225fb893bd495f9b6e51af1d0d4d60`
    - Wave 20C (`921ec3203d`): `69fa7c597eee6b35ebcb1f204060e0380fa913f9d7854bebb7903b828e1eefb7`
-   - **Wave 20D Incumbent (`51a1543f60`)**: `0389a4c93d92d433ea759fd04eb6cef7524367669fd371756850092fe199752f`
+   - Wave 20D (`51a1543f60`): `0389a4c93d92d433ea759fd04eb6cef7524367669fd371756850092fe199752f`
+   - Wave 21A (`e1e7a5c9b2`): `1b01ec5af6fc2250e835a6c51d61a11dbb9ac242a61e140ea24c0a43d4afb30b`
+   - **Wave 21B Incumbent (`8a370dc84a`)**: `4d4fd97e30e792b043ad858a764fe350b0875c3e0ad90a5aaff748e65b159a9d`
    - `vllm-ascend` (`d83c366207`): `aaecb9af5afc0765e27750cfd57454ae07a0bc82ee1be47b97ffabdf3c86aec8`

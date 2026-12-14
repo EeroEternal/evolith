@@ -121,7 +121,7 @@ def load_memory_ring_with_ids(
     allowed_roots: tuple[str, ...] = (),
     *,
     hardware_arch: str | None = None,
-    max_chars: int = 12000,
+    max_chars: int = 14000,
     knowledge_dir: Path | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     model_family: str | None = None,
@@ -178,8 +178,25 @@ def load_memory_ring_with_ids(
     fixed_chars = sum(len(s) + 2 for s in (*header_sections, *tail_sections))
     fact_budget = max(800, max_chars - fixed_chars)
 
+    # 1a. Reserve verified single-run hardware benchmark priors first so incumbent & external
+    #     reference metrics are never starved as `facts.jsonl` accumulates new capsules.
+    priors_reserve = min(1200, max(500, fact_budget // 4))
+    priors_section = render_benchmark_priors_section(
+        project_root,
+        hardware_arch=hardware_arch,
+        active_fingerprint=active_fingerprint,
+        model_family=model_family,
+        max_chars=priors_reserve,
+    )
+    used_by_priors = len(priors_section) + 2 if priors_section else 0
+
     # 1. Canonical Git-tracked structured knowledge capsules (`knowledge_packs/*/facts.jsonl`)
-    pack_budget = fact_budget if knowledge_dir is None else max(600, int(fact_budget * 0.65))
+    avail_after_priors = max(400, fact_budget - used_by_priors)
+    pack_budget = (
+        avail_after_priors
+        if knowledge_dir is None
+        else max(600, int(avail_after_priors * 0.65))
+    )
     capsules_section, injected_pack_ids = render_knowledge_packs_with_ids(
         project_root,
         allowed_roots=allowed_roots,
@@ -191,21 +208,8 @@ def load_memory_ring_with_ids(
     )
     if capsules_section:
         header_sections.append(capsules_section)
-
-    # 1a. Verified single-run hardware benchmark priors (`knowledge_packs/*/benchmark_priors.json`)
-    used_after_capsules = len(capsules_section) + 2 if capsules_section else 0
-    priors_budget = min(1400, max(0, fact_budget - used_after_capsules))
-    priors_section = ""
-    if priors_budget >= 250:
-        priors_section = render_benchmark_priors_section(
-            project_root,
-            hardware_arch=hardware_arch,
-            active_fingerprint=active_fingerprint,
-            model_family=model_family,
-            max_chars=priors_budget,
-        )
-        if priors_section:
-            header_sections.append(priors_section)
+    if priors_section:
+        header_sections.append(priors_section)
 
     # 1b. Epoch-Frozen Distilled FactLedger Snapshot (100% byte-stable within an epoch for APC prefix hits)
     if knowledge_dir is not None:
@@ -242,7 +246,7 @@ def load_memory_ring(
     allowed_roots: tuple[str, ...] = (),
     *,
     hardware_arch: str | None = None,
-    max_chars: int = 12000,
+    max_chars: int = 14000,
     knowledge_dir: Path | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     model_family: str | None = None,

@@ -195,7 +195,9 @@ class Ascend950PRPolicy(StrictModel):
     enable_megamoe_shared_fusion: bool = True
     enable_native_mxfp8_dense: bool = True
     enable_native_mxfp4_gmm: bool = True
-    hccl_op_expansion_mode: Literal["AIV", "CCU_SCHED", "CCU_MS", "AI_CPU"] = "AIV"
+    enable_ep8_sp_moe: bool = True
+    ep8_sp_moe_min_rows: int = Field(default=32, ge=16, le=4096)
+    hccl_op_expansion_mode: Literal["AIV", "CCU_SCHED", "CCU_MS", "AI_CPU"] = "CCU_SCHED"
     sparse_attn_backend: Literal["auto", "eager_bf16", "ascendc"] = "auto"
     w8a8_attn: Literal["auto", "on", "off"] = "off"
     aux_stream_aiv_cap: int | None = Field(default=None, ge=8, le=48)
@@ -253,6 +255,8 @@ class Ascend950PRPolicy(StrictModel):
             "enable_megamoe_shared_fusion": int(self.enable_megamoe_shared_fusion),
             "enable_native_mxfp8_dense": int(self.enable_native_mxfp8_dense),
             "enable_native_mxfp4_gmm": int(self.enable_native_mxfp4_gmm),
+            "enable_ep8_sp_moe": int(self.enable_ep8_sp_moe),
+            "ep8_sp_moe_min_rows": self.ep8_sp_moe_min_rows,
             "hccl_op_expansion_mode": self.hccl_op_expansion_mode,
             "sparse_attn_backend": self.sparse_attn_backend,
             "w8a8_attn": self.resolved_w8a8_attn(),
@@ -284,6 +288,8 @@ class Ascend950PRPolicy(StrictModel):
             "ZSTEP_ASCEND_MEGA_SHARED_FUSION": str(int(self.enable_megamoe_shared_fusion)),
             "ZSTEP_ASCEND_MXFP8_DENSE": str(int(self.enable_native_mxfp8_dense)),
             "ZSTEP_ASCEND_MXFP4_GMM": str(int(self.enable_native_mxfp4_gmm)),
+            "ZSTEP_ASCEND_EP8_SP_MOE": str(int(self.enable_ep8_sp_moe)),
+            "ZSTEP_ASCEND_EP8_SP_MOE_MIN_ROWS": str(self.ep8_sp_moe_min_rows),
             "ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE": self.hccl_op_expansion_mode,
             "ZSTEP_ASCEND_SPARSE_ATTN_BACKEND": self.sparse_attn_backend,
             "ZSTEP_ASCEND_W8A8_ATTN": self.resolved_w8a8_attn(),
