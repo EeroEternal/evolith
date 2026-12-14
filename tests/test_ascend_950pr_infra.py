@@ -374,15 +374,24 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert verify_repository_knowledge_packs(repo_root) == []
 
     facts_950 = load_knowledge_pack_facts(repo_root, hardware_arch="ascend_950pr")
-    assert len(facts_950) == 15
+    assert len(facts_950) == 16
     assert all(f.fingerprint.gpu_arch == "ascend_950pr" for f in facts_950)
-    abba_facts = [f for f in facts_950 if f.evidence_kind.value == "verified_abba_winner"]
-    assert len(abba_facts) == 1
-    assert abba_facts[0].minimized_witness == {
+    abba_facts = {
+        f.subject_key: f for f in facts_950 if f.evidence_kind.value == "verified_abba_winner"
+    }
+    assert len(abba_facts) == 2
+    assert abba_facts[
+        "ascend_950pr.dp2_stochastic_ccu_replay_drain_pb8_prefill_and_bucketed_fp8_sfa"
+    ].minimized_witness == {
         "abba_run_ids": ["3c20a0d4af", "5f0e247484", "d82a6e2735", "2bc3929a46"]
     }
+    assert abba_facts[
+        "ascend_950pr.ccu_graph_to_eager_drain_lcp_interned_mask_65k_and_fp8_chunk0"
+    ].minimized_witness == {
+        "abba_run_ids": ["8051a6cd9e", "d37cbfe3a2", "866c349b30", "82d9035fa0"]
+    }
 
-    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 15/15 facts ACTIVE
+    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 16/16 facts ACTIVE
     hw_dp2 = resolve_hardware_profile("ascend-8x950pr-dp2tp4-ep8")
     assert hw_dp2.canonical_topology_key() == "dp2_tp4_ep8"
     active_fp = build_zstep_invalidation_fingerprint(
@@ -395,18 +404,26 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         ),
     )
     freshness_list = [evaluate_fact_freshness(f, active_fp)[0] for f in facts_950]
-    assert freshness_list == [FactFreshness.ACTIVE] * 15
+    assert freshness_list == [FactFreshness.ACTIVE] * 16
 
     # Verify single-run benchmark_priors.json schema, preserved failed lineage, and Memory Ring wiring
     priors_tuple = load_knowledge_pack_benchmark_priors(
         repo_root, hardware_arch="ascend_950pr", model_family="deepseek_v41"
     )
     assert len(priors_tuple) == 1
-    assert len(priors_tuple[0].runs) == 36
+    assert len(priors_tuple[0].runs) == 45
     runs_by_id = {r.run_id: r for r in priors_tuple[0].runs}
     assert runs_by_id["32182f3fb4"].gates_passed == "6/7"
     assert runs_by_id["8b9c61bbda"].metrics["l32k_oom_rejected"] == 1
     assert runs_by_id["5c51deb4dc"].metrics["l32k_phase647_stalled"] == 1
+    assert runs_by_id["cb8c641ade"].metrics["l32k_phase_stalled"] == 1
+    assert runs_by_id["f9f6db5a61"].metrics["l32k_phase_stalled"] == 1
+    assert runs_by_id["d37cbfe3a2"].metrics["c10_tps"] == 855.8
+    assert runs_by_id["d37cbfe3a2"].metrics["needle_32k_cold_s"] == 4.82
+    assert runs_by_id["866c349b30"].metrics["c32_tps"] == 1778.1
+    assert runs_by_id["f8d6797094"].metrics["c64_tps"] == 2755.5
+    assert runs_by_id["3e5b67304e"].metrics["needle_4k_cold_s"] == 1.381
+    assert runs_by_id["3e5b67304e"].metrics["needle_32k_cold_s"] == 7.731
     assert runs_by_id["95f7d60d7d"].metrics["c64_tps"] == 2551.7
     assert runs_by_id["105e05f11a"].metrics["c10_tps"] == 818.4
     assert runs_by_id["2a197b09ea"].metrics["kv_fp8_calibrated_lossy"] == 1
