@@ -94,6 +94,7 @@ class Ascend910CPolicy(StrictModel):
     enable_engram_cpu_offload: bool = False
     enable_kv_c8_quant: bool = False
     enable_kv_turboquant_4bit: bool = False
+    graph_tiers: tuple[int, ...] | None = None
     pytorch_npu_alloc_conf: str = "expandable_segments:True"
     task_queue_enable: Literal[0, 1, 2] = 1
     hccl_buffsize_mb: int = Field(default=512, ge=128, le=2048)
@@ -150,6 +151,8 @@ class Ascend910CPolicy(StrictModel):
         }
         if self.aux_stream_aiv_cap is not None:
             out["aux_stream_aiv_cap"] = self.aux_stream_aiv_cap
+        if self.graph_tiers is not None:
+            out["graph_tiers"] = ",".join(str(t) for t in self.graph_tiers)
         return out
 
     def to_worker_env_dict(self) -> dict[str, str]:
@@ -169,6 +172,8 @@ class Ascend910CPolicy(StrictModel):
         }
         if self.aux_stream_aiv_cap is not None:
             env_map["ZSTEP_ASCEND_AUX_AIV_CAP"] = str(self.aux_stream_aiv_cap)
+        if self.graph_tiers is not None:
+            env_map["ZSTEP_ASCEND_GRAPH_TIERS"] = ",".join(str(t) for t in self.graph_tiers)
         if self.enable_kv_turboquant_4bit:
             env_map["ZSTEP_ASCEND_KV_TURBOQUANT_4BIT"] = "1"
         return env_map
@@ -208,6 +213,7 @@ class Ascend950PRPolicy(StrictModel):
     enable_engram_cpu_offload: bool = False
     enable_kv_c8_quant: bool = False
     enable_kv_turboquant_4bit: bool = False
+    graph_tiers: tuple[int, ...] | None = None
     pytorch_npu_alloc_conf: str = "expandable_segments:True"
     task_queue_enable: Literal[0, 1, 2] = 1
     hccl_buffsize_mb: int = Field(default=128, ge=128, le=2048)
@@ -231,6 +237,11 @@ class Ascend950PRPolicy(StrictModel):
                 raise ValueError("spec_high_batch_tokens requires num_speculative_tokens > 0")
             if self.spec_high_batch_tokens > self.num_speculative_tokens:
                 raise ValueError("spec_high_batch_tokens must be <= num_speculative_tokens")
+        if self.graph_tiers is not None:
+            if not self.graph_tiers or any(t <= 0 or t > 65536 for t in self.graph_tiers):
+                raise ValueError("graph_tiers must be non-empty positive integers <= 65536")
+            if list(self.graph_tiers) != sorted(set(self.graph_tiers)):
+                raise ValueError("graph_tiers must be strictly ascending without duplicates")
         return self
 
     def resolved_w8a8_attn(self) -> str:
@@ -269,6 +280,8 @@ class Ascend950PRPolicy(StrictModel):
         }
         if self.aux_stream_aiv_cap is not None:
             out["aux_stream_aiv_cap"] = self.aux_stream_aiv_cap
+        if self.graph_tiers is not None:
+            out["graph_tiers"] = ",".join(str(t) for t in self.graph_tiers)
         return out
 
     def to_worker_env_dict(self) -> dict[str, str]:
@@ -306,6 +319,8 @@ class Ascend950PRPolicy(StrictModel):
             env_map["ZSTEP_SPEC_HIGH_BATCH_TOKENS"] = str(self.spec_high_batch_tokens)
         if self.aux_stream_aiv_cap is not None:
             env_map["ZSTEP_ASCEND_AUX_AIV_CAP"] = str(self.aux_stream_aiv_cap)
+        if self.graph_tiers is not None:
+            env_map["ZSTEP_ASCEND_GRAPH_TIERS"] = ",".join(str(t) for t in self.graph_tiers)
         if self.enable_kv_turboquant_4bit:
             env_map["ZSTEP_ASCEND_KV_TURBOQUANT_4BIT"] = "1"
         return env_map
