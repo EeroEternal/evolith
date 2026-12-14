@@ -317,6 +317,27 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
             repo_root=repo_root,
         )
 
+    # Raw-env bypass attempts on lossless profile must also fail [Evolith-Precision-01]
+    for bad_env in (
+        {"ZSTEP_ASCEND_KV_FP8": "1"},
+        {"ZSTEP_ASCEND_KV_C8_QUANT": "true"},
+        {"ZSTEP_ASCEND_KV_TURBOQUANT_4BIT": "1"},
+        {"ZSTEP_KV_CACHE_DTYPE": "fp8"},
+        {"ZSTEP_KV_DRAM_CODEC": "fp8_e4m3"},
+    ):
+        raw_lossy_file = tmp_path / "raw_lossy_override.json"
+        raw_lossy_file.write_text(json.dumps(bad_env), encoding="utf-8")
+        with pytest.raises(ValueError, match="Evolith-Precision-01"):
+            export_profile_for_nebula(
+                profile_path,
+                image="zstep:ascend-950pr-cann92",
+                model_uid="deepseek-v4.1-flash",
+                model_dir="/models/DeepSeek-V4.1-Flash",
+                output_dir=tmp_path / "rejected_raw_lossy_950pr",
+                policy_override_path=raw_lossy_file,
+                repo_root=repo_root,
+            )
+
 
 def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path) -> None:
     import json
@@ -353,10 +374,15 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert verify_repository_knowledge_packs(repo_root) == []
 
     facts_950 = load_knowledge_pack_facts(repo_root, hardware_arch="ascend_950pr")
-    assert len(facts_950) == 14
+    assert len(facts_950) == 15
     assert all(f.fingerprint.gpu_arch == "ascend_950pr" for f in facts_950)
+    abba_facts = [f for f in facts_950 if f.evidence_kind.value == "verified_abba_winner"]
+    assert len(abba_facts) == 1
+    assert abba_facts[0].minimized_witness == {
+        "abba_run_ids": ["3c20a0d4af", "5f0e247484", "d82a6e2735", "2bc3929a46"]
+    }
 
-    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 14/14 facts ACTIVE
+    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 15/15 facts ACTIVE
     hw_dp2 = resolve_hardware_profile("ascend-8x950pr-dp2tp4-ep8")
     assert hw_dp2.canonical_topology_key() == "dp2_tp4_ep8"
     active_fp = build_zstep_invalidation_fingerprint(
@@ -369,14 +395,14 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         ),
     )
     freshness_list = [evaluate_fact_freshness(f, active_fp)[0] for f in facts_950]
-    assert freshness_list == [FactFreshness.ACTIVE] * 14
+    assert freshness_list == [FactFreshness.ACTIVE] * 15
 
     # Verify single-run benchmark_priors.json schema, preserved failed lineage, and Memory Ring wiring
     priors_tuple = load_knowledge_pack_benchmark_priors(
         repo_root, hardware_arch="ascend_950pr", model_family="deepseek_v41"
     )
     assert len(priors_tuple) == 1
-    assert len(priors_tuple[0].runs) == 30
+    assert len(priors_tuple[0].runs) == 36
     runs_by_id = {r.run_id: r for r in priors_tuple[0].runs}
     assert runs_by_id["32182f3fb4"].gates_passed == "6/7"
     assert runs_by_id["8b9c61bbda"].metrics["l32k_oom_rejected"] == 1
@@ -390,43 +416,50 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert runs_by_id["b7a6da2071"].metrics["b1_tps"] == 145.3
     assert runs_by_id["35eadd5cb2"].metrics["kv_fp8_calibrated_lossy"] == 1
     assert runs_by_id["35eadd5cb2"].metrics["needle_4k_cold_s"] == 1.39
+    assert runs_by_id["dc4e538490"].metrics["b1_tps"] == 148.4
+    assert runs_by_id["5f0e247484"].metrics["l32k_apc90_tps"] == 195.7
+    assert runs_by_id["d82a6e2735"].metrics["c64_tps"] == 2768.8
+    assert runs_by_id["c05cf8099b"].metrics["kv_fp8_calibrated_lossy"] == 1
+    assert runs_by_id["c05cf8099b"].metrics["c64_tps"] == 2665.5
     assert runs_by_id["d83c366207"].gates_passed == "4/4"
 
     incumbent = priors_tuple[0].incumbent_run()
     assert incumbent is not None
-    assert incumbent.run_id == "4ba156f47e"
-    assert incumbent.metrics["b1_tps"] == 133.7
-    assert incumbent.metrics["b1_ttft_ms"] == 49.8
-    assert incumbent.metrics["c10_tps"] == 746.8
-    assert incumbent.metrics["c10_ttft_ms"] == 139.1
-    assert incumbent.metrics["c32_tps"] == 1758.0
-    assert incumbent.metrics["c32_ttft_ms"] == 276.2
-    assert incumbent.metrics["c32_tpot_ms"] == 15.06
-    assert incumbent.metrics["c64_tps"] == 2575.9
-    assert incumbent.metrics["c64_ttft_ms"] == 461.3
-    assert incumbent.metrics["c64_tpot_ms"] == 20.15
-    assert incumbent.metrics["c64_p99_itl_ms"] == 53.9
-    assert incumbent.metrics["l4k_tps"] == 275.8
-    assert incumbent.metrics["l4k_tpot_ms"] == 8.52
-    assert incumbent.metrics["l32k_apc90_tps"] == 177.8
-    assert incumbent.metrics["needle_32k_cold_s"] == 4.9
+    assert incumbent.run_key == "zstep_wave24a_async_admit_persistent_rep1"
+    assert incumbent.previous_incumbent_run_key is not None
 
     bad_raw = priors_tuple[0].model_dump(mode="json")
     bad_raw["runs"][0]["is_incumbent"] = True
     with pytest.raises(ValueError, match="Evolith-KDG-11"):
         HardwareBenchmarkPriors.model_validate(bad_raw)
 
-    ring_text, injected_ids = load_memory_ring_with_ids(
-        repo_root,
-        hardware_arch=hw_dp2.gpu_arch,
-        active_fingerprint=active_fp,
-        model_family="deepseek_v41",
-        knowledge_dir=tmp_path / "empty_prod_knowledge_dir",
-    )
-    assert len(injected_ids) == 14
-    assert "[Verified Single-Run Hardware Benchmark Priors" in ring_text
-    assert "run_id=4ba156f47e" in ring_text
-    assert "C32=1758.0" in ring_text
+    # [Evolith-KDG-12]: Promoting Wave 25B over Wave 24A must be deterministically rejected by adjudicate_evalith_receipt()
+    rejected_25b_raw = priors_tuple[0].model_dump(mode="json")
+    for row in rejected_25b_raw["runs"]:
+        row["is_incumbent"] = row["run_key"] == "zstep_wave25b_t384_pfgraph168_rep1"
+        if row["is_incumbent"]:
+            row["previous_incumbent_run_key"] = "zstep_wave24a_async_admit_persistent_rep1"
+    with pytest.raises(ValueError, match="Evolith-KDG-12"):
+        HardwareBenchmarkPriors.model_validate(rejected_25b_raw)
+
+    for budget in (16000, 14000, 8000):
+        ring_text, injected_ids = load_memory_ring_with_ids(
+            repo_root,
+            hardware_arch=hw_dp2.gpu_arch,
+            active_fingerprint=active_fp,
+            model_family="deepseek_v41",
+            knowledge_dir=tmp_path / "empty_prod_knowledge_dir",
+            max_chars=budget,
+        )
+        assert len(ring_text) <= budget
+        assert "...[truncated]" not in ring_text
+        assert "Agent 仅在受保护账本外围演化调度启发式与数据面算子。" in ring_text
+        if budget >= 16000:
+            assert len(injected_ids) == len(facts_950)
+        if budget >= 14000:
+            assert len(injected_ids) >= 14
+            assert "[Verified Single-Run Hardware Benchmark Priors" in ring_text
+            assert f"run_id={incumbent.run_id}" in ring_text
 
     guards_950 = load_knowledge_pack_guards(repo_root, hardware_arch="ascend_950pr")
     rule_ids = {g.rule_id for g in guards_950}

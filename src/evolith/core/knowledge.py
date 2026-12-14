@@ -44,6 +44,7 @@ class CausalEvidenceKind(str, Enum):
     CONTROLLED_SCOUT_PROBE = "controlled_scout_probe"
     MULTI_REGIME_SEESAW = "multi_regime_seesaw"
     TWO_STRIKE_EMPIRICAL = "two_strike_empirical"
+    PAIRED_REPEAT_WINNER = "paired_repeat_winner"
     VERIFIED_ABBA_WINNER = "verified_abba_winner"
 
 
@@ -743,6 +744,8 @@ def distill_recipe_from_accepted_candidate(
     model_family: str | None = None,
     primitive_id: str | None = None,
     niche_key: str = "",
+    abba_run_ids: Sequence[str] = (),
+    evidence_kind: CausalEvidenceKind = CausalEvidenceKind.VERIFIED_ABBA_WINNER,
 ) -> DistilledFact:
     """Deterministically distill a `CONSTRUCTIVE_RECIPE` capsule from a verified `ACCEPTED` winner."""
     clean_hyp = sanitize_telemetry_text(hypothesis.strip() or "Verified performance optimization")
@@ -764,9 +767,17 @@ def distill_recipe_from_accepted_candidate(
         + (f" for `{mf_tag}`" if mf_tag else "")
         + "."
     )[:350]
+    witness: dict[str, Any] = {
+        "candidate_id": candidate_id,
+        "geomean_gain": round(float(geomean_gain), 6),
+        "changed_files": list(scope_roots[:8]),
+    }
+    clean_abba_ids = [r.strip() for r in abba_run_ids if r.strip()]
+    if clean_abba_ids:
+        witness["abba_run_ids"] = clean_abba_ids
     return DistilledFact(
         kind=FactKind.CONSTRUCTIVE_RECIPE,
-        evidence_kind=CausalEvidenceKind.VERIFIED_ABBA_WINNER,
+        evidence_kind=evidence_kind,
         subject_key=subj,
         scope_roots=scope_roots,
         model_families=(mf_tag,) if mf_tag else (),
@@ -776,11 +787,7 @@ def distill_recipe_from_accepted_candidate(
         evidence_sha256=evidence_sha256,
         source_candidate_ids=(candidate_id,),
         fingerprint=fingerprint,
-        minimized_witness={
-            "candidate_id": candidate_id,
-            "geomean_gain": round(float(geomean_gain), 6),
-            "changed_files": list(scope_roots[:8]),
-        },
+        minimized_witness=witness,
     )
 
 
@@ -972,20 +979,21 @@ class FactLedger:
         snap = self.load_frozen_snapshot()
         if not snap.facts:
             return ""
+        header = f"[Epoch-Frozen Distilled FactLedger (Epoch {snap.epoch})]\n"
+        bullet_budget = max_chars - len(header)
+        if bullet_budget <= 0:
+            return ""
         bullets = _format_fact_lines(
             snap.facts,
             allowed_roots=allowed_roots,
             active_fingerprint=active_fingerprint,
-            max_chars=max_chars,
+            max_chars=bullet_budget,
             model_family=model_family,
             primitive_ids=primitive_ids,
         )
         if not bullets:
             return ""
-        return (
-            f"[Epoch-Frozen Distilled FactLedger (Epoch {snap.epoch})]\n"
-            + "\n".join(bullets)
-        )
+        return header + "\n".join(bullets)
 
     def render_session_delta_section(
         self,
@@ -1002,20 +1010,21 @@ class FactLedger:
         deltas = self.load_session_deltas()
         if not deltas:
             return ""
+        header = "[Intra-Session Newly Distilled Hardware/Regime Facts (Tail Delta)]\n"
+        bullet_budget = max_chars - len(header)
+        if bullet_budget <= 0:
+            return ""
         bullets = _format_fact_lines(
             deltas,
             allowed_roots=allowed_roots,
             active_fingerprint=active_fingerprint,
-            max_chars=max_chars,
+            max_chars=bullet_budget,
             model_family=model_family,
             primitive_ids=primitive_ids,
         )
         if not bullets:
             return ""
-        return (
-            "[Intra-Session Newly Distilled Hardware/Regime Facts (Tail Delta)]\n"
-            + "\n".join(bullets)
-        )
+        return header + "\n".join(bullets)
 
     def compact_epoch(
         self,

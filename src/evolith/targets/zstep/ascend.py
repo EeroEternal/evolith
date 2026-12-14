@@ -122,6 +122,11 @@ class Ascend910CPolicy(StrictModel):
                     f"{variant.aux_stream_aiv_cap} for {variant.soc_name} "
                     f"({variant.aiv_cores} AIV cores; requires <= aiv_cores - 8)"
                 )
+        if self.graph_tiers is not None:
+            if not self.graph_tiers or any(t <= 0 or t > 65536 for t in self.graph_tiers):
+                raise ValueError("graph_tiers must be non-empty positive integers <= 65536")
+            if list(self.graph_tiers) != sorted(set(self.graph_tiers)):
+                raise ValueError("graph_tiers must be strictly ascending without duplicates")
         return self
 
     def resolved_w8a8_attn(self) -> str:
@@ -166,6 +171,7 @@ class Ascend910CPolicy(StrictModel):
             "ZSTEP_ASCEND_W8A8_ATTN": self.resolved_w8a8_attn(),
             "ZSTEP_ASCEND_USE_NZ_WEIGHTS": str(int(self.enable_weight_nz)),
             "ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD": str(int(self.enable_engram_cpu_offload)),
+            "ZSTEP_ASCEND_KV_C8_QUANT": str(int(self.enable_kv_c8_quant)),
             "PYTORCH_NPU_ALLOC_CONF": self.pytorch_npu_alloc_conf,
             "TASK_QUEUE_ENABLE": str(self.task_queue_enable),
             "HCCL_BUFFSIZE": str(self.hccl_buffsize_mb),

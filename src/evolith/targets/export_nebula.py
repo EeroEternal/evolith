@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,66 @@ _BACKEND_BY_DOCKER: dict[str, str] = {
     "sail": "sail",
     "ascend": "ascend",
 }
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_LOSSLESS_FORBIDDEN_BOOL_ENV_KEYS: tuple[str, ...] = (
+    "ZSTEP_ASCEND_KV_FP8",
+    "ZSTEP_ASCEND_KV_C8_QUANT",
+    "ZSTEP_ASCEND_KV_TURBOQUANT_4BIT",
+    "ZSTEP_KV_TURBOQUANT_4BIT",
+    "ZSTEP_SM120_NVFP4_ATTENTION_ENABLED",
+    "FLASHINFER_NVFP4_ATTN_ENABLED",
+)
+_LOSSLESS_ALLOWED_KV_CACHE_DTYPES: frozenset[str] = frozenset(
+    {"", "auto", "bf16", "bfloat16", "fp16", "float16"}
+)
+
+
+def _enforce_lossless_and_target_env_invariants(
+    env_map: Mapping[str, str],
+    *,
+    profile: EvolutionProfile,
+    profile_track: str,
+    policy_file: Path | None,
+) -> None:
+    if profile.target.policy_schema == "Ascend910CPolicy":
+        for shared_key in (
+            "ZSTEP_ASCEND_MEGA_SHARED_FUSION",
+            "ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION",
+        ):
+            if env_map.get(shared_key, "").strip().lower() in _TRUTHY_ENV_VALUES:
+                raise ValueError(
+                    f"[Evolith-Policy-910C-01] Raw override `{shared_key}={env_map[shared_key]!r}` "
+                    f"({policy_file}) is forbidden on Ascend 910C profile {profile.name!r} | "
+                    "aclnnMegaMoe silently zeroes fused shared-expert outputs on arch22 | "
+                    f"Fix: keep `{shared_key}=0` on Ascend 910C."
+                )
+    if profile_track != "lossless":
+        return
+    for lossy_key in _LOSSLESS_FORBIDDEN_BOOL_ENV_KEYS:
+        raw_val = env_map.get(lossy_key, "").strip()
+        if raw_val.lower() in _TRUTHY_ENV_VALUES:
+            raise ValueError(
+                f"[Evolith-Precision-01] Lossy environment knob `{lossy_key}={raw_val!r}` "
+                f"({policy_file}) is forbidden under lossless profile {profile.name!r} | "
+                "raw policy overrides must not bypass lossless KV/attention precision gates | "
+                "Fix: use an explicit `precision_track='calibrated_lossy'` profile with quality gates."
+            )
+    kv_dtype = env_map.get("ZSTEP_KV_CACHE_DTYPE", "").strip().lower()
+    if kv_dtype not in _LOSSLESS_ALLOWED_KV_CACHE_DTYPES:
+        raise ValueError(
+            f"[Evolith-Precision-01] Lossy `ZSTEP_KV_CACHE_DTYPE={kv_dtype!r}` ({policy_file}) "
+            f"is forbidden under lossless profile {profile.name!r} | "
+            "quantized KV cache dtypes require calibrated_lossy drift verification | "
+            "Fix: use `auto`/`bf16` on lossless profiles or switch to a `calibrated_lossy` profile."
+        )
+    kv_codec = env_map.get("ZSTEP_KV_DRAM_CODEC", "").strip().lower()
+    if any(tok in kv_codec for tok in ("fp8", "int8", "c8", "4bit", "lossy")):
+        raise ValueError(
+            f"[Evolith-Precision-01] Lossy `ZSTEP_KV_DRAM_CODEC={kv_codec!r}` ({policy_file}) "
+            f"is forbidden under lossless profile {profile.name!r} | "
+            "lossy KV codecs require calibrated_lossy drift verification | "
+            "Fix: use a lossless codec or switch to a `calibrated_lossy` profile."
+        )
 
 
 def export_profile_for_nebula(
@@ -148,6 +209,13 @@ def export_profile_for_nebula(
                         f"ZSTEP_SPEC_HIGH_BATCH_TOKENS must be in 0..=7, got {parsed_hbt}"
                     )
                 policy_spec_high_batch_tokens = parsed_hbt
+
+    _enforce_lossless_and_target_env_invariants(
+        env_map,
+        profile=profile,
+        profile_track=profile_track,
+        policy_file=policy_file,
+    )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     policy_env_path = output_dir / "policy.env"

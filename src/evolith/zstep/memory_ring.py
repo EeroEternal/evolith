@@ -121,7 +121,7 @@ def load_memory_ring_with_ids(
     allowed_roots: tuple[str, ...] = (),
     *,
     hardware_arch: str | None = None,
-    max_chars: int = 14000,
+    max_chars: int = 16000,
     knowledge_dir: Path | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     model_family: str | None = None,
@@ -169,30 +169,45 @@ def load_memory_ring_with_ids(
         if pack is not None:
             header_sections.append(format_skill_pack_prompt(pack))
 
-    fixed_chars = sum(len(s) + 2 for s in (*header_sections, *tail_sections))
-    fact_budget = max(800, max_chars - fixed_chars)
+    tail_text = "\n\n".join(tail_sections)
+    tail_reserve = (len(tail_text) + 2) if tail_text else 0
+    header_budget = max(0, max_chars - tail_reserve)
+    fixed_header_chars = (
+        sum(len(s) + 2 for s in header_sections) if header_sections else 0
+    )
+    fact_budget = max(0, header_budget - fixed_header_chars)
 
     # 1a. Reserve verified single-run hardware benchmark priors first so incumbent & external
     #     reference metrics are never starved as `facts.jsonl` accumulates new capsules.
-    priors_reserve = min(1200, max(500, fact_budget // 4))
-    priors_section = render_benchmark_priors_section(
-        project_root,
-        hardware_arch=hardware_arch,
-        active_fingerprint=active_fingerprint,
-        model_family=model_family,
-        max_chars=priors_reserve,
+    priors_reserve = (
+        min(1200, max(500, fact_budget // 4)) if fact_budget >= 600 else max(0, fact_budget - 2)
+    )
+    priors_section = (
+        render_benchmark_priors_section(
+            project_root,
+            hardware_arch=hardware_arch,
+            active_fingerprint=active_fingerprint,
+            model_family=model_family,
+            max_chars=priors_reserve,
+        )
+        if priors_reserve > 0
+        else ""
     )
     used_by_priors = len(priors_section) + 2 if priors_section else 0
 
     # 1. Canonical Git-tracked structured knowledge capsules (`knowledge_packs/*/facts.jsonl`)
-    avail_after_priors = max(400, fact_budget - used_by_priors)
+    avail_after_priors = max(0, fact_budget - used_by_priors)
     frozen_ledger = FactLedger(knowledge_dir) if knowledge_dir is not None else None
     has_frozen_facts = bool(
         frozen_ledger is not None and frozen_ledger.load_frozen_snapshot().facts
     )
-    pack_budget = (
-        avail_after_priors if not has_frozen_facts else max(600, int(avail_after_priors * 0.65))
+    raw_pack_budget = (
+        avail_after_priors
+        if not has_frozen_facts
+        else min(avail_after_priors, max(0, int(avail_after_priors * 0.65)))
     )
+    # Account for the 2-char "\n\n" section separator when appending capsules_section.
+    pack_budget = max(0, raw_pack_budget - 2)
     capsules_section, injected_pack_ids = render_knowledge_packs_with_ids(
         project_root,
         allowed_roots=allowed_roots,
@@ -212,10 +227,8 @@ def load_memory_ring_with_ids(
         eff_fp = active_fingerprint
         if eff_fp is None and hardware_arch:
             eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
-        used_pack = (len(capsules_section) + 2 if capsules_section else 0) + (
-            len(priors_section) + 2 if priors_section else 0
-        )
-        rem_budget = max(400, fact_budget - used_pack)
+        used_pack = (len(capsules_section) + 2 if capsules_section else 0) + used_by_priors
+        rem_budget = max(0, fact_budget - used_pack - 2)
         frozen_section = frozen_ledger.render_frozen_prefix_section(
             allowed_roots=allowed_roots,
             active_fingerprint=eff_fp,
@@ -226,13 +239,25 @@ def load_memory_ring_with_ids(
         if frozen_section:
             header_sections.append(frozen_section)
 
-    sections = [*header_sections, *tail_sections]
-    if not sections:
+    if not header_sections and not tail_sections:
         return "", ()
 
-    combined = "\n\n".join(sections)
+    header_text = "\n\n".join(header_sections)
+    if tail_text and len(tail_text) <= max_chars:
+        if not header_text:
+            return tail_text, injected_pack_ids
+        max_header = max_chars - len(tail_text) - 2
+        if len(header_text) > max_header:
+            if max_header > 24:
+                header_text = header_text[: max_header - 16].rstrip() + "\n...[truncated]"
+            else:
+                header_text = ""
+        combined = f"{header_text}\n\n{tail_text}" if header_text else tail_text
+        return combined, injected_pack_ids
+
+    combined = "\n\n".join([*header_sections, *tail_sections])
     if len(combined) > max_chars:
-        combined = combined[: max_chars - 24].rstrip() + "\n...[truncated]"
+        combined = combined[: max(0, max_chars - 16)].rstrip() + "\n...[truncated]"
     return combined, injected_pack_ids
 
 
@@ -241,7 +266,7 @@ def load_memory_ring(
     allowed_roots: tuple[str, ...] = (),
     *,
     hardware_arch: str | None = None,
-    max_chars: int = 14000,
+    max_chars: int = 16000,
     knowledge_dir: Path | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     model_family: str | None = None,
