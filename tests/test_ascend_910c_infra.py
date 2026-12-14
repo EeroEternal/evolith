@@ -181,6 +181,10 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
         Ascend910CPolicy(precision_track="lossless", enable_kv_turboquant_4bit=True)
     with pytest.raises(ValueError, match="aux_stream_aiv_cap=40 exceeds safe limit 32"):
         Ascend910CPolicy(soc_variant="ascend910_9362", aux_stream_aiv_cap=40)
+    with pytest.raises(ValueError, match="strictly ascending"):
+        Ascend910CPolicy(graph_tiers=(512, 256, 2048))
+    with pytest.raises(ValueError, match="positive integers <= 65536"):
+        Ascend910CPolicy(graph_tiers=(256, 131072))
 
     p9362 = Ascend910CPolicy(soc_variant="ascend910_9362", dp_size=2, aux_stream_aiv_cap=32)
     p9392 = Ascend910CPolicy(soc_variant="ascend910_9392", dp_size=4, aux_stream_aiv_cap=40)
@@ -191,7 +195,15 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
     assert env9392["ZSTEP_ASCEND_DP_SIZE"] == "4"
     assert env9392["ZSTEP_ASCEND_W8A8_ATTN"] == "off"
     assert env9392["ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION"] == "0"
+    assert env9392["ZSTEP_ASCEND_KV_C8_QUANT"] == "0"
     assert env9392["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
+    lossy_910c_env = Ascend910CPolicy(
+        precision_track="calibrated_lossy",
+        enable_kv_c8_quant=True,
+        graph_tiers=(256, 512, 4096),
+    ).to_worker_env_dict()
+    assert lossy_910c_env["ZSTEP_ASCEND_KV_C8_QUANT"] == "1"
+    assert lossy_910c_env["ZSTEP_ASCEND_GRAPH_TIERS"] == "256,512,4096"
 
     # Deterministic A3 GLOBAL_SLICE dual-die CPU binding plan
     plan = build_ascend_a3_cpu_binding_plan(num_dies=16, total_cpus=192, numa_nodes=2)
@@ -251,6 +263,21 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
             model_dir="/models/DeepSeek-V4.1-Flash",
             output_dir=tmp_path / "rejected_lossy",
             policy_override_path=lossy_file,
+            repo_root=REPO_ROOT,
+        )
+
+    raw_shared_910c = tmp_path / "raw_shared_910c.json"
+    raw_shared_910c.write_text(
+        json.dumps({"ZSTEP_ASCEND_MEGA_SHARED_FUSION": "1"}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Evolith-Policy-910C-01"):
+        export_profile_for_nebula(
+            profile_path,
+            image="zstep:ascend-910c-cann93",
+            model_uid="deepseek-v4.1-flash",
+            model_dir="/models/DeepSeek-V4.1-Flash",
+            output_dir=tmp_path / "rejected_raw_shared_910c",
+            policy_override_path=raw_shared_910c,
             repo_root=REPO_ROOT,
         )
 

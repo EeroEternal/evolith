@@ -25,6 +25,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from evolith.core.evalith_receipt import (
+    EvalithEngineFingerprint,
+    EvalithGateSuiteResult,
+    EvalithReceiptV1,
+    EvalithScenarioMetrics,
+    EvalithVerdictStatus,
+    adjudicate_evalith_receipt,
+)
 from evolith.core.guard_dsl import (
     DeclarativeGuardSpec,
     DistilledGuardRegistry,
@@ -32,6 +40,7 @@ from evolith.core.guard_dsl import (
     save_distilled_guards,
 )
 from evolith.core.knowledge import (
+    CausalEvidenceKind,
     DistilledFact,
     InvalidationFingerprint,
     _canonical_arch_family,
@@ -49,6 +58,28 @@ BENCHMARK_PRIORS_FILENAME = "benchmark_priors.json"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+_PRIOR_SCENARIO_SPECS: tuple[tuple[str, str], ...] = (
+    ("b1", "B1 Single Stream"),
+    ("c10", "C10 Medium Concurrency"),
+    ("c32", "C32 High Concurrency"),
+    ("c64", "C64 Saturation Concurrency"),
+    ("l4k", "L4K Long Context"),
+    ("l32k_apc90", "L32K APC90 Prefix Cache"),
+)
+
+
+def _gates_fraction_all_passed(gates_passed: str) -> bool:
+    parts = gates_passed.strip().split("/")
+    if len(parts) != 2:
+        return False
+    try:
+        passed_n = int(parts[0].strip())
+        total_n = int(parts[1].strip())
+    except ValueError:
+        return False
+    return total_n > 0 and passed_n == total_n
+
+
 class BenchmarkPriorRun(BaseModel):
     """Single unmixed hardware benchmark execution receipt (`1 run_id == 1 receipt_sha256`)."""
 
@@ -60,6 +91,7 @@ class BenchmarkPriorRun(BaseModel):
     receipt_sha256: str
     gates_passed: str = Field(min_length=1)
     is_incumbent: bool = False
+    previous_incumbent_run_key: str | None = None
     config_summary: str = ""
     metrics: dict[str, float | int] = Field(default_factory=dict)
 
@@ -78,6 +110,62 @@ class BenchmarkPriorRun(BaseModel):
                 "Fix: populate single-run scenario metrics from the receipt JSON."
             )
         return self
+
+    def to_evalith_receipt(
+        self,
+        *,
+        suite_id: str = "prior_suite",
+        model: str = "prior_model",
+        hardware: str = "prior_hw",
+    ) -> EvalithReceiptV1 | None:
+        """Reconstruct a canonical `EvalithReceiptV1` when full scenario latency + TPS metrics exist."""
+        scenarios: list[EvalithScenarioMetrics] = []
+        for prefix, title in _PRIOR_SCENARIO_SPECS:
+            tps = self.metrics.get(f"{prefix}_tps")
+            ttft = self.metrics.get(f"{prefix}_ttft_ms")
+            tpot = self.metrics.get(f"{prefix}_tpot_ms")
+            if tps is None or ttft is None or tpot is None:
+                continue
+            itl_p99 = float(self.metrics.get(f"{prefix}_p99_itl_ms", 0.0))
+            scenarios.append(
+                EvalithScenarioMetrics(
+                    scenario_id=prefix,
+                    title=title,
+                    num_requests=1,
+                    completed_requests=1,
+                    avg_input_tokens=0.0,
+                    avg_cached_tokens=0.0,
+                    total_output_tokens=max(1, int(round(float(tps)))),
+                    ttft_mean_ms=float(ttft),
+                    ttft_p50_ms=float(ttft),
+                    ttft_p90_ms=float(ttft),
+                    ttft_p99_ms=float(ttft),
+                    tpot_mean_ms=float(tpot),
+                    tpot_p90_ms=float(tpot),
+                    tpot_p99_ms=float(tpot),
+                    itl_p99_ms=itl_p99,
+                    output_tps=float(tps),
+                    wall_s=1.0,
+                    completion_rate=1.0,
+                )
+            )
+        if not scenarios:
+            return None
+        gates_ok = _gates_fraction_all_passed(self.gates_passed)
+        return EvalithReceiptV1(
+            run_id=self.run_id,
+            suite_id=suite_id or "prior_suite",
+            fingerprint=EvalithEngineFingerprint(
+                engine=self.engine,
+                model=model or "prior_model",
+                hardware=hardware or "prior_hw",
+            ),
+            gates=EvalithGateSuiteResult(
+                passed=gates_ok,
+                failed_case_ids=[] if gates_ok else [f"gates={self.gates_passed}"],
+            ),
+            scenarios=scenarios,
+        )
 
 
 class HardwareBenchmarkPriors(BaseModel):
@@ -122,6 +210,76 @@ class HardwareBenchmarkPriors(BaseModel):
                 "incumbent baselines must come from a single unmixed execution receipt | "
                 "Fix: mark only the single active incumbent receipt `is_incumbent=True`."
             )
+        if len(incumbents) == 1:
+            by_key = {r.run_key: r for r in self.runs}
+            inc = by_key[incumbents[0]]
+            if not _gates_fraction_all_passed(inc.gates_passed):
+                raise ValueError(
+                    f"[Evolith-KDG-12] Incumbent `{inc.run_key}` has failing `gates_passed={inc.gates_passed!r}` | "
+                    "only 100% gate-passing receipts may serve as an Evolith incumbent | "
+                    "Fix: set `is_incumbent=False` on failing trials and preserve the last passing incumbent."
+                )
+            if inc.metrics.get("kv_fp8_calibrated_lossy"):
+                raise ValueError(
+                    f"[Evolith-KDG-12] Lossy run `{inc.run_key}` (`kv_fp8_calibrated_lossy=1`) cannot be promoted "
+                    "as the default lossless incumbent | "
+                    "calibrated_lossy KV quantization must stay on an explicit lossy track | "
+                    "Fix: keep the last ACCEPTED lossless receipt as `is_incumbent=True`."
+                )
+            inc_idx = next(idx for idx, r in enumerate(self.runs) if r.run_key == inc.run_key)
+            cand_receipt = inc.to_evalith_receipt(
+                suite_id=self.evalith_suite,
+                model=self.model or self.model_family,
+                hardware=self.gpu_arch,
+            )
+            preceding_full = [
+                r
+                for r in self.runs[:inc_idx]
+                if r.engine == inc.engine
+                and not r.metrics.get("kv_fp8_calibrated_lossy")
+                and r.to_evalith_receipt() is not None
+            ]
+            if cand_receipt is not None and (
+                inc.previous_incumbent_run_key is not None or bool(preceding_full)
+            ):
+                prev_key = (inc.previous_incumbent_run_key or "").strip()
+                if not prev_key or prev_key == inc.run_key or prev_key not in by_key:
+                    raise ValueError(
+                        f"[Evolith-KDG-12] Incumbent `{inc.run_key}` must specify a valid preceding "
+                        f"`previous_incumbent_run_key` (got {inc.previous_incumbent_run_key!r}) | "
+                        "every incumbent promotion must be adjudicated against the prior approved incumbent | "
+                        "Fix: set `previous_incumbent_run_key` to the preceding incumbent's `run_key`."
+                    )
+                prev_run = by_key[prev_key]
+                prev_idx = next(idx for idx, r in enumerate(self.runs) if r.run_key == prev_key)
+                if prev_idx >= inc_idx or prev_run.engine != inc.engine:
+                    raise ValueError(
+                        f"[Evolith-KDG-12] `previous_incumbent_run_key={prev_key!r}` on `{inc.run_key}` "
+                        "must reference an earlier receipt from the same engine | "
+                        "incumbent lineage must form a forward chronological DAG | "
+                        "Fix: point `previous_incumbent_run_key` at the earlier approved incumbent."
+                    )
+                prev_receipt = prev_run.to_evalith_receipt(
+                    suite_id=self.evalith_suite,
+                    model=self.model or self.model_family,
+                    hardware=self.gpu_arch,
+                )
+                if prev_receipt is None:
+                    raise ValueError(
+                        f"[Evolith-KDG-12] `previous_incumbent_run_key={prev_key!r}` lacks full scenario "
+                        "TTFT/TPOT/TPS metrics for `adjudicate_evalith_receipt()` | "
+                        "cannot prove zero regression against incomplete baseline metrics | "
+                        "Fix: populate complete single-run scenario metrics on the previous incumbent."
+                    )
+                verdict = adjudicate_evalith_receipt(cand_receipt, incumbent=prev_receipt)
+                if verdict.status != EvalithVerdictStatus.ACCEPTED:
+                    raise ValueError(
+                        f"[Evolith-KDG-12] Incumbent `{inc.run_key}` (`run_id={inc.run_id}`) was "
+                        f"`{verdict.status.value}` by `adjudicate_evalith_receipt()` against "
+                        f"`{prev_key}` (`run_id={prev_run.run_id}`): {verdict.failure_summary()} | "
+                        "beating an external competitor never overrides Evolith's incumbent admission gate | "
+                        f"Fix: keep `{prev_key}` as `is_incumbent=True` until a candidate achieves `ACCEPTED`."
+                    )
         leaks = scan_privacy_leaks(
             json.dumps(self.model_dump(mode="json"), sort_keys=True),
             "HardwareBenchmarkPriors",
@@ -336,19 +494,22 @@ def render_knowledge_packs_with_ids(
     eff_fp = active_fingerprint
     if eff_fp is None and hardware_arch:
         eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
+    header = "[Verified Hardware & Engine Knowledge Capsules (`knowledge_packs/`)]\n"
+    bullet_budget = max_chars - len(header)
+    if bullet_budget <= 0:
+        return "", ()
     bullets, injected_ids = _select_and_format_facts(
         facts,
         allowed_roots=allowed_roots,
         active_fingerprint=eff_fp,
-        max_chars=max_chars,
+        max_chars=bullet_budget,
         model_family=model_family,
         primitive_ids=primitive_ids,
     )
     if not bullets:
         return "", ()
     return (
-        "[Verified Hardware & Engine Knowledge Capsules (`knowledge_packs/`)]\n"
-        + "\n".join(bullets),
+        header + "\n".join(bullets),
         injected_ids,
     )
 
@@ -597,6 +758,27 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                         "Fix: re-export via `export_facts_to_knowledge_pack(..., active_guards=...)` to apply subtractive GC."
                     )
                 seen_ids.append(fact.fact_id)
+                if fact.evidence_kind == CausalEvidenceKind.VERIFIED_ABBA_WINNER:
+                    witness = fact.minimized_witness or {}
+                    abba_ids = witness.get("abba_run_ids")
+                    has_valid_abba_ids = (
+                        isinstance(abba_ids, list)
+                        and len(abba_ids) >= 4
+                        and all(isinstance(x, str) and x.strip() for x in abba_ids)
+                        and len({x.strip() for x in abba_ids}) >= 4
+                    )
+                    has_tracked_rel = isinstance(
+                        witness.get("tracked_evidence_relpath"), str
+                    ) and bool(witness["tracked_evidence_relpath"].strip())
+                    if not (has_valid_abba_ids or has_tracked_rel):
+                        violations.append(
+                            f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
+                            "`evidence_kind='verified_abba_winner'` without 4-leg interleaved "
+                            "`abba_run_ids` or `tracked_evidence_relpath` in `minimized_witness` | "
+                            "single or 2-run paired repeats must not be mislabeled as AB/BA winners | "
+                            "Fix: use `evidence_kind='paired_repeat_winner'` unless backed by 4 "
+                            "distinct `[A1, B1, B2, A2]` `abba_run_ids`."
+                        )
                 if fact.minimized_witness and isinstance(
                     fact.minimized_witness.get("tracked_evidence_relpath"), str
                 ):
