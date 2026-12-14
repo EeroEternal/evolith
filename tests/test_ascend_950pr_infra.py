@@ -200,11 +200,15 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
         num_speculative_tokens=4,
         spec_high_batch_threshold=40,
         spec_high_batch_tokens=2,
+        graph_tiers=(256, 384, 512, 2048, 8192, 65536),
     )
     env_dyn = p950_dyn.to_worker_env_dict()
     assert env_dyn["ZSTEP_NUM_SPEC_TOKENS"] == "4"
     assert env_dyn["ZSTEP_SPEC_HIGH_BATCH_THRESHOLD"] == "40"
     assert env_dyn["ZSTEP_SPEC_HIGH_BATCH_TOKENS"] == "2"
+    assert env_dyn["ZSTEP_ASCEND_GRAPH_TIERS"] == "256,384,512,2048,8192,65536"
+    with pytest.raises(ValueError, match="strictly ascending"):
+        Ascend950PRPolicy(graph_tiers=(512, 384, 2048))
 
     profile_path = repo_root / "profiles" / "ascend_950pr_dsv41_zstep.json"
     policy_file = tmp_path / "ascend950_policy.json"
@@ -349,10 +353,10 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert verify_repository_knowledge_packs(repo_root) == []
 
     facts_950 = load_knowledge_pack_facts(repo_root, hardware_arch="ascend_950pr")
-    assert len(facts_950) == 13
+    assert len(facts_950) == 14
     assert all(f.fingerprint.gpu_arch == "ascend_950pr" for f in facts_950)
 
-    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 13/13 facts ACTIVE
+    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 14/14 facts ACTIVE
     hw_dp2 = resolve_hardware_profile("ascend-8x950pr-dp2tp4-ep8")
     assert hw_dp2.canonical_topology_key() == "dp2_tp4_ep8"
     active_fp = build_zstep_invalidation_fingerprint(
@@ -365,42 +369,46 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         ),
     )
     freshness_list = [evaluate_fact_freshness(f, active_fp)[0] for f in facts_950]
-    assert freshness_list == [FactFreshness.ACTIVE] * 13
+    assert freshness_list == [FactFreshness.ACTIVE] * 14
 
     # Verify single-run benchmark_priors.json schema, preserved failed lineage, and Memory Ring wiring
     priors_tuple = load_knowledge_pack_benchmark_priors(
         repo_root, hardware_arch="ascend_950pr", model_family="deepseek_v41"
     )
     assert len(priors_tuple) == 1
-    assert len(priors_tuple[0].runs) == 26
+    assert len(priors_tuple[0].runs) == 30
     runs_by_id = {r.run_id: r for r in priors_tuple[0].runs}
     assert runs_by_id["32182f3fb4"].gates_passed == "6/7"
     assert runs_by_id["8b9c61bbda"].metrics["l32k_oom_rejected"] == 1
     assert runs_by_id["5c51deb4dc"].metrics["l32k_phase647_stalled"] == 1
-    assert runs_by_id["c3e8c2298c"].metrics["c32_tps"] == 1654.2
-    assert runs_by_id["105e05f11a"].metrics["c64_tps"] == 2590.2
+    assert runs_by_id["95f7d60d7d"].metrics["c64_tps"] == 2551.7
     assert runs_by_id["105e05f11a"].metrics["c10_tps"] == 818.4
     assert runs_by_id["2a197b09ea"].metrics["kv_fp8_calibrated_lossy"] == 1
-    assert runs_by_id["2a197b09ea"].metrics["c32_tps"] == 1703.2
     assert runs_by_id["2a197b09ea"].metrics["c64_tps"] == 2632.5
+    assert runs_by_id["33b4082f10"].metrics["l32k_apc90_tps"] == 184.9
+    assert runs_by_id["b7a6da2071"].metrics["c64_tps"] == 2697.5
+    assert runs_by_id["b7a6da2071"].metrics["b1_tps"] == 145.3
+    assert runs_by_id["35eadd5cb2"].metrics["kv_fp8_calibrated_lossy"] == 1
+    assert runs_by_id["35eadd5cb2"].metrics["needle_4k_cold_s"] == 1.39
     assert runs_by_id["d83c366207"].gates_passed == "4/4"
 
     incumbent = priors_tuple[0].incumbent_run()
     assert incumbent is not None
-    assert incumbent.run_id == "95f7d60d7d"
-    assert incumbent.metrics["b1_tps"] == 132.6
-    assert incumbent.metrics["c10_tps"] == 783.8
-    assert incumbent.metrics["c10_ttft_ms"] == 194.1
-    assert incumbent.metrics["c32_tps"] == 1617.1
-    assert incumbent.metrics["c32_ttft_ms"] == 253.5
-    assert incumbent.metrics["c32_tpot_ms"] == 15.78
-    assert incumbent.metrics["c64_tps"] == 2551.7
-    assert incumbent.metrics["c64_ttft_ms"] == 429.1
-    assert incumbent.metrics["c64_tpot_ms"] == 19.62
-    assert incumbent.metrics["c64_p99_itl_ms"] == 53.4
-    assert incumbent.metrics["l4k_tps"] == 277.1
-    assert incumbent.metrics["l4k_tpot_ms"] == 8.63
-    assert incumbent.metrics["l32k_apc90_tps"] == 173.2
+    assert incumbent.run_id == "4ba156f47e"
+    assert incumbent.metrics["b1_tps"] == 133.7
+    assert incumbent.metrics["b1_ttft_ms"] == 49.8
+    assert incumbent.metrics["c10_tps"] == 746.8
+    assert incumbent.metrics["c10_ttft_ms"] == 139.1
+    assert incumbent.metrics["c32_tps"] == 1758.0
+    assert incumbent.metrics["c32_ttft_ms"] == 276.2
+    assert incumbent.metrics["c32_tpot_ms"] == 15.06
+    assert incumbent.metrics["c64_tps"] == 2575.9
+    assert incumbent.metrics["c64_ttft_ms"] == 461.3
+    assert incumbent.metrics["c64_tpot_ms"] == 20.15
+    assert incumbent.metrics["c64_p99_itl_ms"] == 53.9
+    assert incumbent.metrics["l4k_tps"] == 275.8
+    assert incumbent.metrics["l4k_tpot_ms"] == 8.52
+    assert incumbent.metrics["l32k_apc90_tps"] == 177.8
     assert incumbent.metrics["needle_32k_cold_s"] == 4.9
 
     bad_raw = priors_tuple[0].model_dump(mode="json")
@@ -415,10 +423,10 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         model_family="deepseek_v41",
         knowledge_dir=tmp_path / "empty_prod_knowledge_dir",
     )
-    assert len(injected_ids) == 13
+    assert len(injected_ids) == 14
     assert "[Verified Single-Run Hardware Benchmark Priors" in ring_text
-    assert "run_id=95f7d60d7d" in ring_text
-    assert "C64=2551.7" in ring_text
+    assert "run_id=4ba156f47e" in ring_text
+    assert "C32=1758.0" in ring_text
 
     guards_950 = load_knowledge_pack_guards(repo_root, hardware_arch="ascend_950pr")
     rule_ids = {g.rule_id for g in guards_950}
