@@ -197,7 +197,7 @@ class Ascend950PRPolicy(StrictModel):
     enable_native_mxfp4_gmm: bool = True
     enable_ep8_sp_moe: bool = True
     ep8_sp_moe_min_rows: int = Field(default=32, ge=16, le=4096)
-    hccl_op_expansion_mode: Literal["AIV", "CCU_SCHED", "CCU_MS", "AI_CPU"] = "CCU_SCHED"
+    hccl_op_expansion_mode: Literal["AUTO", "AIV", "CCU_SCHED", "CCU_MS", "AI_CPU"] = "CCU_SCHED"
     sparse_attn_backend: Literal["auto", "eager_bf16", "ascendc"] = "auto"
     w8a8_attn: Literal["auto", "on", "off"] = "off"
     aux_stream_aiv_cap: int | None = Field(default=None, ge=8, le=48)
