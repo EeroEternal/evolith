@@ -314,7 +314,7 @@ def render_benchmark_priors_section(
                 break
             lines.append(bullet)
             used += len(bullet) + 1
-    return "\n".join(lines) if len(lines) > 1 else ""
+    return "\n".join(lines) if any(ln.startswith("  * ") for ln in lines) else ""
 
 
 def render_knowledge_packs_with_ids(
