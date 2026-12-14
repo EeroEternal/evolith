@@ -140,13 +140,10 @@ def load_memory_ring_with_ids(
     if memory_dir.is_dir():
         stepping_body = _extract_markdown_section(
             memory_dir / "stepping-stones.md", "2."
-        ) or _extract_markdown_section(
-            memory_dir / "stepping-stones.md", "near-miss"
-        )
+        ) or _extract_markdown_section(memory_dir / "stepping-stones.md", "near-miss")
         if stepping_body:
             tail_sections.append(
-                "[Orthogonal Stepping-Stones Queue (`memory/stepping-stones.md`)]\n"
-                + stepping_body
+                "[Orthogonal Stepping-Stones Queue (`memory/stepping-stones.md`)]\n" + stepping_body
             )
 
         directives_body = _extract_markdown_section(
@@ -154,15 +151,12 @@ def load_memory_ring_with_ids(
         )
         if directives_body:
             tail_sections.append(
-                "[Active Human & Scout Directives (`memory/directives.md`)]\n"
-                + directives_body
+                "[Active Human & Scout Directives (`memory/directives.md`)]\n" + directives_body
             )
 
     # 0. Universal 10-law inference optimization digest (100% static across all campaigns -> ideal APC prefix)
     if memory_dir.is_dir():
-        playbook_digest = _extract_markdown_section(
-            memory_dir / "playbook.md", "core laws"
-        )
+        playbook_digest = _extract_markdown_section(memory_dir / "playbook.md", "core laws")
         if playbook_digest:
             header_sections.append(
                 "[Full-Lifecycle Inference Optimization Laws (`memory/playbook.md`)]\n"
@@ -192,10 +186,12 @@ def load_memory_ring_with_ids(
 
     # 1. Canonical Git-tracked structured knowledge capsules (`knowledge_packs/*/facts.jsonl`)
     avail_after_priors = max(400, fact_budget - used_by_priors)
+    frozen_ledger = FactLedger(knowledge_dir) if knowledge_dir is not None else None
+    has_frozen_facts = bool(
+        frozen_ledger is not None and frozen_ledger.load_frozen_snapshot().facts
+    )
     pack_budget = (
-        avail_after_priors
-        if knowledge_dir is None
-        else max(600, int(avail_after_priors * 0.65))
+        avail_after_priors if not has_frozen_facts else max(600, int(avail_after_priors * 0.65))
     )
     capsules_section, injected_pack_ids = render_knowledge_packs_with_ids(
         project_root,
@@ -212,16 +208,15 @@ def load_memory_ring_with_ids(
         header_sections.append(priors_section)
 
     # 1b. Epoch-Frozen Distilled FactLedger Snapshot (100% byte-stable within an epoch for APC prefix hits)
-    if knowledge_dir is not None:
+    if frozen_ledger is not None and has_frozen_facts:
         eff_fp = active_fingerprint
         if eff_fp is None and hardware_arch:
             eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
-        used_pack = (
-            (len(capsules_section) + 2 if capsules_section else 0)
-            + (len(priors_section) + 2 if priors_section else 0)
+        used_pack = (len(capsules_section) + 2 if capsules_section else 0) + (
+            len(priors_section) + 2 if priors_section else 0
         )
         rem_budget = max(400, fact_budget - used_pack)
-        frozen_section = FactLedger(knowledge_dir).render_frozen_prefix_section(
+        frozen_section = frozen_ledger.render_frozen_prefix_section(
             allowed_roots=allowed_roots,
             active_fingerprint=eff_fp,
             max_chars=rem_budget,
