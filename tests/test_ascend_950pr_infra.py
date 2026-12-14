@@ -318,9 +318,13 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
         )
 
     # Raw-env bypass attempts on lossless profile must also fail [Evolith-Precision-01]
+    # including worker-truthy values like "y", "2", "enabled" (`not in ('', '0', 'false', 'no', 'off')`)
     for bad_env in (
         {"ZSTEP_ASCEND_KV_FP8": "1"},
+        {"ZSTEP_ASCEND_KV_FP8": "y"},
+        {"ZSTEP_ASCEND_KV_FP8": "2"},
         {"ZSTEP_ASCEND_KV_C8_QUANT": "true"},
+        {"ZSTEP_ASCEND_KV_C8_QUANT": "enabled"},
         {"ZSTEP_ASCEND_KV_TURBOQUANT_4BIT": "1"},
         {"ZSTEP_KV_CACHE_DTYPE": "fp8"},
         {"ZSTEP_KV_DRAM_CODEC": "fp8_e4m3"},
@@ -350,10 +354,12 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     )
     from evolith.core.knowledge_packs import (
         HardwareBenchmarkPriors,
+        export_facts_to_knowledge_pack,
         load_knowledge_pack_benchmark_priors,
         load_knowledge_pack_facts,
         load_knowledge_pack_guards,
         resolve_pack_dir_name,
+        verify_benchmark_priors_promotion,
         verify_repository_knowledge_packs,
     )
     from evolith.zstep.memory_ring import (
@@ -376,16 +382,31 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     facts_950 = load_knowledge_pack_facts(repo_root, hardware_arch="ascend_950pr")
     assert len(facts_950) == 16
     assert all(f.fingerprint.gpu_arch == "ascend_950pr" for f in facts_950)
-    abba_facts = {
-        f.subject_key: f for f in facts_950 if f.evidence_kind.value == "verified_abba_winner"
+    assert all(f.evidence_kind.value != "verified_abba_winner" for f in facts_950)
+    abba_witness_facts = {
+        f.subject_key: f
+        for f in facts_950
+        if f.minimized_witness and "abba_run_ids" in f.minimized_witness
     }
-    assert len(abba_facts) == 2
-    assert abba_facts[
+    assert len(abba_witness_facts) == 2
+    assert (
+        abba_witness_facts[
+            "ascend_950pr.dp2_stochastic_ccu_replay_drain_pb8_prefill_and_bucketed_fp8_sfa"
+        ].evidence_kind.value
+        == "multi_regime_seesaw"
+    )
+    assert abba_witness_facts[
         "ascend_950pr.dp2_stochastic_ccu_replay_drain_pb8_prefill_and_bucketed_fp8_sfa"
     ].minimized_witness == {
         "abba_run_ids": ["3c20a0d4af", "5f0e247484", "d82a6e2735", "2bc3929a46"]
     }
-    assert abba_facts[
+    assert (
+        abba_witness_facts[
+            "ascend_950pr.ccu_graph_to_eager_drain_lcp_interned_mask_65k_and_fp8_chunk0"
+        ].evidence_kind.value
+        == "multi_regime_seesaw"
+    )
+    assert abba_witness_facts[
         "ascend_950pr.ccu_graph_to_eager_drain_lcp_interned_mask_65k_and_fp8_chunk0"
     ].minimized_witness == {
         "abba_run_ids": ["8051a6cd9e", "d37cbfe3a2", "866c349b30", "82d9035fa0"]
@@ -458,6 +479,82 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
             row["previous_incumbent_run_key"] = "zstep_wave24a_async_admit_persistent_rep1"
     with pytest.raises(ValueError, match="Evolith-KDG-12"):
         HardwareBenchmarkPriors.model_validate(rejected_25b_raw)
+
+    # [Evolith-KDG-12]: TPS-only incumbent row (missing *_ttft_ms / *_tpot_ms) must NOT skip adjudication
+    tps_only_raw = priors_tuple[0].model_dump(mode="json")
+    for row in tps_only_raw["runs"]:
+        row["is_incumbent"] = False
+    tps_only_raw["runs"].append(
+        {
+            "run_key": "zstep_tps_only_bypass_attempt",
+            "engine": "zstep",
+            "run_id": "deadbeef99",
+            "receipt_sha256": "f" * 64,
+            "gates_passed": "7/7",
+            "is_incumbent": True,
+            "previous_incumbent_run_key": "zstep_wave24a_async_admit_persistent_rep1",
+            "metrics": {
+                "b1_tps": 200.0,
+                "c10_tps": 900.0,
+                "c32_tps": 1900.0,
+                "c64_tps": 2900.0,
+                "l4k_tps": 300.0,
+                "l32k_apc90_tps": 210.0,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="Evolith-KDG-12"):
+        HardwareBenchmarkPriors.model_validate(tps_only_raw)
+
+    # [Evolith-KDG-12]: Pointing Wave 25B or Wave 26B back at weak early baseline Wave 16 (`f6450c7a30`)
+    # must fail BOTH with Wave 24A lineage intact AND even if Wave 24A lineage keys are erased.
+    weak_base_bypass = priors_tuple[0].model_dump(mode="json")
+    for row in weak_base_bypass["runs"]:
+        row["is_incumbent"] = row["run_key"] == "zstep_wave25b_t384_pfgraph168_rep1"
+        if row["is_incumbent"]:
+            row["previous_incumbent_run_key"] = "zstep_wave16_dprs_tpar"
+    with pytest.raises(ValueError, match="Evolith-KDG-12"):
+        HardwareBenchmarkPriors.model_validate(weak_base_bypass)
+
+    erased_lineage_bypass = priors_tuple[0].model_dump(mode="json")
+    for row in erased_lineage_bypass["runs"]:
+        row["is_incumbent"] = row["run_key"] == "zstep_wave25b_t384_pfgraph168_rep1"
+        row["previous_incumbent_run_key"] = (
+            "zstep_wave16_dprs_tpar" if row["is_incumbent"] else None
+        )
+    with pytest.raises(ValueError, match="Evolith-KDG-12"):
+        HardwareBenchmarkPriors.model_validate(erased_lineage_bypass)
+
+    # Stateful append-only promotion check rejects deleted historical runs
+    truncated_raw = priors_tuple[0].model_dump(mode="json")
+    truncated_raw["runs"] = [
+        r
+        for r in truncated_raw["runs"]
+        if r["run_key"] != "zstep_wave27b_predrain_candidate_stalled"
+    ]
+    truncated_priors = HardwareBenchmarkPriors.model_validate(truncated_raw)
+    with pytest.raises(ValueError, match="Evolith-KDG-11"):
+        verify_benchmark_priors_promotion(priors_tuple[0], truncated_priors)
+
+    # [Evolith-KDG-14]: Mislabeling a non-ACCEPTED 4-leg AB/BA run as verified_abba_winner must fail pack verification
+    fake_pack_repo = tmp_path / "mislabeled_abba_repo"
+    fake_pack_dir = fake_pack_repo / "knowledge_packs" / "ascend_950pr"
+    fake_pack_dir.mkdir(parents=True)
+    (fake_pack_dir / "benchmark_priors.json").write_text(
+        (repo_root / "knowledge_packs" / "ascend_950pr" / "benchmark_priors.json").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    w26_fact = abba_witness_facts[
+        "ascend_950pr.dp2_stochastic_ccu_replay_drain_pb8_prefill_and_bucketed_fp8_sfa"
+    ]
+    mislabeled_w26 = w26_fact.model_copy(
+        update={"evidence_kind": w26_fact.evidence_kind.__class__("verified_abba_winner")}
+    )
+    export_facts_to_knowledge_pack([mislabeled_w26], fake_pack_dir, replace_existing=True)
+    pack_violations = verify_repository_knowledge_packs(fake_pack_repo)
+    assert any("[Evolith-KDG-14]" in v for v in pack_violations)
 
     for budget in (16000, 14000, 8000):
         ring_text, injected_ids = load_memory_ring_with_ids(

@@ -268,7 +268,10 @@ class DistilledFact(BaseModel):
             priv_checks.append((f"InvalidationFingerprint.runtime_tags[{k}]", f"{k}={v}"))
         if self.minimized_witness is not None:
             priv_checks.append(
-                ("DistilledFact.minimized_witness", json.dumps(self.minimized_witness, sort_keys=True))
+                (
+                    "DistilledFact.minimized_witness",
+                    json.dumps(self.minimized_witness, sort_keys=True),
+                )
             )
         for ctx, txt in priv_checks:
             leaks = scan_privacy_leaks(txt, ctx)
@@ -349,7 +352,9 @@ def evaluate_fact_freshness(
             f"system identity changed ({f_sys[:8]} -> {a_sys[:8]})",
         )
 
-    for tag_key in sorted(set(fact.fingerprint.runtime_tags) & set(active_fingerprint.runtime_tags)):
+    for tag_key in sorted(
+        set(fact.fingerprint.runtime_tags) & set(active_fingerprint.runtime_tags)
+    ):
         old_val = fact.fingerprint.runtime_tags[tag_key]
         new_val = active_fingerprint.runtime_tags[tag_key]
         if old_val != new_val:
@@ -379,11 +384,7 @@ def evaluate_fact_freshness(
 
 
 def _normalize_unsupported_subject(path_tokens: tuple[str, ...]) -> str:
-    cleaned = [
-        t
-        for t in path_tokens
-        if not re.match(r"^chunk_\d+|^T=\d+|^M=\d+|^K=\d+", t)
-    ]
+    cleaned = [t for t in path_tokens if not re.match(r"^chunk_\d+|^T=\d+|^M=\d+|^K=\d+", t)]
     return ".".join(cleaned[-2:] if len(cleaned) >= 2 else (cleaned or path_tokens))
 
 
@@ -487,9 +488,7 @@ def distill_facts_from_scout_telemetry(
         if isinstance(node, Mapping):
             if node.get("supported") is False and "error" in node:
                 subj = _normalize_unsupported_subject(path)
-                err_txt = sanitize_telemetry_text(
-                    str(node.get("error") or "unsupported").strip()
-                )
+                err_txt = sanitize_telemetry_text(str(node.get("error") or "unsupported").strip())
                 unsupported_groups.setdefault(subj, err_txt)
                 return
             for k, v in node.items():
@@ -557,9 +556,7 @@ def distill_facts_from_scout_telemetry(
 
             if wins and losses:
                 first_win_dim = wins[0][0]
-                all_above_win = all(
-                    s >= 1.0 for d, s in pts if d >= first_win_dim
-                )
+                all_above_win = all(s >= 1.0 for d, s in pts if d >= first_win_dim)
                 if all_above_win:
                     min_loss = min(s for _, s in losses)
                     max_win = max(s for _, s in wins)
@@ -678,7 +675,10 @@ def distill_facts_from_two_strike_niches(
         if len(cids) < 2:
             continue
         receipt_bytes = json.dumps(
-            [{"id": str(r.get("candidate_id")), "reason": str(r.get("failure_reason"))} for r in rows],
+            [
+                {"id": str(r.get("candidate_id")), "reason": str(r.get("failure_reason"))}
+                for r in rows
+            ],
             sort_keys=True,
         ).encode("utf-8")
         ev_sha = hashlib.sha256(receipt_bytes).hexdigest()
@@ -745,9 +745,29 @@ def distill_recipe_from_accepted_candidate(
     primitive_id: str | None = None,
     niche_key: str = "",
     abba_run_ids: Sequence[str] = (),
-    evidence_kind: CausalEvidenceKind = CausalEvidenceKind.VERIFIED_ABBA_WINNER,
+    evidence_kind: CausalEvidenceKind | None = None,
 ) -> DistilledFact:
     """Deterministically distill a `CONSTRUCTIVE_RECIPE` capsule from a verified `ACCEPTED` winner."""
+    clean_abba_ids = [r.strip() for r in abba_run_ids if r.strip()]
+    resolved_evidence_kind = (
+        evidence_kind
+        if evidence_kind is not None
+        else (
+            CausalEvidenceKind.VERIFIED_ABBA_WINNER
+            if len(set(clean_abba_ids)) >= 4
+            else CausalEvidenceKind.PAIRED_REPEAT_WINNER
+        )
+    )
+    if (
+        resolved_evidence_kind == CausalEvidenceKind.VERIFIED_ABBA_WINNER
+        and len(set(clean_abba_ids)) < 4
+    ):
+        raise ValueError(
+            f"[Evolith-KDG-14] Candidate `{candidate_id}` cannot distill `evidence_kind='verified_abba_winner'` "
+            f"with `abba_run_ids={clean_abba_ids!r}` | "
+            "verified_abba_winner requires 4 distinct interleaved `[A1, B1, B2, A2]` run IDs | "
+            "Fix: omit `evidence_kind` (defaults to `paired_repeat_winner`) or pass 4 distinct `abba_run_ids`."
+        )
     clean_hyp = sanitize_telemetry_text(hypothesis.strip() or "Verified performance optimization")
     clean_delta = sanitize_telemetry_text(metric_delta.strip())
     scope_roots = tuple(sorted({f.strip().strip("/") for f in changed_files if f.strip()}))
@@ -772,12 +792,11 @@ def distill_recipe_from_accepted_candidate(
         "geomean_gain": round(float(geomean_gain), 6),
         "changed_files": list(scope_roots[:8]),
     }
-    clean_abba_ids = [r.strip() for r in abba_run_ids if r.strip()]
     if clean_abba_ids:
         witness["abba_run_ids"] = clean_abba_ids
     return DistilledFact(
         kind=FactKind.CONSTRUCTIVE_RECIPE,
-        evidence_kind=evidence_kind,
+        evidence_kind=resolved_evidence_kind,
         subject_key=subj,
         scope_roots=scope_roots,
         model_families=(mf_tag,) if mf_tag else (),

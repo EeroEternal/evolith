@@ -7,6 +7,8 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from evolith.core.guard_dsl import DeclarativeGuardSpec
 from evolith.core.knowledge import (
     CausalEvidenceKind,
@@ -206,10 +208,48 @@ def test_p2_accepted_recipe_distiller_and_knowledge_roi_telemetry(tmp_path: Path
         niche_key="rmsnorm_warps",
     )
     assert recipe.kind == FactKind.CONSTRUCTIVE_RECIPE
-    assert recipe.evidence_kind == CausalEvidenceKind.VERIFIED_ABBA_WINNER
+    assert recipe.evidence_kind == CausalEvidenceKind.PAIRED_REPEAT_WINNER
     assert recipe.model_families == ("qwen4_moe",)
     assert recipe.primitive_ids == ("norm.rmsnorm_gemma_unit_offset",)
     assert "/fast2/" not in recipe.summary
+
+    exported_pack_root = tmp_path / "exported_pack_repo"
+    export_facts_to_knowledge_pack(
+        [recipe],
+        exported_pack_root / "knowledge_packs" / "nvidia_sm120",
+    )
+    assert verify_repository_knowledge_packs(exported_pack_root) == []
+
+    abba_recipe = distill_recipe_from_accepted_candidate(
+        candidate_id="g0043-abba",
+        hypothesis="4-leg interleaved AB/BA RMSNorm warp schedule",
+        metric_delta="in512_c32:+4.20%",
+        geomean_gain=0.042,
+        changed_files=["worker/zstep_worker/kernels_sm120/primitives/rmsnorm.py"],
+        evidence_sha256=_sha("g0043"),
+        fingerprint=fp,
+        abba_run_ids=("run_a1", "run_b1", "run_b2", "run_a2"),
+    )
+    assert abba_recipe.evidence_kind == CausalEvidenceKind.VERIFIED_ABBA_WINNER
+    assert abba_recipe.minimized_witness is not None
+    assert abba_recipe.minimized_witness["abba_run_ids"] == [
+        "run_a1",
+        "run_b1",
+        "run_b2",
+        "run_a2",
+    ]
+
+    with pytest.raises(ValueError, match="Evolith-KDG-14"):
+        distill_recipe_from_accepted_candidate(
+            candidate_id="g0044-bad-abba",
+            hypothesis="Missing 4-leg AB/BA run IDs",
+            metric_delta="in512_c32:+1.00%",
+            geomean_gain=0.01,
+            changed_files=["worker/zstep_worker/kernels_sm120/primitives/rmsnorm.py"],
+            evidence_sha256=_sha("g0044"),
+            fingerprint=fp,
+            evidence_kind=CausalEvidenceKind.VERIFIED_ABBA_WINNER,
+        )
 
     with ZStepArchive(tmp_path / "archive.sqlite3") as archive:
         archive.record_fact_injections(["fact-live", "fact-dead"])
@@ -241,11 +281,8 @@ def test_glob_subtractive_gc_prunes_green_split_and_runtime_tags_infer_staleness
 
     tags = infer_runtime_tags_from_task("vllm/vllm-openai:v0.32.0", gpu_arch="sm120")
     assert tags == {"vllm": "0.32.0"}
-    active_fp = build_zstep_invalidation_fingerprint(
-        None, gpu_arch="sm120", runtime_tags=tags
-    )
+    active_fp = build_zstep_invalidation_fingerprint(None, gpu_arch="sm120", runtime_tags=tags)
     sample_fact = sm120_facts[0]
     freshness, why = evaluate_fact_freshness(sample_fact, active_fp)
     assert freshness == FactFreshness.STALE_NEEDS_REPROBE
     assert "vllm" in why
-

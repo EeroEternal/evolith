@@ -211,6 +211,7 @@ class HardwareBenchmarkPriors(BaseModel):
                 "Fix: mark only the single active incumbent receipt `is_incumbent=True`."
             )
         if len(incumbents) == 1:
+            idx_by_key = {r.run_key: idx for idx, r in enumerate(self.runs)}
             by_key = {r.run_key: r for r in self.runs}
             inc = by_key[incumbents[0]]
             if not _gates_fraction_all_passed(inc.gates_passed):
@@ -226,60 +227,176 @@ class HardwareBenchmarkPriors(BaseModel):
                     "calibrated_lossy KV quantization must stay on an explicit lossy track | "
                     "Fix: keep the last ACCEPTED lossless receipt as `is_incumbent=True`."
                 )
-            inc_idx = next(idx for idx, r in enumerate(self.runs) if r.run_key == inc.run_key)
-            cand_receipt = inc.to_evalith_receipt(
-                suite_id=self.evalith_suite,
-                model=self.model or self.model_family,
-                hardware=self.gpu_arch,
-            )
-            preceding_full = [
-                r
-                for r in self.runs[:inc_idx]
-                if r.engine == inc.engine
-                and not r.metrics.get("kv_fp8_calibrated_lossy")
-                and r.to_evalith_receipt() is not None
-            ]
-            if cand_receipt is not None and (
-                inc.previous_incumbent_run_key is not None or bool(preceding_full)
+            if any(
+                inc.metrics.get(flag)
+                for flag in (
+                    "l32k_phase_stalled",
+                    "l32k_phase647_stalled",
+                    "l32k_oom_rejected",
+                )
             ):
-                prev_key = (inc.previous_incumbent_run_key or "").strip()
-                if not prev_key or prev_key == inc.run_key or prev_key not in by_key:
-                    raise ValueError(
-                        f"[Evolith-KDG-12] Incumbent `{inc.run_key}` must specify a valid preceding "
-                        f"`previous_incumbent_run_key` (got {inc.previous_incumbent_run_key!r}) | "
-                        "every incumbent promotion must be adjudicated against the prior approved incumbent | "
-                        "Fix: set `previous_incumbent_run_key` to the preceding incumbent's `run_key`."
+                raise ValueError(
+                    f"[Evolith-KDG-12] Stalled or OOM-rejected run `{inc.run_key}` cannot serve as incumbent | "
+                    "incumbent baselines must complete every scenario without timeout or OOM | "
+                    "Fix: keep the last clean ACCEPTED lossless receipt as `is_incumbent=True`."
+                )
+
+            def _complete_lossless_receipt(run: BenchmarkPriorRun) -> EvalithReceiptV1 | None:
+                if not _gates_fraction_all_passed(run.gates_passed):
+                    return None
+                if run.metrics.get("kv_fp8_calibrated_lossy"):
+                    return None
+                if any(
+                    run.metrics.get(flag)
+                    for flag in (
+                        "l32k_phase_stalled",
+                        "l32k_phase647_stalled",
+                        "l32k_oom_rejected",
                     )
-                prev_run = by_key[prev_key]
-                prev_idx = next(idx for idx, r in enumerate(self.runs) if r.run_key == prev_key)
-                if prev_idx >= inc_idx or prev_run.engine != inc.engine:
-                    raise ValueError(
-                        f"[Evolith-KDG-12] `previous_incumbent_run_key={prev_key!r}` on `{inc.run_key}` "
-                        "must reference an earlier receipt from the same engine | "
-                        "incumbent lineage must form a forward chronological DAG | "
-                        "Fix: point `previous_incumbent_run_key` at the earlier approved incumbent."
-                    )
-                prev_receipt = prev_run.to_evalith_receipt(
+                ):
+                    return None
+                rec = run.to_evalith_receipt(
                     suite_id=self.evalith_suite,
                     model=self.model or self.model_family,
                     hardware=self.gpu_arch,
                 )
+                if rec is None or len(rec.scenarios) != len(_PRIOR_SCENARIO_SPECS):
+                    return None
+                return rec
+
+            cand_receipt = _complete_lossless_receipt(inc)
+            if cand_receipt is None:
+                raise ValueError(
+                    f"[Evolith-KDG-12] Incumbent `{inc.run_key}` (`run_id={inc.run_id}`) lacks complete "
+                    f"6-scenario TPS + TTFT + TPOT metrics (`len(_PRIOR_SCENARIO_SPECS)={len(_PRIOR_SCENARIO_SPECS)}`) | "
+                    "TPS-only or partial receipts must never bypass `adjudicate_evalith_receipt()` | "
+                    "Fix: populate all 6 scenario `*_tps`, `*_ttft_ms`, and `*_tpot_ms` fields from the single receipt."
+                )
+
+            eligible_indices = [
+                idx
+                for idx, r in enumerate(self.runs)
+                if r.engine == inc.engine and _complete_lossless_receipt(r) is not None
+            ]
+            seed_idx = eligible_indices[0]
+            inc_idx = idx_by_key[inc.run_key]
+            seed_run = self.runs[seed_idx]
+            if seed_run.previous_incumbent_run_key is not None:
+                raise ValueError(
+                    f"[Evolith-KDG-12] Earliest eligible baseline `{seed_run.run_key}` must have "
+                    f"`previous_incumbent_run_key=None` (got {seed_run.previous_incumbent_run_key!r}) | "
+                    "the root seed baseline cannot reference an earlier incumbent | "
+                    f"Fix: set `previous_incumbent_run_key=None` on `{seed_run.run_key}`."
+                )
+
+            chain_keys: set[str] = {inc.run_key}
+            cur_run = inc
+            cur_idx = inc_idx
+            cur_receipt = cand_receipt
+            first_prev_idx: int | None = None
+            first_prev_run: BenchmarkPriorRun | None = None
+            first_prev_receipt: EvalithReceiptV1 | None = None
+
+            while cur_idx > seed_idx:
+                prev_key = (cur_run.previous_incumbent_run_key or "").strip()
+                if not prev_key or prev_key == cur_run.run_key or prev_key not in by_key:
+                    raise ValueError(
+                        f"[Evolith-KDG-12] Lineage node `{cur_run.run_key}` must specify a valid preceding "
+                        f"`previous_incumbent_run_key` walking back to seed `{seed_run.run_key}` "
+                        f"(got {cur_run.previous_incumbent_run_key!r}) | "
+                        "every incumbent promotion must form an unbroken `ACCEPTED` chain from the seed baseline | "
+                        "Fix: set `previous_incumbent_run_key` to the preceding approved incumbent's `run_key`."
+                    )
+                if prev_key in chain_keys:
+                    raise ValueError(
+                        f"[Evolith-KDG-12] Cycle detected at `{prev_key}` in `previous_incumbent_run_key` chain | "
+                        "incumbent lineage must form a strict forward chronological chain | "
+                        "Fix: point each `previous_incumbent_run_key` strictly earlier in `runs`."
+                    )
+                prev_run = by_key[prev_key]
+                prev_idx = idx_by_key[prev_key]
+                if prev_idx >= cur_idx or prev_run.engine != inc.engine:
+                    raise ValueError(
+                        f"[Evolith-KDG-12] `previous_incumbent_run_key={prev_key!r}` on `{cur_run.run_key}` "
+                        "must reference an earlier receipt from the same engine | "
+                        "incumbent lineage must form a forward chronological DAG | "
+                        "Fix: point `previous_incumbent_run_key` at the earlier approved incumbent."
+                    )
+                prev_receipt = _complete_lossless_receipt(prev_run)
                 if prev_receipt is None:
                     raise ValueError(
-                        f"[Evolith-KDG-12] `previous_incumbent_run_key={prev_key!r}` lacks full scenario "
-                        "TTFT/TPOT/TPS metrics for `adjudicate_evalith_receipt()` | "
-                        "cannot prove zero regression against incomplete baseline metrics | "
-                        "Fix: populate complete single-run scenario metrics on the previous incumbent."
+                        f"[Evolith-KDG-12] `previous_incumbent_run_key={prev_key!r}` lacks complete 6-scenario "
+                        "lossless TTFT/TPOT/TPS metrics for `adjudicate_evalith_receipt()` | "
+                        "cannot prove zero regression against an incomplete or lossy baseline | "
+                        "Fix: reference a complete 100%-gate lossless previous incumbent."
                     )
-                verdict = adjudicate_evalith_receipt(cand_receipt, incumbent=prev_receipt)
+                verdict = adjudicate_evalith_receipt(cur_receipt, incumbent=prev_receipt)
                 if verdict.status != EvalithVerdictStatus.ACCEPTED:
                     raise ValueError(
-                        f"[Evolith-KDG-12] Incumbent `{inc.run_key}` (`run_id={inc.run_id}`) was "
+                        f"[Evolith-KDG-12] Lineage promotion `{cur_run.run_key}` (`run_id={cur_run.run_id}`) was "
                         f"`{verdict.status.value}` by `adjudicate_evalith_receipt()` against "
                         f"`{prev_key}` (`run_id={prev_run.run_id}`): {verdict.failure_summary()} | "
                         "beating an external competitor never overrides Evolith's incumbent admission gate | "
                         f"Fix: keep `{prev_key}` as `is_incumbent=True` until a candidate achieves `ACCEPTED`."
                     )
+                if first_prev_idx is None:
+                    first_prev_idx = prev_idx
+                    first_prev_run = prev_run
+                    first_prev_receipt = prev_receipt
+                chain_keys.add(prev_key)
+                cur_run = prev_run
+                cur_idx = prev_idx
+                cur_receipt = prev_receipt
+
+            if cur_idx != seed_idx:
+                raise ValueError(
+                    f"[Evolith-KDG-12] Incumbent `{inc.run_key}` lineage terminated at `{cur_run.run_key}` "
+                    f"instead of earliest eligible baseline `{seed_run.run_key}` | "
+                    "incumbent promotions must anchor transitively to the initial seed baseline | "
+                    f"Fix: connect `{cur_run.run_key}` back to `{seed_run.run_key}` via verified `ACCEPTED` hops."
+                )
+
+            orphaned_lineage = [
+                r.run_key
+                for r in self.runs
+                if r.engine == inc.engine
+                and r.previous_incumbent_run_key is not None
+                and r.run_key not in chain_keys
+            ]
+            if orphaned_lineage:
+                raise ValueError(
+                    f"[Evolith-KDG-12] Incumbent `{inc.run_key}` bypassed recorded incumbent lineage node(s) "
+                    f"{orphaned_lineage} | "
+                    "new incumbents cannot fork around a previously promoted incumbent to compare against an older weak baseline | "
+                    f"Fix: adjudicate `{inc.run_key}` directly against `{orphaned_lineage[-1]}`."
+                )
+
+            if (
+                first_prev_idx is not None
+                and first_prev_run is not None
+                and first_prev_receipt is not None
+            ):
+                for mid_idx in range(first_prev_idx + 1, inc_idx):
+                    mid_run = self.runs[mid_idx]
+                    if mid_run.engine != inc.engine:
+                        continue
+                    mid_receipt = _complete_lossless_receipt(mid_run)
+                    if mid_receipt is None:
+                        continue
+                    mid_vs_prev = adjudicate_evalith_receipt(
+                        mid_receipt, incumbent=first_prev_receipt
+                    )
+                    if mid_vs_prev.status == EvalithVerdictStatus.ACCEPTED:
+                        inc_vs_mid = adjudicate_evalith_receipt(cand_receipt, incumbent=mid_receipt)
+                        if inc_vs_mid.status != EvalithVerdictStatus.ACCEPTED:
+                            raise ValueError(
+                                f"[Evolith-KDG-12] Incumbent `{inc.run_key}` points back to weaker baseline "
+                                f"`{first_prev_run.run_key}` while bypassing intermediate `ACCEPTED` run "
+                                f"`{mid_run.run_key}` (`{inc.run_key}` vs `{mid_run.run_key}` is "
+                                f"`{inc_vs_mid.status.value}`: {inc_vs_mid.failure_summary()}) | "
+                                "cherry-picking an older baseline to hide regressions against a stronger prior winner is forbidden | "
+                                f"Fix: keep `{mid_run.run_key}` as incumbent until `{inc.run_key}` beats `{mid_run.run_key}`."
+                            )
         leaks = scan_privacy_leaks(
             json.dumps(self.model_dump(mode="json"), sort_keys=True),
             "HardwareBenchmarkPriors",
@@ -290,6 +407,39 @@ class HardwareBenchmarkPriors(BaseModel):
 
     def incumbent_run(self) -> BenchmarkPriorRun | None:
         return next((r for r in self.runs if r.is_incumbent), None)
+
+
+def verify_benchmark_priors_promotion(
+    previous: HardwareBenchmarkPriors,
+    candidate: HardwareBenchmarkPriors,
+) -> None:
+    """Enforce append-only run preservation and direct `ACCEPTED` promotion over `previous.incumbent_run()`."""
+    cand_by_key = {r.run_key: r for r in candidate.runs}
+    for old_run in previous.runs:
+        if old_run.run_key not in cand_by_key:
+            raise ValueError(
+                f"[Evolith-KDG-11] Prior run `{old_run.run_key}` (`run_id={old_run.run_id}`) was deleted | "
+                "benchmark_priors.json must preserve append-only experimental lineage | "
+                "Fix: retain all historical runs (including failed or rejected trials)."
+            )
+        new_entry = cand_by_key[old_run.run_key]
+        if new_entry.run_id != old_run.run_id or new_entry.receipt_sha256 != old_run.receipt_sha256:
+            raise ValueError(
+                f"[Evolith-KDG-11] Prior run `{old_run.run_key}` mutated `run_id`/`receipt_sha256` | "
+                "historical receipt provenance is immutable | "
+                "Fix: append a new `BenchmarkPriorRun` instead of mutating existing receipt bindings."
+            )
+    old_inc = previous.incumbent_run()
+    new_inc = candidate.incumbent_run()
+    if old_inc is not None and new_inc is not None and new_inc.run_key != old_inc.run_key:
+        if new_inc.previous_incumbent_run_key != old_inc.run_key:
+            raise ValueError(
+                f"[Evolith-KDG-12] New incumbent `{new_inc.run_key}` must set "
+                f"`previous_incumbent_run_key={old_inc.run_key!r}` (got {new_inc.previous_incumbent_run_key!r}) | "
+                "a successor incumbent must directly adjudicate against the active approved incumbent | "
+                f"Fix: set `previous_incumbent_run_key={old_inc.run_key!r}` on `{new_inc.run_key}`."
+            )
+
 
 _PACK_DIR_BY_CANONICAL_ARCH: dict[str, str] = {
     "sm120": "nvidia_sm120",
@@ -392,19 +542,11 @@ def load_knowledge_pack_benchmark_priors(
 
 
 def _format_prior_run_metrics(metrics: dict[str, float | int]) -> str:
-    ordered_keys = (
-        ("B1", "b1_tps"),
-        ("C10", "c10_tps"),
-        ("C32", "c32_tps"),
-        ("C64", "c64_tps"),
-        ("L4K", "l4k_tps"),
-        ("L32K_APC90", "l32k_apc90_tps"),
-    )
     parts: list[str] = []
-    for label, key in ordered_keys:
-        val = metrics.get(key)
+    for prefix, _ in _PRIOR_SCENARIO_SPECS:
+        val = metrics.get(f"{prefix}_tps")
         if isinstance(val, (int, float)):
-            parts.append(f"{label}={float(val):.1f}")
+            parts.append(f"{prefix.upper()}={float(val):.1f}")
     if not parts:
         for key in sorted(metrics)[:6]:
             parts.append(f"{key}={metrics[key]}")
@@ -445,7 +587,11 @@ def render_benchmark_priors_section(
             f"- Target `{priors.gpu_arch}`"
             + (f" (`{priors.soc}`)" if priors.soc else "")
             + (f" topo=`{priors.topology_key}`" if priors.topology_key else "")
-            + (f" model=`{priors.model or priors.model_family}`" if (priors.model or priors.model_family) else "")
+            + (
+                f" model=`{priors.model or priors.model_family}`"
+                if (priors.model or priors.model_family)
+                else ""
+            )
             + topo_note
         )
         if used + len(hdr) + 1 > max_chars:
@@ -570,7 +716,9 @@ def render_knowledge_packs_markdown(
         max_chars=100_000,
     )
     if priors_md:
-        lines.extend(["", "## Single-Run Benchmark Priors (`benchmark_priors.json`)", "", priors_md])
+        lines.extend(
+            ["", "## Single-Run Benchmark Priors (`benchmark_priors.json`)", "", priors_md]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -581,18 +729,14 @@ def prune_superseded_facts_for_guards(
     """Drop Ring-2 facts already enforced by promoted Ring-1 guards (`supersedes_fact_subjects`, exact or glob)."""
     superseded_ids = {g.rule_id for g in guards}
     superseded_patterns = tuple(
-        subj.strip()
-        for g in guards
-        for subj in g.supersedes_fact_subjects
-        if subj.strip()
+        subj.strip() for g in guards for subj in g.supersedes_fact_subjects if subj.strip()
     )
     kept: list[DistilledFact] = []
     pruned_ids: list[str] = []
     for fact in facts:
         subj = fact.subject_key.strip()
-        if (
-            (fact.superseded_by_guard_id and fact.superseded_by_guard_id in superseded_ids)
-            or any(fnmatch.fnmatchcase(subj, pat) for pat in superseded_patterns)
+        if (fact.superseded_by_guard_id and fact.superseded_by_guard_id in superseded_ids) or any(
+            fnmatch.fnmatchcase(subj, pat) for pat in superseded_patterns
         ):
             pruned_ids.append(fact.fact_id)
             continue
@@ -707,7 +851,9 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                             )
                     pack_guards.extend(reg.guards)
             except Exception as exc:
-                violations.append(f"[Evolith-GuardDSL-12] {rel_guards}: invalid guard registry ({exc})")
+                violations.append(
+                    f"[Evolith-GuardDSL-12] {rel_guards}: invalid guard registry ({exc})"
+                )
 
         superseded_patterns = tuple(
             (subj.strip(), g.rule_id)
@@ -715,6 +861,29 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
             for subj in g.supersedes_fact_subjects
             if subj.strip()
         )
+        priors: HardwareBenchmarkPriors | None = None
+        priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
+        if priors_path.is_file():
+            raw_priors = priors_path.read_text(encoding="utf-8")
+            rel_priors = priors_path.relative_to(project_root).as_posix()
+            violations.extend(scan_privacy_leaks(raw_priors, rel_priors))
+            try:
+                priors = HardwareBenchmarkPriors.model_validate_json(raw_priors)
+                if pack_dir.name != "common" and _canonical_arch_family(
+                    priors.gpu_arch
+                ) != _canonical_arch_family(pack_dir.name):
+                    violations.append(
+                        f"[Evolith-KDG-11] {rel_priors}: `gpu_arch={priors.gpu_arch}` mismatches pack `{pack_dir.name}` | "
+                        "benchmark priors would load under the wrong hardware target | "
+                        f"Fix: align `gpu_arch` with `{pack_dir.name}`."
+                    )
+            except Exception as exc:
+                violations.append(
+                    f"[Evolith-KDG-11] {rel_priors}: invalid HardwareBenchmarkPriors ({exc})"
+                )
+
+        priors_by_run_id = {r.run_id: r for r in priors.runs} if priors is not None else {}
+
         facts_path = pack_dir / FACTS_JSONL_FILENAME
         if facts_path.is_file():
             raw_text = facts_path.read_text(encoding="utf-8")
@@ -728,7 +897,9 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                 try:
                     fact = DistilledFact.model_validate_json(line)
                 except Exception as exc:
-                    violations.append(f"[Evolith-KDG-08] {rel_facts}:{lineno}: invalid DistilledFact ({exc})")
+                    violations.append(
+                        f"[Evolith-KDG-08] {rel_facts}:{lineno}: invalid DistilledFact ({exc})"
+                    )
                     continue
                 expected_id = compute_fact_id(
                     kind=fact.kind,
@@ -779,6 +950,61 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                             "Fix: use `evidence_kind='paired_repeat_winner'` unless backed by 4 "
                             "distinct `[A1, B1, B2, A2]` `abba_run_ids`."
                         )
+                    elif has_valid_abba_ids and priors is not None and isinstance(abba_ids, list):
+                        a1_id, b1_id, b2_id, a2_id = (str(x).strip() for x in abba_ids[:4])
+                        missing_legs = [
+                            rid
+                            for rid in (a1_id, b1_id, b2_id, a2_id)
+                            if rid not in priors_by_run_id
+                        ]
+                        if missing_legs:
+                            violations.append(
+                                f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` references "
+                                f"unknown `abba_run_ids` {missing_legs} absent from `{BENCHMARK_PRIORS_FILENAME}` | "
+                                "AB/BA winner witnesses must anchor to archived single-run prior receipts | "
+                                "Fix: archive all 4 `[A1, B1, B2, A2]` receipts in `benchmark_priors.json`."
+                            )
+                        else:
+                            leg_receipts = {
+                                rid: priors_by_run_id[rid].to_evalith_receipt(
+                                    suite_id=priors.evalith_suite,
+                                    model=priors.model or priors.model_family,
+                                    hardware=priors.gpu_arch,
+                                )
+                                for rid in (a1_id, b1_id, b2_id, a2_id)
+                            }
+                            if any(
+                                rec is None or len(rec.scenarios) != len(_PRIOR_SCENARIO_SPECS)
+                                for rec in leg_receipts.values()
+                            ):
+                                violations.append(
+                                    f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` `abba_run_ids` "
+                                    f"{[a1_id, b1_id, b2_id, a2_id]} lack complete 6-scenario TTFT/TPOT/TPS metrics | "
+                                    "cannot verify AB/BA admission without complete scenario metrics | "
+                                    "Fix: populate full 6-scenario metrics or downgrade `evidence_kind`."
+                                )
+                            else:
+                                r_a1 = leg_receipts[a1_id]
+                                r_b1 = leg_receipts[b1_id]
+                                r_b2 = leg_receipts[b2_id]
+                                r_a2 = leg_receipts[a2_id]
+                                assert r_a1 is not None and r_b1 is not None
+                                assert r_b2 is not None and r_a2 is not None
+                                v_leg1 = adjudicate_evalith_receipt(r_b1, incumbent=r_a1)
+                                v_leg2 = adjudicate_evalith_receipt(r_b2, incumbent=r_a2)
+                                if (
+                                    v_leg1.status != EvalithVerdictStatus.ACCEPTED
+                                    or v_leg2.status != EvalithVerdictStatus.ACCEPTED
+                                ):
+                                    violations.append(
+                                        f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
+                                        f"`evidence_kind='verified_abba_winner'`, but paired AB/BA legs failed "
+                                        f"`adjudicate_evalith_receipt()` (`{b1_id}` vs `{a1_id}`={v_leg1.status.value}: "
+                                        f"{v_leg1.failure_summary()}; `{b2_id}` vs `{a2_id}`={v_leg2.status.value}: "
+                                        f"{v_leg2.failure_summary()}) | "
+                                        "multi-regime tradeoffs rejected by Evolith's own admission gate must never be labeled verified_abba_winner | "
+                                        "Fix: relabel `evidence_kind` to `'multi_regime_seesaw'` (or `'controlled_scout_probe'`)."
+                                    )
                 if fact.minimized_witness and isinstance(
                     fact.minimized_witness.get("tracked_evidence_relpath"), str
                 ):
@@ -800,26 +1026,6 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                     f"[Evolith-KDG-08] {rel_facts}: lines must be deduplicated and strictly sorted by `fact_id` | "
                     "unsorted JSONL breaks APC prefix determinism and causes Git merge churn | "
                     "Fix: rewrite pack via `export_facts_to_knowledge_pack`."
-                )
-
-        priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
-        if priors_path.is_file():
-            raw_priors = priors_path.read_text(encoding="utf-8")
-            rel_priors = priors_path.relative_to(project_root).as_posix()
-            violations.extend(scan_privacy_leaks(raw_priors, rel_priors))
-            try:
-                priors = HardwareBenchmarkPriors.model_validate_json(raw_priors)
-                if pack_dir.name != "common" and _canonical_arch_family(
-                    priors.gpu_arch
-                ) != _canonical_arch_family(pack_dir.name):
-                    violations.append(
-                        f"[Evolith-KDG-11] {rel_priors}: `gpu_arch={priors.gpu_arch}` mismatches pack `{pack_dir.name}` | "
-                        "benchmark priors would load under the wrong hardware target | "
-                        f"Fix: align `gpu_arch` with `{pack_dir.name}`."
-                    )
-            except Exception as exc:
-                violations.append(
-                    f"[Evolith-KDG-11] {rel_priors}: invalid HardwareBenchmarkPriors ({exc})"
                 )
 
     return violations
