@@ -30,6 +30,7 @@ from evolith.core.evalith_receipt import (
 )
 from evolith.core.knowledge import CausalEvidenceKind
 from evolith.core.knowledge_packs import (
+    BenchmarkPriorRun,
     HardwareBenchmarkPriors,
     compute_prior_run_metrics_seal,
     compute_priors_history_seal,
@@ -37,14 +38,24 @@ from evolith.core.knowledge_packs import (
     load_knowledge_pack_benchmark_priors,
     load_knowledge_pack_facts,
     rebuild_benchmark_priors,
+    render_benchmark_priors_section,
     verify_repository_knowledge_packs,
 )
 from evolith.core.promotion_ledger import (
+    ABBAExperimentManifest,
     CandidateApprovalState,
     PromotionLedger,
     RunsRegistry,
+    VERIFIED_WINNER_APPROVAL_STATES,
+    append_candidate_adjudication_to_pack,
+    compute_abba_registration_sha256,
+    compute_canonical_receipt_config_fingerprint,
     export_trusted_baseline_bundle,
+    load_abba_manifests,
     load_verified_receipt,
+    make_ledger_event,
+    trusted_policy_sha256,
+    validate_abba_experiment,
     validate_benchmark_contract,
     verify_pack_against_trusted_baseline,
     verify_promotion_ledger,
@@ -271,7 +282,7 @@ def test_neg07_delete_benchmark_priors_json_fails(tmp_path: Path) -> None:
 
 
 def test_neg08_reorder_historical_runs_fails(tmp_path: Path) -> None:
-    """Case 8: Reordering historical runs (e.g. moving Wave 26B1 right after Wave 20C) MUST FAIL."""
+    """Case 8: Reordering historical runs (e.g. moving Wave 26B1 or swapping 2 rejected runs) MUST FAIL."""
     repo, pack = _copy_950pr_repo(tmp_path, "neg08", with_git=True)
     reg_path = pack / "experiments" / "runs_registry.json"
     reg = json.loads(reg_path.read_text(encoding="utf-8"))
@@ -281,10 +292,22 @@ def test_neg08_reorder_historical_runs_fails(tmp_path: Path) -> None:
     w26b1_entry = runs.pop(w26b1_idx)
     runs.insert(w20c_idx + 1, w26b1_entry)
     reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
-    _, _ = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
+    _, sync_errs = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
+    assert sync_errs, "append-only rebuild must reject reordered runs against existing ledger"
 
-    violations = verify_repository_knowledge_packs(repo)
+    # Even swapping two non-incumbent historical runs and re-bootstrapping from scratch fails baseline prefix order!
+    repo2, pack2 = _copy_950pr_repo(tmp_path, "neg08_swap_rejected", with_git=True)
+    reg2_path = pack2 / "experiments" / "runs_registry.json"
+    reg2 = json.loads(reg2_path.read_text(encoding="utf-8"))
+    reg2["runs"][1], reg2["runs"][2] = reg2["runs"][2], reg2["runs"][1]
+    reg2_path.write_text(json.dumps(reg2, indent=2) + "\n", encoding="utf-8")
+    _, boot_errs = rebuild_benchmark_priors(
+        pack2, check=False, rebuild_ledger=True, bootstrap_from_scratch=True
+    )
+    assert boot_errs == [], boot_errs
+    violations = verify_repository_knowledge_packs(repo2)
     assert any("prefix order" in v for v in violations), violations
+    assert any("[Evolith-Ledger-01]" in v for v in violations), violations
 
 
 def test_neg09_modify_historical_predecessor_fails(tmp_path: Path) -> None:
@@ -311,7 +334,9 @@ def test_neg10_modify_historical_abba_role_or_group_fails(tmp_path: Path) -> Non
             row["abba_group_id"] = "tampered_group"
             row["abba_role"] = "A1"
     reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
-    rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
+    _, sync_errs = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
+    assert any("[Evolith-KDG-14]" in e for e in sync_errs), sync_errs
+    rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True, bootstrap_from_scratch=True)
     violations = verify_repository_knowledge_packs(repo)
     assert any("abba_group_id" in v or "abba_role" in v for v in violations), violations
 
@@ -332,13 +357,12 @@ def test_neg11_modify_metrics_and_recompute_history_seal_fails(tmp_path: Path) -
                 gates_passed=row["gates_passed"],
                 metrics=row["metrics"],
             )
-    doc["history_seal_sha256"] = None
-    parsed = HardwareBenchmarkPriors.model_validate(doc)
+    run_objs = [BenchmarkPriorRun.model_validate(r) for r in doc["runs"]]
     recomputed_history_seal = compute_priors_history_seal(
-        gpu_arch=parsed.gpu_arch,
-        evalith_suite=parsed.evalith_suite,
-        ledger_head_sha256=parsed.generated_from_ledger_head_sha256,
-        runs=parsed.runs,
+        gpu_arch=doc["gpu_arch"],
+        evalith_suite=doc["evalith_suite"],
+        ledger_head_sha256=doc["generated_from_ledger_head_sha256"],
+        runs=run_objs,
     )
     doc["history_seal_sha256"] = recomputed_history_seal
     HardwareBenchmarkPriors.model_validate(doc)
@@ -452,7 +476,7 @@ def test_neg14_single_run_tracked_evidence_relpath_spoofing_abba_winner_fails(
     export_facts_to_knowledge_pack([spoof_with_failed_abba], pack, replace_existing=True)
     v_both = verify_repository_knowledge_packs(repo)
     assert any("[Evolith-KDG-14]" in v and "single-run" in v for v in v_both), v_both
-    assert any("[Evolith-KDG-14]" in v and "raw 4-leg AB/BA adjudication failed" in v for v in v_both), v_both
+    assert any("[Evolith-KDG-14]" in v and "abba_experiment_adjudication" in v for v in v_both), v_both
 
 
 def test_neg15_remote_ci_without_git_or_trusted_baseline_bundle_fails(
@@ -469,10 +493,22 @@ def test_neg15_remote_ci_without_git_or_trusted_baseline_bundle_fails(
     missing_v = verify_repository_knowledge_packs(remote_repo, require_trusted_baseline=True)
     assert any("[Evolith-KDG-12-BASELINE]" in v for v in missing_v), missing_v
 
-    # 2. Export trusted baseline bundle from a git repo and transfer to the .git-stripped remote copy -> PASS!
+    # 2. Export trusted baseline bundle from `origin/main` in a git repo and transfer to .git-stripped copy -> PASS!
     git_repo, _ = _copy_950pr_repo(tmp_path, "neg15_local_git", with_git=True)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=git_repo, check=True
+    )
     bundle_path = remote_repo / ".evolith_trusted_baseline.json"
-    export_trusted_baseline_bundle(git_repo, baseline_ref="HEAD", output_path=bundle_path)
+    with pytest.raises(ValueError, match="Evolith-KDG-12-BASELINE"):
+        export_trusted_baseline_bundle(
+            git_repo, baseline_ref="HEAD", require_trusted_baseline=True
+        )
+    export_trusted_baseline_bundle(
+        git_repo,
+        baseline_ref="origin/main",
+        output_path=bundle_path,
+        require_trusted_baseline=True,
+    )
     assert verify_repository_knowledge_packs(
         remote_repo,
         baseline_path=bundle_path,
@@ -501,6 +537,7 @@ def test_neg15_remote_ci_without_git_or_trusted_baseline_bundle_fails(
         "benchmark_priors_sha256": legacy_snap.benchmark_priors_sha256,
         "runs_registry_raw": None,
         "runs_registry_sha256": None,
+        "abba_manifests_raw": {},
         "ledger_lines": [],
         "ledger_sha256": None,
     }
@@ -606,10 +643,43 @@ def test_global_monotonicity_property_historical_and_randomized(tmp_path: Path) 
             assert not knowledge_pack.is_incumbent(ev.candidate_run_id)
             assert not knowledge_pack.is_verified_winner(ev.candidate_run_id)
 
-    # Zero runs in ascend_950pr currently hold ABBA_VERIFIED or DEPLOYMENT_APPROVED
+    # Evidence-consistency invariant (future-proof): a run holds verified AB/BA winner or
+    # deployment-approved status iff backed by a registered 4-leg manifest + verified ledger
+    # `abba_experiment_adjudication` event whose raw 4-leg + live-incumbent recomputation is ACCEPTED.
+    manifests_by_b1 = {m.legs["B1"]: m for m in load_abba_manifests(ASCEND_950_PACK)}
+    reg_by_id = {r.run_id: r for r in registry.runs}
+    sha_by_id = {r.run_id: r.receipt_sha256 for r in registry.runs}
     for run in knowledge_pack.runs:
-        assert not knowledge_pack.is_verified_winner(run.run_id)
-        assert not knowledge_pack.is_deployment_approved(run.run_id)
+        is_winner = knowledge_pack.is_verified_winner(run.run_id)
+        is_deploy = knowledge_pack.is_deployment_approved(run.run_id)
+        if is_winner or is_deploy:
+            manifest = manifests_by_b1.get(run.run_id)
+            assert manifest is not None, f"winner {run.run_id} lacks registered ABBAExperimentManifest"
+            abba_ev = ledger.abba_event_for(manifest.experiment_id)
+            assert abba_ev is not None and abba_ev.verdict == "ACCEPTED"
+            assert abba_ev.approval_state in VERIFIED_WINNER_APPROVAL_STATES
+            assert abba_ev.incumbent_run_id is not None
+            inc_raw_m = load_verified_receipt(
+                abba_ev.incumbent_run_id, sha_by_id[abba_ev.incumbent_run_id], receipts_dir
+            )
+            assert isinstance(inc_raw_m, EvalithReceiptV1)
+            recomp_abba = validate_abba_experiment(
+                manifest,
+                receipts_dir,
+                sha_by_id,
+                expected_contract=registry.contract,
+                run_by_id=reg_by_id,
+                approved_incumbent_receipt=inc_raw_m,
+            )
+            assert recomp_abba.verdict == "ACCEPTED"
+            assert recomp_abba.approval_state in VERIFIED_WINNER_APPROVAL_STATES
+
+    # Specific historical verdicts for archived Wave 26 / Wave 27 experiments
+    assert knowledge_pack.approval_state_for("5f0e247484") == CandidateApprovalState.SINGLE_RUN_ACCEPTED
+    w26_ev = ledger.abba_event_for("wave26-abba")
+    w27_ev = ledger.abba_event_for("wave27-abba")
+    assert w26_ev is not None and w26_ev.verdict == "REJECTED"
+    assert w27_ev is not None and w27_ev.verdict == "REJECTED"
 
     # Part 2: Randomized synthetic degraded receipts (20 deterministic seeds covering every failure mode)
     rng = random.Random(20261215)
@@ -659,3 +729,559 @@ def test_global_monotonicity_property_historical_and_randomized(tmp_path: Path) 
             assert not new_ledger.can_promote(rid)
             assert not new_ledger.is_incumbent(rid)
             assert not new_ledger.is_verified_winner(rid)
+
+
+# ---------------------------------------------------------------------------
+# Wave 29B Surgical Adversarial Remediation Tests (All GPT-6.3 Findings)
+# ---------------------------------------------------------------------------
+
+
+def _build_passing_abba_quartet_in_pack(
+    pack: Path,
+    *,
+    prefix: str,
+    group_id: str,
+    exp_id: str,
+    ref_inc_id: str,
+    base_ts_hour: int = 3,
+) -> tuple[dict[str, str], dict[str, EvalithReceiptV1], Path]:
+    reg_path = pack / "experiments" / "runs_registry.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    legs: dict[str, str] = {}
+    recs: dict[str, EvalithReceiptV1] = {}
+    for role, minute, ver_tag, tps_m, lat_m in (
+        ("A1", 10, "a1", 1.00, 1.00),
+        ("B1", 20, "b1", 1.09, 0.94),
+        ("B2", 30, "b2", 1.09, 0.94),
+        ("A2", 40, "a2", 1.00, 1.00),
+    ):
+        rid = f"{prefix}{role.lower()}0001"
+        raw = _load_incumbent_raw_dict(pack)
+        raw["created_at_utc"] = f"2026-12-15T{base_ts_hour:02d}:{minute:02d}:00+00:00"
+        raw["fingerprint"]["version"] = f"{prefix}_abba_{ver_tag}_cfg"
+        _scale_all_scenarios(raw, tps_mult=tps_m, lat_mult=lat_m)
+        _, sha, rec_obj = _write_synthetic_receipt(pack, rid, raw)
+        legs[role] = rid
+        recs[role] = rec_obj
+        reg["runs"].append(
+            {
+                "run_key": f"zstep_{prefix}_{role.lower()}",
+                "run_id": rid,
+                "wave": "wave30",
+                "engine": "zstep",
+                "precision_track": "lossless",
+                "topology": "dp2_tp4_ep8",
+                "receipt_relpath": f"receipts/{rid}.json",
+                "receipt_sha256": sha,
+                "abba_group_id": group_id,
+                "abba_role": role,
+                "config_summary": f"Wave 30 synthetic {role}",
+                "auxiliary_metrics": {},
+            }
+        )
+    reg["min_archived_runs"] = len(reg["runs"])
+    reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+
+    base_fp = compute_canonical_receipt_config_fingerprint(recs["A1"])
+    cand_fp = compute_canonical_receipt_config_fingerprint(recs["B1"])
+    prereg_utc = f"2026-12-15T{base_ts_hour:02d}:00:00+00:00"
+    reg_sha = compute_abba_registration_sha256(
+        experiment_id=exp_id,
+        abba_group_id=group_id,
+        protocol="ABBA",
+        precision_track="lossless",
+        execution_order=("A1", "B1", "B2", "A2"),
+        baseline_config_fingerprint=base_fp,
+        candidate_config_fingerprint=cand_fp,
+        hardware_target="huawei-ascend-950pr-8x",
+        model_id="deepseek-ai/DeepSeek-V4.1-Flash",
+        suite_id="dsv41_ascend_950pr_h2h",
+        preregistered_at_utc=prereg_utc,
+    )
+    m_doc = {
+        "schema_version": "evolith.abba_manifest.v1",
+        "experiment_id": exp_id,
+        "abba_group_id": group_id,
+        "protocol": "ABBA",
+        "precision_track": "lossless",
+        "execution_order": ["A1", "B1", "B2", "A2"],
+        "legs": legs,
+        "baseline_config_fingerprint": base_fp,
+        "candidate_config_fingerprint": cand_fp,
+        "hardware_target": "huawei-ascend-950pr-8x",
+        "model_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "suite_id": "dsv41_ascend_950pr_h2h",
+        "preregistered_at_utc": prereg_utc,
+        "registration_sha256": reg_sha,
+        "reference_incumbent_run_id": ref_inc_id,
+        "candidate_tradeoff_note": "",
+    }
+    m_path = pack / "experiments" / f"{exp_id.replace('-', '_')}.json"
+    m_path.write_text(json.dumps(m_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return legs, recs, m_path
+
+
+def test_wave29b_abba_cross_candidate_spoofing_with_half_completion_fails(tmp_path: Path) -> None:
+    """P1-1: Attaching a 50%-completion REJECTED candidate to another passing AB/BA experiment MUST FAIL."""
+    _, pack = _copy_950pr_repo(tmp_path, "w29b_p1_1")
+    legs, _, _ = _build_passing_abba_quartet_in_pack(
+        pack,
+        prefix="w30pass",
+        group_id="ascend_950pr_w30_pass",
+        exp_id="wave30-pass-abba",
+        ref_inc_id=ACTIVE_INCUMBENT_ID,
+    )
+    # Add a 50%-completion candidate (32/64 on C64, +5% TPS -> single-run REJECTED)
+    bad_raw = _load_incumbent_raw_dict(pack)
+    _scale_all_scenarios(bad_raw, tps_mult=1.05, lat_mult=0.98)
+    for sc in bad_raw["scenarios"]:
+        if sc["scenario_id"] == "c64_128_256":
+            sc["num_requests"] = 64
+            sc["completed_requests"] = 32
+            sc["completion_rate"] = 0.5
+    _, bad_sha, _ = _write_synthetic_receipt(pack, "badhalf001", bad_raw)
+    _append_registry_run(
+        pack, run_key="zstep_wave30_bad_half_cr", run_id="badhalf001", sha=bad_sha
+    )
+    _, errs = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
+    assert errs == [], errs
+
+    # Tamper the `wave30-pass-abba` ledger event so `candidate_run_id` points to `badhalf001`!
+    ledger_path = pack / "ledger" / "promotions.jsonl"
+    orig_ledger = PromotionLedger.load(ledger_path)
+    registry = RunsRegistry.model_validate_json(
+        (pack / "experiments" / "runs_registry.json").read_text(encoding="utf-8")
+    )
+    new_events = []
+    prev_sha = "0" * 64
+    for ev in orig_ledger.events:
+        if ev.event_kind == "abba_experiment_adjudication" and ev.experiment_id == "wave30-pass-abba":
+            spoofed = make_ledger_event(
+                sequence=len(new_events),
+                previous_event_sha256=prev_sha,
+                event_kind="abba_experiment_adjudication",
+                candidate_run_key="zstep_wave30_bad_half_cr",
+                candidate_run_id="badhalf001",
+                candidate_receipt_sha256=bad_sha,
+                incumbent_run_key=ev.incumbent_run_key,
+                incumbent_run_id=ev.incumbent_run_id,
+                incumbent_receipt_sha256=ev.incumbent_receipt_sha256,
+                policy_sha256=trusted_policy_sha256(),
+                benchmark_contract_sha256=registry.contract.canonical_sha256(),
+                verdict="ACCEPTED",
+                approval_state=CandidateApprovalState.ABBA_VERIFIED,
+                experiment_id="wave30-pass-abba",
+                reason="Adversarial cross-candidate spoof attempt",
+            )
+            new_events.append(spoofed)
+            prev_sha = spoofed.event_sha256
+        else:
+            re_ev = make_ledger_event(
+                sequence=len(new_events),
+                previous_event_sha256=prev_sha,
+                event_kind=ev.event_kind,
+                candidate_run_key=ev.candidate_run_key,
+                candidate_run_id=ev.candidate_run_id,
+                candidate_receipt_sha256=ev.candidate_receipt_sha256,
+                incumbent_run_key=ev.incumbent_run_key,
+                incumbent_run_id=ev.incumbent_run_id,
+                incumbent_receipt_sha256=ev.incumbent_receipt_sha256,
+                policy_sha256=ev.policy_sha256,
+                benchmark_contract_sha256=ev.benchmark_contract_sha256,
+                verdict=ev.verdict,
+                approval_state=ev.approval_state,
+                experiment_id=ev.experiment_id,
+                migration_from_run_key=ev.migration_from_run_key,
+                reason=ev.reason,
+            )
+            new_events.append(re_ev)
+            prev_sha = re_ev.event_sha256
+
+    tampered_ledger = PromotionLedger(new_events)
+    ledger_path.write_text(tampered_ledger.to_jsonl(), encoding="utf-8")
+
+    # Even in-memory global monotonicity lock refuses promotion for previously REJECTED `badhalf001`!
+    assert tampered_ledger.can_promote("badhalf001") is False
+    assert tampered_ledger.is_incumbent("badhalf001") is False
+    assert tampered_ledger.is_verified_winner("badhalf001") is False
+
+    # And `verify_promotion_ledger` catches BOTH [Evolith-KDG-14] leg B1 mismatch AND [Evolith-Ledger-02] monotonicity!
+    _, verify_errs = verify_promotion_ledger(pack)
+    assert any("[Evolith-KDG-14]" in e and legs["B1"] in e for e in verify_errs), verify_errs
+    assert any("[Evolith-Ledger-02]" in e and "monotonicity" in e for e in verify_errs), verify_errs
+
+
+def test_wave29b_post_hoc_four_receipt_splicing_and_stale_baseline_fails(tmp_path: Path) -> None:
+    """P1-2: Post-hoc splicing of 4 unrelated receipts + stale `921ec3203d` baseline MUST FAIL."""
+    _, pack = _copy_950pr_repo(tmp_path, "w29b_p1_2")
+    registry = RunsRegistry.model_validate_json(
+        (pack / "experiments" / "runs_registry.json").read_text(encoding="utf-8")
+    )
+    reg_by_id = {r.run_id: r for r in registry.runs}
+    sha_by_id = {r.run_id: r.receipt_sha256 for r in registry.runs}
+    stale_base = load_verified_receipt("921ec3203d", sha_by_id["921ec3203d"], pack / "receipts")
+    assert isinstance(stale_base, EvalithReceiptV1)
+
+    r_a1 = load_verified_receipt("105e05f11a", sha_by_id["105e05f11a"], pack / "receipts")
+    r_b1 = load_verified_receipt("3c20a0d4af", sha_by_id["3c20a0d4af"], pack / "receipts")
+    assert isinstance(r_a1, EvalithReceiptV1) and isinstance(r_b1, EvalithReceiptV1)
+    base_fp = compute_canonical_receipt_config_fingerprint(r_a1)
+    cand_fp = compute_canonical_receipt_config_fingerprint(r_b1)
+    prereg_utc = "2026-12-14T00:00:00+00:00"
+    reg_sha = compute_abba_registration_sha256(
+        experiment_id="spliced-abba",
+        abba_group_id="ascend_950pr_wave26_abba",
+        protocol="ABBA",
+        precision_track="lossless",
+        execution_order=("A1", "B1", "B2", "A2"),
+        baseline_config_fingerprint=base_fp,
+        candidate_config_fingerprint=cand_fp,
+        hardware_target=registry.contract.hardware,
+        model_id=registry.contract.model,
+        suite_id=registry.contract.suite_id,
+        preregistered_at_utc=prereg_utc,
+    )
+    spliced_manifest = ABBAExperimentManifest(
+        experiment_id="spliced-abba",
+        abba_group_id="ascend_950pr_wave26_abba",
+        precision_track="lossless",
+        legs={
+            "A1": "105e05f11a",  # non-AB/BA
+            "B1": "3c20a0d4af",  # Wave 26 A1
+            "B2": "5f0e247484",  # Wave 26 B1
+            "A2": "8051a6cd9e",  # Wave 27 A1
+        },
+        baseline_config_fingerprint=base_fp,
+        candidate_config_fingerprint=cand_fp,
+        hardware_target=registry.contract.hardware,
+        model_id=registry.contract.model,
+        suite_id=registry.contract.suite_id,
+        preregistered_at_utc=prereg_utc,
+        registration_sha256=reg_sha,
+        reference_incumbent_run_id="921ec3203d",
+    )
+
+    verdict = validate_abba_experiment(
+        spliced_manifest,
+        pack / "receipts",
+        sha_by_id,
+        expected_contract=registry.contract,
+        run_by_id=reg_by_id,
+        approved_incumbent_receipt=stale_base,
+    )
+    assert verdict.verdict == "REJECTED"
+    assert verdict.approval_state == CandidateApprovalState.INVALID_EVIDENCE
+    joined = " | ".join(verdict.reasons)
+    assert "post-hoc leg splicing forbidden" in joined
+    assert "role reassignment forbidden" in joined
+    assert "config fingerprint mismatch" in joined.lower()
+
+    # Passing `approved_incumbent_receipt=None` on lossless AB/BA MUST also return INVALID_EVIDENCE!
+    verdict_no_inc = validate_abba_experiment(
+        spliced_manifest,
+        pack / "receipts",
+        sha_by_id,
+        expected_contract=registry.contract,
+        run_by_id=reg_by_id,
+        approved_incumbent_receipt=None,
+    )
+    assert verdict_no_inc.verdict == "REJECTED"
+    assert verdict_no_inc.approval_state == CandidateApprovalState.INVALID_EVIDENCE
+    assert any("approved_incumbent_receipt" in r for r in verdict_no_inc.reasons)
+
+
+def test_wave29b_six_raw_receipt_adversarial_mutations_rejected(tmp_path: Path) -> None:
+    """P1-3: All 6 GPT-6.3 raw receipt exploits MUST be REJECTED by adjudicator AND fail contract."""
+    _, pack = _copy_950pr_repo(tmp_path, "w29b_p1_3")
+    registry = RunsRegistry.model_validate_json(
+        (pack / "experiments" / "runs_registry.json").read_text(encoding="utf-8")
+    )
+    inc_rec = EvalithReceiptV1.model_validate(_load_incumbent_raw_dict(pack))
+
+    def _base_winning_cand() -> dict[str, Any]:
+        d = _load_incumbent_raw_dict(pack)
+        _scale_all_scenarios(d, tps_mult=1.10, lat_mult=0.95)
+        return d
+
+    # 1. C64 completed 63/64 (98.4375%) while lying completion_rate = 1.0
+    d1 = _base_winning_cand()
+    for sc in d1["scenarios"]:
+        if sc["scenario_id"] == "c64_128_256":
+            sc["num_requests"] = 64
+            sc["completed_requests"] = 63
+            sc["completion_rate"] = 1.0
+    r1 = EvalithReceiptV1.model_validate(d1)
+    assert adjudicate_evalith_receipt(r1, incumbent=inc_rec).status == EvalithVerdictStatus.REJECTED
+    assert validate_benchmark_contract(r1, expected_contract=registry.contract)
+
+    # 2. Delete all correctness gate cases (cases=[]), keeping gates.passed=True
+    d2 = _base_winning_cand()
+    d2["gates"]["cases"] = []
+    d2["gates"]["failed_case_ids"] = []
+    d2["gates"]["passed"] = True
+    r2 = EvalithReceiptV1.model_validate(d2)
+    assert adjudicate_evalith_receipt(r2, incumbent=inc_rec).status == EvalithVerdictStatus.REJECTED
+    assert validate_benchmark_contract(r2, expected_contract=registry.contract)
+
+    # 3. Drop C64 TPS to 500 and rename scenario_id suffix (`c64_128_256` -> `c64_128_256_x`)
+    d3 = _base_winning_cand()
+    for sc in d3["scenarios"]:
+        if sc["scenario_id"] == "c64_128_256":
+            sc["scenario_id"] = "c64_128_256_x"
+            sc["output_tps"] = 500.0
+    r3 = EvalithReceiptV1.model_validate(d3)
+    assert adjudicate_evalith_receipt(r3, incumbent=inc_rec).status == EvalithVerdictStatus.REJECTED
+    assert validate_benchmark_contract(r3, expected_contract=registry.contract)
+
+    # 4. Duplicate a high-gain scenario in receipt.scenarios
+    d4 = _base_winning_cand()
+    d4["scenarios"].append(dict(d4["scenarios"][0]))
+    r4 = EvalithReceiptV1.model_validate(d4)
+    assert adjudicate_evalith_receipt(r4, incumbent=inc_rec).status == EvalithVerdictStatus.REJECTED
+    assert validate_benchmark_contract(r4, expected_contract=registry.contract)
+
+    # 5. Change TP from 8 to 4 (fingerprint.tp_size = 4)
+    d5 = _base_winning_cand()
+    d5["fingerprint"]["tp_size"] = 4
+    r5 = EvalithReceiptV1.model_validate(d5)
+    assert adjudicate_evalith_receipt(r5, incumbent=inc_rec).status == EvalithVerdictStatus.REJECTED
+    assert validate_benchmark_contract(r5, expected_contract=registry.contract)
+
+    # 6. Set TTFT to a negative number
+    d6 = _base_winning_cand()
+    d6["scenarios"][0]["ttft_mean_ms"] = -12.5
+    r6 = EvalithReceiptV1.model_validate(d6)
+    assert adjudicate_evalith_receipt(r6, incumbent=inc_rec).status == EvalithVerdictStatus.REJECTED
+    assert validate_benchmark_contract(r6, expected_contract=registry.contract)
+
+
+def test_wave29b_incremental_append_only_ledger_sync_preserves_48_lines_byte_for_byte(
+    tmp_path: Path,
+) -> None:
+    """P1-4: Appending a Wave 30 failed trial AND a passing AB/BA quartet preserves lines 0..47 byte-for-byte."""
+    repo, pack = _copy_950pr_repo(tmp_path, "w29b_p1_4", with_git=True)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True
+    )
+    baseline_bundle = tmp_path / "w29b_p1_4_baseline.json"
+    export_trusted_baseline_bundle(
+        repo, baseline_ref="origin/main", output_path=baseline_bundle, require_trusted_baseline=True
+    )
+    ledger_path = pack / "ledger" / "promotions.jsonl"
+    orig_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+    assert len(orig_lines) == 48
+
+    # Part A: append a Wave 30 failed trial
+    fail_dict = _load_incumbent_raw_dict(pack)
+    _scale_all_scenarios(fail_dict, tps_mult=0.85, lat_mult=1.20)
+    _, fail_sha, _ = _write_synthetic_receipt(pack, "w30fail001", fail_dict)
+    _append_registry_run(
+        pack, run_key="zstep_wave30_failed_trial", run_id="w30fail001", sha=fail_sha
+    )
+    _, errs1 = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
+    assert errs1 == [], errs1
+    lines_after_fail = ledger_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines_after_fail) == 49
+    assert lines_after_fail[:48] == orig_lines
+    assert (
+        verify_repository_knowledge_packs(
+            repo, baseline_path=baseline_bundle, require_trusted_baseline=True
+        )
+        == []
+    )
+
+    # Part B: append a passing 4-leg Wave 30 AB/BA experiment
+    _build_passing_abba_quartet_in_pack(
+        pack,
+        prefix="w30win",
+        group_id="ascend_950pr_w30_win",
+        exp_id="wave30-win-abba",
+        ref_inc_id=ACTIVE_INCUMBENT_ID,
+        base_ts_hour=5,
+    )
+    priors2, errs2 = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
+    assert errs2 == [] and priors2 is not None
+    lines_after_abba = ledger_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines_after_abba) == 54  # 49 + 4 legs + 1 abba_experiment_adjudication
+    assert lines_after_abba[:48] == orig_lines
+    assert priors2.is_verified_winner("w30winb10001") is True
+    assert priors2.is_incumbent("w30winb10001") is True
+    assert (
+        verify_repository_knowledge_packs(
+            repo, baseline_path=baseline_bundle, require_trusted_baseline=True
+        )
+        == []
+    )
+
+
+def test_wave29b_concurrent_promotion_retest_required_persisted_round_trip(tmp_path: Path) -> None:
+    """P1-5: Persisting `RETEST_REQUIRED` via `append_candidate_adjudication_to_pack` verifies with 0 violations."""
+    repo, pack = _copy_950pr_repo(tmp_path, "w29b_p1_5")
+
+    # 1. Promote candidate B against active incumbent A (`5f0e247484`)
+    cand_b = _load_incumbent_raw_dict(pack)
+    _scale_all_scenarios(cand_b, tps_mult=1.10, lat_mult=0.94)
+    _, sha_b, _ = _write_synthetic_receipt(pack, "w30conc_b1", cand_b)
+    _append_registry_run(pack, run_key="zstep_wave30_conc_b", run_id="w30conc_b1", sha=sha_b)
+    _, ev_b = append_candidate_adjudication_to_pack(
+        pack,
+        candidate_run_key="zstep_wave30_conc_b",
+        candidate_run_id="w30conc_b1",
+        candidate_receipt_sha256=sha_b,
+        evaluated_against_incumbent_run_id=ACTIVE_INCUMBENT_ID,
+    )
+    assert ev_b.verdict == "ACCEPTED"
+    assert ev_b.approval_state == CandidateApprovalState.SINGLE_RUN_ACCEPTED
+
+    # 2. Submit concurrent candidate C evaluated against stale A -> persisted RETEST_REQUIRED!
+    cand_c = _load_incumbent_raw_dict(pack)
+    _scale_all_scenarios(cand_c, tps_mult=1.12, lat_mult=0.92)
+    _, sha_c, _ = _write_synthetic_receipt(pack, "w30conc_c1", cand_c)
+    _append_registry_run(pack, run_key="zstep_wave30_conc_c", run_id="w30conc_c1", sha=sha_c)
+    _, ev_c = append_candidate_adjudication_to_pack(
+        pack,
+        candidate_run_key="zstep_wave30_conc_c",
+        candidate_run_id="w30conc_c1",
+        candidate_receipt_sha256=sha_c,
+        evaluated_against_incumbent_run_id=ACTIVE_INCUMBENT_ID,
+    )
+    assert ev_c.verdict == "RETEST_REQUIRED"
+    assert ev_c.approval_state == CandidateApprovalState.RETEST_REQUIRED
+    assert ev_c.incumbent_run_id == ACTIVE_INCUMBENT_ID
+
+    priors, rebuild_errs = rebuild_benchmark_priors(pack, check=False)
+    assert rebuild_errs == [] and priors is not None
+    assert priors.is_incumbent("w30conc_b1") is True
+    assert priors.is_incumbent("w30conc_c1") is False
+    assert priors.approval_state_for("w30conc_c1") == CandidateApprovalState.RETEST_REQUIRED
+    assert verify_repository_knowledge_packs(repo) == []
+
+
+def test_wave29b_shallow_git_clone_no_head_fallback_and_no_workspace_shadowing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-6: Shallow clone without `origin/main` MUST FAIL under `require_trusted_baseline=True` & ignore workspace bundle."""
+    monkeypatch.delenv("EVOLITH_TRUSTED_BASELINE_PATH", raising=False)
+    monkeypatch.delenv("EVOLITH_REQUIRE_TRUSTED_BASELINE", raising=False)
+    monkeypatch.delenv("EVOLITH_BASELINE_GIT_REF", raising=False)
+
+    # Repo has `.git` with HEAD commit, NO `origin/main`
+    shallow_repo, pack = _copy_950pr_repo(tmp_path, "w29b_shallow", with_git=True)
+    errs = verify_repository_knowledge_packs(shallow_repo, require_trusted_baseline=True)
+    assert any("[Evolith-KDG-12-BASELINE]" in e and "HEAD" in e for e in errs), errs
+
+    # Dropping a fake `.evolith_trusted_baseline.json` into the `.git` workspace CANNOT shadow `.git`!
+    fake_bundle = shallow_repo / ".evolith_trusted_baseline.json"
+    export_trusted_baseline_bundle(shallow_repo, baseline_ref="HEAD", output_path=fake_bundle)
+    errs_with_shadow = verify_repository_knowledge_packs(
+        shallow_repo, require_trusted_baseline=True
+    )
+    assert any("[Evolith-KDG-12-BASELINE]" in e for e in errs_with_shadow), errs_with_shadow
+
+
+def test_wave29b_runtime_proposer_rejects_tampered_deployment_approved_priors(
+    tmp_path: Path,
+) -> None:
+    """Section 1.6.1: Runtime priors loader & renderer MUST reject tampered `DEPLOYMENT_APPROVED` priors."""
+    repo, pack = _copy_950pr_repo(tmp_path, "w29b_runtime_tamper")
+    priors_path = pack / "benchmark_priors.json"
+    doc = json.loads(priors_path.read_text(encoding="utf-8"))
+    for row in doc["runs"]:
+        if row["run_id"] == ACTIVE_INCUMBENT_ID:
+            row["approval_state"] = "DEPLOYMENT_APPROVED"
+            row["is_verified_abba_winner"] = True
+            row["is_deployment_approved"] = True
+    run_objs = [BenchmarkPriorRun.model_validate(r) for r in doc["runs"]]
+    doc["history_seal_sha256"] = compute_priors_history_seal(
+        gpu_arch=doc["gpu_arch"],
+        evalith_suite=doc["evalith_suite"],
+        ledger_head_sha256=doc["generated_from_ledger_head_sha256"],
+        runs=run_objs,
+    )
+    priors_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Evolith-KDG-15"):
+        load_knowledge_pack_benchmark_priors(repo, hardware_arch="ascend_950pr")
+    with pytest.raises(ValueError, match="Evolith-KDG-15"):
+        render_benchmark_priors_section(repo, hardware_arch="ascend_950pr")
+
+
+def test_wave29b_standalone_nvidia_sm120_priors_without_evidence_fails(tmp_path: Path) -> None:
+    """Section 1.6.2: Adding standalone `nvidia_sm120/benchmark_priors.json` without receipts/registry/ledger MUST FAIL."""
+    repo, pack = _copy_950pr_repo(tmp_path, "w29b_sm120_fake")
+    sm120_dir = repo / "knowledge_packs" / "nvidia_sm120"
+    sm120_dir.mkdir(parents=True)
+    doc = json.loads((pack / "benchmark_priors.json").read_text(encoding="utf-8"))
+    doc["gpu_arch"] = "sm120"
+    run_objs = [BenchmarkPriorRun.model_validate(r) for r in doc["runs"]]
+    doc["history_seal_sha256"] = compute_priors_history_seal(
+        gpu_arch="sm120",
+        evalith_suite=doc["evalith_suite"],
+        ledger_head_sha256=doc["generated_from_ledger_head_sha256"],
+        runs=run_objs,
+    )
+    (sm120_dir / "benchmark_priors.json").write_text(
+        json.dumps(doc, indent=2) + "\n", encoding="utf-8"
+    )
+
+    errs = verify_repository_knowledge_packs(repo)
+    assert any("nvidia_sm120" in e and "runs_registry.json" in e for e in errs), errs
+    assert any("nvidia_sm120" in e and "promotions.jsonl" in e for e in errs), errs
+    with pytest.raises(ValueError, match="Evolith-KDG-15"):
+        load_knowledge_pack_benchmark_priors(repo, hardware_arch="sm120")
+
+
+def test_wave29b_runs_registry_top_level_model_mismatch_fails(tmp_path: Path) -> None:
+    """Section 1.6.4: Top-level `runs_registry.json` model/model_family mismatch MUST FAIL immediately."""
+    _, pack = _copy_950pr_repo(tmp_path, "w29b_model_mismatch")
+    reg_path = pack / "experiments" / "runs_registry.json"
+    base_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+
+    bad_model = json.loads(json.dumps(base_reg))
+    bad_model["model"] = "Qwen/Qwen4-35B"
+    with pytest.raises(ValueError, match="Evolith-KDG-13"):
+        RunsRegistry.model_validate(bad_model)
+
+    bad_family = json.loads(json.dumps(base_reg))
+    bad_family["model_family"] = "qwen"
+    with pytest.raises(ValueError, match="Evolith-KDG-13"):
+        RunsRegistry.model_validate(bad_family)
+
+
+def test_wave29b_memory_ring_renders_incumbent_and_vllm_ascend_without_truncating_directives(
+    tmp_path: Path,
+) -> None:
+    """Section 1.6.5: `memory_ring.py` renders BOTH Wave 26B1 and `vllm_ascend` at 16000 & 14000 budgets."""
+    from evolith.zstep.memory_ring import (
+        build_zstep_invalidation_fingerprint,
+        infer_runtime_tags_from_task,
+        load_memory_ring_with_ids,
+    )
+
+    active_fp = build_zstep_invalidation_fingerprint(
+        None,
+        gpu_arch="ascend_950pr",
+        interconnect="hccs_8npu",
+        topology_key="dp2_tp4_ep8",
+        runtime_tags=infer_runtime_tags_from_task(
+            "vllm-ascend:v0.30.0-a5-at625x2", gpu_arch="ascend_950pr"
+        ),
+    )
+    for budget in (16000, 14000, 8000):
+        ring_text, injected_ids = load_memory_ring_with_ids(
+            REPO_ROOT,
+            hardware_arch="ascend_950pr",
+            active_fingerprint=active_fp,
+            model_family="deepseek_v41",
+            knowledge_dir=tmp_path / f"empty_kd_{budget}",
+            max_chars=budget,
+        )
+        assert len(ring_text) <= budget
+        assert "...[truncated]" not in ring_text
+        assert "Agent 仅在受保护账本外围演化调度启发式与数据面算子。" in ring_text
+        if budget >= 14000:
+            assert "run_id=5f0e247484" in ring_text
+            assert "run_id=d83c366207" in ring_text
+        if budget >= 16000:
+            assert len(injected_ids) >= 15

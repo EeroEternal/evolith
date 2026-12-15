@@ -1,7 +1,7 @@
 {
   "abba_group_id": "ascend_950pr_wave26_abba",
-  "baseline_config_fingerprint": "zstep-wave24a-dp2tp4-ep8-lossless",
-  "candidate_config_fingerprint": "zstep-wave26b-dp2tp4-ep8-lossless",
+  "baseline_config_fingerprint": "bad484be7b04d4fe42dbc0a312139965a629c02aa30f542ff8c9359ee0023f5b",
+  "candidate_config_fingerprint": "7223a52f5ca2cb99251af7d00c92beb3409edc5c2f26d8b55beb08331c37d173",
   "candidate_tradeoff_note": "",
   "execution_order": [
     "A1",
@@ -19,8 +19,10 @@
   },
   "model_id": "deepseek-ai/DeepSeek-V4.1-Flash",
   "precision_track": "lossless",
+  "preregistered_at_utc": "2026-12-14T16:20:00+00:00",
   "protocol": "ABBA",
   "reference_incumbent_run_id": "b7a6da2071",
+  "registration_sha256": "1a6903359f6b0e00d71067468db502adedc71427748b11903bf1c1aa534d8850",
   "schema_version": "evolith.abba_manifest.v1",
   "suite_id": "dsv41_ascend_950pr_h2h"
 }

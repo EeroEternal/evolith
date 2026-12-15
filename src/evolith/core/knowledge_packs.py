@@ -44,7 +44,6 @@ from evolith.core.knowledge import (
     scan_privacy_leaks,
 )
 from evolith.core.promotion_ledger import (
-    ABBAExperimentManifest,
     BENCHMARK_RECEIPTS_DIRNAME,
     BenchmarkContract,
     CandidateApprovalState,
@@ -60,12 +59,16 @@ from evolith.core.promotion_ledger import (
     VERDICTS_DIRNAME,
     VERIFIED_WINNER_APPROVAL_STATES,
     PromotionLedger,
-    build_promotion_ledger_from_registry,
     canonical_json_sha256,
+    load_abba_manifests,
+    load_abba_manifests_raw,
     load_raw_historical_baseline_snapshots,
     load_verified_receipt,
     match_receipt_scenario,
+    sync_promotion_ledger_append_only,
     validate_abba_experiment,
+    validate_benchmark_contract,
+    validate_benchmark_contract_identity,
     verify_pack_against_trusted_baseline,
     verify_promotion_ledger,
 )
@@ -288,8 +291,8 @@ class HardwareBenchmarkPriors(BaseModel):
     model: str = ""
     evalith_suite: str = ""
     min_archived_runs: int = Field(default=1, ge=1)
-    generated_from_ledger_head_sha256: str | None = None
-    history_seal_sha256: str | None = None
+    generated_from_ledger_head_sha256: str = Field(min_length=64, max_length=64)
+    history_seal_sha256: str = Field(min_length=64, max_length=64)
     runs: tuple[BenchmarkPriorRun, ...] = Field(min_length=1)
 
     @staticmethod
@@ -438,24 +441,29 @@ class HardwareBenchmarkPriors(BaseModel):
                     f"{orphaned_lineage}"
                 )
 
-        if self.history_seal_sha256 is not None:
-            if not _SHA256_HEX_RE.match(self.history_seal_sha256):
-                raise ValueError(
-                    f"[Evolith-KDG-11] Invalid `history_seal_sha256` `{self.history_seal_sha256}`"
-                )
-            expected_history_seal = compute_priors_history_seal(
-                gpu_arch=self.gpu_arch,
-                evalith_suite=self.evalith_suite,
-                ledger_head_sha256=self.generated_from_ledger_head_sha256,
-                runs=self.runs,
+        if not _SHA256_HEX_RE.match(self.generated_from_ledger_head_sha256):
+            raise ValueError(
+                f"[Evolith-KDG-15] Invalid `generated_from_ledger_head_sha256` `{self.generated_from_ledger_head_sha256}` | "
+                "benchmark_priors.json must bind to a verified 64-hex promotion ledger head digest | "
+                "Fix: run `evolith knowledge rebuild`."
             )
-            if self.history_seal_sha256 != expected_history_seal:
-                raise ValueError(
-                    f"[Evolith-KDG-11] Tampered `history_seal_sha256` "
-                    f"(`{self.history_seal_sha256[:12]}` != `{expected_history_seal[:12]}`) | "
-                    "benchmark_priors.json is a read-only view generated from raw receipts and ledger | "
-                    "Fix: run `evolith knowledge rebuild`."
-                )
+        if not _SHA256_HEX_RE.match(self.history_seal_sha256):
+            raise ValueError(
+                f"[Evolith-KDG-11] Invalid `history_seal_sha256` `{self.history_seal_sha256}`"
+            )
+        expected_history_seal = compute_priors_history_seal(
+            gpu_arch=self.gpu_arch,
+            evalith_suite=self.evalith_suite,
+            ledger_head_sha256=self.generated_from_ledger_head_sha256,
+            runs=self.runs,
+        )
+        if self.history_seal_sha256 != expected_history_seal:
+            raise ValueError(
+                f"[Evolith-KDG-11] Tampered `history_seal_sha256` "
+                f"(`{self.history_seal_sha256[:12]}` != `{expected_history_seal[:12]}`) | "
+                "benchmark_priors.json is a read-only view generated from raw receipts and ledger | "
+                "Fix: run `evolith knowledge rebuild`."
+            )
 
         leaks = scan_privacy_leaks(
             json.dumps(self.model_dump(mode="json"), sort_keys=True),
@@ -587,7 +595,7 @@ def _extract_metrics_from_raw_receipt(
         metrics[f"{prefix}_p99_itl_ms"] = float(sc.itl_p99_ms)
     passed_cases = sum(1 for c in rec.gates.cases if c.passed)
     total_cases = len(rec.gates.cases)
-    gates_str = f"{passed_cases}/{total_cases}" if total_cases > 0 else ("1/1" if rec.gates.passed else "0/1")
+    gates_str = f"{passed_cases}/{total_cases}"
     min_cr = min((float(s.completion_rate) for s in rec.scenarios), default=None)
     return metrics, gates_str, min_cr
 
@@ -597,13 +605,13 @@ def rebuild_benchmark_priors(
     *,
     check: bool = False,
     rebuild_ledger: bool = False,
+    bootstrap_from_scratch: bool = False,
     policy: EvalithRegressionPolicy | None = None,
 ) -> tuple[HardwareBenchmarkPriors | None, list[str]]:
     """Generate (or `--check`) read-only `benchmark_priors.json` strictly from raw receipts + ledger."""
     violations: list[str] = []
     registry_path = pack_dir / EXPERIMENTS_DIRNAME / RUNS_REGISTRY_FILENAME
     receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
-    ledger_path = pack_dir / PROMOTION_LEDGER_RELPATH
     priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
 
     if not registry_path.is_file():
@@ -619,21 +627,14 @@ def rebuild_benchmark_priors(
     if rebuild_ledger:
         if check:
             return None, ["[Evolith-KDG-15] Cannot combine `check=True` with `rebuild_ledger=True`"]
-        ledger, verdicts = build_promotion_ledger_from_registry(pack_dir, policy=policy)
-        ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_l = ledger_path.with_suffix(".jsonl.tmp")
-        tmp_l.write_text(ledger.to_jsonl(), encoding="utf-8")
-        tmp_l.replace(ledger_path)
-        verdicts_dir = pack_dir / VERDICTS_DIRNAME
-        verdicts_dir.mkdir(parents=True, exist_ok=True)
-        for exp_id, verdict_obj in sorted(verdicts.items()):
-            v_path = verdicts_dir / f"{exp_id.replace('-', '_')}.verdict.json"
-            tmp_v = v_path.with_suffix(".json.tmp")
-            tmp_v.write_text(
-                json.dumps(verdict_obj.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
+        try:
+            sync_promotion_ledger_append_only(
+                pack_dir,
+                policy=policy,
+                bootstrap_from_scratch=bootstrap_from_scratch,
             )
-            tmp_v.replace(v_path)
+        except Exception as exc:
+            return None, [f"[Evolith-Ledger-01] Ledger sync failed: {exc}"]
 
     ledger, ledger_violations = verify_promotion_ledger(pack_dir, policy=policy)
     if ledger_violations or ledger is None:
@@ -661,6 +662,29 @@ def rebuild_benchmark_priors(
             min_cr = 0.0
             witness_sha = entry.witness_receipt_sha256
         else:
+            id_errs = validate_benchmark_contract_identity(
+                loaded,
+                expected_contract=registry.contract,
+                is_external_reference=entry.is_external_reference,
+            )
+            if id_errs:
+                violations.extend(id_errs)
+                continue
+            approval_state = ledger.approval_state_for(entry.run_key)
+            if (
+                entry.is_external_reference
+                or entry.precision_track == "calibrated_lossy"
+                or approval_state in PROMOTABLE_APPROVAL_STATES
+            ):
+                full_errs = validate_benchmark_contract(
+                    loaded,
+                    expected_contract=registry.contract,
+                    is_external_reference=entry.is_external_reference,
+                    check_apc90_contract=not entry.is_external_reference,
+                )
+                if full_errs:
+                    violations.extend(full_errs)
+                    continue
             metrics, gates_str, min_cr = _extract_metrics_from_raw_receipt(
                 loaded, entry.auxiliary_metrics
             )
@@ -707,23 +731,26 @@ def rebuild_benchmark_priors(
         ledger_head_sha256=ledger.head_sha256,
         runs=generated_runs,
     )
-    generated = HardwareBenchmarkPriors(
-        gpu_arch=registry.gpu_arch,
-        soc=registry.soc,
-        cann_version=registry.cann_version,
-        aic_cores=registry.aic_cores,
-        aiv_cores=registry.aiv_cores,
-        hbm_gib_per_die=registry.hbm_gib_per_die,
-        interconnect=registry.interconnect,
-        topology_key=registry.topology_key,
-        model_family=registry.model_family,
-        model=registry.model,
-        evalith_suite=registry.evalith_suite,
-        min_archived_runs=registry.min_archived_runs,
-        generated_from_ledger_head_sha256=ledger.head_sha256,
-        history_seal_sha256=history_seal,
-        runs=tuple(generated_runs),
-    )
+    try:
+        generated = HardwareBenchmarkPriors(
+            gpu_arch=registry.gpu_arch,
+            soc=registry.soc,
+            cann_version=registry.cann_version,
+            aic_cores=registry.aic_cores,
+            aiv_cores=registry.aiv_cores,
+            hbm_gib_per_die=registry.hbm_gib_per_die,
+            interconnect=registry.interconnect,
+            topology_key=registry.topology_key,
+            model_family=registry.model_family,
+            model=registry.model,
+            evalith_suite=registry.evalith_suite,
+            min_archived_runs=registry.min_archived_runs,
+            generated_from_ledger_head_sha256=ledger.head_sha256,
+            history_seal_sha256=history_seal,
+            runs=tuple(generated_runs),
+        )
+    except Exception as exc:
+        return None, [f"[Evolith-KDG-12] Failed constructing HardwareBenchmarkPriors: {exc}"]
 
     rendered = json.dumps(generated.model_dump(mode="json"), indent=2, sort_keys=False) + "\n"
     if check:
@@ -925,23 +952,26 @@ def load_knowledge_pack_benchmark_priors(
     hardware_arch: str | None = None,
     model_family: str | None = None,
 ) -> tuple[HardwareBenchmarkPriors, ...]:
-    """Load verified single-run `HardwareBenchmarkPriors` from matching `knowledge_packs/*/benchmark_priors.json`."""
+    """Load and cryptographically verify `HardwareBenchmarkPriors` before runtime consumption."""
     priors_list: list[HardwareBenchmarkPriors] = []
     norm_mf = (model_family or "").strip().lower()
     for pack_dir in discover_knowledge_pack_dirs(project_root, hardware_arch=hardware_arch):
         priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
         if not priors_path.is_file():
             continue
-        priors = HardwareBenchmarkPriors.model_validate_json(
-            priors_path.read_text(encoding="utf-8")
-        )
+        verified_priors, errs = rebuild_benchmark_priors(pack_dir, check=True)
+        if errs or verified_priors is None:
+            raise ValueError(
+                f"[Evolith-KDG-15] Refusing to consume unverified `{pack_dir.name}/{BENCHMARK_PRIORS_FILENAME}` "
+                f"at runtime: {'; '.join(errs)}"
+            )
         if (
             norm_mf
-            and priors.model_family.strip()
-            and priors.model_family.strip().lower() != norm_mf
+            and verified_priors.model_family.strip()
+            and verified_priors.model_family.strip().lower() != norm_mf
         ):
             continue
-        priors_list.append(priors)
+        priors_list.append(verified_priors)
     return tuple(priors_list)
 
 
@@ -1226,8 +1256,10 @@ def _verify_fact_abba_winner(
     fact: DistilledFact,
     priors: HardwareBenchmarkPriors | None,
     contract: BenchmarkContract | None,
+    ledger: PromotionLedger | None = None,
+    registry: RunsRegistry | None = None,
 ) -> list[str]:
-    """Enforce strict 4-leg raw-receipt AB/BA adjudication with zero `tracked_evidence_relpath` bypass."""
+    """Enforce strict 4-leg registered AB/BA manifest + verified ledger event + raw adjudication."""
     violations: list[str] = []
     witness = fact.minimized_witness or {}
     abba_ids = witness.get("abba_run_ids")
@@ -1307,28 +1339,64 @@ def _verify_fact_abba_winner(
         )
         return violations
 
-    receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
-    receipt_sha_by_id = {r.run_id: r.receipt_sha256 for r in priors.runs}
-    eff_contract = contract
-    if eff_contract is None:
-        try:
-            a1_rec = load_verified_receipt(a1_id, receipt_sha_by_id[a1_id], receipts_dir)
-        except ReceiptVerificationError as exc:
-            violations.append(f"[Evolith-KDG-14] {rel_facts}:{lineno}: {exc}")
-            return violations
-        if not isinstance(a1_rec, EvalithReceiptV1):
-            violations.append(f"[Evolith-KDG-14] {rel_facts}:{lineno}: leg A1 `{a1_id}` is not an EvalithReceiptV1")
-            return violations
-        eff_contract = BenchmarkContract(
-            suite_id=a1_rec.suite_id,
-            engine=a1_rec.fingerprint.engine,
-            model=a1_rec.fingerprint.model,
-            hardware=a1_rec.fingerprint.hardware,
+    group_id = str(next(iter(group_ids)))
+    expected_legs = {"A1": a1_id, "B1": b1_id, "B2": b2_id, "A2": a2_id}
+    try:
+        registered_manifests = load_abba_manifests(pack_dir)
+    except Exception as exc:
+        violations.append(
+            f"[Evolith-KDG-14] {rel_facts}:{lineno}: failed loading registered AB/BA manifests: {exc}"
         )
+        return violations
+    matched_manifest = next(
+        (
+            m
+            for m in registered_manifests
+            if m.abba_group_id == group_id and m.legs == expected_legs
+        ),
+        None,
+    )
+    if matched_manifest is None:
+        violations.append(
+            f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
+            f"`evidence_kind='verified_abba_winner'` for `abba_run_ids={list(leg_ids)}`, but no "
+            f"pre-registered AB/BA manifest in `{pack_dir.name}/experiments/*_abba.json` matches those exact 4 legs | "
+            "ad-hoc post-hoc AB/BA claims are forbidden | "
+            "Fix: register a pre-execution `experiments/<id>_abba.json` manifest and verify it through the promotion ledger."
+        )
+        return violations
 
-    is_lossy = bool(legs[1].metrics.get("kv_fp8_calibrated_lossy"))
+    if ledger is None or registry is None or contract is None:
+        violations.append(
+            f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` requires a verified "
+            f"`ledger/promotions.jsonl` and `experiments/runs_registry.json` in `{pack_dir.name}/`"
+        )
+        return violations
+
+    abba_ev = ledger.abba_event_for(matched_manifest.experiment_id)
+    if (
+        abba_ev is None
+        or abba_ev.candidate_run_id != b1_id
+        or abba_ev.verdict != "ACCEPTED"
+        or abba_ev.approval_state not in VERIFIED_WINNER_APPROVAL_STATES
+    ):
+        ev_desc = (
+            f"{abba_ev.verdict}/{abba_ev.approval_state.value}" if abba_ev is not None else "missing"
+        )
+        violations.append(
+            f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
+            f"`evidence_kind='verified_abba_winner'`, but ledger `abba_experiment_adjudication` for "
+            f"`{matched_manifest.experiment_id}` is `{ev_desc}` (requires ACCEPTED / ABBA_VERIFIED or DEPLOYMENT_APPROVED) | "
+            "Fix: relabel `evidence_kind` to `'multi_regime_seesaw'` until raw 4-leg AB/BA adjudication passes."
+        )
+        return violations
+
+    receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
+    receipt_sha_by_id = {r.run_id: r.receipt_sha256 for r in registry.runs}
+    reg_by_id = {r.run_id: r for r in registry.runs}
+
     inc_raw: EvalithReceiptV1 | None = None
-    if not is_lossy:
+    if matched_manifest.precision_track == "lossless":
         inc_run = priors.incumbent_run()
         ref_inc = inc_run
         if inc_run is not None and inc_run.run_id in (b1_id, b2_id):
@@ -1336,32 +1404,26 @@ def _verify_fact_abba_winner(
             ref_inc = priors_by_key.get(prev_k) if prev_k is not None else None
         if ref_inc is not None:
             try:
-                loaded_inc = load_verified_receipt(ref_inc.run_id, ref_inc.receipt_sha256, receipts_dir)
+                loaded_inc = load_verified_receipt(
+                    ref_inc.run_id, ref_inc.receipt_sha256, receipts_dir
+                )
                 if isinstance(loaded_inc, EvalithReceiptV1):
                     inc_raw = loaded_inc
             except ReceiptVerificationError as exc:
-                violations.append(f"[Evolith-KDG-14] {rel_facts}:{lineno}: incumbent raw receipt error: {exc}")
+                violations.append(
+                    f"[Evolith-KDG-14] {rel_facts}:{lineno}: incumbent raw receipt error: {exc}"
+                )
                 return violations
 
-    manifest = ABBAExperimentManifest(
-        experiment_id=f"fact-check-{next(iter(group_ids))}",
-        abba_group_id=str(next(iter(group_ids))),
-        precision_track="calibrated_lossy" if is_lossy else "lossless",
-        legs={"A1": a1_id, "B1": b1_id, "B2": b2_id, "A2": a2_id},
-        baseline_config_fingerprint=legs[0].run_key,
-        candidate_config_fingerprint=legs[1].run_key,
-        hardware_target=eff_contract.hardware,
-        model_id=eff_contract.model,
-        suite_id=eff_contract.suite_id,
-    )
     verdict = validate_abba_experiment(
-        manifest,
+        matched_manifest,
         receipts_dir,
         receipt_sha_by_id,
-        expected_contract=eff_contract,
+        expected_contract=contract,
+        run_by_id=reg_by_id,
         approved_incumbent_receipt=inc_raw,
     )
-    if verdict.verdict != "ACCEPTED":
+    if verdict.verdict != "ACCEPTED" or verdict.approval_state not in VERIFIED_WINNER_APPROVAL_STATES:
         violations.append(
             f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
             f"`evidence_kind='verified_abba_winner'`, but raw 4-leg AB/BA adjudication failed "
@@ -1461,21 +1523,26 @@ def verify_repository_knowledge_packs(
 
         priors: HardwareBenchmarkPriors | None = None
         ledger: PromotionLedger | None = None
+        reg_obj: RunsRegistry | None = None
         ledger_lines: list[str] = []
         pack_contract: BenchmarkContract | None = None
         priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
         receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
         experiments_dir = pack_dir / EXPERIMENTS_DIRNAME
+        verdicts_dir = pack_dir / VERDICTS_DIRNAME
         registry_path = experiments_dir / RUNS_REGISTRY_FILENAME
         ledger_path = pack_dir / PROMOTION_LEDGER_RELPATH
 
-        has_ledger_pipeline = (
+        has_evidence_surface = (
             is_mandatory_pack
-            or registry_path.is_file()
+            or priors_path.is_file()
+            or receipts_dir.is_dir()
+            or experiments_dir.is_dir()
+            or verdicts_dir.is_dir()
             or ledger_path.is_file()
         )
 
-        if is_mandatory_pack:
+        if has_evidence_surface:
             if not priors_path.is_file():
                 violations.append(
                     f"[Evolith-KDG-11] Mandatory `{pack_name}/{BENCHMARK_PRIORS_FILENAME}` is missing/deleted | "
@@ -1529,7 +1596,7 @@ def verify_repository_knowledge_packs(
                             project_root,
                             pack_dir,
                             priors,
-                            is_mandatory=is_mandatory_pack,
+                            is_mandatory=has_evidence_surface,
                         )
                     )
             except Exception as exc:
@@ -1537,7 +1604,7 @@ def verify_repository_knowledge_packs(
                     f"[Evolith-KDG-11] {rel_priors}: invalid HardwareBenchmarkPriors ({exc})"
                 )
 
-        if has_ledger_pipeline and verify_ledger and ledger_path.is_file() and registry_path.is_file() and receipts_dir.is_dir():
+        if has_evidence_surface and verify_ledger and ledger_path.is_file() and registry_path.is_file() and receipts_dir.is_dir():
             ledger, ledger_errs = verify_promotion_ledger(pack_dir)
             violations.extend(ledger_errs)
             if not ledger_errs:
@@ -1545,6 +1612,7 @@ def verify_repository_knowledge_packs(
                 violations.extend(rebuild_errs)
 
         if priors is not None:
+            cur_abba_raw = load_abba_manifests_raw(pack_dir)
             for bundle in baseline_bundles:
                 snap = bundle.packs.get(pack_name)
                 if snap is not None:
@@ -1557,6 +1625,7 @@ def verify_repository_knowledge_packs(
                             current_min_archived_runs=priors.min_archived_runs,
                             current_ledger=ledger,
                             current_ledger_lines=ledger_lines,
+                            current_abba_manifests_raw=cur_abba_raw,
                         )
                     )
 
@@ -1613,6 +1682,8 @@ def verify_repository_knowledge_packs(
                             fact=fact,
                             priors=priors,
                             contract=pack_contract,
+                            ledger=ledger,
+                            registry=reg_obj,
                         )
                     )
 

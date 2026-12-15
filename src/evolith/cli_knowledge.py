@@ -16,6 +16,7 @@ from evolith.core.knowledge_packs import (
 )
 from evolith.core.promotion_ledger import (
     TRUSTED_BASELINE_BUNDLE_FILENAME,
+    append_candidate_adjudication_to_pack,
     export_trusted_baseline_bundle,
 )
 
@@ -42,7 +43,13 @@ def register_knowledge(app: typer.Typer, console: Console) -> None:
         rebuild_ledger: bool = typer.Option(
             False,
             "--rebuild-ledger",
-            help="Rebuild `ledger/promotions.jsonl` and `verdicts/*.verdict.json` from raw receipts before rebuilding priors.",
+            "--sync-ledger",
+            help="Append-only sync `ledger/promotions.jsonl` and `verdicts/*.verdict.json` from raw receipts before rebuilding priors.",
+        ),
+        bootstrap_from_scratch: bool = typer.Option(
+            False,
+            "--bootstrap-from-scratch",
+            help="Re-bootstrap `ledger/promotions.jsonl` from scratch (for uninitialized packs only).",
         ),
         project_root: Path = typer.Option(
             Path("."),
@@ -70,7 +77,8 @@ def register_knowledge(app: typer.Typer, console: Console) -> None:
             priors, errs = rebuild_benchmark_priors(
                 pdir,
                 check=check,
-                rebuild_ledger=rebuild_ledger,
+                rebuild_ledger=rebuild_ledger or bootstrap_from_scratch,
+                bootstrap_from_scratch=bootstrap_from_scratch,
             )
             if errs:
                 all_violations.extend(errs)
@@ -87,6 +95,52 @@ def register_knowledge(app: typer.Typer, console: Console) -> None:
             for msg in all_violations:
                 console.print(f"[red]{msg}[/red]")
             raise typer.Exit(code=1)
+
+    @knowledge_app.command("promote-trial")
+    def promote_trial_cmd(
+        pack: str = typer.Option(
+            "ascend_950pr",
+            "--pack",
+            help="Knowledge pack directory name under `knowledge_packs/`.",
+        ),
+        candidate_run_key: str = typer.Option(..., "--run-key", help="Candidate `run_key` in `runs_registry.json`."),
+        candidate_run_id: str = typer.Option(..., "--run-id", help="Candidate `run_id` in `runs_registry.json`."),
+        candidate_receipt_sha256: str = typer.Option(
+            ..., "--receipt-sha256", help="Pinned 64-hex SHA-256 of `receipts/<run_id>.json`."
+        ),
+        evaluated_against: str = typer.Option(
+            ...,
+            "--evaluated-against",
+            help="Incumbent `run_id` the candidate was evaluated against (triggers RETEST_REQUIRED if stale).",
+        ),
+        project_root: Path = typer.Option(
+            Path("."),
+            "--project-root",
+            help="Repository root containing `knowledge_packs/`.",
+        ),
+    ) -> None:
+        pack_dir = project_root.resolve() / "knowledge_packs" / pack
+        try:
+            _, ev = append_candidate_adjudication_to_pack(
+                pack_dir,
+                candidate_run_key=candidate_run_key,
+                candidate_run_id=candidate_run_id,
+                candidate_receipt_sha256=candidate_receipt_sha256,
+                evaluated_against_incumbent_run_id=evaluated_against,
+            )
+        except Exception as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from exc
+
+        _, errs = rebuild_benchmark_priors(pack_dir, check=False)
+        if errs:
+            for msg in errs:
+                console.print(f"[red]{msg}[/red]")
+            raise typer.Exit(code=1)
+        console.print(
+            f"[green][OK][/green] Appended seq={ev.sequence} for `{candidate_run_key}`: "
+            f"verdict={ev.verdict}, state={ev.approval_state.value}"
+        )
 
     @knowledge_app.command("verify")
     def verify_cmd(

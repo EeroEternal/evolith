@@ -5,7 +5,7 @@
   "b1_vs_incumbent_status": "REJECTED",
   "b2_vs_a2_status": "REJECTED",
   "b2_vs_incumbent_status": "REJECTED",
-  "benchmark_contract_sha256": "906c5b51f3f9460e26f92332e7c81acda11ded0213068f7fb6e8fd09fb524788",
+  "benchmark_contract_sha256": "6657569c9f1251694e1dae76cd0432075eb7070d606a747b757d2f6cb9b08fdf",
   "experiment_id": "wave27-abba",
   "leg_receipt_sha256": {
     "A1": "17fdc4487f9a9c456c36e3ff26793e57949362e22dfa3445a54dfc64af986868",

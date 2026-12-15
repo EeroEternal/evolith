@@ -1,7 +1,7 @@
 {
   "abba_group_id": "ascend_950pr_wave27_abba",
-  "baseline_config_fingerprint": "zstep-wave24a-dp2tp4-ep8-lossless",
-  "candidate_config_fingerprint": "zstep-wave27f-predrain-subtiled-lossless",
+  "baseline_config_fingerprint": "db9e51b84409724724b55071a637325e5bb844f51e0b24a815263fe2f98534c9",
+  "candidate_config_fingerprint": "f381077eb40868633787761a250bd630c85cf288beae40b7099fc207876371b9",
   "candidate_tradeoff_note": "Multi-regime tradeoff: B1 improves C10/L4K/L32K but regresses C64 (-7.27%); B2 regresses B1 (-17.64%) and L32K (-9.34%).",
   "execution_order": [
     "A1",
@@ -19,8 +19,10 @@
   },
   "model_id": "deepseek-ai/DeepSeek-V4.1-Flash",
   "precision_track": "lossless",
+  "preregistered_at_utc": "2026-12-14T18:35:00+00:00",
   "protocol": "ABBA",
   "reference_incumbent_run_id": "5f0e247484",
+  "registration_sha256": "8f4712c0c1a6bd1ee7f450178cba5237bcc44afe58f931d7e6292864da9d0316",
   "schema_version": "evolith.abba_manifest.v1",
   "suite_id": "dsv41_ascend_950pr_h2h"
 }

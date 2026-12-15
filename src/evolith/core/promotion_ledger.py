@@ -28,6 +28,7 @@ from evolith.core.evalith_receipt import (
     EvalithRegressionPolicy,
     EvalithScenarioMetrics,
     EvalithVerdictStatus,
+    _validate_scenario_numeric_and_completion,
     adjudicate_evalith_receipt,
 )
 from evolith.core.knowledge import scan_privacy_leaks
@@ -196,7 +197,12 @@ class BenchmarkContract(BaseModel):
     engine: str = Field(min_length=1)
     model: str = Field(min_length=1)
     hardware: str = Field(min_length=1)
+    tp_size: int = Field(default=8, ge=1)
+    evalith_version: str = Field(default="0.4.0", min_length=1)
     required_scenarios: tuple[str, ...] = tuple(p for p, _ in PRIOR_SCENARIO_SPECS)
+    required_scenario_ids: tuple[str, ...] = ()
+    min_gate_cases: int = Field(default=1, ge=1)
+    min_external_gate_cases: int = Field(default=1, ge=1)
     min_l32k_apc90_input_tokens: float = Field(default=24000.0, ge=0.0)
     min_l32k_apc90_cache_hit_rate: float = Field(default=0.50, ge=0.0, le=1.0)
 
@@ -293,16 +299,25 @@ def _canonical_engine_name(name: str) -> str:
     return name.strip().lower().replace("-", "_")
 
 
-def validate_benchmark_contract(
+def _alnum_norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", name.strip().lower())
+
+
+def _scenario_matches_prefix(scenario_id: str, prefix: str) -> bool:
+    if scenario_id == prefix or scenario_id.startswith(f"{prefix}_"):
+        return True
+    if prefix == "l32k_apc90" and scenario_id.startswith("l32k_"):
+        return True
+    return False
+
+
+def validate_benchmark_contract_identity(
     receipt: EvalithReceiptV1,
     *,
     expected_contract: BenchmarkContract,
     is_external_reference: bool = False,
-    expected_gates_passed: str | None = None,
-    prior_metrics: Mapping[str, float | int] | None = None,
-    check_apc90_contract: bool = True,
 ) -> list[str]:
-    """Validate suite, fingerprint, gate counts, scenario telemetry, and APC90 contract integrity."""
+    """Validate immutable suite/version/model/hardware/tp_size/engine contract identity."""
     violations: list[str] = []
     rid = receipt.run_id
 
@@ -320,6 +335,14 @@ def validate_benchmark_contract(
             f"Fix: run suite `{expected_contract.suite_id}`."
         )
 
+    if receipt.evalith_version.strip() != expected_contract.evalith_version:
+        violations.append(
+            f"[Evolith-KDG-13] Receipt `{rid}` `evalith_version={receipt.evalith_version!r}` != "
+            f"expected `{expected_contract.evalith_version!r}` | "
+            "mixing evaluator versions invalidates apples-to-apples comparisons | "
+            f"Fix: evaluate with Evalith `{expected_contract.evalith_version}`."
+        )
+
     if receipt.fingerprint.model.strip() != expected_contract.model:
         violations.append(
             f"[Evolith-KDG-13] Receipt `{rid}` model `{receipt.fingerprint.model!r}` != "
@@ -333,6 +356,13 @@ def validate_benchmark_contract(
             f"expected `{expected_contract.hardware!r}` | "
             "cross-hardware receipts cannot be compared in the same pack contract | "
             f"Fix: evaluate on `{expected_contract.hardware}`."
+        )
+    if receipt.fingerprint.tp_size != expected_contract.tp_size:
+        violations.append(
+            f"[Evolith-KDG-13] Receipt `{rid}` `tp_size={receipt.fingerprint.tp_size}` != "
+            f"expected `{expected_contract.tp_size}` | "
+            "changing tensor-parallel world size invalidates hardware comparability | "
+            f"Fix: run with `tp_size={expected_contract.tp_size}`."
         )
 
     cand_eng = _canonical_engine_name(receipt.fingerprint.engine)
@@ -348,23 +378,58 @@ def validate_benchmark_contract(
         violations.append(
             f"[Evolith-KDG-13] External reference `{rid}` unexpectedly uses target engine `{receipt.fingerprint.engine!r}`"
         )
+    return violations
+
+
+def validate_benchmark_contract(
+    receipt: EvalithReceiptV1,
+    *,
+    expected_contract: BenchmarkContract,
+    is_external_reference: bool = False,
+    expected_gates_passed: str | None = None,
+    prior_metrics: Mapping[str, float | int] | None = None,
+    check_apc90_contract: bool = True,
+) -> list[str]:
+    """Validate suite, fingerprint, gate counts, scenario telemetry, and APC90 contract integrity."""
+    violations: list[str] = validate_benchmark_contract_identity(
+        receipt,
+        expected_contract=expected_contract,
+        is_external_reference=is_external_reference,
+    )
+    rid = receipt.run_id
 
     passed_cases = sum(1 for c in receipt.gates.cases if c.passed)
     total_cases = len(receipt.gates.cases)
-    if total_cases > 0:
-        derived_passed = passed_cases == total_cases and not receipt.gates.failed_case_ids
-        if receipt.gates.passed != derived_passed:
+    min_cases = max(
+        1,
+        expected_contract.min_external_gate_cases
+        if is_external_reference
+        else expected_contract.min_gate_cases,
+    )
+    if total_cases < min_cases:
+        violations.append(
+            f"[Evolith-KDG-13] Receipt `{rid}` executed {total_cases} gate case(s) < "
+            f"required minimum {min_cases} | "
+            "empty or stripped correctness gate suites cannot pass contract verification | "
+            f"Fix: execute all {min_cases} required Evalith correctness/APC gate cases."
+        )
+    derived_passed = (
+        total_cases >= min_cases
+        and passed_cases == total_cases
+        and not receipt.gates.failed_case_ids
+    )
+    if receipt.gates.passed != derived_passed:
+        violations.append(
+            f"[Evolith-KDG-13] Receipt `{rid}` `gates.passed={receipt.gates.passed}` contradicts "
+            f"case results ({passed_cases}/{total_cases}, min={min_cases}, failed={receipt.gates.failed_case_ids})"
+        )
+    if expected_gates_passed is not None:
+        actual_frac = f"{passed_cases}/{total_cases}"
+        if actual_frac != expected_gates_passed:
             violations.append(
-                f"[Evolith-KDG-13] Receipt `{rid}` `gates.passed={receipt.gates.passed}` contradicts "
-                f"case results ({passed_cases}/{total_cases}, failed={receipt.gates.failed_case_ids})"
+                f"[Evolith-KDG-11] Receipt `{rid}` gate fraction `{actual_frac}` != "
+                f"recorded `{expected_gates_passed}`"
             )
-        if expected_gates_passed is not None:
-            actual_frac = f"{passed_cases}/{total_cases}"
-            if actual_frac != expected_gates_passed:
-                violations.append(
-                    f"[Evolith-KDG-11] Receipt `{rid}` gate fraction `{actual_frac}` != "
-                    f"recorded `{expected_gates_passed}`"
-                )
 
     if not receipt.scenarios:
         violations.append(
@@ -374,19 +439,38 @@ def validate_benchmark_contract(
         )
         return violations
 
-    for sc in receipt.scenarios:
-        if sc.num_requests <= 0 or sc.completed_requests < 0 or sc.completed_requests > sc.num_requests:
+    sids = [sc.scenario_id for sc in receipt.scenarios]
+    if len(sids) != len(set(sids)):
+        violations.append(
+            f"[Evolith-KDG-13] Receipt `{rid}` contains duplicate scenario_id(s): {sids} | "
+            "duplicating scenarios biases weighted TPS adjudication | "
+            "Fix: record each scenario exactly once."
+        )
+    for prefix, _ in PRIOR_SCENARIO_SPECS:
+        matched_ids = [sid for sid in sids if _scenario_matches_prefix(sid, prefix)]
+        if len(matched_ids) > 1:
             violations.append(
-                f"[Evolith-KDG-13] Receipt `{rid}` scenario `{sc.scenario_id}` has invalid request counts "
-                f"({sc.completed_requests}/{sc.num_requests})"
+                f"[Evolith-KDG-13] Receipt `{rid}` has multiple scenarios {matched_ids} matching canonical "
+                f"prefix `{prefix}` | duplicate or aliased scenarios cannot bias adjudication | "
+                "Fix: keep one canonical scenario per contract slot."
             )
-        else:
-            expected_cr = sc.completed_requests / sc.num_requests
-            if not math.isclose(sc.completion_rate, expected_cr, rel_tol=0.0, abs_tol=0.02):
-                violations.append(
-                    f"[Evolith-KDG-13] Receipt `{rid}` scenario `{sc.scenario_id}` `completion_rate={sc.completion_rate}` "
-                    f"contradicts `completed_requests/num_requests={expected_cr:.4f}`"
-                )
+    if expected_contract.required_scenario_ids:
+        req_set = set(expected_contract.required_scenario_ids)
+        if set(sids) != req_set or len(sids) != len(req_set):
+            missing = sorted(req_set - set(sids))
+            extra = sorted(set(sids) - req_set)
+            violations.append(
+                f"[Evolith-KDG-13] Receipt `{rid}` scenario_id set mismatch "
+                f"(missing={missing}, extra={extra}) | "
+                "exact required scenario_id membership is mandatory | "
+                f"Fix: run exact suite `{expected_contract.suite_id}` scenarios."
+            )
+
+    for sc in receipt.scenarios:
+        for num_err in _validate_scenario_numeric_and_completion(sc):
+            violations.append(
+                f"[Evolith-KDG-13] Receipt `{rid}` scenario `{sc.scenario_id}` {num_err}"
+            )
 
     for prefix in expected_contract.required_scenarios:
         sc = match_receipt_scenario(receipt, prefix)
@@ -531,6 +615,111 @@ class RunsRegistry(BaseModel):
     min_archived_runs: int = Field(default=1, ge=1)
     runs: tuple[RunRegistryEntry, ...] = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def _validate_registry_consistency(self) -> RunsRegistry:
+        if self.model.strip() != self.contract.model.strip():
+            raise ValueError(
+                f"[Evolith-KDG-13] Registry top-level `model={self.model!r}` != "
+                f"`contract.model={self.contract.model!r}` | "
+                "registry metadata must match its benchmark contract verbatim | "
+                f"Fix: set `model={self.contract.model!r}` in `runs_registry.json`."
+            )
+        if self.evalith_suite.strip() != self.contract.suite_id.strip():
+            raise ValueError(
+                f"[Evolith-KDG-13] Registry top-level `evalith_suite={self.evalith_suite!r}` != "
+                f"`contract.suite_id={self.contract.suite_id!r}` | "
+                "registry suite metadata must match its benchmark contract verbatim | "
+                f"Fix: set `evalith_suite={self.contract.suite_id!r}` in `runs_registry.json`."
+            )
+        if self.model_family.strip():
+            norm_mf = _alnum_norm(self.model_family)
+            norm_model = _alnum_norm(self.model)
+            if not norm_mf or norm_mf not in norm_model:
+                raise ValueError(
+                    f"[Evolith-KDG-13] Registry `model_family={self.model_family!r}` is inconsistent "
+                    f"with `model={self.model!r}` | "
+                    "mismatched model_family labels misroute knowledge pack priors | "
+                    "Fix: align `model_family` with `contract.model`."
+                )
+        norm_arch = _alnum_norm(self.gpu_arch)
+        norm_hw = _alnum_norm(self.contract.hardware)
+        if norm_arch and norm_hw and norm_arch not in norm_hw:
+            raise ValueError(
+                f"[Evolith-KDG-13] Registry `gpu_arch={self.gpu_arch!r}` is inconsistent "
+                f"with `contract.hardware={self.contract.hardware!r}`"
+            )
+        run_keys = [r.run_key for r in self.runs]
+        if len(run_keys) != len(set(run_keys)):
+            raise ValueError("[Evolith-KDG-11] Duplicate `run_key` entries in `runs_registry.json`")
+        run_ids = [r.run_id for r in self.runs]
+        if len(run_ids) != len(set(run_ids)):
+            raise ValueError("[Evolith-KDG-11] Duplicate `run_id` entries in `runs_registry.json`")
+        return self
+
+
+_ABBA_LEG_MID_A_RE = re.compile(r"_a\d+_")
+_ABBA_LEG_END_A_RE = re.compile(r"_a\d+$")
+_ABBA_LEG_MID_B_RE = re.compile(r"_b\d+_")
+_ABBA_LEG_END_B_RE = re.compile(r"_b\d+$")
+_ABBA_REP_MID_RE = re.compile(r"_rep\d+_")
+_ABBA_REP_END_RE = re.compile(r"_rep\d+$")
+
+
+def normalize_receipt_version_for_abba(version: str) -> str:
+    """Normalize explicit AB/BA leg and repeat counters (`_a1_`/`_a2_`/`_b1_`/`_b2_`/`_rep1`) only."""
+    norm = version.strip()
+    norm = _ABBA_LEG_MID_A_RE.sub("_a_", norm)
+    norm = _ABBA_LEG_END_A_RE.sub("_a", norm)
+    norm = _ABBA_LEG_MID_B_RE.sub("_b_", norm)
+    norm = _ABBA_LEG_END_B_RE.sub("_b", norm)
+    norm = _ABBA_REP_MID_RE.sub("_rep_", norm)
+    norm = _ABBA_REP_END_RE.sub("_rep", norm)
+    return norm
+
+
+def compute_canonical_receipt_config_fingerprint(rec: EvalithReceiptV1) -> str:
+    """Compute canonical SHA-256 config fingerprint from a raw receipt's engine/model/hw/flags."""
+    payload = {
+        "engine": _canonical_engine_name(rec.fingerprint.engine),
+        "extra_flags": {k: rec.fingerprint.extra_flags[k] for k in sorted(rec.fingerprint.extra_flags)},
+        "hardware": rec.fingerprint.hardware.strip(),
+        "model": rec.fingerprint.model.strip(),
+        "tp_size": int(rec.fingerprint.tp_size),
+        "version": normalize_receipt_version_for_abba(rec.fingerprint.version),
+    }
+    return canonical_json_sha256(payload)
+
+
+def compute_abba_registration_sha256(
+    *,
+    experiment_id: str,
+    abba_group_id: str,
+    protocol: str,
+    precision_track: str,
+    execution_order: Sequence[str],
+    baseline_config_fingerprint: str,
+    candidate_config_fingerprint: str,
+    hardware_target: str,
+    model_id: str,
+    suite_id: str,
+    preregistered_at_utc: str,
+) -> str:
+    """Compute canonical SHA-256 pre-execution registration digest for an AB/BA manifest."""
+    payload = {
+        "abba_group_id": abba_group_id,
+        "baseline_config_fingerprint": baseline_config_fingerprint,
+        "candidate_config_fingerprint": candidate_config_fingerprint,
+        "execution_order": list(execution_order),
+        "experiment_id": experiment_id,
+        "hardware_target": hardware_target,
+        "model_id": model_id,
+        "precision_track": precision_track,
+        "preregistered_at_utc": preregistered_at_utc,
+        "protocol": protocol,
+        "suite_id": suite_id,
+    }
+    return canonical_json_sha256(payload)
+
 
 class ABBAExperimentManifest(BaseModel):
     """Pre-registered 4-leg AB/BA experiment manifest (`experiments/<id>.json`)."""
@@ -554,8 +743,25 @@ class ABBAExperimentManifest(BaseModel):
     hardware_target: str = Field(min_length=1)
     model_id: str = Field(min_length=1)
     suite_id: str = Field(min_length=1)
+    preregistered_at_utc: str = Field(min_length=1)
+    registration_sha256: str = Field(min_length=64, max_length=64)
     reference_incumbent_run_id: str | None = None
     candidate_tradeoff_note: str = ""
+
+    def compute_registration_sha256(self) -> str:
+        return compute_abba_registration_sha256(
+            experiment_id=self.experiment_id,
+            abba_group_id=self.abba_group_id,
+            protocol=self.protocol,
+            precision_track=self.precision_track,
+            execution_order=self.execution_order,
+            baseline_config_fingerprint=self.baseline_config_fingerprint,
+            candidate_config_fingerprint=self.candidate_config_fingerprint,
+            hardware_target=self.hardware_target,
+            model_id=self.model_id,
+            suite_id=self.suite_id,
+            preregistered_at_utc=self.preregistered_at_utc,
+        )
 
     @model_validator(mode="after")
     def _validate_legs(self) -> ABBAExperimentManifest:
@@ -567,6 +773,24 @@ class ABBAExperimentManifest(BaseModel):
         if any(not rid for rid in ordered) or len(set(ordered)) != 4:
             raise ValueError(
                 f"[Evolith-KDG-14] AB/BA manifest `{self.experiment_id}` requires 4 distinct non-empty run_ids"
+            )
+        if self.baseline_config_fingerprint.strip() == self.candidate_config_fingerprint.strip():
+            raise ValueError(
+                f"[Evolith-KDG-14] AB/BA manifest `{self.experiment_id}` must distinguish "
+                "`baseline_config_fingerprint` from `candidate_config_fingerprint`"
+            )
+        parse_utc_timestamp(self.preregistered_at_utc)
+        if not _SHA256_HEX_RE.match(self.registration_sha256):
+            raise ValueError(
+                f"[Evolith-KDG-14] AB/BA manifest `{self.experiment_id}` has invalid `registration_sha256`"
+            )
+        expected_reg = self.compute_registration_sha256()
+        if self.registration_sha256 != expected_reg:
+            raise ValueError(
+                f"[Evolith-KDG-14] AB/BA manifest `{self.experiment_id}` `registration_sha256` "
+                f"(`{self.registration_sha256[:12]}` != `{expected_reg[:12]}`) | "
+                "pre-registered AB/BA metadata cannot be mutated post-hoc | "
+                "Fix: restore canonical registration payload and digest."
             )
         return self
 
@@ -607,6 +831,7 @@ def validate_abba_experiment(
     receipt_sha_by_id: Mapping[str, str],
     *,
     expected_contract: BenchmarkContract,
+    run_by_id: Mapping[str, RunRegistryEntry] | None = None,
     approved_incumbent_receipt: EvalithReceiptV1 | None = None,
     policy: EvalithRegressionPolicy | None = None,
 ) -> ABBAExperimentVerdict:
@@ -615,19 +840,45 @@ def validate_abba_experiment(
     pol_sha = trusted_policy_sha256(pol)
     contract_sha = expected_contract.canonical_sha256()
     a1_id, b1_id, b2_id, a2_id = manifest.ordered_run_ids()
-    reasons: list[str] = []
+    structural_reasons: list[str] = []
+    adjudication_reasons: list[str] = []
+
+    if run_by_id is None:
+        return ABBAExperimentVerdict(
+            experiment_id=manifest.experiment_id,
+            abba_group_id=manifest.abba_group_id,
+            legs=dict(manifest.legs),
+            leg_receipt_sha256={},
+            leg_timestamps_utc={},
+            policy_sha256=pol_sha,
+            benchmark_contract_sha256=contract_sha,
+            verdict="REJECTED",
+            approval_state=CandidateApprovalState.INVALID_EVIDENCE,
+            b1_vs_a1_status="UNAVAILABLE",
+            b2_vs_a2_status="UNAVAILABLE",
+            reasons=(
+                "[Evolith-KDG-14] `run_by_id` registry mapping is required to enforce AB/BA cohort, "
+                "role, and precision-track binding.",
+            ),
+        )
 
     if manifest.suite_id != expected_contract.suite_id:
-        reasons.append(
+        structural_reasons.append(
             f"manifest suite_id `{manifest.suite_id}` != contract `{expected_contract.suite_id}`"
         )
     if manifest.model_id != expected_contract.model:
-        reasons.append(
+        structural_reasons.append(
             f"manifest model_id `{manifest.model_id}` != contract `{expected_contract.model}`"
         )
     if manifest.hardware_target != expected_contract.hardware:
-        reasons.append(
+        structural_reasons.append(
             f"manifest hardware_target `{manifest.hardware_target}` != contract `{expected_contract.hardware}`"
+        )
+    if manifest.registration_sha256 != manifest.compute_registration_sha256():
+        structural_reasons.append("manifest registration_sha256 mismatch")
+    if manifest.baseline_config_fingerprint == manifest.candidate_config_fingerprint:
+        structural_reasons.append(
+            "baseline_config_fingerprint and candidate_config_fingerprint must differ"
         )
 
     loaded: dict[Literal["A1", "B1", "B2", "A2"], EvalithReceiptV1] = {}
@@ -635,18 +886,46 @@ def validate_abba_experiment(
     timestamps: dict[Literal["A1", "B1", "B2", "A2"], str] = {}
     for role in manifest.execution_order:
         rid = manifest.legs[role]
+        reg_entry = run_by_id.get(rid)
+        if reg_entry is None:
+            structural_reasons.append(
+                f"[Evolith-KDG-14] leg {role} (`{rid}`) is absent from `runs_registry.json`"
+            )
+        else:
+            if reg_entry.abba_group_id != manifest.abba_group_id:
+                structural_reasons.append(
+                    f"[Evolith-KDG-14] leg {role} (`{rid}`) registry `abba_group_id={reg_entry.abba_group_id!r}` "
+                    f"!= manifest `{manifest.abba_group_id!r}` (post-hoc leg splicing forbidden)"
+                )
+            if reg_entry.abba_role != role:
+                structural_reasons.append(
+                    f"[Evolith-KDG-14] leg {role} (`{rid}`) registry `abba_role={reg_entry.abba_role!r}` "
+                    f"!= `{role!r}` (role reassignment forbidden)"
+                )
+            if reg_entry.precision_track != manifest.precision_track:
+                structural_reasons.append(
+                    f"[Evolith-KDG-14] leg {role} (`{rid}`) precision_track `{reg_entry.precision_track!r}` "
+                    f"!= manifest `{manifest.precision_track!r}`"
+                )
+            if reg_entry.is_external_reference or reg_entry.is_failstop_witness:
+                structural_reasons.append(
+                    f"[Evolith-KDG-14] leg {role} (`{rid}`) is an external reference or failstop witness"
+                )
+
         expected_sha = receipt_sha_by_id.get(rid)
         if not expected_sha:
-            reasons.append(f"leg {role} (`{rid}`) has no pinned SHA-256 in run registry")
+            structural_reasons.append(f"leg {role} (`{rid}`) has no pinned SHA-256 in run registry")
             continue
         shas[role] = expected_sha
         try:
             rec = load_verified_receipt(rid, expected_sha, receipts_dir)
         except ReceiptVerificationError as exc:
-            reasons.append(f"leg {role} (`{rid}`): {exc}")
+            structural_reasons.append(f"leg {role} (`{rid}`): {exc}")
             continue
         if not isinstance(rec, EvalithReceiptV1):
-            reasons.append(f"leg {role} (`{rid}`) is a failstop witness, not an EvalithReceiptV1")
+            structural_reasons.append(
+                f"leg {role} (`{rid}`) is a failstop witness, not an EvalithReceiptV1"
+            )
             continue
         loaded[role] = rec
         timestamps[role] = rec.created_at_utc
@@ -657,9 +936,11 @@ def validate_abba_experiment(
             check_apc90_contract=True,
         )
         for err in contract_errs:
-            reasons.append(f"leg {role} (`{rid}`): {err}")
+            structural_reasons.append(f"leg {role} (`{rid}`): {err}")
         if not rec.gates.passed:
-            reasons.append(f"leg {role} (`{rid}`) failed Evalith gates ({rec.gates.failed_case_ids})")
+            structural_reasons.append(
+                f"leg {role} (`{rid}`) failed Evalith gates ({rec.gates.failed_case_ids})"
+            )
 
     if len(loaded) < 4:
         return ABBAExperimentVerdict(
@@ -674,57 +955,127 @@ def validate_abba_experiment(
             approval_state=CandidateApprovalState.INVALID_EVIDENCE,
             b1_vs_a1_status="UNAVAILABLE",
             b2_vs_a2_status="UNAVAILABLE",
-            reasons=tuple(reasons),
+            reasons=tuple(structural_reasons),
         )
 
     r_a1, r_b1, r_b2, r_a2 = loaded["A1"], loaded["B1"], loaded["B2"], loaded["A2"]
     scenario_sets = [frozenset(s.scenario_id for s in rec.scenarios) for rec in (r_a1, r_b1, r_b2, r_a2)]
     if len(set(scenario_sets)) != 1:
-        reasons.append("AB/BA legs do not share an identical scenario_id set")
+        structural_reasons.append("AB/BA legs do not share an identical scenario_id set")
+
+    fp_a1 = compute_canonical_receipt_config_fingerprint(r_a1)
+    fp_a2 = compute_canonical_receipt_config_fingerprint(r_a2)
+    fp_b1 = compute_canonical_receipt_config_fingerprint(r_b1)
+    fp_b2 = compute_canonical_receipt_config_fingerprint(r_b2)
+    if fp_a1 != manifest.baseline_config_fingerprint or fp_a2 != manifest.baseline_config_fingerprint:
+        structural_reasons.append(
+            f"[Evolith-KDG-14] Baseline config fingerprint mismatch: "
+            f"A1={fp_a1[:12]}, A2={fp_a2[:12]}, manifest={manifest.baseline_config_fingerprint[:12]}"
+        )
+    if fp_b1 != manifest.candidate_config_fingerprint or fp_b2 != manifest.candidate_config_fingerprint:
+        structural_reasons.append(
+            f"[Evolith-KDG-14] Candidate config fingerprint mismatch: "
+            f"B1={fp_b1[:12]}, B2={fp_b2[:12]}, manifest={manifest.candidate_config_fingerprint[:12]}"
+        )
 
     try:
+        t_reg = parse_utc_timestamp(manifest.preregistered_at_utc)
         t_a1 = parse_utc_timestamp(r_a1.created_at_utc)
         t_b1 = parse_utc_timestamp(r_b1.created_at_utc)
         t_b2 = parse_utc_timestamp(r_b2.created_at_utc)
         t_a2 = parse_utc_timestamp(r_a2.created_at_utc)
+        if t_reg > t_a1:
+            structural_reasons.append(
+                f"[Evolith-KDG-14] Manifest `preregistered_at_utc={manifest.preregistered_at_utc}` "
+                f"is after leg A1 `{r_a1.created_at_utc}` (post-hoc registration forbidden)"
+            )
         if not (t_a1 < t_b1 < t_b2 < t_a2):
-            reasons.append(
+            structural_reasons.append(
                 f"AB/BA raw timestamps are not strictly ordered A1 < B1 < B2 < A2 "
                 f"({r_a1.created_at_utc}, {r_b1.created_at_utc}, {r_b2.created_at_utc}, {r_a2.created_at_utc})"
             )
     except ValueError as exc:
-        reasons.append(f"AB/BA timestamp parse error: {exc}")
+        structural_reasons.append(f"AB/BA timestamp parse error: {exc}")
 
     v_b1_a1 = adjudicate_evalith_receipt(r_b1, incumbent=r_a1, policy=pol)
     v_b2_a2 = adjudicate_evalith_receipt(r_b2, incumbent=r_a2, policy=pol)
     if v_b1_a1.status != EvalithVerdictStatus.ACCEPTED:
-        reasons.append(
+        adjudication_reasons.append(
             f"B1 (`{b1_id}`) vs A1 (`{a1_id}`)={v_b1_a1.status.value}: {v_b1_a1.failure_summary()}"
         )
     if v_b2_a2.status != EvalithVerdictStatus.ACCEPTED:
-        reasons.append(
+        adjudication_reasons.append(
             f"B2 (`{b2_id}`) vs A2 (`{a2_id}`)={v_b2_a2.status.value}: {v_b2_a2.failure_summary()}"
         )
 
     b1_inc_status: str | None = None
     b2_inc_status: str | None = None
-    if approved_incumbent_receipt is not None and manifest.precision_track == "lossless":
-        v_b1_inc = adjudicate_evalith_receipt(r_b1, incumbent=approved_incumbent_receipt, policy=pol)
-        v_b2_inc = adjudicate_evalith_receipt(r_b2, incumbent=approved_incumbent_receipt, policy=pol)
-        b1_inc_status = v_b1_inc.status.value
-        b2_inc_status = v_b2_inc.status.value
-        if v_b1_inc.status != EvalithVerdictStatus.ACCEPTED:
-            reasons.append(
-                f"B1 (`{b1_id}`) vs incumbent (`{approved_incumbent_receipt.run_id}`)="
-                f"{v_b1_inc.status.value}: {v_b1_inc.failure_summary()}"
+    if manifest.precision_track == "lossless":
+        if approved_incumbent_receipt is None:
+            structural_reasons.append(
+                "[Evolith-KDG-14] Lossless AB/BA promotion requires a verified `approved_incumbent_receipt`."
             )
-        if v_b2_inc.status != EvalithVerdictStatus.ACCEPTED:
-            reasons.append(
-                f"B2 (`{b2_id}`) vs incumbent (`{approved_incumbent_receipt.run_id}`)="
-                f"{v_b2_inc.status.value}: {v_b2_inc.failure_summary()}"
+        else:
+            v_b1_inc = adjudicate_evalith_receipt(
+                r_b1, incumbent=approved_incumbent_receipt, policy=pol
             )
+            v_b2_inc = adjudicate_evalith_receipt(
+                r_b2, incumbent=approved_incumbent_receipt, policy=pol
+            )
+            b1_inc_status = v_b1_inc.status.value
+            b2_inc_status = v_b2_inc.status.value
+            if v_b1_inc.status != EvalithVerdictStatus.ACCEPTED:
+                adjudication_reasons.append(
+                    f"B1 (`{b1_id}`) vs incumbent (`{approved_incumbent_receipt.run_id}`)="
+                    f"{v_b1_inc.status.value}: {v_b1_inc.failure_summary()}"
+                )
+            if v_b2_inc.status != EvalithVerdictStatus.ACCEPTED:
+                adjudication_reasons.append(
+                    f"B2 (`{b2_id}`) vs incumbent (`{approved_incumbent_receipt.run_id}`)="
+                    f"{v_b2_inc.status.value}: {v_b2_inc.failure_summary()}"
+                )
 
-    if not reasons:
+    all_reasons = [*structural_reasons, *adjudication_reasons]
+    if manifest.precision_track != "lossless":
+        if structural_reasons:
+            return ABBAExperimentVerdict(
+                experiment_id=manifest.experiment_id,
+                abba_group_id=manifest.abba_group_id,
+                legs=dict(manifest.legs),
+                leg_receipt_sha256=shas,
+                leg_timestamps_utc=timestamps,
+                policy_sha256=pol_sha,
+                benchmark_contract_sha256=contract_sha,
+                verdict="REJECTED",
+                approval_state=CandidateApprovalState.INVALID_EVIDENCE,
+                b1_vs_a1_status=v_b1_a1.status.value,
+                b2_vs_a2_status=v_b2_a2.status.value,
+                b1_vs_incumbent_status=b1_inc_status,
+                b2_vs_incumbent_status=b2_inc_status,
+                reasons=tuple(all_reasons),
+            )
+        lossy_reasons = (
+            *adjudication_reasons,
+            "Calibrated-lossy AB/BA experiment is isolated from the lossless incumbent promotion track.",
+        )
+        return ABBAExperimentVerdict(
+            experiment_id=manifest.experiment_id,
+            abba_group_id=manifest.abba_group_id,
+            legs=dict(manifest.legs),
+            leg_receipt_sha256=shas,
+            leg_timestamps_utc=timestamps,
+            policy_sha256=pol_sha,
+            benchmark_contract_sha256=contract_sha,
+            verdict="REJECTED",
+            approval_state=CandidateApprovalState.CALIBRATED_LOSSY_EXPERIMENT,
+            b1_vs_a1_status=v_b1_a1.status.value,
+            b2_vs_a2_status=v_b2_a2.status.value,
+            b1_vs_incumbent_status=b1_inc_status,
+            b2_vs_incumbent_status=b2_inc_status,
+            reasons=lossy_reasons,
+        )
+
+    if not all_reasons:
         return ABBAExperimentVerdict(
             experiment_id=manifest.experiment_id,
             abba_group_id=manifest.abba_group_id,
@@ -739,14 +1090,15 @@ def validate_abba_experiment(
             b2_vs_a2_status=v_b2_a2.status.value,
             b1_vs_incumbent_status=b1_inc_status,
             b2_vs_incumbent_status=b2_inc_status,
-            reasons=("All 4 raw AB/BA legs passed contract, timestamp, gate, and incumbent adjudication.",),
+            reasons=("All 4 raw AB/BA legs passed contract, pre-registration, fingerprint, timestamp, gate, and live incumbent adjudication.",),
         )
 
-    outcome_state = (
-        CandidateApprovalState.MULTI_REGIME_TRADEOFF
-        if manifest.candidate_tradeoff_note
-        else CandidateApprovalState.REJECTED
-    )
+    if structural_reasons:
+        outcome_state = CandidateApprovalState.INVALID_EVIDENCE
+    elif manifest.candidate_tradeoff_note:
+        outcome_state = CandidateApprovalState.MULTI_REGIME_TRADEOFF
+    else:
+        outcome_state = CandidateApprovalState.REJECTED
     return ABBAExperimentVerdict(
         experiment_id=manifest.experiment_id,
         abba_group_id=manifest.abba_group_id,
@@ -761,7 +1113,7 @@ def validate_abba_experiment(
         b2_vs_a2_status=v_b2_a2.status.value,
         b1_vs_incumbent_status=b1_inc_status,
         b2_vs_incumbent_status=b2_inc_status,
-        reasons=tuple(reasons),
+        reasons=tuple(all_reasons),
     )
 
 
@@ -902,6 +1254,8 @@ class PromotionLedger:
         self._active_inc_id: str | None = None
         self._active_inc_sha: str | None = None
         self._predecessor_by_key: dict[str, str] = {}
+        self._historical_incumbents: dict[str, tuple[str, str]] = {}
+        self._permanently_non_promotable_ids: set[str] = set()
         self._state_by_key: dict[str, CandidateApprovalState] = {}
         self._state_by_id: dict[str, CandidateApprovalState] = {}
         self._key_by_id: dict[str, str] = {}
@@ -909,6 +1263,7 @@ class PromotionLedger:
         self._verified_winner_keys: set[str] = set()
         self._deployment_approved_keys: set[str] = set()
         self._migrated_legacy_keys: set[str] = set()
+        self._abba_events_by_experiment: dict[str, PromotionLedgerEvent] = {}
         self._replay_index()
 
     def _replay_index(self) -> None:
@@ -923,18 +1278,45 @@ class PromotionLedger:
                     self._state_by_id[ev.candidate_run_id] = ev.approval_state
                 continue
 
-            if ev.event_kind in ("genesis_baseline", "single_run_adjudication"):
+            if ev.event_kind in ("external_reference_record", "lossy_track_record"):
+                self._permanently_non_promotable_ids.add(ev.candidate_run_id)
                 self._state_by_key[ev.candidate_run_key] = ev.approval_state
                 self._state_by_id[ev.candidate_run_id] = ev.approval_state
-                if ev.verdict == "ACCEPTED" and ev.approval_state in PROMOTABLE_APPROVAL_STATES:
+                continue
+
+            if ev.event_kind in ("genesis_baseline", "single_run_adjudication"):
+                if (
+                    ev.verdict == "ACCEPTED"
+                    and ev.approval_state in PROMOTABLE_APPROVAL_STATES
+                    and ev.candidate_run_id not in self._permanently_non_promotable_ids
+                ):
+                    self._state_by_key[ev.candidate_run_key] = ev.approval_state
+                    self._state_by_id[ev.candidate_run_id] = ev.approval_state
                     if ev.incumbent_run_key is not None:
                         self._predecessor_by_key[ev.candidate_run_key] = ev.incumbent_run_key
                     self._active_inc_key = ev.candidate_run_key
                     self._active_inc_id = ev.candidate_run_id
                     self._active_inc_sha = ev.candidate_receipt_sha256
+                    self._historical_incumbents[ev.candidate_run_id] = (
+                        ev.candidate_run_key,
+                        ev.candidate_receipt_sha256,
+                    )
                     self._accepted_promotable_keys.add(ev.candidate_run_key)
+                elif ev.verdict == "RETEST_REQUIRED" or ev.approval_state == CandidateApprovalState.RETEST_REQUIRED:
+                    self._state_by_key[ev.candidate_run_key] = CandidateApprovalState.RETEST_REQUIRED
+                    self._state_by_id[ev.candidate_run_id] = CandidateApprovalState.RETEST_REQUIRED
+                else:
+                    self._permanently_non_promotable_ids.add(ev.candidate_run_id)
+                    self._state_by_key[ev.candidate_run_key] = ev.approval_state
+                    self._state_by_id[ev.candidate_run_id] = ev.approval_state
             elif ev.event_kind == "abba_experiment_adjudication":
-                if ev.verdict == "ACCEPTED" and ev.approval_state in VERIFIED_WINNER_APPROVAL_STATES:
+                if ev.experiment_id:
+                    self._abba_events_by_experiment[ev.experiment_id] = ev
+                if (
+                    ev.verdict == "ACCEPTED"
+                    and ev.approval_state in VERIFIED_WINNER_APPROVAL_STATES
+                    and ev.candidate_run_id not in self._permanently_non_promotable_ids
+                ):
                     self._state_by_key[ev.candidate_run_key] = ev.approval_state
                     self._state_by_id[ev.candidate_run_id] = ev.approval_state
                     self._verified_winner_keys.add(ev.candidate_run_key)
@@ -946,7 +1328,14 @@ class PromotionLedger:
                     self._active_inc_key = ev.candidate_run_key
                     self._active_inc_id = ev.candidate_run_id
                     self._active_inc_sha = ev.candidate_receipt_sha256
-                elif ev.candidate_run_key != self._active_inc_key:
+                    self._historical_incumbents[ev.candidate_run_id] = (
+                        ev.candidate_run_key,
+                        ev.candidate_receipt_sha256,
+                    )
+                elif ev.candidate_run_key != self._active_inc_key and ev.candidate_run_id not in self._permanently_non_promotable_ids:
+                    self._state_by_key[ev.candidate_run_key] = ev.approval_state
+                    self._state_by_id[ev.candidate_run_id] = ev.approval_state
+                elif ev.candidate_run_id in self._permanently_non_promotable_ids and ev.approval_state not in PROMOTABLE_APPROVAL_STATES:
                     self._state_by_key[ev.candidate_run_key] = ev.approval_state
                     self._state_by_id[ev.candidate_run_id] = ev.approval_state
             else:
@@ -957,6 +1346,14 @@ class PromotionLedger:
         if run_id_or_key in self._state_by_key:
             return run_id_or_key
         return self._key_by_id.get(run_id_or_key, run_id_or_key)
+
+    def _resolve_id(self, run_id_or_key: str) -> str | None:
+        if run_id_or_key in self._key_by_id:
+            return run_id_or_key
+        for rid, rkey in self._key_by_id.items():
+            if rkey == run_id_or_key:
+                return rid
+        return None
 
     @property
     def head_sha256(self) -> str:
@@ -974,23 +1371,38 @@ class PromotionLedger:
     def predecessor_for(self, run_key: str) -> str | None:
         return self._predecessor_by_key.get(run_key)
 
+    def abba_event_for(self, experiment_id: str) -> PromotionLedgerEvent | None:
+        return self._abba_events_by_experiment.get(experiment_id)
+
     def approval_state_for(self, run_id_or_key: str) -> CandidateApprovalState:
         key = self._resolve_key(run_id_or_key)
         return self._state_by_key.get(key, CandidateApprovalState.PROPOSED)
 
     def can_promote(self, run_id_or_key: str) -> bool:
+        rid = self._resolve_id(run_id_or_key)
+        if rid is not None and rid in self._permanently_non_promotable_ids:
+            return False
         key = self._resolve_key(run_id_or_key)
         return key in self._accepted_promotable_keys
 
     def is_incumbent(self, run_id_or_key: str) -> bool:
+        rid = self._resolve_id(run_id_or_key)
+        if rid is not None and rid in self._permanently_non_promotable_ids:
+            return False
         key = self._resolve_key(run_id_or_key)
         return self._active_inc_key is not None and key == self._active_inc_key
 
     def is_verified_winner(self, run_id_or_key: str) -> bool:
+        rid = self._resolve_id(run_id_or_key)
+        if rid is not None and rid in self._permanently_non_promotable_ids:
+            return False
         key = self._resolve_key(run_id_or_key)
         return key in self._verified_winner_keys
 
     def is_deployment_approved(self, run_id_or_key: str) -> bool:
+        rid = self._resolve_id(run_id_or_key)
+        if rid is not None and rid in self._permanently_non_promotable_ids:
+            return False
         key = self._resolve_key(run_id_or_key)
         return key in self._deployment_approved_keys
 
@@ -1031,8 +1443,9 @@ class PromotionLedger:
     ) -> PromotionLedgerEvent:
         """Evaluate a candidate promotion request with strict concurrent-incumbent conflict protection.
 
-        If the ledger's active incumbent has already moved from `A` to `B != A`, refuses promotion
-        deterministically with `verdict="RETEST_REQUIRED"` and `approval_state=RETEST_REQUIRED`.
+        If the ledger's active incumbent has already moved from `A` to `B != A`, verifies `A` was a
+        genuine prior incumbent and emits `verdict="RETEST_REQUIRED"` recording `A` as the stale
+        comparison baseline so `verify_promotion_ledger()` deterministically verifies the round-trip.
         """
         pol = policy or EvalithRegressionPolicy()
         pol_sha = trusted_policy_sha256(pol)
@@ -1044,6 +1457,50 @@ class PromotionLedger:
         active_sha = self._active_inc_sha
 
         if active_id is not None and evaluated_against_incumbent_run_id != active_id:
+            stale_inc = self._historical_incumbents.get(evaluated_against_incumbent_run_id)
+            if stale_inc is None:
+                return make_ledger_event(
+                    sequence=seq,
+                    previous_event_sha256=prev_sha,
+                    event_kind="single_run_adjudication",
+                    candidate_run_key=candidate_run_key,
+                    candidate_run_id=candidate_run_id,
+                    candidate_receipt_sha256=candidate_receipt_sha256,
+                    incumbent_run_key=active_key,
+                    incumbent_run_id=active_id,
+                    incumbent_receipt_sha256=active_sha,
+                    policy_sha256=pol_sha,
+                    benchmark_contract_sha256=contract_sha,
+                    verdict="REJECTED",
+                    approval_state=CandidateApprovalState.INVALID_EVIDENCE,
+                    reason=(
+                        f"Invalid incumbent reference `{evaluated_against_incumbent_run_id}`: "
+                        f"not a prior active incumbent in the ledger (active is `{active_id}`)."
+                    ),
+                )
+            stale_key, stale_sha = stale_inc
+            return make_ledger_event(
+                sequence=seq,
+                previous_event_sha256=prev_sha,
+                event_kind="single_run_adjudication",
+                candidate_run_key=candidate_run_key,
+                candidate_run_id=candidate_run_id,
+                candidate_receipt_sha256=candidate_receipt_sha256,
+                incumbent_run_key=stale_key,
+                incumbent_run_id=evaluated_against_incumbent_run_id,
+                incumbent_receipt_sha256=stale_sha,
+                policy_sha256=pol_sha,
+                benchmark_contract_sha256=contract_sha,
+                verdict="RETEST_REQUIRED",
+                approval_state=CandidateApprovalState.RETEST_REQUIRED,
+                reason=(
+                    f"Concurrent promotion conflict: candidate evaluated against stale incumbent "
+                    f"`{evaluated_against_incumbent_run_id}` (`{stale_key}`), but active incumbent is now "
+                    f"`{active_id}` (`{active_key}`); re-evaluation against `{active_id}` is required."
+                ),
+            )
+
+        if candidate_run_id in self._permanently_non_promotable_ids:
             return make_ledger_event(
                 sequence=seq,
                 previous_event_sha256=prev_sha,
@@ -1056,12 +1513,11 @@ class PromotionLedger:
                 incumbent_receipt_sha256=active_sha,
                 policy_sha256=pol_sha,
                 benchmark_contract_sha256=contract_sha,
-                verdict="RETEST_REQUIRED",
-                approval_state=CandidateApprovalState.RETEST_REQUIRED,
+                verdict="REJECTED",
+                approval_state=CandidateApprovalState.REJECTED,
                 reason=(
-                    f"Concurrent promotion conflict: candidate evaluated against stale incumbent "
-                    f"`{evaluated_against_incumbent_run_id}`, but active incumbent is now "
-                    f"`{active_id}` (`{active_key}`); re-evaluation against `{active_id}` is required."
+                    f"Run `{candidate_run_id}` is permanently non-promotable after an earlier rejection "
+                    "or non-lossless classification."
                 ),
             )
 
@@ -1213,51 +1669,133 @@ def load_abba_manifests(pack_dir: Path) -> tuple[ABBAExperimentManifest, ...]:
     return tuple(manifests)
 
 
-def build_promotion_ledger_from_registry(
-    pack_dir: Path,
-    *,
-    policy: EvalithRegressionPolicy | None = None,
-) -> tuple[PromotionLedger, dict[str, ABBAExperimentVerdict]]:
-    """Deterministically build the hash-chained Promotion Ledger & AB/BA verdicts from raw receipts."""
-    pol = policy or EvalithRegressionPolicy()
-    pol_sha = trusted_policy_sha256(pol)
-    registry_path = pack_dir / EXPERIMENTS_DIRNAME / RUNS_REGISTRY_FILENAME
-    registry = RunsRegistry.model_validate_json(registry_path.read_text(encoding="utf-8"))
-    receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
-    contract = registry.contract
-    contract_sha = contract.canonical_sha256()
+def load_abba_manifests_raw(pack_dir: Path) -> dict[str, str]:
+    """Read raw text of all `*_abba.json` manifests under `<pack_dir>/experiments/`."""
+    exp_dir = pack_dir / EXPERIMENTS_DIRNAME
+    if not exp_dir.is_dir():
+        return {}
+    return {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted(exp_dir.glob("*_abba.json"))
+        if path.is_file()
+    }
 
-    events: list[PromotionLedgerEvent] = []
-    active_inc_key: str | None = None
-    active_inc_id: str | None = None
-    active_inc_sha: str | None = None
-    active_inc_rec: EvalithReceiptV1 | None = None
-    receipt_sha_by_id: dict[str, str] = {}
-    run_by_id: dict[str, RunRegistryEntry] = {}
 
-    def _next_prev() -> str:
-        return events[-1].event_sha256 if events else GENESIS_PREV_SHA256
+class PromotionLedgerStateMachine:
+    """Unified state machine for ledger bootstrap, append-only sync, and strict verification."""
 
-    for entry in registry.runs:
-        run_by_id[entry.run_id] = entry
-        receipt_sha_by_id[entry.run_id] = entry.receipt_sha256
+    def __init__(
+        self,
+        *,
+        pack_dir: Path,
+        registry: RunsRegistry,
+        loaded_receipts: Mapping[str, EvalithReceiptV1 | FailStopReceiptWitness],
+        manifests_by_id: Mapping[str, ABBAExperimentManifest],
+        policy: EvalithRegressionPolicy | None = None,
+    ) -> None:
+        self.pack_dir = pack_dir
+        self.receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
+        self.registry = registry
+        self.contract = registry.contract
+        self.contract_sha = self.contract.canonical_sha256()
+        self.policy = policy or EvalithRegressionPolicy()
+        self.policy_sha = trusted_policy_sha256(self.policy)
+        self.reg_by_id: dict[str, RunRegistryEntry] = {r.run_id: r for r in registry.runs}
+        self.receipt_sha_by_id: dict[str, str] = {r.run_id: r.receipt_sha256 for r in registry.runs}
+        self.loaded_receipts = loaded_receipts
+        self.manifests_by_id = manifests_by_id
+
+        self.active_inc_key: str | None = None
+        self.active_inc_id: str | None = None
+        self.active_inc_sha: str | None = None
+        self.active_inc_rec: EvalithReceiptV1 | None = None
+        self.predecessor_by_id: dict[str, tuple[str, str, str, EvalithReceiptV1]] = {}
+        self.historical_incumbents: dict[str, tuple[str, str, EvalithReceiptV1]] = {}
+        self.permanently_non_promotable_run_ids: set[str] = set()
+        self.audited_run_ids: set[str] = set()
+        self.adjudicated_experiment_ids: set[str] = set()
+        self.events: list[PromotionLedgerEvent] = []
+        self.verdicts: dict[str, ABBAExperimentVerdict] = {}
+        self.prev_sha: str = GENESIS_PREV_SHA256
+
+    def _set_active_incumbent(
+        self,
+        *,
+        run_key: str,
+        run_id: str,
+        receipt_sha256: str,
+        receipt: EvalithReceiptV1,
+    ) -> None:
+        if (
+            self.active_inc_id is not None
+            and self.active_inc_key is not None
+            and self.active_inc_sha is not None
+            and self.active_inc_rec is not None
+            and self.active_inc_id != run_id
+        ):
+            self.predecessor_by_id[run_id] = (
+                self.active_inc_key,
+                self.active_inc_id,
+                self.active_inc_sha,
+                self.active_inc_rec,
+            )
+        self.active_inc_key = run_key
+        self.active_inc_id = run_id
+        self.active_inc_sha = receipt_sha256
+        self.active_inc_rec = receipt
+        self.historical_incumbents[run_id] = (run_key, receipt_sha256, receipt)
+
+    def _resolve_live_abba_reference(
+        self,
+        manifest: ABBAExperimentManifest,
+    ) -> tuple[str | None, str | None, str | None, EvalithReceiptV1 | None]:
+        """Resolve the mandatory live reference incumbent for `manifest` without historical overrides.
+
+        If `active_inc_id` is `B1` or `B2` (because `B1` just became `SINGLE_RUN_ACCEPTED`),
+        both `B1` and `B2` must beat `predecessor(active_inc)` rather than comparing against itself.
+        Otherwise both `B1` and `B2` must beat the current live `active_inc`.
+        """
+        if manifest.precision_track != "lossless":
+            return self.active_inc_key, self.active_inc_id, self.active_inc_sha, self.active_inc_rec
+        b1_id = manifest.legs["B1"]
+        b2_id = manifest.legs["B2"]
+        if self.active_inc_id in (b1_id, b2_id):
+            pred = self.predecessor_by_id.get(self.active_inc_id)
+            if pred is not None:
+                return pred
+            return None, None, None, None
+        return self.active_inc_key, self.active_inc_id, self.active_inc_sha, self.active_inc_rec
+
+    def emit_entry_events(self, entry: RunRegistryEntry) -> list[PromotionLedgerEvent]:
+        """Deterministically adjudicate one `RunRegistryEntry` and append its event(s)."""
+        emitted: list[PromotionLedgerEvent] = []
+        loaded = self.loaded_receipts[entry.run_id]
+
+        def _append(ev: PromotionLedgerEvent) -> None:
+            self.events.append(ev)
+            self.prev_sha = ev.event_sha256
+            emitted.append(ev)
+
+        self.audited_run_ids.add(entry.run_id)
 
         if entry.is_external_reference:
-            raw = load_verified_receipt(entry.run_id, entry.receipt_sha256, receipts_dir)
-            if not isinstance(raw, EvalithReceiptV1):
-                raise ReceiptVerificationError(f"External reference `{entry.run_id}` must be EvalithReceiptV1")
+            if not isinstance(loaded, EvalithReceiptV1):
+                raise ReceiptVerificationError(
+                    f"External reference `{entry.run_id}` must be EvalithReceiptV1"
+                )
             errs = validate_benchmark_contract(
-                raw,
-                expected_contract=contract,
+                loaded,
+                expected_contract=self.contract,
                 is_external_reference=True,
                 check_apc90_contract=False,
             )
             if errs:
                 raise ReceiptVerificationError("; ".join(errs))
-            events.append(
+            self.permanently_non_promotable_run_ids.add(entry.run_id)
+            _append(
                 make_ledger_event(
-                    sequence=len(events),
-                    previous_event_sha256=_next_prev(),
+                    sequence=len(self.events),
+                    previous_event_sha256=self.prev_sha,
                     event_kind="external_reference_record",
                     candidate_run_key=entry.run_key,
                     candidate_run_id=entry.run_id,
@@ -1265,99 +1803,99 @@ def build_promotion_ledger_from_registry(
                     incumbent_run_key=None,
                     incumbent_run_id=None,
                     incumbent_receipt_sha256=None,
-                    policy_sha256=pol_sha,
-                    benchmark_contract_sha256=contract_sha,
+                    policy_sha256=self.policy_sha,
+                    benchmark_contract_sha256=self.contract_sha,
                     verdict="NOT_APPLICABLE",
                     approval_state=CandidateApprovalState.EXTERNAL_BASELINE_REFERENCE,
-                    reason=f"External non-promotable baseline reference ({raw.fingerprint.engine}).",
+                    reason=f"External non-promotable baseline reference ({loaded.fingerprint.engine}).",
                 )
             )
-            continue
+            return emitted
 
         if entry.is_failstop_witness:
-            witness = load_verified_receipt(
-                entry.run_id,
-                entry.receipt_sha256,
-                receipts_dir,
-                allow_failstop_witness=True,
-                expected_witness_sha256=entry.witness_receipt_sha256,
-            )
-            assert isinstance(witness, FailStopReceiptWitness)
-            events.append(
+            if not isinstance(loaded, FailStopReceiptWitness):
+                raise ReceiptVerificationError(
+                    f"Failstop entry `{entry.run_id}` must be FailStopReceiptWitness"
+                )
+            self.permanently_non_promotable_run_ids.add(entry.run_id)
+            _append(
                 make_ledger_event(
-                    sequence=len(events),
-                    previous_event_sha256=_next_prev(),
+                    sequence=len(self.events),
+                    previous_event_sha256=self.prev_sha,
                     event_kind="single_run_adjudication",
                     candidate_run_key=entry.run_key,
                     candidate_run_id=entry.run_id,
                     candidate_receipt_sha256=entry.witness_receipt_sha256 or entry.receipt_sha256,
-                    incumbent_run_key=active_inc_key,
-                    incumbent_run_id=active_inc_id,
-                    incumbent_receipt_sha256=active_inc_sha,
-                    policy_sha256=pol_sha,
-                    benchmark_contract_sha256=contract_sha,
+                    incumbent_run_key=self.active_inc_key,
+                    incumbent_run_id=self.active_inc_id,
+                    incumbent_receipt_sha256=self.active_inc_sha,
+                    policy_sha256=self.policy_sha,
+                    benchmark_contract_sha256=self.contract_sha,
                     verdict="REJECTED",
                     approval_state=CandidateApprovalState.REJECTED,
                     reason=(
-                        f"Fail-stop gate rejection ({witness.gate_passed_cases}/{witness.gate_total_cases}): "
-                        f"{witness.reason}"
+                        f"Fail-stop gate rejection ({loaded.gate_passed_cases}/{loaded.gate_total_cases}): "
+                        f"{loaded.reason}"
                     ),
                 )
             )
-            continue
+            return emitted
 
-        raw_rec = load_verified_receipt(entry.run_id, entry.receipt_sha256, receipts_dir)
-        assert isinstance(raw_rec, EvalithReceiptV1)
+        if not isinstance(loaded, EvalithReceiptV1):
+            raise ReceiptVerificationError(f"Run `{entry.run_id}` must be EvalithReceiptV1")
 
         if entry.precision_track == "calibrated_lossy":
             errs = validate_benchmark_contract(
-                raw_rec,
-                expected_contract=contract,
+                loaded,
+                expected_contract=self.contract,
                 is_external_reference=False,
                 check_apc90_contract=True,
             )
             if errs:
-                raise ReceiptVerificationError(f"Lossy run `{entry.run_id}` contract error: {'; '.join(errs)}")
-            events.append(
+                raise ReceiptVerificationError(
+                    f"Lossy run `{entry.run_id}` contract error: {'; '.join(errs)}"
+                )
+            self.permanently_non_promotable_run_ids.add(entry.run_id)
+            _append(
                 make_ledger_event(
-                    sequence=len(events),
-                    previous_event_sha256=_next_prev(),
+                    sequence=len(self.events),
+                    previous_event_sha256=self.prev_sha,
                     event_kind="lossy_track_record",
                     candidate_run_key=entry.run_key,
                     candidate_run_id=entry.run_id,
                     candidate_receipt_sha256=entry.receipt_sha256,
-                    incumbent_run_key=active_inc_key,
-                    incumbent_run_id=active_inc_id,
-                    incumbent_receipt_sha256=active_inc_sha,
-                    policy_sha256=pol_sha,
-                    benchmark_contract_sha256=contract_sha,
+                    incumbent_run_key=self.active_inc_key,
+                    incumbent_run_id=self.active_inc_id,
+                    incumbent_receipt_sha256=self.active_inc_sha,
+                    policy_sha256=self.policy_sha,
+                    benchmark_contract_sha256=self.contract_sha,
                     verdict="NOT_APPLICABLE",
                     approval_state=CandidateApprovalState.CALIBRATED_LOSSY_EXPERIMENT,
                     reason="Calibrated-lossy FP8 KV experiment isolated from default lossless promotion track.",
                 )
             )
-            continue
+            return emitted
 
         contract_errs = validate_benchmark_contract(
-            raw_rec,
-            expected_contract=contract,
+            loaded,
+            expected_contract=self.contract,
             is_external_reference=False,
             check_apc90_contract=True,
         )
-        if active_inc_rec is None:
+        if self.active_inc_rec is None:
             if contract_errs:
                 raise ReceiptVerificationError(
                     f"Genesis run `{entry.run_key}` failed contract: {'; '.join(contract_errs)}"
                 )
-            verdict = adjudicate_evalith_receipt(raw_rec, incumbent=None, policy=pol)
+            verdict = adjudicate_evalith_receipt(loaded, incumbent=None, policy=self.policy)
             if verdict.status != EvalithVerdictStatus.ACCEPTED:
                 raise ReceiptVerificationError(
                     f"Genesis run `{entry.run_key}` failed adjudication: {verdict.failure_summary()}"
                 )
-            events.append(
+            _append(
                 make_ledger_event(
-                    sequence=len(events),
-                    previous_event_sha256=_next_prev(),
+                    sequence=len(self.events),
+                    previous_event_sha256=self.prev_sha,
                     event_kind="genesis_baseline",
                     candidate_run_key=entry.run_key,
                     candidate_run_id=entry.run_id,
@@ -1365,21 +1903,26 @@ def build_promotion_ledger_from_registry(
                     incumbent_run_key=None,
                     incumbent_run_id=None,
                     incumbent_receipt_sha256=None,
-                    policy_sha256=pol_sha,
-                    benchmark_contract_sha256=contract_sha,
+                    policy_sha256=self.policy_sha,
+                    benchmark_contract_sha256=self.contract_sha,
                     verdict="ACCEPTED",
                     approval_state=CandidateApprovalState.SINGLE_RUN_ACCEPTED,
                     reason="Genesis lossless single-run comparison baseline (7/7 gates passed).",
                 )
             )
-            active_inc_key = entry.run_key
-            active_inc_id = entry.run_id
-            active_inc_sha = entry.receipt_sha256
-            active_inc_rec = raw_rec
-            continue
+            self._set_active_incumbent(
+                run_key=entry.run_key,
+                run_id=entry.run_id,
+                receipt_sha256=entry.receipt_sha256,
+                receipt=loaded,
+            )
+            return emitted
 
-        raw_verdict = adjudicate_evalith_receipt(raw_rec, incumbent=active_inc_rec, policy=pol)
+        raw_verdict = adjudicate_evalith_receipt(
+            loaded, incumbent=self.active_inc_rec, policy=self.policy
+        )
         if contract_errs or raw_verdict.status != EvalithVerdictStatus.ACCEPTED:
+            self.permanently_non_promotable_run_ids.add(entry.run_id)
             reason_parts: list[str] = []
             if contract_errs:
                 reason_parts.extend(contract_errs)
@@ -1403,127 +1946,687 @@ def build_promotion_ledger_from_registry(
                     else "REJECTED"
                 )
             )
-            events.append(
+            _append(
                 make_ledger_event(
-                    sequence=len(events),
-                    previous_event_sha256=_next_prev(),
+                    sequence=len(self.events),
+                    previous_event_sha256=self.prev_sha,
                     event_kind="single_run_adjudication",
                     candidate_run_key=entry.run_key,
                     candidate_run_id=entry.run_id,
                     candidate_receipt_sha256=entry.receipt_sha256,
-                    incumbent_run_key=active_inc_key,
-                    incumbent_run_id=active_inc_id,
-                    incumbent_receipt_sha256=active_inc_sha,
-                    policy_sha256=pol_sha,
-                    benchmark_contract_sha256=contract_sha,
+                    incumbent_run_key=self.active_inc_key,
+                    incumbent_run_id=self.active_inc_id,
+                    incumbent_receipt_sha256=self.active_inc_sha,
+                    policy_sha256=self.policy_sha,
+                    benchmark_contract_sha256=self.contract_sha,
                     verdict=v_str,
                     approval_state=state,
                     reason="; ".join(reason_parts) or "Rejected by raw receipt adjudicator.",
                 )
             )
             if entry.historical_migration_note:
-                events.append(
+                _append(
                     make_ledger_event(
-                        sequence=len(events),
-                        previous_event_sha256=_next_prev(),
+                        sequence=len(self.events),
+                        previous_event_sha256=self.prev_sha,
                         event_kind="historical_migration",
                         candidate_run_key=entry.run_key,
                         candidate_run_id=entry.run_id,
                         candidate_receipt_sha256=entry.receipt_sha256,
-                        incumbent_run_key=active_inc_key,
-                        incumbent_run_id=active_inc_id,
-                        incumbent_receipt_sha256=active_inc_sha,
-                        policy_sha256=pol_sha,
-                        benchmark_contract_sha256=contract_sha,
+                        incumbent_run_key=self.active_inc_key,
+                        incumbent_run_id=self.active_inc_id,
+                        incumbent_receipt_sha256=self.active_inc_sha,
+                        policy_sha256=self.policy_sha,
+                        benchmark_contract_sha256=self.contract_sha,
                         verdict="NOT_APPLICABLE",
                         approval_state=CandidateApprovalState.HISTORICAL_MIGRATION_AUDIT,
                         migration_from_run_key=entry.run_key,
                         reason=entry.historical_migration_note,
                     )
                 )
-        else:
-            events.append(
-                make_ledger_event(
-                    sequence=len(events),
-                    previous_event_sha256=_next_prev(),
-                    event_kind="single_run_adjudication",
-                    candidate_run_key=entry.run_key,
-                    candidate_run_id=entry.run_id,
-                    candidate_receipt_sha256=entry.receipt_sha256,
-                    incumbent_run_key=active_inc_key,
-                    incumbent_run_id=active_inc_id,
-                    incumbent_receipt_sha256=active_inc_sha,
-                    policy_sha256=pol_sha,
-                    benchmark_contract_sha256=contract_sha,
-                    verdict="ACCEPTED",
-                    approval_state=CandidateApprovalState.SINGLE_RUN_ACCEPTED,
-                    reason=(
-                        f"Single-run raw receipt ACCEPTED vs `{active_inc_key}` "
-                        f"({raw_verdict.metric_delta_summary()})."
-                    ),
-                )
-            )
-            active_inc_key = entry.run_key
-            active_inc_id = entry.run_id
-            active_inc_sha = entry.receipt_sha256
-            active_inc_rec = raw_rec
+            return emitted
 
-    verdicts: dict[str, ABBAExperimentVerdict] = {}
-    for manifest in load_abba_manifests(pack_dir):
-        ref_rec: EvalithReceiptV1 | None = active_inc_rec
-        if manifest.reference_incumbent_run_id:
-            ref_id = manifest.reference_incumbent_run_id
-            if ref_id in receipt_sha_by_id:
-                loaded_ref = load_verified_receipt(ref_id, receipt_sha_by_id[ref_id], receipts_dir)
-                if isinstance(loaded_ref, EvalithReceiptV1):
-                    ref_rec = loaded_ref
+        _append(
+            make_ledger_event(
+                sequence=len(self.events),
+                previous_event_sha256=self.prev_sha,
+                event_kind="single_run_adjudication",
+                candidate_run_key=entry.run_key,
+                candidate_run_id=entry.run_id,
+                candidate_receipt_sha256=entry.receipt_sha256,
+                incumbent_run_key=self.active_inc_key,
+                incumbent_run_id=self.active_inc_id,
+                incumbent_receipt_sha256=self.active_inc_sha,
+                policy_sha256=self.policy_sha,
+                benchmark_contract_sha256=self.contract_sha,
+                verdict="ACCEPTED",
+                approval_state=CandidateApprovalState.SINGLE_RUN_ACCEPTED,
+                reason=(
+                    f"Single-run raw receipt ACCEPTED vs `{self.active_inc_key}` "
+                    f"({raw_verdict.metric_delta_summary()})."
+                ),
+            )
+        )
+        self._set_active_incumbent(
+            run_key=entry.run_key,
+            run_id=entry.run_id,
+            receipt_sha256=entry.receipt_sha256,
+            receipt=loaded,
+        )
+        return emitted
+
+    def emit_abba_event(self, manifest: ABBAExperimentManifest) -> PromotionLedgerEvent:
+        """Deterministically adjudicate one `ABBAExperimentManifest` against live incumbent."""
+        ref_key, ref_id, ref_sha, ref_rec = self._resolve_live_abba_reference(manifest)
+        if (
+            manifest.precision_track == "lossless"
+            and manifest.reference_incumbent_run_id is not None
+            and manifest.reference_incumbent_run_id != ref_id
+        ):
+            raise ReceiptVerificationError(
+                f"[Evolith-KDG-14] AB/BA manifest `{manifest.experiment_id}` declares "
+                f"`reference_incumbent_run_id={manifest.reference_incumbent_run_id!r}` != "
+                f"required live reference incumbent `{ref_id!r}` | "
+                "overriding live active incumbent with a historical baseline is forbidden | "
+                f"Fix: evaluate against live incumbent `{ref_id}`."
+            )
         abba_v = validate_abba_experiment(
             manifest,
-            receipts_dir,
-            receipt_sha_by_id,
-            expected_contract=contract,
+            self.receipts_dir,
+            self.receipt_sha_by_id,
+            expected_contract=self.contract,
+            run_by_id=self.reg_by_id,
             approved_incumbent_receipt=ref_rec,
-            policy=pol,
+            policy=self.policy,
         )
-        verdicts[manifest.experiment_id] = abba_v
+        self.verdicts[manifest.experiment_id] = abba_v
+        self.adjudicated_experiment_ids.add(manifest.experiment_id)
         b1_id = manifest.legs["B1"]
-        b1_entry = run_by_id[b1_id]
-        ref_key = run_by_id[ref_rec.run_id].run_key if ref_rec is not None and ref_rec.run_id in run_by_id else active_inc_key
-        ref_id_str = ref_rec.run_id if ref_rec is not None else active_inc_id
-        ref_sha_str = receipt_sha_by_id.get(ref_id_str) if ref_id_str else active_inc_sha
-        events.append(
-            make_ledger_event(
-                sequence=len(events),
-                previous_event_sha256=_next_prev(),
-                event_kind="abba_experiment_adjudication",
-                candidate_run_key=b1_entry.run_key,
-                candidate_run_id=b1_entry.run_id,
-                candidate_receipt_sha256=b1_entry.receipt_sha256,
-                incumbent_run_key=ref_key,
-                incumbent_run_id=ref_id_str,
-                incumbent_receipt_sha256=ref_sha_str,
-                policy_sha256=pol_sha,
-                benchmark_contract_sha256=contract_sha,
-                verdict=abba_v.verdict,
-                approval_state=abba_v.approval_state,
-                experiment_id=manifest.experiment_id,
-                reason="; ".join(abba_v.reasons),
+        b1_entry = self.reg_by_id[b1_id]
+        ev = make_ledger_event(
+            sequence=len(self.events),
+            previous_event_sha256=self.prev_sha,
+            event_kind="abba_experiment_adjudication",
+            candidate_run_key=b1_entry.run_key,
+            candidate_run_id=b1_entry.run_id,
+            candidate_receipt_sha256=b1_entry.receipt_sha256,
+            incumbent_run_key=ref_key,
+            incumbent_run_id=ref_id,
+            incumbent_receipt_sha256=ref_sha,
+            policy_sha256=self.policy_sha,
+            benchmark_contract_sha256=self.contract_sha,
+            verdict=abba_v.verdict,
+            approval_state=abba_v.approval_state,
+            experiment_id=manifest.experiment_id,
+            reason="; ".join(abba_v.reasons),
+        )
+        self.events.append(ev)
+        self.prev_sha = ev.event_sha256
+        if (
+            abba_v.verdict == "ACCEPTED"
+            and abba_v.approval_state in VERIFIED_WINNER_APPROVAL_STATES
+            and b1_id not in self.permanently_non_promotable_run_ids
+        ):
+            b1_loaded = self.loaded_receipts.get(b1_id)
+            if isinstance(b1_loaded, EvalithReceiptV1):
+                self._set_active_incumbent(
+                    run_key=b1_entry.run_key,
+                    run_id=b1_entry.run_id,
+                    receipt_sha256=b1_entry.receipt_sha256,
+                    receipt=b1_loaded,
+                )
+        return ev
+
+    def step_verify(self, ev: PromotionLedgerEvent, *, check_verdict_files: bool = True) -> list[str]:
+        """Verify one existing ledger event against raw receipts, live incumbent, and monotonicity."""
+        violations: list[str] = []
+        expected_seq = len(self.events)
+        if ev.sequence != expected_seq:
+            violations.append(
+                f"[Evolith-Ledger-01] Non-contiguous sequence {ev.sequence} (expected {expected_seq})"
             )
+        if ev.previous_event_sha256 != self.prev_sha:
+            violations.append(
+                f"[Evolith-Ledger-01] Broken hash chain at seq={ev.sequence}: "
+                f"`previous_event_sha256={ev.previous_event_sha256[:12]}` != `{self.prev_sha[:12]}`"
+            )
+        self.events.append(ev)
+        self.prev_sha = ev.event_sha256
+
+        if ev.policy_sha256 != self.policy_sha:
+            violations.append(
+                f"[Evolith-Ledger-02] Event seq={ev.sequence} `policy_sha256` mismatch "
+                f"(`{ev.policy_sha256[:12]}` != trusted `{self.policy_sha[:12]}`)"
+            )
+        if ev.benchmark_contract_sha256 != self.contract_sha:
+            violations.append(
+                f"[Evolith-Ledger-02] Event seq={ev.sequence} `benchmark_contract_sha256` mismatch"
+            )
+
+        entry = self.reg_by_id.get(ev.candidate_run_id)
+        if entry is None:
+            violations.append(
+                f"[Evolith-Ledger-02] Event seq={ev.sequence} references unknown run_id `{ev.candidate_run_id}`"
+            )
+            return violations
+        if entry.run_key != ev.candidate_run_key:
+            violations.append(
+                f"[Evolith-Ledger-02] Event seq={ev.sequence} run_key `{ev.candidate_run_key}` != registry `{entry.run_key}`"
+            )
+
+        loaded = self.loaded_receipts[entry.run_id]
+        expected_ev_sha = (
+            entry.witness_receipt_sha256 if entry.is_failstop_witness else entry.receipt_sha256
+        )
+        if ev.candidate_receipt_sha256 != expected_ev_sha:
+            violations.append(
+                f"[Evolith-Ledger-02] Event seq={ev.sequence} `candidate_receipt_sha256` mismatch for `{entry.run_id}`"
+            )
+
+        is_inherently_non_promotable = (
+            entry.is_external_reference
+            or entry.is_failstop_witness
+            or entry.precision_track != "lossless"
+        )
+        if is_inherently_non_promotable and ev.approval_state in PROMOTABLE_APPROVAL_STATES:
+            violations.append(
+                f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) places "
+                f"non-lossless/external/failstop run into promotable state `{ev.approval_state.value}`"
+            )
+        if (
+            entry.run_id in self.permanently_non_promotable_run_ids
+            and ev.approval_state in PROMOTABLE_APPROVAL_STATES
+        ):
+            violations.append(
+                f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) violates global "
+                f"per-run monotonicity: previously rejected/non-promotable run `{entry.run_id}` "
+                f"cannot enter `{ev.approval_state.value}`"
+            )
+
+        if ev.event_kind == "historical_migration":
+            if (
+                ev.approval_state != CandidateApprovalState.HISTORICAL_MIGRATION_AUDIT
+                or ev.verdict != "NOT_APPLICABLE"
+            ):
+                violations.append(
+                    f"[Evolith-Ledger-02] Event seq={ev.sequence} `historical_migration` must record "
+                    "verdict=NOT_APPLICABLE and approval_state=HISTORICAL_MIGRATION_AUDIT"
+                )
+            return violations
+
+        self.audited_run_ids.add(entry.run_id)
+
+        if ev.event_kind == "external_reference_record":
+            self.permanently_non_promotable_run_ids.add(entry.run_id)
+            if (
+                not entry.is_external_reference
+                or ev.approval_state != CandidateApprovalState.EXTERNAL_BASELINE_REFERENCE
+            ):
+                violations.append(
+                    f"[Evolith-Ledger-02] Event seq={ev.sequence} invalid external reference classification"
+                )
+            return violations
+
+        if ev.event_kind == "lossy_track_record":
+            self.permanently_non_promotable_run_ids.add(entry.run_id)
+            if (
+                entry.precision_track != "calibrated_lossy"
+                or ev.approval_state != CandidateApprovalState.CALIBRATED_LOSSY_EXPERIMENT
+            ):
+                violations.append(
+                    f"[Evolith-Ledger-02] Event seq={ev.sequence} invalid lossy track classification"
+                )
+            return violations
+
+        if ev.event_kind == "genesis_baseline":
+            if self.active_inc_rec is not None:
+                violations.append(
+                    f"[Evolith-Ledger-02] Duplicate `genesis_baseline` at seq={ev.sequence}"
+                )
+                return violations
+            if not isinstance(loaded, EvalithReceiptV1):
+                violations.append(
+                    f"[Evolith-Ledger-02] Genesis baseline `{entry.run_id}` cannot be a failstop witness"
+                )
+                return violations
+            c_errs = validate_benchmark_contract(loaded, expected_contract=self.contract)
+            recomp = adjudicate_evalith_receipt(loaded, incumbent=None, policy=self.policy)
+            if c_errs or recomp.status != EvalithVerdictStatus.ACCEPTED:
+                violations.append(
+                    f"[Evolith-Ledger-02] Genesis baseline `{entry.run_id}` failed raw adjudication: "
+                    f"{'; '.join(c_errs) or recomp.failure_summary()}"
+                )
+                return violations
+            if ev.verdict != "ACCEPTED" or ev.approval_state != CandidateApprovalState.SINGLE_RUN_ACCEPTED:
+                violations.append(
+                    f"[Evolith-Ledger-02] Genesis baseline `{entry.run_id}` must record ACCEPTED / SINGLE_RUN_ACCEPTED"
+                )
+                return violations
+            self._set_active_incumbent(
+                run_key=entry.run_key,
+                run_id=entry.run_id,
+                receipt_sha256=entry.receipt_sha256,
+                receipt=loaded,
+            )
+            return violations
+
+        if ev.event_kind == "single_run_adjudication":
+            if ev.incumbent_run_id != self.active_inc_id:
+                hist = (
+                    self.historical_incumbents.get(ev.incumbent_run_id)
+                    if ev.incumbent_run_id is not None
+                    else None
+                )
+                if hist is None:
+                    violations.append(
+                        f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) compared against "
+                        f"unknown incumbent `{ev.incumbent_run_key}` (`{ev.incumbent_run_id}`) instead of "
+                        f"active incumbent `{self.active_inc_key}` (`{self.active_inc_id}`)"
+                    )
+                    return violations
+                hist_key, hist_sha, _ = hist
+                if ev.incumbent_run_key != hist_key or ev.incumbent_receipt_sha256 != hist_sha:
+                    violations.append(
+                        f"[Evolith-Ledger-03] Event seq={ev.sequence} (`{entry.run_key}`) stale incumbent "
+                        f"provenance mismatch (`{ev.incumbent_run_key}` / `{ev.incumbent_receipt_sha256}` != "
+                        f"`{hist_key}` / `{hist_sha}`)"
+                    )
+                    return violations
+                if (
+                    ev.verdict != "RETEST_REQUIRED"
+                    or ev.approval_state != CandidateApprovalState.RETEST_REQUIRED
+                ):
+                    violations.append(
+                        f"[Evolith-Ledger-03] Event seq={ev.sequence} (`{entry.run_key}`) evaluated against "
+                        f"stale incumbent `{ev.incumbent_run_id}` (active is `{self.active_inc_id}`) must record "
+                        f"`RETEST_REQUIRED` (got `{ev.verdict}` / `{ev.approval_state.value}`) | "
+                        "skipping an approved incumbent is forbidden | "
+                        f"Fix: re-evaluate against active incumbent `{self.active_inc_id}`."
+                    )
+                return violations
+
+            if (
+                ev.incumbent_run_key != self.active_inc_key
+                or ev.incumbent_receipt_sha256 != self.active_inc_sha
+            ):
+                violations.append(
+                    f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) incumbent metadata "
+                    f"mismatch (`{ev.incumbent_run_key}` != active `{self.active_inc_key}`)"
+                )
+                return violations
+
+            if (
+                ev.verdict == "RETEST_REQUIRED"
+                or ev.approval_state == CandidateApprovalState.RETEST_REQUIRED
+            ):
+                violations.append(
+                    f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) recorded "
+                    f"`RETEST_REQUIRED` despite matching active incumbent `{self.active_inc_id}`"
+                )
+                return violations
+
+            if isinstance(loaded, FailStopReceiptWitness):
+                self.permanently_non_promotable_run_ids.add(entry.run_id)
+                if ev.verdict != "REJECTED" or ev.approval_state != CandidateApprovalState.REJECTED:
+                    violations.append(
+                        f"[Evolith-Ledger-02] Failstop witness `{entry.run_id}` at seq={ev.sequence} "
+                        "cannot advance past REJECTED"
+                    )
+                return violations
+
+            c_errs = validate_benchmark_contract(loaded, expected_contract=self.contract)
+            recomp = adjudicate_evalith_receipt(
+                loaded, incumbent=self.active_inc_rec, policy=self.policy
+            )
+            if c_errs or recomp.status != EvalithVerdictStatus.ACCEPTED:
+                self.permanently_non_promotable_run_ids.add(entry.run_id)
+                if ev.verdict == "ACCEPTED" or ev.approval_state in PROMOTABLE_APPROVAL_STATES:
+                    violations.append(
+                        f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) falsely claims "
+                        f"`{ev.verdict}` / `{ev.approval_state.value}` despite raw receipt outcome "
+                        f"`{recomp.status.value}` ({'; '.join(c_errs) or recomp.failure_summary()})"
+                    )
+            else:
+                if entry.run_id in self.permanently_non_promotable_run_ids:
+                    if ev.verdict == "ACCEPTED" or ev.approval_state in PROMOTABLE_APPROVAL_STATES:
+                        violations.append(
+                            f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) cannot promote "
+                            f"previously rejected run `{entry.run_id}`"
+                        )
+                elif (
+                    ev.verdict != "ACCEPTED"
+                    or ev.approval_state != CandidateApprovalState.SINGLE_RUN_ACCEPTED
+                ):
+                    violations.append(
+                        f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) suppressed ACCEPTED "
+                        f"raw adjudication ({ev.verdict} / {ev.approval_state.value})"
+                    )
+                else:
+                    self._set_active_incumbent(
+                        run_key=entry.run_key,
+                        run_id=entry.run_id,
+                        receipt_sha256=entry.receipt_sha256,
+                        receipt=loaded,
+                    )
+            return violations
+
+        if ev.event_kind == "abba_experiment_adjudication":
+            if not ev.experiment_id or ev.experiment_id not in self.manifests_by_id:
+                violations.append(
+                    f"[Evolith-KDG-14] Event seq={ev.sequence} missing AB/BA manifest `{ev.experiment_id}`"
+                )
+                return violations
+            manifest = self.manifests_by_id[ev.experiment_id]
+            self.adjudicated_experiment_ids.add(manifest.experiment_id)
+            b1_id = manifest.legs["B1"]
+            b1_entry = self.reg_by_id.get(b1_id)
+            if b1_entry is None:
+                violations.append(
+                    f"[Evolith-KDG-14] Event seq={ev.sequence} (`{ev.experiment_id}`) leg B1 `{b1_id}` "
+                    "is missing from `runs_registry.json`"
+                )
+                return violations
+            if (
+                ev.candidate_run_id != b1_id
+                or ev.candidate_run_key != b1_entry.run_key
+                or ev.candidate_receipt_sha256 != b1_entry.receipt_sha256
+            ):
+                violations.append(
+                    f"[Evolith-KDG-14] Event seq={ev.sequence} (`{ev.experiment_id}`) candidate "
+                    f"(`{ev.candidate_run_id}` / `{ev.candidate_run_key}`) does not match manifest leg B1 "
+                    f"(`{b1_id}` / `{b1_entry.run_key}`) | "
+                    "attaching an unrelated candidate to another AB/BA experiment is forbidden | "
+                    f"Fix: bind `abba_experiment_adjudication` strictly to manifest leg B1 `{b1_id}`."
+                )
+
+            req_key, req_id, req_sha, req_rec = self._resolve_live_abba_reference(manifest)
+            if manifest.precision_track == "lossless" and req_rec is None:
+                violations.append(
+                    f"[Evolith-KDG-14] Event seq={ev.sequence} (`{ev.experiment_id}`) has no live "
+                    "lossless reference incumbent available"
+                )
+            if (
+                manifest.precision_track == "lossless"
+                and manifest.reference_incumbent_run_id is not None
+                and manifest.reference_incumbent_run_id != req_id
+            ):
+                violations.append(
+                    f"[Evolith-KDG-14] Event seq={ev.sequence} (`{ev.experiment_id}`) manifest "
+                    f"`reference_incumbent_run_id={manifest.reference_incumbent_run_id!r}` != "
+                    f"required live reference incumbent `{req_id!r}` | "
+                    "overriding the live active incumbent with a weaker historical baseline is forbidden | "
+                    f"Fix: compare against live reference incumbent `{req_id}`."
+                )
+            if (
+                ev.incumbent_run_id != req_id
+                or ev.incumbent_run_key != req_key
+                or ev.incumbent_receipt_sha256 != req_sha
+            ):
+                violations.append(
+                    f"[Evolith-KDG-14] Event seq={ev.sequence} (`{ev.experiment_id}`) incumbent "
+                    f"(`{ev.incumbent_run_id}` / `{ev.incumbent_run_key}`) != required live reference "
+                    f"incumbent (`{req_id}` / `{req_key}`)"
+                )
+
+            abba_v = validate_abba_experiment(
+                manifest,
+                self.receipts_dir,
+                self.receipt_sha_by_id,
+                expected_contract=self.contract,
+                run_by_id=self.reg_by_id,
+                approved_incumbent_receipt=req_rec,
+                policy=self.policy,
+            )
+            self.verdicts[manifest.experiment_id] = abba_v
+            if ev.verdict != abba_v.verdict or ev.approval_state != abba_v.approval_state:
+                violations.append(
+                    f"[Evolith-KDG-14] AB/BA ledger event seq={ev.sequence} (`{ev.experiment_id}`) "
+                    f"({ev.verdict}/{ev.approval_state.value}) != raw recomputed "
+                    f"({abba_v.verdict}/{abba_v.approval_state.value})"
+                )
+
+            if ev.approval_state in PROMOTABLE_APPROVAL_STATES:
+                b1_loaded = self.loaded_receipts.get(b1_id)
+                if not isinstance(b1_loaded, EvalithReceiptV1):
+                    violations.append(
+                        f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{ev.experiment_id}`) cannot promote "
+                        f"non-receipt B1 `{b1_id}`"
+                    )
+                else:
+                    b1_c_errs = validate_benchmark_contract(
+                        b1_loaded, expected_contract=self.contract
+                    )
+                    b1_raw_v = adjudicate_evalith_receipt(
+                        b1_loaded, incumbent=req_rec, policy=self.policy
+                    )
+                    if b1_c_errs or b1_raw_v.status != EvalithVerdictStatus.ACCEPTED:
+                        violations.append(
+                            f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{ev.experiment_id}`) violates "
+                            f"global monotonicity: B1 `{b1_id}` failed raw adjudication "
+                            f"({'; '.join(b1_c_errs) or b1_raw_v.failure_summary()})"
+                        )
+                    elif (
+                        not violations
+                        and abba_v.verdict == "ACCEPTED"
+                        and abba_v.approval_state in VERIFIED_WINNER_APPROVAL_STATES
+                        and b1_id not in self.permanently_non_promotable_run_ids
+                    ):
+                        self._set_active_incumbent(
+                            run_key=b1_entry.run_key,
+                            run_id=b1_entry.run_id,
+                            receipt_sha256=b1_entry.receipt_sha256,
+                            receipt=b1_loaded,
+                        )
+
+            if check_verdict_files:
+                verdict_file = (
+                    self.pack_dir
+                    / VERDICTS_DIRNAME
+                    / f"{manifest.experiment_id.replace('-', '_')}.verdict.json"
+                )
+                if verdict_file.is_file():
+                    try:
+                        stored_v = ABBAExperimentVerdict.model_validate_json(
+                            verdict_file.read_text(encoding="utf-8")
+                        )
+                        if stored_v != abba_v:
+                            violations.append(
+                                f"[Evolith-KDG-14] `{verdict_file.name}` drifted from raw 4-leg AB/BA recomputation | "
+                                "Fix: run `evolith knowledge rebuild`."
+                            )
+                    except Exception as exc:
+                        violations.append(
+                            f"[Evolith-KDG-14] Malformed `{verdict_file.name}`: {exc}"
+                        )
+                else:
+                    violations.append(
+                        f"[Evolith-KDG-14] Missing `{VERDICTS_DIRNAME}/{verdict_file.name}` for AB/BA manifest `{manifest.experiment_id}`"
+                    )
+            return violations
+
+        return violations
+
+
+def _load_pack_registry_and_receipts(
+    pack_dir: Path,
+) -> tuple[
+    RunsRegistry,
+    dict[str, EvalithReceiptV1 | FailStopReceiptWitness],
+    dict[str, ABBAExperimentManifest],
+]:
+    registry_path = pack_dir / EXPERIMENTS_DIRNAME / RUNS_REGISTRY_FILENAME
+    registry = RunsRegistry.model_validate_json(registry_path.read_text(encoding="utf-8"))
+    receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
+    loaded_receipts: dict[str, EvalithReceiptV1 | FailStopReceiptWitness] = {}
+    for entry in registry.runs:
+        loaded_receipts[entry.run_id] = load_verified_receipt(
+            entry.run_id,
+            entry.receipt_sha256,
+            receipts_dir,
+            allow_failstop_witness=entry.is_failstop_witness,
+            expected_witness_sha256=entry.witness_receipt_sha256,
+        )
+    manifests_by_id = {m.experiment_id: m for m in load_abba_manifests(pack_dir)}
+    return registry, loaded_receipts, manifests_by_id
+
+
+def build_promotion_ledger_from_registry(
+    pack_dir: Path,
+    *,
+    policy: EvalithRegressionPolicy | None = None,
+) -> tuple[PromotionLedger, dict[str, ABBAExperimentVerdict]]:
+    """Bootstrap the hash-chained Promotion Ledger & AB/BA verdicts from scratch."""
+    registry, loaded_receipts, manifests_by_id = _load_pack_registry_and_receipts(pack_dir)
+    sm = PromotionLedgerStateMachine(
+        pack_dir=pack_dir,
+        registry=registry,
+        loaded_receipts=loaded_receipts,
+        manifests_by_id=manifests_by_id,
+        policy=policy,
+    )
+    for entry in registry.runs:
+        sm.emit_entry_events(entry)
+    for exp_id in sorted(manifests_by_id):
+        sm.emit_abba_event(manifests_by_id[exp_id])
+    return PromotionLedger(sm.events), sm.verdicts
+
+
+def _write_abba_verdict_files(
+    pack_dir: Path,
+    verdicts: Mapping[str, ABBAExperimentVerdict],
+) -> None:
+    verdicts_dir = pack_dir / VERDICTS_DIRNAME
+    verdicts_dir.mkdir(parents=True, exist_ok=True)
+    for exp_id, verdict_obj in sorted(verdicts.items()):
+        v_path = verdicts_dir / f"{exp_id.replace('-', '_')}.verdict.json"
+        tmp_v = v_path.with_suffix(".json.tmp")
+        tmp_v.write_text(
+            json.dumps(verdict_obj.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        tmp_v.replace(v_path)
+
+
+def sync_promotion_ledger_append_only(
+    pack_dir: Path,
+    *,
+    policy: EvalithRegressionPolicy | None = None,
+    bootstrap_from_scratch: bool = False,
+) -> tuple[PromotionLedger, dict[str, ABBAExperimentVerdict]]:
+    """Preserve existing `ledger/promotions.jsonl` lines `0..N-1` byte-for-byte and append new events only."""
+    ledger_path = pack_dir / PROMOTION_LEDGER_RELPATH
+    if bootstrap_from_scratch or not ledger_path.is_file():
+        ledger, verdicts = build_promotion_ledger_from_registry(pack_dir, policy=policy)
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_l = ledger_path.with_suffix(".jsonl.tmp")
+        tmp_l.write_text(ledger.to_jsonl(), encoding="utf-8")
+        tmp_l.replace(ledger_path)
+        _write_abba_verdict_files(pack_dir, verdicts)
+        return ledger, verdicts
+
+    registry, loaded_receipts, manifests_by_id = _load_pack_registry_and_receipts(pack_dir)
+    sm = PromotionLedgerStateMachine(
+        pack_dir=pack_dir,
+        registry=registry,
+        loaded_receipts=loaded_receipts,
+        manifests_by_id=manifests_by_id,
+        policy=policy,
+    )
+    existing_raw_lines = [
+        ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    replay_violations: list[str] = []
+    for raw_ln in existing_raw_lines:
+        ev = PromotionLedgerEvent.model_validate_json(raw_ln)
+        replay_violations.extend(sm.step_verify(ev, check_verdict_files=False))
+    if replay_violations:
+        raise ReceiptVerificationError(
+            "Cannot append-only sync over corrupted existing ledger: "
+            + "; ".join(replay_violations)
         )
 
-    return PromotionLedger(events), verdicts
+    new_events: list[PromotionLedgerEvent] = []
+    for entry in registry.runs:
+        if entry.run_id not in sm.audited_run_ids:
+            new_events.extend(sm.emit_entry_events(entry))
+    for exp_id in sorted(manifests_by_id):
+        if exp_id not in sm.adjudicated_experiment_ids:
+            new_events.append(sm.emit_abba_event(manifests_by_id[exp_id]))
+
+    new_lines = [
+        json.dumps(ev.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        for ev in new_events
+    ]
+    all_lines = [*existing_raw_lines, *new_lines]
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_l = ledger_path.with_suffix(".jsonl.tmp")
+    tmp_l.write_text(("\n".join(all_lines) + "\n") if all_lines else "", encoding="utf-8")
+    tmp_l.replace(ledger_path)
+    _write_abba_verdict_files(pack_dir, sm.verdicts)
+    return PromotionLedger(sm.events), sm.verdicts
+
+
+def append_candidate_adjudication_to_pack(
+    pack_dir: Path,
+    *,
+    candidate_run_key: str,
+    candidate_run_id: str,
+    candidate_receipt_sha256: str,
+    evaluated_against_incumbent_run_id: str,
+    policy: EvalithRegressionPolicy | None = None,
+) -> tuple[PromotionLedger, PromotionLedgerEvent]:
+    """Append a single-run candidate adjudication (including `RETEST_REQUIRED`) to persisted pack ledger."""
+    ledger_path = pack_dir / PROMOTION_LEDGER_RELPATH
+    registry_path = pack_dir / EXPERIMENTS_DIRNAME / RUNS_REGISTRY_FILENAME
+    registry = RunsRegistry.model_validate_json(registry_path.read_text(encoding="utf-8"))
+    reg_by_id = {r.run_id: r for r in registry.runs}
+    entry = reg_by_id.get(candidate_run_id)
+    if entry is None:
+        raise ReceiptVerificationError(
+            f"[Evolith-Ledger-02] Candidate `{candidate_run_id}` must be registered in `runs_registry.json` first"
+        )
+    if entry.run_key != candidate_run_key or entry.receipt_sha256 != candidate_receipt_sha256:
+        raise ReceiptVerificationError(
+            f"[Evolith-Ledger-02] Candidate `{candidate_run_id}` metadata mismatches `runs_registry.json`"
+        )
+
+    existing_raw_lines = [
+        ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    ledger, pre_errs = verify_promotion_ledger(
+        pack_dir,
+        policy=policy,
+        allow_unaudited_run_ids={candidate_run_id},
+    )
+    if pre_errs or ledger is None:
+        raise ReceiptVerificationError(
+            f"Refusing to append to unverified ledger: {'; '.join(pre_errs)}"
+        )
+
+    new_ledger, ev = ledger.append_candidate_adjudication(
+        candidate_run_key=candidate_run_key,
+        candidate_run_id=candidate_run_id,
+        candidate_receipt_sha256=candidate_receipt_sha256,
+        evaluated_against_incumbent_run_id=evaluated_against_incumbent_run_id,
+        receipts_dir=pack_dir / BENCHMARK_RECEIPTS_DIRNAME,
+        expected_contract=registry.contract,
+        policy=policy,
+    )
+    new_line = json.dumps(ev.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    tmp_l = ledger_path.with_suffix(".jsonl.tmp")
+    tmp_l.write_text("\n".join([*existing_raw_lines, new_line]) + "\n", encoding="utf-8")
+    tmp_l.replace(ledger_path)
+    return new_ledger, ev
 
 
 def verify_promotion_ledger(
     pack_dir: Path,
     *,
     policy: EvalithRegressionPolicy | None = None,
+    allow_unaudited_run_ids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[PromotionLedger | None, list[str]]:
     """Independently verify `ledger/promotions.jsonl` against raw receipts and manifests."""
     violations: list[str] = []
-    pol = policy or EvalithRegressionPolicy()
-    pol_sha = trusted_policy_sha256(pol)
-
     receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
     exp_dir = pack_dir / EXPERIMENTS_DIRNAME
     registry_path = exp_dir / RUNS_REGISTRY_FILENAME
@@ -1553,7 +2656,11 @@ def verify_promotion_ledger(
 
     try:
         registry_raw_text = registry_path.read_text(encoding="utf-8")
-        violations.extend(scan_privacy_leaks(registry_raw_text, f"{pack_dir.name}/{EXPERIMENTS_DIRNAME}/{RUNS_REGISTRY_FILENAME}"))
+        violations.extend(
+            scan_privacy_leaks(
+                registry_raw_text, f"{pack_dir.name}/{EXPERIMENTS_DIRNAME}/{RUNS_REGISTRY_FILENAME}"
+            )
+        )
         registry = RunsRegistry.model_validate_json(registry_raw_text)
     except Exception as exc:
         violations.append(f"[Evolith-KDG-15] Invalid `runs_registry.json`: {exc}")
@@ -1561,7 +2668,9 @@ def verify_promotion_ledger(
 
     try:
         ledger_raw_text = ledger_path.read_text(encoding="utf-8")
-        violations.extend(scan_privacy_leaks(ledger_raw_text, f"{pack_dir.name}/{PROMOTION_LEDGER_RELPATH}"))
+        violations.extend(
+            scan_privacy_leaks(ledger_raw_text, f"{pack_dir.name}/{PROMOTION_LEDGER_RELPATH}")
+        )
         ledger = PromotionLedger.from_jsonl_text(ledger_raw_text)
     except Exception as exc:
         violations.append(f"[Evolith-Ledger-01] Invalid `ledger/promotions.jsonl`: {exc}")
@@ -1573,13 +2682,12 @@ def verify_promotion_ledger(
         )
         return None, violations
 
-    contract = registry.contract
-    contract_sha = contract.canonical_sha256()
-    reg_by_id = {r.run_id: r for r in registry.runs}
-    receipt_sha_by_id = {r.run_id: r.receipt_sha256 for r in registry.runs}
-    manifests_by_id = {m.experiment_id: m for m in load_abba_manifests(pack_dir)}
+    try:
+        manifests_by_id = {m.experiment_id: m for m in load_abba_manifests(pack_dir)}
+    except Exception as exc:
+        violations.append(f"[Evolith-KDG-14] Invalid AB/BA manifest in `{pack_dir.name}/experiments/`: {exc}")
+        return ledger, violations
 
-    # Verify every single registry run has its mandatory file in `receipts/` with exact SHA-256.
     loaded_receipts: dict[str, EvalithReceiptV1 | FailStopReceiptWitness] = {}
     for entry in registry.runs:
         try:
@@ -1596,197 +2704,30 @@ def verify_promotion_ledger(
     if violations:
         return ledger, violations
 
-    # Verify hash chain, policy/contract binding, and raw-receipt adjudication parity step-by-step.
-    active_inc_key: str | None = None
-    active_inc_id: str | None = None
-    active_inc_rec: EvalithReceiptV1 | None = None
-    audited_run_ids: set[str] = set()
-    prev_sha = GENESIS_PREV_SHA256
+    sm = PromotionLedgerStateMachine(
+        pack_dir=pack_dir,
+        registry=registry,
+        loaded_receipts=loaded_receipts,
+        manifests_by_id=manifests_by_id,
+        policy=policy,
+    )
+    for ev in ledger.events:
+        violations.extend(sm.step_verify(ev, check_verdict_files=True))
 
-    for expected_seq, ev in enumerate(ledger.events):
-        if ev.sequence != expected_seq:
-            violations.append(
-                f"[Evolith-Ledger-01] Non-contiguous sequence {ev.sequence} (expected {expected_seq})"
-            )
-        if ev.previous_event_sha256 != prev_sha:
-            violations.append(
-                f"[Evolith-Ledger-01] Broken hash chain at seq={ev.sequence}: "
-                f"`previous_event_sha256={ev.previous_event_sha256[:12]}` != `{prev_sha[:12]}`"
-            )
-        prev_sha = ev.event_sha256
-
-        if ev.policy_sha256 != pol_sha:
-            violations.append(
-                f"[Evolith-Ledger-02] Event seq={ev.sequence} `policy_sha256` mismatch "
-                f"(`{ev.policy_sha256[:12]}` != trusted `{pol_sha[:12]}`)"
-            )
-        if ev.benchmark_contract_sha256 != contract_sha:
-            violations.append(
-                f"[Evolith-Ledger-02] Event seq={ev.sequence} `benchmark_contract_sha256` mismatch"
-            )
-
-        entry = reg_by_id.get(ev.candidate_run_id)
-        if entry is None:
-            violations.append(
-                f"[Evolith-Ledger-02] Event seq={ev.sequence} references unknown run_id `{ev.candidate_run_id}`"
-            )
-            continue
-        if entry.run_key != ev.candidate_run_key:
-            violations.append(
-                f"[Evolith-Ledger-02] Event seq={ev.sequence} run_key `{ev.candidate_run_key}` != registry `{entry.run_key}`"
-            )
-
-        loaded = loaded_receipts[entry.run_id]
-        expected_ev_sha = (
-            entry.witness_receipt_sha256 if entry.is_failstop_witness else entry.receipt_sha256
-        )
-        if ev.candidate_receipt_sha256 != expected_ev_sha:
-            violations.append(
-                f"[Evolith-Ledger-02] Event seq={ev.sequence} `candidate_receipt_sha256` mismatch for `{entry.run_id}`"
-            )
-
-        if ev.event_kind == "historical_migration":
-            if ev.approval_state != CandidateApprovalState.HISTORICAL_MIGRATION_AUDIT or ev.verdict != "NOT_APPLICABLE":
-                violations.append(
-                    f"[Evolith-Ledger-02] Event seq={ev.sequence} `historical_migration` must record "
-                    "verdict=NOT_APPLICABLE and approval_state=HISTORICAL_MIGRATION_AUDIT"
-                )
-            continue
-
-        audited_run_ids.add(entry.run_id)
-
-        if ev.event_kind == "external_reference_record":
-            if not entry.is_external_reference or ev.approval_state != CandidateApprovalState.EXTERNAL_BASELINE_REFERENCE:
-                violations.append(
-                    f"[Evolith-Ledger-02] Event seq={ev.sequence} invalid external reference classification"
-                )
-            continue
-
-        if ev.event_kind == "lossy_track_record":
-            if (
-                entry.precision_track != "calibrated_lossy"
-                or ev.approval_state != CandidateApprovalState.CALIBRATED_LOSSY_EXPERIMENT
-            ):
-                violations.append(
-                    f"[Evolith-Ledger-02] Event seq={ev.sequence} invalid lossy track classification"
-                )
-            continue
-
-        if ev.event_kind == "genesis_baseline":
-            if active_inc_rec is not None:
-                violations.append(
-                    f"[Evolith-Ledger-02] Duplicate `genesis_baseline` at seq={ev.sequence}"
-                )
-                continue
-            if not isinstance(loaded, EvalithReceiptV1):
-                violations.append(
-                    f"[Evolith-Ledger-02] Genesis baseline `{entry.run_id}` cannot be a failstop witness"
-                )
-                continue
-            c_errs = validate_benchmark_contract(loaded, expected_contract=contract)
-            recomp = adjudicate_evalith_receipt(loaded, incumbent=None, policy=pol)
-            if c_errs or recomp.status != EvalithVerdictStatus.ACCEPTED:
-                violations.append(
-                    f"[Evolith-Ledger-02] Genesis baseline `{entry.run_id}` failed raw adjudication: "
-                    f"{'; '.join(c_errs) or recomp.failure_summary()}"
-                )
-                continue
-            if ev.verdict != "ACCEPTED" or ev.approval_state != CandidateApprovalState.SINGLE_RUN_ACCEPTED:
-                violations.append(
-                    f"[Evolith-Ledger-02] Genesis baseline `{entry.run_id}` must record ACCEPTED / SINGLE_RUN_ACCEPTED"
-                )
-                continue
-            active_inc_key = entry.run_key
-            active_inc_id = entry.run_id
-            active_inc_rec = loaded
-            continue
-
-        if ev.event_kind == "single_run_adjudication":
-            if ev.incumbent_run_id != active_inc_id or ev.incumbent_run_key != active_inc_key:
-                violations.append(
-                    f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) compared against "
-                    f"`{ev.incumbent_run_key}` (`{ev.incumbent_run_id}`) instead of active incumbent "
-                    f"`{active_inc_key}` (`{active_inc_id}`) | "
-                    "skipping an approved incumbent is forbidden | "
-                    "Fix: adjudicate directly against the active incumbent."
-                )
-                continue
-            if isinstance(loaded, FailStopReceiptWitness):
-                if ev.verdict != "REJECTED" or ev.approval_state != CandidateApprovalState.REJECTED:
-                    violations.append(
-                        f"[Evolith-Ledger-02] Failstop witness `{entry.run_id}` at seq={ev.sequence} "
-                        "cannot advance past REJECTED"
-                    )
-                continue
-            c_errs = validate_benchmark_contract(loaded, expected_contract=contract)
-            recomp = adjudicate_evalith_receipt(loaded, incumbent=active_inc_rec, policy=pol)
-            if c_errs or recomp.status != EvalithVerdictStatus.ACCEPTED:
-                if ev.verdict == "ACCEPTED" or ev.approval_state in PROMOTABLE_APPROVAL_STATES:
-                    violations.append(
-                        f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) falsely claims "
-                        f"`{ev.verdict}` / `{ev.approval_state.value}` despite raw receipt outcome "
-                        f"`{recomp.status.value}` ({'; '.join(c_errs) or recomp.failure_summary()})"
-                    )
-            else:
-                if ev.verdict != "ACCEPTED" or ev.approval_state != CandidateApprovalState.SINGLE_RUN_ACCEPTED:
-                    violations.append(
-                        f"[Evolith-Ledger-02] Event seq={ev.sequence} (`{entry.run_key}`) suppressed ACCEPTED "
-                        f"raw adjudication ({ev.verdict} / {ev.approval_state.value})"
-                    )
-                else:
-                    active_inc_key = entry.run_key
-                    active_inc_id = entry.run_id
-                    active_inc_rec = loaded
-            continue
-
-        if ev.event_kind == "abba_experiment_adjudication":
-            if not ev.experiment_id or ev.experiment_id not in manifests_by_id:
-                violations.append(
-                    f"[Evolith-KDG-14] Event seq={ev.sequence} missing AB/BA manifest `{ev.experiment_id}`"
-                )
-                continue
-            manifest = manifests_by_id[ev.experiment_id]
-            ref_rec: EvalithReceiptV1 | None = active_inc_rec
-            if manifest.reference_incumbent_run_id and manifest.reference_incumbent_run_id in loaded_receipts:
-                cand_ref = loaded_receipts[manifest.reference_incumbent_run_id]
-                if isinstance(cand_ref, EvalithReceiptV1):
-                    ref_rec = cand_ref
-            abba_v = validate_abba_experiment(
-                manifest,
-                receipts_dir,
-                receipt_sha_by_id,
-                expected_contract=contract,
-                approved_incumbent_receipt=ref_rec,
-                policy=pol,
-            )
-            if ev.verdict != abba_v.verdict or ev.approval_state != abba_v.approval_state:
-                violations.append(
-                    f"[Evolith-KDG-14] AB/BA ledger event seq={ev.sequence} (`{ev.experiment_id}`) "
-                    f"({ev.verdict}/{ev.approval_state.value}) != raw recomputed "
-                    f"({abba_v.verdict}/{abba_v.approval_state.value})"
-                )
-            verdict_file = pack_dir / VERDICTS_DIRNAME / f"{manifest.experiment_id.replace('-', '_')}.verdict.json"
-            if verdict_file.is_file():
-                try:
-                    stored_v = ABBAExperimentVerdict.model_validate_json(
-                        verdict_file.read_text(encoding="utf-8")
-                    )
-                    if stored_v != abba_v:
-                        violations.append(
-                            f"[Evolith-KDG-14] `{verdict_file.name}` drifted from raw 4-leg AB/BA recomputation | "
-                            "Fix: run `evolith knowledge rebuild`."
-                        )
-                except Exception as exc:
-                    violations.append(f"[Evolith-KDG-14] Malformed `{verdict_file.name}`: {exc}")
-            else:
-                violations.append(
-                    f"[Evolith-KDG-14] Missing `{VERDICTS_DIRNAME}/{verdict_file.name}` for AB/BA manifest `{manifest.experiment_id}`"
-                )
-
-    missing_audited = [r.run_id for r in registry.runs if r.run_id not in audited_run_ids]
+    missing_audited = [
+        r.run_id
+        for r in registry.runs
+        if r.run_id not in sm.audited_run_ids and r.run_id not in allow_unaudited_run_ids
+    ]
     if missing_audited:
         violations.append(
             f"[Evolith-Ledger-02] Runs {missing_audited} in `runs_registry.json` are missing from `ledger/promotions.jsonl`"
+        )
+
+    missing_manifests = sorted(set(manifests_by_id) - sm.adjudicated_experiment_ids)
+    if missing_manifests:
+        violations.append(
+            f"[Evolith-KDG-14] AB/BA manifests {missing_manifests} are missing `abba_experiment_adjudication` events in `ledger/promotions.jsonl`"
         )
 
     return ledger, violations
@@ -1807,6 +2748,7 @@ class TrustedBaselinePackSnapshot(BaseModel):
     benchmark_priors_sha256: str | None = None
     runs_registry_raw: dict[str, Any] | None = None
     runs_registry_sha256: str | None = None
+    abba_manifests_raw: dict[str, str] = Field(default_factory=dict)
     ledger_lines: tuple[str, ...] = ()
     ledger_sha256: str | None = None
     manifest_sha256: str
@@ -1885,6 +2827,19 @@ def _git_show_optional_file(project_root: Path, ref: str, relpath: str) -> bytes
     return proc.stdout
 
 
+def _git_list_tree_files(project_root: Path, ref: str, rel_dir: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(project_root), "ls-tree", "--name-only", ref, f"{rel_dir}/"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        return []
+    return sorted(ln.strip() for ln in proc.stdout.splitlines() if ln.strip())
+
+
 def _build_pack_snapshot_from_git(
     project_root: Path,
     commit_sha: str,
@@ -1897,7 +2852,15 @@ def _build_pack_snapshot_from_git(
     )
     ledger_bytes = _git_show_optional_file(project_root, commit_sha, f"{base_rel}/{PROMOTION_LEDGER_RELPATH}")
 
-    if priors_bytes is None and reg_bytes is None and ledger_bytes is None:
+    abba_manifests_raw: dict[str, str] = {}
+    for rel_path in _git_list_tree_files(project_root, commit_sha, f"{base_rel}/{EXPERIMENTS_DIRNAME}"):
+        fname = Path(rel_path).name
+        if fname.endswith("_abba.json"):
+            m_bytes = _git_show_optional_file(project_root, commit_sha, rel_path)
+            if m_bytes is not None:
+                abba_manifests_raw[fname] = m_bytes.decode("utf-8")
+
+    if priors_bytes is None and reg_bytes is None and ledger_bytes is None and not abba_manifests_raw:
         return None
 
     priors_raw: dict[str, Any] | None = None
@@ -1948,6 +2911,7 @@ def _build_pack_snapshot_from_git(
         "benchmark_priors_sha256": priors_sha,
         "runs_registry_raw": reg_raw,
         "runs_registry_sha256": reg_sha,
+        "abba_manifests_raw": abba_manifests_raw,
         "ledger_lines": list(ledger_lines),
         "ledger_sha256": ledger_sha,
     }
@@ -1957,16 +2921,28 @@ def _build_pack_snapshot_from_git(
     )
 
 
+def _is_head_self_ref(ref: str) -> bool:
+    return ref.strip() in {"HEAD", "@"}
+
+
 def export_trusted_baseline_bundle(
     project_root: Path,
     *,
     baseline_ref: str = "origin/main",
     output_path: Path | None = None,
+    require_trusted_baseline: bool = False,
 ) -> TrustedBaselineBundle:
-    """Export a raw historical baseline bundle from Git without schema-filtering historical JSON."""
+    """Export a raw historical baseline bundle from Git without degrading `origin/main` to `HEAD`."""
     if not _git_is_repo_root(project_root):
         raise ValueError(
             f"[Evolith-KDG-12-BASELINE] `{project_root}` is not a Git repository root; cannot export baseline bundle"
+        )
+    if require_trusted_baseline and _is_head_self_ref(baseline_ref):
+        raise ValueError(
+            f"[Evolith-KDG-12-BASELINE] Refusing to use `{baseline_ref}` self-comparison under "
+            "`require_trusted_baseline=True` | "
+            "comparing HEAD against itself hides committed tampering | "
+            "Fix: fetch `origin/main` and pass `--baseline-ref origin/main`."
         )
     rev_proc = subprocess.run(
         ["git", "-C", str(project_root), "rev-parse", "--verify", f"{baseline_ref}^{{commit}}"],
@@ -1975,21 +2951,13 @@ def export_trusted_baseline_bundle(
         check=False,
         timeout=5,
     )
-    resolved_ref = baseline_ref
     if rev_proc.returncode != 0:
-        if baseline_ref == "origin/main":
-            rev_proc = subprocess.run(
-                ["git", "-C", str(project_root), "rev-parse", "--verify", "HEAD^{commit}"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-            resolved_ref = "HEAD"
-        if rev_proc.returncode != 0:
-            raise ValueError(
-                f"[Evolith-KDG-12-BASELINE] Could not resolve baseline git ref `{baseline_ref}`"
-            )
+        raise ValueError(
+            f"[Evolith-KDG-12-BASELINE] Refusing to fall back to HEAD self-comparison when trusted "
+            f"baseline ref `{baseline_ref}` is unavailable | "
+            "shallow clones or missing remotes must fail closed rather than silently self-comparing | "
+            f"Fix: fetch `{baseline_ref}` before running verification."
+        )
     commit_sha = rev_proc.stdout.strip()
 
     pack_names: set[str] = set(MANDATORY_EVIDENCE_PACKS)
@@ -2007,7 +2975,7 @@ def export_trusted_baseline_bundle(
 
     unsigned_bundle: dict[str, Any] = {
         "schema_version": "evolith.trusted_baseline.v1",
-        "baseline_ref": resolved_ref,
+        "baseline_ref": baseline_ref,
         "commit_sha": commit_sha,
         "packs": {k: v.model_dump(mode="json") for k, v in packs.items()},
     }
@@ -2016,9 +2984,38 @@ def export_trusted_baseline_bundle(
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = output_path.with_suffix(output_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(bundle.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.write_text(
+            json.dumps(bundle.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
         tmp.replace(output_path)
     return bundle
+
+
+def _load_bundle_file(
+    bundle_path: Path,
+    *,
+    must_have_baseline: bool,
+) -> tuple[TrustedBaselineBundle | None, list[str]]:
+    if not bundle_path.is_file():
+        return None, [
+            f"[Evolith-KDG-12-BASELINE] Trusted baseline bundle `{bundle_path}` does not exist | "
+            "cannot verify append-only historical lineage without trusted baseline | "
+            "Fix: generate a trusted baseline bundle via `scripts/ci_linux.sh`."
+        ]
+    try:
+        bundle = TrustedBaselineBundle.model_validate_json(bundle_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, [
+            f"[Evolith-KDG-12-BASELINE] Invalid trusted baseline bundle `{bundle_path}`: {exc}"
+        ]
+    if must_have_baseline and _is_head_self_ref(bundle.baseline_ref):
+        return None, [
+            f"[Evolith-KDG-12-BASELINE] Refusing trusted baseline bundle `{bundle_path}` exported from "
+            f"`{bundle.baseline_ref}` under `require_trusted_baseline=True` | "
+            "Fix: export baseline from `origin/main` (never HEAD)."
+        ]
+    return bundle, []
 
 
 def load_raw_historical_baseline_snapshots(
@@ -2026,10 +3023,13 @@ def load_raw_historical_baseline_snapshots(
     *,
     baseline_path: Path | None = None,
     require_trusted_baseline: bool = False,
+    baseline_ref: str | None = None,
 ) -> tuple[list[TrustedBaselineBundle], list[str]]:
-    """Load trusted baseline bundle(s) from explicit file/env or local Git (`HEAD` + merge-base).
+    """Load trusted baseline bundle(s) with Git history precedence over workspace files.
 
-    Never silently swallows parse failures with `except Exception: continue`.
+    When `.git` is present, never auto-discovers `.evolith_trusted_baseline.json` from inside
+    `project_root` (preventing workspace shadowing); always loads from Git, and if an explicit
+    `baseline_path` was ALSO passed, verifies BOTH Git and `baseline_path`.
     """
     violations: list[str] = []
     env_root_raw = os.environ.get("EVOLITH_TRUSTED_BASELINE_ROOT", "").strip()
@@ -2046,70 +3046,83 @@ def load_raw_historical_baseline_snapshots(
     )
     must_have_baseline = require_trusted_baseline or env_require
 
-    resolved_path = baseline_path
-    if resolved_path is None:
-        env_path = os.environ.get("EVOLITH_TRUSTED_BASELINE_PATH", "").strip() if env_applies_to_root else ""
-        if env_path:
-            resolved_path = Path(env_path)
-        else:
-            default_bundle = project_root / TRUSTED_BASELINE_BUNDLE_FILENAME
-            if default_bundle.is_file():
-                resolved_path = default_bundle
-
-    if resolved_path is not None:
-        if not resolved_path.is_file():
-            violations.append(
-                f"[Evolith-KDG-12-BASELINE] Trusted baseline bundle `{resolved_path}` does not exist | "
-                "cannot verify append-only historical lineage without trusted baseline | "
-                "Fix: generate `.evolith_trusted_baseline.json` via `scripts/ci_linux.sh`."
-            )
-            return [], violations
-        try:
-            bundle = TrustedBaselineBundle.model_validate_json(
-                resolved_path.read_text(encoding="utf-8")
-            )
-            return [bundle], []
-        except Exception as exc:
-            violations.append(
-                f"[Evolith-KDG-12-BASELINE] Invalid trusted baseline bundle `{resolved_path}`: {exc}"
-            )
-            return [], violations
+    eff_baseline_ref = (
+        baseline_ref
+        or (os.environ.get("EVOLITH_BASELINE_GIT_REF", "").strip() if env_applies_to_root else "")
+        or "origin/main"
+    )
 
     if _git_is_repo_root(project_root):
         bundles: list[TrustedBaselineBundle] = []
-        refs: list[str] = ["HEAD"]
-        mb_proc = subprocess.run(
-            ["git", "-C", str(project_root), "merge-base", "HEAD", "origin/main"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        head_proc = subprocess.run(
-            ["git", "-C", str(project_root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        if mb_proc.returncode == 0 and head_proc.returncode == 0:
-            mb_sha = mb_proc.stdout.strip()
-            head_sha = head_proc.stdout.strip()
-            if mb_sha and mb_sha != head_sha:
-                refs.append(mb_sha)
-        for ref in refs:
-            try:
-                bundles.append(export_trusted_baseline_bundle(project_root, baseline_ref=ref))
-            except Exception as exc:
-                violations.append(str(exc))
+        if must_have_baseline:
+            if _is_head_self_ref(eff_baseline_ref):
+                violations.append(
+                    f"[Evolith-KDG-12-BASELINE] Refusing to use `{eff_baseline_ref}` self-comparison "
+                    "when `require_trusted_baseline=True` | "
+                    "Fix: set `--baseline-ref origin/main`."
+                )
+            else:
+                try:
+                    bundles.append(
+                        export_trusted_baseline_bundle(
+                            project_root,
+                            baseline_ref=eff_baseline_ref,
+                            require_trusted_baseline=True,
+                        )
+                    )
+                except Exception as exc:
+                    violations.append(str(exc))
+        else:
+            refs: list[str] = []
+            mb_proc = subprocess.run(
+                ["git", "-C", str(project_root), "merge-base", "HEAD", eff_baseline_ref],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+                refs.append(mb_proc.stdout.strip())
+            else:
+                refs.append("HEAD")
+            for ref in refs:
+                try:
+                    bundles.append(export_trusted_baseline_bundle(project_root, baseline_ref=ref))
+                except Exception as exc:
+                    violations.append(str(exc))
+
+        if baseline_path is not None:
+            file_bundle, file_errs = _load_bundle_file(
+                baseline_path, must_have_baseline=must_have_baseline
+            )
+            violations.extend(file_errs)
+            if file_bundle is not None:
+                bundles.append(file_bundle)
         return bundles, violations
+
+    resolved_path = baseline_path
+    if resolved_path is None:
+        env_path = (
+            os.environ.get("EVOLITH_TRUSTED_BASELINE_PATH", "").strip()
+            if env_applies_to_root
+            else ""
+        )
+        if env_path:
+            resolved_path = Path(env_path)
+
+    if resolved_path is not None:
+        file_bundle, file_errs = _load_bundle_file(
+            resolved_path, must_have_baseline=must_have_baseline
+        )
+        violations.extend(file_errs)
+        return ([file_bundle] if file_bundle is not None else []), violations
 
     if must_have_baseline:
         violations.append(
             "[Evolith-KDG-12-BASELINE] Missing trusted baseline: neither local `.git` repository nor "
             "`EVOLITH_TRUSTED_BASELINE_PATH` bundle is available while `require_trusted_baseline=True` | "
             "remote CI workspaces stripped of `.git` cannot detect historical deletions or reorderings without a trusted baseline | "
-            "Fix: export `.evolith_trusted_baseline.json` before `rsync` or pass `--baseline-ref` to `./scripts/ci_linux.sh`."
+            "Fix: export trusted baseline bundle before `rsync` or pass `--baseline-ref origin/main` to `./scripts/ci_linux.sh`."
         )
     return [], violations
 
@@ -2123,8 +3136,9 @@ def verify_pack_against_trusted_baseline(
     current_min_archived_runs: int,
     current_ledger: PromotionLedger | None,
     current_ledger_lines: Sequence[str],
+    current_abba_manifests_raw: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Verify exact prefix order, immutability, predecessor lineage, AB/BA metadata, and ledger append-only prefix."""
+    """Verify exact prefix order, immutability, predecessor lineage, AB/BA manifests, and ledger append-only prefix."""
     violations: list[str] = []
     ref_tag = baseline_ref[:12]
 
@@ -2143,7 +3157,6 @@ def verify_pack_against_trusted_baseline(
             )
             return violations
 
-        # Detect unmigrated legacy pre-Wave-28 incumbent (e.g., Wave 24A marked is_incumbent=True)
         legacy_inc_rows = [
             row
             for row in base_runs_raw
@@ -2238,9 +3251,54 @@ def verify_pack_against_trusted_baseline(
                     f"Fix: restore `previous_incumbent_run_key={old_prev!r}` on `{rk}`."
                 )
 
+    if baseline_snap.abba_manifests_raw:
+        cur_manifests = current_abba_manifests_raw or {}
+        for fname, base_text in sorted(baseline_snap.abba_manifests_raw.items()):
+            cur_text = cur_manifests.get(fname)
+            if cur_text is None:
+                violations.append(
+                    f"[Evolith-KDG-14] {pack_name} (vs baseline `{ref_tag}`): pre-registered AB/BA "
+                    f"manifest `experiments/{fname}` was deleted"
+                )
+                continue
+            try:
+                base_obj = json.loads(base_text)
+                cur_obj = json.loads(cur_text)
+            except Exception as exc:
+                violations.append(
+                    f"[Evolith-KDG-14] {pack_name} (vs baseline `{ref_tag}`): malformed AB/BA manifest "
+                    f"`experiments/{fname}` ({exc})"
+                )
+                continue
+            for mfield in (
+                "experiment_id",
+                "abba_group_id",
+                "protocol",
+                "precision_track",
+                "execution_order",
+                "legs",
+                "baseline_config_fingerprint",
+                "candidate_config_fingerprint",
+                "hardware_target",
+                "model_id",
+                "suite_id",
+                "preregistered_at_utc",
+                "registration_sha256",
+            ):
+                if mfield in base_obj and cur_obj.get(mfield) != base_obj.get(mfield):
+                    violations.append(
+                        f"[Evolith-KDG-14] {pack_name} (vs baseline `{ref_tag}`): pre-registered AB/BA "
+                        f"manifest `experiments/{fname}` mutated immutable field `{mfield}` | "
+                        "retroactive mutation of AB/BA manifests is forbidden | "
+                        f"Fix: restore original `experiments/{fname}`."
+                    )
+
     if baseline_snap.ledger_lines:
         base_n = len(baseline_snap.ledger_lines)
-        if len(current_ledger_lines) < base_n or tuple(current_ledger_lines[:base_n]) != baseline_snap.ledger_lines:
+        if (
+            len(current_ledger_lines) < base_n
+            or tuple(current_ledger_lines[:base_n]) != baseline_snap.ledger_lines
+        ):
             violations.append(
                 f"[Evolith-Ledger-01] {pack_name} (vs baseline `{ref_tag}`): `ledger/promotions.jsonl` "
                 "violated append-only prefix equality | "

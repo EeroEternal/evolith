@@ -41,7 +41,7 @@ BASELINE_REF="origin/main"
 REQUIRE_TRUSTED_BASELINE=0
 VERIFY_RECEIPTS=1
 VERIFY_PROMOTION_LEDGER=1
-BASELINE_BUNDLE_FILE="$ROOT_DIR/.evolith_trusted_baseline.json"
+BASELINE_BUNDLE_FILE=""
 
 usage() {
   cat <<'EOF'
@@ -53,7 +53,7 @@ Options:
   --port <port>               SSH port (default: 22, or EVOLITH_CI_PORT)
   --dir <remote_dir>          Remote workspace directory (default: evolith-ci, or EVOLITH_CI_DIR)
   --ssh-opts <opts>           Extra ssh options (default: "-o BatchMode=yes", or EVOLITH_CI_SSH_OPTS)
-  --baseline-ref <ref>        Git ref for trusted baseline bundle (default: origin/main, fallback HEAD)
+  --baseline-ref <ref>        Git ref for trusted baseline bundle (default: origin/main; no HEAD fallback)
   --require-trusted-baseline  Fail CI if trusted baseline verification cannot load a valid baseline
   --verify-receipts           Verify SHA-256 and raw receipt parity for all archived runs (default: on)
   --verify-promotion-ledger   Verify promotion ledger & read-only benchmark_priors rebuild (default: on)
@@ -126,7 +126,9 @@ while [ $# -gt 0 ]; do
 done
 
 cleanup_baseline_bundle() {
-  rm -f "$BASELINE_BUNDLE_FILE"
+  if [ -n "$BASELINE_BUNDLE_FILE" ] && [ -f "$BASELINE_BUNDLE_FILE" ]; then
+    rm -f "$BASELINE_BUNDLE_FILE"
+  fi
 }
 trap cleanup_baseline_bundle EXIT
 
@@ -137,13 +139,19 @@ export_local_trusted_baseline() {
   if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
     py_bin="$ROOT_DIR/.venv/bin/python"
   fi
-  "$py_bin" - "$ROOT_DIR" "$ref" "$out_file" <<'PY'
+  "$py_bin" - "$ROOT_DIR" "$ref" "$out_file" "$REQUIRE_TRUSTED_BASELINE" <<'PY'
 import hashlib, json, subprocess, sys
 from pathlib import Path
 
 repo = Path(sys.argv[1]).resolve()
 req_ref = sys.argv[2]
 out_path = Path(sys.argv[3])
+require_trusted = sys.argv[4] == "1"
+
+if require_trusted and req_ref.strip() in {"HEAD", "@"}:
+    raise SystemExit(
+        f"[Evolith-KDG-12-BASELINE] Refusing `{req_ref}` self-comparison under --require-trusted-baseline"
+    )
 
 def canon_sha(obj) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -152,13 +160,15 @@ def git_show(sha: str, rel: str):
     p = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{rel}"], capture_output=True, check=False)
     return p.stdout if p.returncode == 0 else None
 
+def git_ls_tree(sha: str, rel_dir: str):
+    p = subprocess.run(["git", "-C", str(repo), "ls-tree", "--name-only", sha, f"{rel_dir}/"], capture_output=True, text=True, check=False)
+    return sorted(ln.strip() for ln in p.stdout.splitlines() if ln.strip()) if p.returncode == 0 else []
+
 rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{req_ref}^{{commit}}"], capture_output=True, text=True, check=False)
-used_ref = req_ref
-if rev.returncode != 0 and req_ref == "origin/main":
-    rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"], capture_output=True, text=True, check=False)
-    used_ref = "HEAD"
 if rev.returncode != 0:
-    raise SystemExit(f"Error: could not resolve git baseline ref `{req_ref}`")
+    raise SystemExit(
+        f"[Evolith-KDG-12-BASELINE] Refusing to fall back to HEAD self-comparison when trusted baseline ref `{req_ref}` is unavailable"
+    )
 commit_sha = rev.stdout.strip()
 
 pack_names = {"ascend_950pr"}
@@ -174,7 +184,14 @@ for pname in sorted(pack_names):
     p_bytes = git_show(commit_sha, f"{base}/benchmark_priors.json")
     r_bytes = git_show(commit_sha, f"{base}/experiments/runs_registry.json")
     l_bytes = git_show(commit_sha, f"{base}/ledger/promotions.jsonl")
-    if p_bytes is None and r_bytes is None and l_bytes is None:
+    abba_raw = {}
+    for rel_path in git_ls_tree(commit_sha, f"{base}/experiments"):
+        fname = Path(rel_path).name
+        if fname.endswith("_abba.json"):
+            mb = git_show(commit_sha, rel_path)
+            if mb is not None:
+                abba_raw[fname] = mb.decode("utf-8")
+    if p_bytes is None and r_bytes is None and l_bytes is None and not abba_raw:
         continue
     snap = {
         "pack_name": pname,
@@ -182,6 +199,7 @@ for pname in sorted(pack_names):
         "benchmark_priors_sha256": hashlib.sha256(p_bytes).hexdigest() if p_bytes is not None else None,
         "runs_registry_raw": json.loads(r_bytes.decode("utf-8")) if r_bytes is not None else None,
         "runs_registry_sha256": hashlib.sha256(r_bytes).hexdigest() if r_bytes is not None else None,
+        "abba_manifests_raw": abba_raw,
         "ledger_lines": [ln.strip() for ln in l_bytes.decode("utf-8").splitlines() if ln.strip()] if l_bytes is not None else [],
         "ledger_sha256": hashlib.sha256(l_bytes).hexdigest() if l_bytes is not None else None,
     }
@@ -190,7 +208,7 @@ for pname in sorted(pack_names):
 
 bundle = {
     "schema_version": "evolith.trusted_baseline.v1",
-    "baseline_ref": used_ref,
+    "baseline_ref": req_ref,
     "commit_sha": commit_sha,
     "packs": packs,
 }
@@ -246,8 +264,10 @@ run_ci_steps() {
   cd "$work_dir"
 
   sync_venv_if_needed
+  BASELINE_BUNDLE_FILE="$(mktemp "${TMPDIR:-/tmp}/evolith_ci_baseline.XXXXXX.json")"
   export EVOLITH_TRUSTED_BASELINE_PATH="$BASELINE_BUNDLE_FILE"
   export EVOLITH_TRUSTED_BASELINE_ROOT="$PWD"
+  export EVOLITH_BASELINE_GIT_REF="$BASELINE_REF"
   export EVOLITH_REQUIRE_TRUSTED_BASELINE="1"
 
   run_step "export trusted baseline ($BASELINE_REF)" export_local_trusted_baseline "$BASELINE_REF" "$BASELINE_BUNDLE_FILE"
@@ -296,6 +316,7 @@ if [ "$FORCE_LOCAL" -eq 1 ] || [ -z "$REMOTE_HOST" ]; then
   exit 0
 fi
 
+BASELINE_BUNDLE_FILE="$(mktemp "${TMPDIR:-/tmp}/evolith_ci_baseline.XXXXXX.json")"
 export_local_trusted_baseline "$BASELINE_REF" "$BASELINE_BUNDLE_FILE"
 
 if [ "$QUIET_MODE" -eq 0 ]; then
@@ -320,8 +341,11 @@ rsync -az --delete \
   --exclude '/cache/' \
   --exclude '/.worktrees/' \
   --exclude '/.ci_linux.env' \
+  --exclude '/.evolith_trusted_baseline.json' \
   -e "ssh -p $REMOTE_PORT $SSH_OPTS" \
   "$ROOT_DIR/" "$REMOTE_HOST:$REMOTE_DIR/"
+rsync -az -e "ssh -p $REMOTE_PORT $SSH_OPTS" \
+  "$BASELINE_BUNDLE_FILE" "$REMOTE_HOST:$REMOTE_DIR/.evolith_trusted_baseline.json"
 
 if [ "$QUIET_MODE" -eq 0 ]; then
   echo "==> Running Linux knowledge + ruff + pytest CI on $REMOTE_HOST"

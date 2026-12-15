@@ -12,8 +12,8 @@
   "model": "deepseek-ai/DeepSeek-V4.1-Flash",
   "evalith_suite": "dsv41_ascend_950pr_h2h",
   "min_archived_runs": 45,
-  "generated_from_ledger_head_sha256": "e740d5d03114332f3b8306b6ba78c86bf6be21fcd6e42e90a417eff152273d52",
-  "history_seal_sha256": "81bc841ac3c6149c0c3f7b263be7cb91a0bd0571c19576af5a10973b7fc1ab2a",
+  "generated_from_ledger_head_sha256": "1b9110107286d16ae328a69f263fcc8ae24522891cd363d6ed44629943b10d27",
+  "history_seal_sha256": "606d753524794c58f60bcd24d74611220b5618a486a9629745270ca82e8f7293",
   "runs": [
     {
       "run_key": "zstep_wave16_dprs_tpar",

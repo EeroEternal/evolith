@@ -25,7 +25,19 @@
       "l32k_apc90"
     ],
     "min_l32k_apc90_input_tokens": 24000.0,
-    "min_l32k_apc90_cache_hit_rate": 0.5
+    "min_l32k_apc90_cache_hit_rate": 0.5,
+    "tp_size": 8,
+    "evalith_version": "0.4.0",
+    "required_scenario_ids": [
+      "b1_128_256",
+      "c10_128_256",
+      "c32_128_256",
+      "c64_128_256",
+      "l4k_4096_256_c4",
+      "l32k_32768_256_apc90_c2"
+    ],
+    "min_gate_cases": 7,
+    "min_external_gate_cases": 4
   },
   "min_archived_runs": 45,
   "runs": [

@@ -353,7 +353,9 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         evaluate_fact_freshness,
     )
     from evolith.core.knowledge_packs import (
+        BenchmarkPriorRun,
         HardwareBenchmarkPriors,
+        compute_priors_history_seal,
         export_facts_to_knowledge_pack,
         load_knowledge_pack_benchmark_priors,
         load_knowledge_pack_facts,
@@ -504,9 +506,18 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     with pytest.raises(ValueError, match="Evolith-KDG-12"):
         HardwareBenchmarkPriors.model_validate(rejected_27f_raw)
 
+    def _reseal_priors_doc(doc: dict) -> dict:
+        run_objs = [BenchmarkPriorRun.model_validate(r) for r in doc["runs"]]
+        doc["history_seal_sha256"] = compute_priors_history_seal(
+            gpu_arch=doc["gpu_arch"],
+            evalith_suite=doc["evalith_suite"],
+            ledger_head_sha256=doc["generated_from_ledger_head_sha256"],
+            runs=run_objs,
+        )
+        return doc
+
     # [Evolith-KDG-12]: TPS-only incumbent row (missing *_ttft_ms / *_tpot_ms) must NOT pass schema guard
     tps_only_raw = priors_tuple[0].model_dump(mode="json")
-    tps_only_raw["history_seal_sha256"] = None
     for row in tps_only_raw["runs"]:
         row["is_incumbent"] = False
     tps_only_raw["runs"].append(
@@ -529,28 +540,29 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
             },
         }
     )
+    _reseal_priors_doc(tps_only_raw)
     with pytest.raises(ValueError, match="Evolith-KDG-12"):
         HardwareBenchmarkPriors.model_validate(tps_only_raw)
 
     # [Evolith-KDG-12]: Forking around existing recorded lineage nodes fails [Evolith-KDG-12]
     weak_base_bypass = priors_tuple[0].model_dump(mode="json")
-    weak_base_bypass["history_seal_sha256"] = None
     for row in weak_base_bypass["runs"]:
         row["is_incumbent"] = row["run_key"] == "zstep_wave25b_t384_pfgraph168_rep1"
         if row["is_incumbent"]:
             row["approval_state"] = "SINGLE_RUN_ACCEPTED"
             row["previous_incumbent_run_key"] = "zstep_wave16_dprs_tpar"
+    _reseal_priors_doc(weak_base_bypass)
     with pytest.raises(ValueError, match="Evolith-KDG-12"):
         HardwareBenchmarkPriors.model_validate(weak_base_bypass)
 
     # [P1-2 Tamper Attack (a)]: Deleting a historical failed trial fails BOTH min_archived_runs AND verify_benchmark_priors_promotion
     truncated_raw = priors_tuple[0].model_dump(mode="json")
-    truncated_raw["history_seal_sha256"] = None
     truncated_raw["runs"] = [
         r
         for r in truncated_raw["runs"]
         if r["run_key"] != "zstep_wave27b_predrain_candidate_stalled"
     ]
+    _reseal_priors_doc(truncated_raw)
     with pytest.raises(ValueError, match="Evolith-KDG-11"):
         HardwareBenchmarkPriors.model_validate(truncated_raw)
     truncated_raw["min_archived_runs"] = len(truncated_raw["runs"])
@@ -560,9 +572,9 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
 
     # [P1-2 Tamper Attack (b)]: Clearing all is_incumbent=False flags must fail [Evolith-KDG-12]
     no_inc_raw = priors_tuple[0].model_dump(mode="json")
-    no_inc_raw["history_seal_sha256"] = None
     for row in no_inc_raw["runs"]:
         row["is_incumbent"] = False
+    _reseal_priors_doc(no_inc_raw)
     with pytest.raises(ValueError, match="Evolith-KDG-12"):
         HardwareBenchmarkPriors.model_validate(no_inc_raw)
 
@@ -594,7 +606,6 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
 
     # (a3) Replacing a deleted failed trial with a new run (keeping count==45) STILL fails via git HEAD!
     swapped_raw = priors_tuple[0].model_dump(mode="json")
-    swapped_raw["history_seal_sha256"] = None
     swapped_raw["runs"] = [
         r for r in swapped_raw["runs"] if r["run_key"] != "zstep_wave27b_predrain_candidate_stalled"
     ] + [
@@ -608,6 +619,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
             "metrics": {"greedy_math_s": 0.05},
         }
     ]
+    _reseal_priors_doc(swapped_raw)
     (tamper_pack / "benchmark_priors.json").write_text(
         json.dumps(swapped_raw, indent=2) + "\n", encoding="utf-8"
     )
@@ -618,13 +630,12 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
 
     # (c) Edit historical TPS while keeping receipt_sha256 (first without re-sealing, then even WITH re-sealing!)
     metric_tamper = priors_tuple[0].model_dump(mode="json")
-    metric_tamper["history_seal_sha256"] = None
     for row in metric_tamper["runs"]:
         if row["run_key"] == "zstep_wave24a_async_admit_persistent_rep1":
             row["metrics"]["l4k_tps"] = 250.0
     with pytest.raises(ValueError, match="Evolith-KDG-11"):
         HardwareBenchmarkPriors.model_validate(metric_tamper)
-    # Even if attacker recomputes metrics_seal_sha256, raw receipt + read-only rebuild + git HEAD all reject it!
+    # Even if attacker recomputes metrics_seal_sha256 and history_seal_sha256, raw receipt + read-only rebuild + git HEAD all reject it!
     for row in metric_tamper["runs"]:
         if row["run_key"] == "zstep_wave24a_async_admit_persistent_rep1":
             row["metrics_seal_sha256"] = compute_prior_run_metrics_seal(
@@ -635,6 +646,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
                 gates_passed=row["gates_passed"],
                 metrics=row["metrics"],
             )
+    _reseal_priors_doc(metric_tamper)
     (tamper_pack / "benchmark_priors.json").write_text(
         json.dumps(metric_tamper, indent=2) + "\n", encoding="utf-8"
     )
@@ -644,7 +656,6 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
 
     # (d) Tamper metrics (keeping receipt_sha256 and re-sealing metrics_seal_sha256) to falsely promote Wave 27F B2
     inflate_cand = priors_tuple[0].model_dump(mode="json")
-    inflate_cand["history_seal_sha256"] = None
     for row in inflate_cand["runs"]:
         if row["run_key"] == "zstep_wave26b_abba_b1_candidate":
             row["is_incumbent"] = False
@@ -664,6 +675,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
                 gates_passed=row["gates_passed"],
                 metrics=row["metrics"],
             )
+    _reseal_priors_doc(inflate_cand)
     (tamper_pack / "benchmark_priors.json").write_text(
         json.dumps(inflate_cand, indent=2) + "\n", encoding="utf-8"
     )
@@ -701,15 +713,17 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     w26b1_row["is_incumbent"] = True
     w26b1_row["approval_state"] = "SINGLE_RUN_ACCEPTED"
     w26b1_row["previous_incumbent_run_key"] = w24a_row["run_key"]
-    soften_doc = {
-        **{
-            k: v
-            for k, v in priors_tuple[0].model_dump(mode="json").items()
-            if k not in ("runs", "min_archived_runs", "history_seal_sha256")
-        },
-        "min_archived_runs": 2,
-        "runs": [w24a_row, w26b1_row],
-    }
+    soften_doc = _reseal_priors_doc(
+        {
+            **{
+                k: v
+                for k, v in priors_tuple[0].model_dump(mode="json").items()
+                if k not in ("runs", "min_archived_runs", "history_seal_sha256")
+            },
+            "min_archived_runs": 2,
+            "runs": [w24a_row, w26b1_row],
+        }
+    )
     HardwareBenchmarkPriors.model_validate(soften_doc)
     (soften_pack / "benchmark_priors.json").write_text(
         json.dumps(soften_doc, indent=2) + "\n", encoding="utf-8"
@@ -805,7 +819,12 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     # P1-3 case 4: valid raw-receipt AB/BA quartet that beats weak A1/A2 legs but FAILS against the active incumbent
     # AND positive case: valid raw-receipt AB/BA quartet where B1 & B2 beat both A1/A2 AND the active incumbent!
     import hashlib
+    from evolith.core.evalith_receipt import EvalithReceiptV1
     from evolith.core.knowledge_packs import rebuild_benchmark_priors
+    from evolith.core.promotion_ledger import (
+        compute_abba_registration_sha256,
+        compute_canonical_receipt_config_fingerprint,
+    )
 
     synth_repo = tmp_path / "synth_abba_repo"
     synth_pack = synth_repo / "knowledge_packs" / "ascend_950pr"
@@ -815,12 +834,14 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         src_rid: str,
         dst_rid: str,
         created_at: str,
+        version_str: str,
         tps_scale: float = 1.0,
         lat_scale: float = 1.0,
-    ) -> str:
+    ) -> tuple[str, EvalithReceiptV1]:
         raw = json.loads((synth_pack / "receipts" / f"{src_rid}.json").read_text(encoding="utf-8"))
         raw["run_id"] = dst_rid
         raw["created_at_utc"] = created_at
+        raw["fingerprint"]["version"] = version_str
         for sc in raw["scenarios"]:
             sc["output_tps"] = round(float(sc["output_tps"]) * tps_scale, 2)
             sc["ttft_mean_ms"] = round(float(sc["ttft_mean_ms"]) * lat_scale, 2)
@@ -834,17 +855,67 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         out_path = synth_pack / "receipts" / f"{dst_rid}.json"
         out_bytes = (json.dumps(raw, indent=2) + "\n").encode("utf-8")
         out_path.write_bytes(out_bytes)
-        return hashlib.sha256(out_bytes).hexdigest()
+        return hashlib.sha256(out_bytes).hexdigest(), EvalithReceiptV1.model_validate_json(out_bytes)
+
+    def _write_manifest(
+        *,
+        fname: str,
+        exp_id: str,
+        group_id: str,
+        legs: dict[str, str],
+        base_rec: EvalithReceiptV1,
+        cand_rec: EvalithReceiptV1,
+        prereg_utc: str,
+        ref_inc_id: str,
+    ) -> None:
+        base_fp = compute_canonical_receipt_config_fingerprint(base_rec)
+        cand_fp = compute_canonical_receipt_config_fingerprint(cand_rec)
+        reg_sha = compute_abba_registration_sha256(
+            experiment_id=exp_id,
+            abba_group_id=group_id,
+            protocol="ABBA",
+            precision_track="lossless",
+            execution_order=("A1", "B1", "B2", "A2"),
+            baseline_config_fingerprint=base_fp,
+            candidate_config_fingerprint=cand_fp,
+            hardware_target="huawei-ascend-950pr-8x",
+            model_id="deepseek-ai/DeepSeek-V4.1-Flash",
+            suite_id="dsv41_ascend_950pr_h2h",
+            preregistered_at_utc=prereg_utc,
+        )
+        m_doc = {
+            "schema_version": "evolith.abba_manifest.v1",
+            "experiment_id": exp_id,
+            "abba_group_id": group_id,
+            "protocol": "ABBA",
+            "precision_track": "lossless",
+            "execution_order": ["A1", "B1", "B2", "A2"],
+            "legs": legs,
+            "baseline_config_fingerprint": base_fp,
+            "candidate_config_fingerprint": cand_fp,
+            "hardware_target": "huawei-ascend-950pr-8x",
+            "model_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+            "suite_id": "dsv41_ascend_950pr_h2h",
+            "preregistered_at_utc": prereg_utc,
+            "registration_sha256": reg_sha,
+            "reference_incumbent_run_id": ref_inc_id,
+            "candidate_tradeoff_note": "",
+        }
+        (synth_pack / "experiments" / fname).write_text(
+            json.dumps(m_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
 
     reg_path = synth_pack / "experiments" / "runs_registry.json"
     reg_doc = json.loads(reg_path.read_text(encoding="utf-8"))
-    for rk, rid, src_id, role, ts in (
-        ("synth_a1", "aa00000001", "921ec3203d", "A1", "2026-12-15T01:00:00+00:00"),
-        ("synth_b1", "aa00000002", "e1e7a5c9b2", "B1", "2026-12-15T01:05:00+00:00"),
-        ("synth_b2", "aa00000003", "e1e7a5c9b2", "B2", "2026-12-15T01:10:00+00:00"),
-        ("synth_a2", "aa00000004", "921ec3203d", "A2", "2026-12-15T01:15:00+00:00"),
+    weak_recs: dict[str, EvalithReceiptV1] = {}
+    for rk, rid, src_id, role, ts, ver in (
+        ("synth_a1", "aa00000001", "921ec3203d", "A1", "2026-12-15T01:00:00+00:00", "wave29_weak_a1"),
+        ("synth_b1", "aa00000002", "e1e7a5c9b2", "B1", "2026-12-15T01:05:00+00:00", "wave29_weak_b1"),
+        ("synth_b2", "aa00000003", "e1e7a5c9b2", "B2", "2026-12-15T01:10:00+00:00", "wave29_weak_b2"),
+        ("synth_a2", "aa00000004", "921ec3203d", "A2", "2026-12-15T01:15:00+00:00", "wave29_weak_a2"),
     ):
-        sha = _clone_receipt_with_scale(src_id, rid, ts)
+        sha, rec_obj = _clone_receipt_with_scale(src_id, rid, ts, ver)
+        weak_recs[role] = rec_obj
         reg_doc["runs"].append(
             {
                 "run_key": rk,
@@ -863,6 +934,16 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         )
     reg_doc["min_archived_runs"] = len(reg_doc["runs"])
     reg_path.write_text(json.dumps(reg_doc, indent=2) + "\n", encoding="utf-8")
+    _write_manifest(
+        fname="wave29_weak_abba.json",
+        exp_id="wave29-weak-abba",
+        group_id="synth_weak_abba",
+        legs={"A1": "aa00000001", "B1": "aa00000002", "B2": "aa00000003", "A2": "aa00000004"},
+        base_rec=weak_recs["A1"],
+        cand_rec=weak_recs["B1"],
+        prereg_utc="2026-12-15T00:55:00+00:00",
+        ref_inc_id="5f0e247484",
+    )
     _, r_errs = rebuild_benchmark_priors(synth_pack, check=False, rebuild_ledger=True)
     assert r_errs == [], r_errs
 
@@ -876,17 +957,21 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     export_facts_to_knowledge_pack([weak_abba_fact], synth_pack, replace_existing=True)
     weak_vs_inc_violations = verify_repository_knowledge_packs(synth_repo)
     assert any(
-        "[Evolith-KDG-14]" in v and "vs incumbent" in v for v in weak_vs_inc_violations
+        "[Evolith-KDG-14]" in v and "wave29-weak-abba" in v for v in weak_vs_inc_violations
     ), weak_vs_inc_violations
 
     # Positive AB/BA test: B1 and B2 beat both A1/A2 AND the active incumbent -> passes cleanly!
-    for rk, rid, role, ts, tps_s, lat_s in (
-        ("synth_good_a1", "bb00000001", "A1", "2026-12-15T02:00:00+00:00", 1.0, 1.0),
-        ("synth_good_b1", "bb00000002", "B1", "2026-12-15T02:05:00+00:00", 1.08, 0.95),
-        ("synth_good_b2", "bb00000003", "B2", "2026-12-15T02:10:00+00:00", 1.08, 0.95),
-        ("synth_good_a2", "bb00000004", "A2", "2026-12-15T02:15:00+00:00", 1.0, 1.0),
+    good_recs: dict[str, EvalithReceiptV1] = {}
+    for rk, rid, role, ts, ver, tps_s, lat_s in (
+        ("synth_good_a1", "bb00000001", "A1", "2026-12-15T02:00:00+00:00", "wave29_good_a1", 1.0, 1.0),
+        ("synth_good_b1", "bb00000002", "B1", "2026-12-15T02:05:00+00:00", "wave29_good_b1", 1.08, 0.95),
+        ("synth_good_b2", "bb00000003", "B2", "2026-12-15T02:10:00+00:00", "wave29_good_b2", 1.08, 0.95),
+        ("synth_good_a2", "bb00000004", "A2", "2026-12-15T02:15:00+00:00", "wave29_good_a2", 1.0, 1.0),
     ):
-        sha = _clone_receipt_with_scale("5f0e247484", rid, ts, tps_scale=tps_s, lat_scale=lat_s)
+        sha, rec_obj = _clone_receipt_with_scale(
+            "5f0e247484", rid, ts, ver, tps_scale=tps_s, lat_scale=lat_s
+        )
+        good_recs[role] = rec_obj
         reg_doc["runs"].append(
             {
                 "run_key": rk,
@@ -905,6 +990,16 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         )
     reg_doc["min_archived_runs"] = len(reg_doc["runs"])
     reg_path.write_text(json.dumps(reg_doc, indent=2) + "\n", encoding="utf-8")
+    _write_manifest(
+        fname="wave29_good_abba.json",
+        exp_id="wave29-good-abba",
+        group_id="synth_good_abba",
+        legs={"A1": "bb00000001", "B1": "bb00000002", "B2": "bb00000003", "A2": "bb00000004"},
+        base_rec=good_recs["A1"],
+        cand_rec=good_recs["B1"],
+        prereg_utc="2026-12-15T01:55:00+00:00",
+        ref_inc_id="5f0e247484",
+    )
     _, r_errs2 = rebuild_benchmark_priors(synth_pack, check=False, rebuild_ledger=True)
     assert r_errs2 == [], r_errs2
 
@@ -936,6 +1031,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
             assert len(injected_ids) >= 14
             assert "[Verified Single-Run Hardware Benchmark Priors" in ring_text
             assert f"run_id={incumbent.run_id}" in ring_text
+            assert "run_id=d83c366207" in ring_text
 
     guards_950 = load_knowledge_pack_guards(repo_root, hardware_arch="ascend_950pr")
     rule_ids = {g.rule_id for g in guards_950}
