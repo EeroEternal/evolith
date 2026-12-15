@@ -214,43 +214,24 @@ BUILTIN_BENCHMARK_PROFILES: dict[str, BenchmarkProfile] = {
             "TASK_QUEUE_ENABLE": "1",
         },
     ),
-    "bw1000-qwen4-mtp": BenchmarkProfile(
-        profile_id="bw1000-qwen4-mtp",
-        description="8x Hygon DCU BW1000_H (gfx936, HSW) Qwen4-35B-A3B MTP-3 serving ladder",
-        screen_tiers="in512_c1:1:8:512:64;in512_c16:16:32:512:64",
+    "bw1000-qwen4": BenchmarkProfile(
+        profile_id="bw1000-qwen4",
+        description="8x Hygon DCU BW1000_H (gfx936, HSW) Qwen4-35B-A3B BF16 serving ladder",
+        screen_tiers="in128_c1:1:4:128:64;in512_c8:8:16:512:64",
         verify_tiers=(
-            "in512_c1:1:8:512:128;in512_c8:8:24:512:128;"
-            "in512_c32:32:64:512:128;ctx8k_c4:4:8:8192:128"
+            "in128_c1:1:4:128:128;in512_c1:1:4:512:128;in512_c8:8:16:512:128;"
+            "in512_c32:32:32:512:128;in512_c64:64:64:512:128;in2560_c1:1:4:2560:128"
         ),
-        regime_phase="speculative",
+        regime_phase="decode",
         num_kv_pages=4096,
         max_pages_per_seq=512,
         env_overrides={
             "ZSTEP_BACKEND": "dcu",
-            "ZSTEP_SPEC_METHOD": "mtp",
-            "ZSTEP_NUM_SPEC_TOKENS": "3",
+            "ZSTEP_SPEC_METHOD": "none",
+            "ZSTEP_NUM_SPEC_TOKENS": "0",
             "ZSTEP_DCU_AR_ALGO": "hsw_piecewise",
             "ZSTEP_DCU_SKINNY_GEMV_MAX_M": "8",
-            "ZSTEP_DCU_FP8_DEQUANT_MODE": "lds_lut_dequant",
-        },
-    ),
-    "bw1000-dsv41-k5": BenchmarkProfile(
-        profile_id="bw1000-dsv41-k5",
-        description="8x Hygon DCU BW1000_H (gfx936, HSW) DeepSeek-V4.1-Flash DSpark K=5 ladder",
-        screen_tiers="b1:1:4:128:100;c16:16:32:128:100",
-        verify_tiers=(
-            "b1:1:4:128:100;c8:8:24:128:100;c32:32:64:128:100;l4k:4:8:4096:100"
-        ),
-        regime_phase="speculative",
-        num_kv_pages=2560,
-        max_pages_per_seq=256,
-        env_overrides={
-            "ZSTEP_BACKEND": "dcu",
-            "ZSTEP_SPEC_METHOD": "dspark",
-            "ZSTEP_NUM_SPEC_TOKENS": "5",
-            "ZSTEP_DCU_AR_ALGO": "hsw_piecewise",
-            "ZSTEP_DCU_SKINNY_GEMV_MAX_M": "8",
-            "ZSTEP_DCU_FP8_DEQUANT_MODE": "lds_lut_dequant",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
         },
     ),
 }
@@ -279,6 +260,7 @@ class ZStepDeploymentProfile(BaseModel):
         "hccs_16die",
         "hccs_8npu",
         "hsw_all2all",
+        "unknown",
     ] = "pcie_pxb_dual_numa"
     kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120"
     overlay_script: str = "scripts/prepare_sm120_overlay.sh"
@@ -925,8 +907,13 @@ def infer_dcu_hardware_profile_from_probe(
     world_size = len(set(hcu_ids))
     eff_dp = dp_size if (dp_size >= 1 and world_size % dp_size == 0) else 1
     tp_size = world_size // eff_dp
-    has_hsw = "HSW" in hy_smi_topo_output or not hy_smi_topo_output.strip()
-    interconnect: Literal["hsw_all2all", "pcie_sys"] = "hsw_all2all" if has_hsw else "pcie_sys"
+    topo_clean = hy_smi_topo_output.strip()
+    if not topo_clean:
+        interconnect: Literal["hsw_all2all", "pcie_sys", "unknown"] = "unknown"
+    elif "HSW" in topo_clean:
+        interconnect = "hsw_all2all"
+    else:
+        interconnect = "pcie_sys"
     topo_tag = f"dp{eff_dp}tp{tp_size}" if eff_dp > 1 else f"tp{tp_size}"
 
     return ZStepDeploymentProfile(

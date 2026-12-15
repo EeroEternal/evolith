@@ -10,7 +10,7 @@
   },
   "nebula": {
     "engine_type": "zstep",
-    "speculative_method": "mtp",
-    "num_speculative_tokens": 3
+    "speculative_method": "none",
+    "num_speculative_tokens": 0
   }
 }

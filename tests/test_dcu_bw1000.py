@@ -14,6 +14,8 @@ from evolith.core.knowledge_packs import (
 from evolith.hardware import get_accelerator, resolve_accelerator_by_arch
 from evolith.hardware.skill_packs import resolve_skill_pack
 from evolith.targets import load_profile
+from evolith.targets.export_nebula import export_profile_for_nebula
+from evolith.targets.zstep.dcu import DcuBW1000Policy
 from evolith.zstep.hardware import (
     BUILTIN_BENCHMARK_PROFILES,
     BUILTIN_HARDWARE_PROFILES,
@@ -61,22 +63,43 @@ def test_bw1000_knowledge_pack_loads_and_validates() -> None:
     assert "DG-BW1000-HIPBLAS-BATCHED-VS-STRIDED-01" in rule_ids
 
 
-def test_bw1000_profiles_and_hy_smi_probe_parser() -> None:
-    assert "bw1000-qwen4-mtp" in BUILTIN_BENCHMARK_PROFILES
-    assert "bw1000-dsv41-k5" in BUILTIN_BENCHMARK_PROFILES
+def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -> None:
+    assert "bw1000-qwen4" in BUILTIN_BENCHMARK_PROFILES
+    assert "bw1000-qwen4-mtp" not in BUILTIN_BENCHMARK_PROFILES
+    assert "bw1000-dsv41-k5" not in BUILTIN_BENCHMARK_PROFILES
+    assert BUILTIN_BENCHMARK_PROFILES["bw1000-qwen4"].env_overrides["ZSTEP_SPEC_METHOD"] == "none"
     assert "bw1000-8xhcu-tp8" in BUILTIN_HARDWARE_PROFILES
 
     for fname, expected_family in (
         ("dcu_bw1000_qwen4_zstep.json", "qwen4_moe"),
-        ("dcu_bw1000_dsv41_zstep.json", "deepseek_v41"),
+        ("dcu_bw1000_qwen35_zstep.json", "qwen35_dense"),
     ):
-        payload = json.loads((REPO_ROOT / "profiles" / fname).read_text(encoding="utf-8"))
+        prof_path = REPO_ROOT / "profiles" / fname
+        payload = json.loads(prof_path.read_text(encoding="utf-8"))
         assert payload["hardware"] == "hygon_dcu_bw1000"
         assert payload["model_family"] == expected_family
         assert payload["docker"]["backend"] == "dcu"
-        loaded = load_profile(REPO_ROOT / "profiles" / fname)
+        assert payload["nebula"]["speculative_method"] == "none"
+        assert payload["nebula"]["num_speculative_tokens"] == 0
+        loaded = load_profile(prof_path)
         assert loaded.target.hardware == "hygon_dcu_bw1000"
         assert loaded.target.model_family == expected_family
+
+        out_dir = tmp_path / expected_family
+        res = export_profile_for_nebula(
+            prof_path,
+            image="zstep-dcu-bw1000:dtk2610-py3.12",
+            model_uid=f"test-{expected_family}",
+            model_dir="/model",
+            output_dir=out_dir,
+            repo_root=REPO_ROOT,
+        )
+        manifest = json.loads(Path(res["nebula_deployment"]).read_text(encoding="utf-8"))
+        assert manifest["env"]["ZSTEP_BACKEND"] == "dcu"
+        assert manifest["env"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
+        assert "--no-enable-prefix-caching" in manifest["extra_args"]
+        assert "--enable-prefix-caching" not in manifest["extra_args"]
+        assert "--speculative-method" not in manifest["extra_args"]
 
     sample_hy_smi = "\n".join(
         [
@@ -101,7 +124,21 @@ def test_bw1000_profiles_and_hy_smi_probe_parser() -> None:
     assert prof.world_size == 8
     assert prof.vram_per_gpu_mib == 65520
     assert prof.interconnect == "hsw_all2all"
-    from evolith.targets.zstep.dcu import DcuBW1000Policy
+
+    # Fail-stop: empty topology output must never silently assume HSW full-mesh interconnect.
+    prof_unknown = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output="",
+    )
+    assert prof_unknown.interconnect == "unknown"
+
+    prof_pcie = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output="HCU[0]    None      SYS       SYS",
+    )
+    assert prof_pcie.interconnect == "pcie_sys"
 
     policy_env = DcuBW1000Policy().to_env()
     assert policy_env["ZSTEP_BACKEND"] == "dcu"

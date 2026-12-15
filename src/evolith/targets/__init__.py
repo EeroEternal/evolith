@@ -19,7 +19,6 @@ from evolith.targets.zstep.ascend import (
     build_ascend_a3_cpu_binding_plan,
 )
 from evolith.targets.zstep.dcu import (
-    DCU_BW1000_DSV41_TARGET,
     DCU_BW1000_QWEN35_TARGET,
     DCU_BW1000_QWEN4_TARGET,
     DcuBW1000Policy,
@@ -40,7 +39,6 @@ __all__ = [
     "Ascend910CPolicy",
     "Ascend950PRPolicy",
     "AscendDieCpuBinding",
-    "DCU_BW1000_DSV41_TARGET",
     "DCU_BW1000_QWEN35_TARGET",
     "DCU_BW1000_QWEN4_TARGET",
     "DcuBW1000Policy",

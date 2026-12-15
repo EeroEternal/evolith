@@ -94,28 +94,7 @@ DCU_BW1000_QWEN4_TARGET = register_target(
     )
 )
 
-DCU_BW1000_DSV41_TARGET = register_target(
-    TargetRegistration(
-        engine="zstep",
-        hardware="hygon_dcu_bw1000",
-        model_family="deepseek_v41",
-        supported_operator_families=(
-            "hsw_p2p_allreduce",
-            "wave64_skinny_gemv",
-            "fp8_mxfp4_lds_lut_dequant",
-            "moe_experts",
-            "mla_decode",
-            "rmsnorm_swiglu_rope",
-        ),
-        evolution_mode="source_evolution",
-        entrypoint="evolith.targets.zstep.dcu:DcuBW1000Policy",
-        supported_precision_tracks=("lossless",),
-        policy_schema="DcuBW1000Policy",
-    )
-)
-
 __all__ = [
-    "DCU_BW1000_DSV41_TARGET",
     "DCU_BW1000_QWEN35_TARGET",
     "DCU_BW1000_QWEN4_TARGET",
     "DcuBW1000Policy",
