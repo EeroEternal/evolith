@@ -1,0 +1,160 @@
+"""CLI commands for knowledge pack verification, read-only priors rebuild, and trusted baseline export."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from rich.console import Console
+import typer
+
+from evolith.core.knowledge_packs import (
+    EXPERIMENTS_DIRNAME,
+    RUNS_REGISTRY_FILENAME,
+    discover_knowledge_pack_dirs,
+    rebuild_benchmark_priors,
+    verify_repository_knowledge_packs,
+)
+from evolith.core.promotion_ledger import (
+    TRUSTED_BASELINE_BUNDLE_FILENAME,
+    export_trusted_baseline_bundle,
+)
+
+
+def register_knowledge(app: typer.Typer, console: Console) -> None:
+    knowledge_app = typer.Typer(
+        name="knowledge",
+        help="Verify knowledge packs, rebuild read-only benchmark priors, and export trusted baselines.",
+        add_completion=False,
+    )
+
+    @knowledge_app.command("rebuild")
+    def rebuild_cmd(
+        pack: str | None = typer.Option(
+            None,
+            "--pack",
+            help="Optional pack directory name (e.g. `ascend_950pr`). Defaults to all registry-backed packs.",
+        ),
+        check: bool = typer.Option(
+            False,
+            "--check",
+            help="Verify `benchmark_priors.json` matches raw receipts + promotion ledger without modifying files.",
+        ),
+        rebuild_ledger: bool = typer.Option(
+            False,
+            "--rebuild-ledger",
+            help="Rebuild `ledger/promotions.jsonl` and `verdicts/*.verdict.json` from raw receipts before rebuilding priors.",
+        ),
+        project_root: Path = typer.Option(
+            Path("."),
+            "--project-root",
+            help="Repository root containing `knowledge_packs/`.",
+        ),
+    ) -> None:
+        root = project_root.resolve()
+        pack_dirs = discover_knowledge_pack_dirs(root)
+        targets: list[Path] = []
+        for pdir in pack_dirs:
+            if pack is not None and pdir.name != pack:
+                continue
+            if (pdir / EXPERIMENTS_DIRNAME / RUNS_REGISTRY_FILENAME).is_file():
+                targets.append(pdir)
+            elif pack is not None:
+                targets.append(pdir)
+
+        if not targets:
+            console.print(f"[red]No registry-backed knowledge packs found under {root / 'knowledge_packs'}[/red]")
+            raise typer.Exit(code=1)
+
+        all_violations: list[str] = []
+        for pdir in targets:
+            priors, errs = rebuild_benchmark_priors(
+                pdir,
+                check=check,
+                rebuild_ledger=rebuild_ledger,
+            )
+            if errs:
+                all_violations.extend(errs)
+            else:
+                mode = "CHECK OK" if check else "REBUILT"
+                inc = priors.incumbent_run() if priors is not None else None
+                inc_desc = f"{inc.run_key} ({inc.approval_state.value})" if inc is not None else "none"
+                console.print(
+                    f"[green][{mode}][/green] {pdir.name}: "
+                    f"{len(priors.runs) if priors is not None else 0} runs, active baseline={inc_desc}"
+                )
+
+        if all_violations:
+            for msg in all_violations:
+                console.print(f"[red]{msg}[/red]")
+            raise typer.Exit(code=1)
+
+    @knowledge_app.command("verify")
+    def verify_cmd(
+        project_root: Path = typer.Option(
+            Path("."),
+            "--project-root",
+            help="Repository root containing `knowledge_packs/`.",
+        ),
+        baseline_path: Path | None = typer.Option(
+            None,
+            "--baseline-path",
+            help="Optional path to `.evolith_trusted_baseline.json` bundle.",
+        ),
+        require_trusted_baseline: bool = typer.Option(
+            False,
+            "--require-trusted-baseline",
+            help="Fail if neither local `.git` nor a valid trusted baseline bundle is available.",
+        ),
+        verify_receipts: bool = typer.Option(
+            True,
+            "--verify-receipts/--no-verify-receipts",
+            help="Verify SHA-256 and raw receipt parity for every archived run.",
+        ),
+        verify_ledger: bool = typer.Option(
+            True,
+            "--verify-promotion-ledger/--no-verify-promotion-ledger",
+            help="Verify hash-chained promotion ledger and read-only generated benchmark priors.",
+        ),
+    ) -> None:
+        violations = verify_repository_knowledge_packs(
+            project_root.resolve(),
+            baseline_path=baseline_path,
+            require_trusted_baseline=require_trusted_baseline,
+            verify_receipts=verify_receipts,
+            verify_ledger=verify_ledger,
+        )
+        if violations:
+            for v in violations:
+                console.print(f"[red]{v}[/red]")
+            raise typer.Exit(code=1)
+        console.print("[green][OK][/green] Repository knowledge packs, raw receipts, and promotion ledger verified.")
+
+    @knowledge_app.command("export-baseline")
+    def export_baseline_cmd(
+        baseline_ref: str = typer.Option(
+            "origin/main",
+            "--baseline-ref",
+            help="Git commit/ref to snapshot into the trusted baseline bundle.",
+        ),
+        output: Path = typer.Option(
+            Path(TRUSTED_BASELINE_BUNDLE_FILENAME),
+            "--output",
+            help="Destination path for the trusted baseline JSON bundle.",
+        ),
+        project_root: Path = typer.Option(
+            Path("."),
+            "--project-root",
+            help="Git repository root.",
+        ),
+    ) -> None:
+        bundle = export_trusted_baseline_bundle(
+            project_root.resolve(),
+            baseline_ref=baseline_ref,
+            output_path=output,
+        )
+        console.print(
+            f"[green][OK][/green] Exported trusted baseline `{bundle.baseline_ref}@{bundle.commit_sha[:10]}` "
+            f"({len(bundle.packs)} pack(s), sha={bundle.bundle_sha256[:12]}) -> {output}"
+        )
+
+    app.add_typer(knowledge_app, name="knowledge")

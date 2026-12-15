@@ -146,6 +146,16 @@ class EvalithRegressionPolicy(BaseModel):
     require_logprob_drift_pass: bool = True
     reject_telemetry_anomalies: bool = True
 
+    def canonical_sha256(self) -> str:
+        import json
+
+        raw = json.dumps(
+            self.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
 
 class EvalithScenarioDelta(BaseModel):
     scenario_id: str

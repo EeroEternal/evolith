@@ -1,0 +1,37 @@
+{
+  "abba_group_id": "ascend_950pr_wave27_abba",
+  "approval_state": "MULTI_REGIME_TRADEOFF",
+  "b1_vs_a1_status": "REJECTED",
+  "b1_vs_incumbent_status": "REJECTED",
+  "b2_vs_a2_status": "REJECTED",
+  "b2_vs_incumbent_status": "REJECTED",
+  "benchmark_contract_sha256": "906c5b51f3f9460e26f92332e7c81acda11ded0213068f7fb6e8fd09fb524788",
+  "experiment_id": "wave27-abba",
+  "leg_receipt_sha256": {
+    "A1": "17fdc4487f9a9c456c36e3ff26793e57949362e22dfa3445a54dfc64af986868",
+    "A2": "53f89a6c868ba1ffb8bd0d535aba8a87f28d572b95b6182d7eac0464222112dd",
+    "B1": "220df6dacccab11cc4405ac0a9d2e2f5bfb0abf3cf8e6f74277fc1ec5493e67d",
+    "B2": "3017c22b1eb768b97449e688c905070ec29131933a3704cacde3d200811ed855"
+  },
+  "leg_timestamps_utc": {
+    "A1": "2026-12-14T18:37:22+00:00",
+    "A2": "2026-12-14T19:29:36+00:00",
+    "B1": "2026-12-14T19:24:10+00:00",
+    "B2": "2026-12-14T19:26:53+00:00"
+  },
+  "legs": {
+    "A1": "8051a6cd9e",
+    "A2": "82d9035fa0",
+    "B1": "d37cbfe3a2",
+    "B2": "866c349b30"
+  },
+  "policy_sha256": "b249343c8632dad03ec7f93d9ece5ffb442e79b84c999e285fc17ff71f4c18a2",
+  "reasons": [
+    "B1 (`d37cbfe3a2`) vs A1 (`8051a6cd9e`)=REJECTED: c64_128_256: TPS regressed -7.27% (limit -3.0%)",
+    "B2 (`866c349b30`) vs A2 (`82d9035fa0`)=REJECTED: b1_128_256: TPS regressed -17.64% (limit -3.0%); TPOT regressed +23.27% (limit +5.0%); l32k_32768_256_apc90_c2: TPS regressed -9.34% (limit -3.0%); TPOT regressed +17.94% (limit +5.0%)",
+    "B1 (`d37cbfe3a2`) vs incumbent (`5f0e247484`)=REJECTED: b1_128_256: TPS regressed -10.61% (limit -3.0%); TPOT regressed +12.16% (limit +5.0%); c64_128_256: TPS regressed -4.79% (limit -3.0%); l32k_32768_256_apc90_c2: TPS regressed -14.00% (limit -3.0%); TPOT regressed +24.03% (limit +5.0%)",
+    "B2 (`866c349b30`) vs incumbent (`5f0e247484`)=REJECTED: b1_128_256: TPS regressed -5.23% (limit -3.0%); TPOT regressed +5.79% (limit +5.0%); l32k_32768_256_apc90_c2: TPS regressed -11.70% (limit -3.0%); TPOT regressed +17.13% (limit +5.0%)"
+  ],
+  "schema_version": "evolith.abba_verdict.v1",
+  "verdict": "REJECTED"
+}

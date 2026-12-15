@@ -87,7 +87,7 @@ Each column reports the exact single-run metrics from its standalone `evalith` r
    - Wave 25D Calibrated-Lossy FP8 KV + Dynamic SFA (`35eadd5cb2`): `768d84cad07f50724429dd0389db6448091e350031fbc0ecb2dd659a641cce5e`
    - Wave 26 AB/BA Leg A1 (`3c20a0d4af`, Wave 24A @ `e6b53a5`): `b123b63a4b32e8811da01eab1ff2b6680996d908772b9a81cedb2bf1816f09ae`
    - Wave 26A Lossless Scout (`dc4e538490`, `rows>=1` pack): `012e41ff2b4061cca074e5a4c087f39eefe5b1fd53f252412e6c4341b451fe05`
-   - **Wave 26B AB/BA Leg B1 — Active Undefeated All-Hops Lossless Incumbent (`5f0e247484`, Wave 26B @ `57467be`)**: `593e9fa9bccba417ea60529de91e5ac4e7025985efafbb26d59673e851b31440`
+   - **Wave 26B AB/BA Leg B1 — Active Single-Run Comparison Baseline (`5f0e247484`, `SINGLE_RUN_ACCEPTED`; `ABBA_VERIFIED=False`, `DEPLOYMENT_APPROVED=False`, Wave 26B @ `57467be`)**: `593e9fa9bccba417ea60529de91e5ac4e7025985efafbb26d59673e851b31440`
    - Wave 26B AB/BA Leg B2 (`d82a6e2735`, Wave 26B @ `57467be`): `e26d2a563dbb09f23c4a68f20aa0f28cbcacbe76b0b1e06d637c984741c35f0f`
    - Wave 26 AB/BA Leg A2 (`2bc3929a46`, Wave 24A @ `e6b53a5`): `39af294c989bd863d8a5e5196f8d612ccfa2bff0c650174793e6b578e63409ad`
    - Wave 26C Bucketed FP8 KV + SFA (`c05cf8099b`, `calibrated_lossy`): `c38a1a9d4432964cd6b7fc8a0a7d6d83698b6c892535e9d5aa821e74639b1375`

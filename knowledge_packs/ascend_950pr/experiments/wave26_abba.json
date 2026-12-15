@@ -1,0 +1,26 @@
+{
+  "abba_group_id": "ascend_950pr_wave26_abba",
+  "baseline_config_fingerprint": "zstep-wave24a-dp2tp4-ep8-lossless",
+  "candidate_config_fingerprint": "zstep-wave26b-dp2tp4-ep8-lossless",
+  "candidate_tradeoff_note": "",
+  "execution_order": [
+    "A1",
+    "B1",
+    "B2",
+    "A2"
+  ],
+  "experiment_id": "wave26-abba",
+  "hardware_target": "huawei-ascend-950pr-8x",
+  "legs": {
+    "A1": "3c20a0d4af",
+    "A2": "2bc3929a46",
+    "B1": "5f0e247484",
+    "B2": "d82a6e2735"
+  },
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "precision_track": "lossless",
+  "protocol": "ABBA",
+  "reference_incumbent_run_id": "b7a6da2071",
+  "schema_version": "evolith.abba_manifest.v1",
+  "suite_id": "dsv41_ascend_950pr_h2h"
+}

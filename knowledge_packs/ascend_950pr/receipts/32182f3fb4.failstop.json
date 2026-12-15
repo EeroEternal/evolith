@@ -1,0 +1,26 @@
+{
+  "engine": "zstep",
+  "extra_metrics": {
+    "greedy_factual_s": 0.07,
+    "greedy_math_s": 0.082,
+    "misaligned_concurrent_apc_passed": 0,
+    "needle_32k_cold_s": 7.738,
+    "needle_32k_warm_apc_s": 0.216,
+    "needle_4k_cold_s": 1.325,
+    "needle_4k_warm_apc_s": 0.181
+  },
+  "failed_case_ids": [
+    "misaligned_concurrent_apc"
+  ],
+  "gate_passed_cases": 6,
+  "gate_total_cases": 7,
+  "gates_passed": false,
+  "hardware": "huawei-ascend-950pr-8x",
+  "legacy_stdout_sha256": "5e92f36d924ee41f4d74ff17321ceac2bc6326093f4a3349dae897b32fa3139f",
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "reason": "Gate fail-stop aborted before scenario JSON emission: misaligned_concurrent_apc failed at max_prefill_chunk=4096 + DSpark K=5 -> K_hi=2",
+  "run_id": "32182f3fb4",
+  "run_key": "zstep_wave19c_dyn_spec_k5_b40_k2_c4096_failed",
+  "schema_version": "evolith.failstop_witness.v1",
+  "suite_id": "dsv41_ascend_950pr_h2h"
+}

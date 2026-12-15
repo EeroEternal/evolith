@@ -5,6 +5,7 @@ from rich.console import Console
 
 from evolith.cli_demo import register_demo
 from evolith.cli_evalith import register_evalith
+from evolith.cli_knowledge import register_knowledge
 from evolith.cli_ops import register_ops
 from evolith.cli_targets import register_targets
 from evolith.cli_workbench import register_workbench
@@ -20,6 +21,7 @@ console = Console()
 
 register_demo(app, console)
 register_evalith(app, console)
+register_knowledge(app, console)
 register_ops(app, console)
 register_targets(app)
 register_zstep(app, console)
