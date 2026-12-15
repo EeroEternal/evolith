@@ -180,7 +180,7 @@ def load_memory_ring_with_ids(
     # 1a. Reserve verified single-run hardware benchmark priors first so incumbent & external
     #     reference metrics are never starved as `facts.jsonl` accumulates new capsules.
     priors_reserve = (
-        min(1200, max(500, fact_budget // 4)) if fact_budget >= 600 else max(0, fact_budget - 2)
+        min(1200, max(700, fact_budget // 4)) if fact_budget >= 800 else max(0, fact_budget - 2)
     )
     priors_section = (
         render_benchmark_priors_section(

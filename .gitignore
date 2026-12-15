@@ -22,3 +22,4 @@ results/
 workloads/
 cache/
 .ci_linux.env
+.evolith_trusted_baseline.json

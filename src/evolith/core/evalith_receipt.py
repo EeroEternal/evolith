@@ -146,6 +146,16 @@ class EvalithRegressionPolicy(BaseModel):
     require_logprob_drift_pass: bool = True
     reject_telemetry_anomalies: bool = True
 
+    def canonical_sha256(self) -> str:
+        import json
+
+        raw = json.dumps(
+            self.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
 
 class EvalithScenarioDelta(BaseModel):
     scenario_id: str
@@ -220,6 +230,62 @@ def load_evalith_receipt(path: Path, *, enforce_privacy: bool = True) -> Evalith
     return EvalithReceiptV1.model_validate_json(raw)
 
 
+_POSITIVE_SCENARIO_METRIC_FIELDS: tuple[str, ...] = (
+    "output_tps",
+    "ttft_mean_ms",
+    "ttft_p50_ms",
+    "ttft_p90_ms",
+    "ttft_p99_ms",
+    "tpot_mean_ms",
+    "tpot_p90_ms",
+    "tpot_p99_ms",
+    "itl_p99_ms",
+    "wall_s",
+    "avg_input_tokens",
+)
+
+
+def _validate_scenario_numeric_and_completion(
+    sc: EvalithScenarioMetrics,
+    *,
+    min_completion_rate: float | None = None,
+) -> list[str]:
+    """Return numeric/completion integrity errors for one scenario row."""
+    errs: list[str] = []
+    for field_name in _POSITIVE_SCENARIO_METRIC_FIELDS:
+        val = float(getattr(sc, field_name))
+        if not math.isfinite(val) or val <= 0.0:
+            errs.append(f"{field_name}={val!r} must be finite and > 0.0")
+    cached_val = float(sc.avg_cached_tokens)
+    if not math.isfinite(cached_val) or cached_val < 0.0:
+        errs.append(f"avg_cached_tokens={cached_val!r} must be finite and >= 0.0")
+
+    if sc.num_requests <= 0 or sc.completed_requests < 0 or sc.completed_requests > sc.num_requests:
+        errs.append(
+            f"invalid request counts ({sc.completed_requests}/{sc.num_requests})"
+        )
+    else:
+        actual_cr = sc.completed_requests / sc.num_requests
+        if not math.isfinite(sc.completion_rate) or not math.isclose(
+            sc.completion_rate,
+            actual_cr,
+            rel_tol=0.0,
+            abs_tol=1e-6,
+        ):
+            errs.append(
+                f"completion_rate={sc.completion_rate} contradicts "
+                f"completed_requests/num_requests={actual_cr:.6f}"
+            )
+        if min_completion_rate is not None and (
+            actual_cr < min_completion_rate or sc.completion_rate < min_completion_rate
+        ):
+            errs.append(
+                f"completion_rate={actual_cr:.4f} (reported {sc.completion_rate:.4f}) "
+                f"< {min_completion_rate:.3f}"
+            )
+    return errs
+
+
 def adjudicate_evalith_receipt(
     candidate: EvalithReceiptV1,
     *,
@@ -238,10 +304,86 @@ def adjudicate_evalith_receipt(
     deltas: list[EvalithScenarioDelta] = []
     any_regression = False
 
-    if pol.require_gates_pass and not candidate.gates.passed:
+    gate_failures: list[str] = []
+    if pol.require_gates_pass:
+        if not candidate.gates.passed:
+            failed_ids = ", ".join(candidate.gates.failed_case_ids) or "gates.passed=False"
+            gate_failures.append(f"Evalith correctness/APC gate failed: {failed_ids}")
+        if candidate.gates.failed_case_ids and candidate.gates.passed:
+            gate_failures.append(
+                "Evalith gate invariant violation: gates.passed=True with non-empty "
+                f"failed_case_ids={candidate.gates.failed_case_ids}"
+            )
+        if not candidate.gates.cases:
+            gate_failures.append(
+                "Evalith gate invariant violation: gates.cases is empty (0 executed cases)"
+            )
+        else:
+            failed_cases = [c.case_id for c in candidate.gates.cases if not c.passed]
+            if failed_cases and candidate.gates.passed:
+                gate_failures.append(
+                    f"Evalith gate invariant violation: failing case(s) {failed_cases} with gates.passed=True"
+                )
+            if (
+                incumbent is not None
+                and len(incumbent.gates.cases) > 0
+                and len(candidate.gates.cases) < len(incumbent.gates.cases)
+            ):
+                gate_failures.append(
+                    f"Evalith gate coverage regression: candidate executed {len(candidate.gates.cases)} "
+                    f"gate case(s) < incumbent {len(incumbent.gates.cases)}"
+                )
+    if gate_failures:
+        reasons.extend(gate_failures)
+    effective_gates_passed = candidate.gates.passed and not gate_failures
+
+    if incumbent is not None:
+        if candidate.suite_id.strip() != incumbent.suite_id.strip():
+            any_regression = True
+            reasons.append(
+                f"Suite mismatch: candidate `{candidate.suite_id}` != incumbent `{incumbent.suite_id}`"
+            )
+        if candidate.fingerprint.model.strip() != incumbent.fingerprint.model.strip():
+            any_regression = True
+            reasons.append(
+                f"Model mismatch: candidate `{candidate.fingerprint.model}` != incumbent `{incumbent.fingerprint.model}`"
+            )
+        if candidate.fingerprint.hardware.strip() != incumbent.fingerprint.hardware.strip():
+            any_regression = True
+            reasons.append(
+                f"Hardware mismatch: candidate `{candidate.fingerprint.hardware}` != incumbent `{incumbent.fingerprint.hardware}`"
+            )
+        if candidate.fingerprint.tp_size != incumbent.fingerprint.tp_size:
+            any_regression = True
+            reasons.append(
+                f"TP size mismatch: candidate tp_size={candidate.fingerprint.tp_size} "
+                f"!= incumbent tp_size={incumbent.fingerprint.tp_size}"
+            )
+
+    if not candidate.scenarios:
+        any_regression = True
+        reasons.append("Candidate receipt contains zero scenarios.")
+
+    cand_sids = [s.scenario_id for s in candidate.scenarios]
+    if len(cand_sids) != len(set(cand_sids)):
+        any_regression = True
         reasons.append(
-            f"Evalith correctness/APC gate failed: {', '.join(candidate.gates.failed_case_ids)}"
+            f"Duplicate scenario_id(s) in candidate receipt: {cand_sids}"
         )
+
+    if incumbent is not None:
+        inc_sids = [s.scenario_id for s in incumbent.scenarios]
+        if len(inc_sids) != len(set(inc_sids)):
+            any_regression = True
+            reasons.append(f"Duplicate scenario_id(s) in incumbent receipt: {inc_sids}")
+        if set(cand_sids) != set(inc_sids):
+            any_regression = True
+            missing = sorted(set(inc_sids) - set(cand_sids))
+            extra = sorted(set(cand_sids) - set(inc_sids))
+            reasons.append(
+                f"Scenario set mismatch vs incumbent (missing={missing}, extra={extra})"
+            )
+
     logprob_failed = (
         pol.require_logprob_drift_pass
         and candidate.logprob_drift is not None
@@ -272,11 +414,10 @@ def adjudicate_evalith_receipt(
         inc_tps_pct = _pct_change(sc.output_tps, inc.output_tps if inc else None)
         comp_tps_pct = _pct_change(sc.output_tps, comp.output_tps if comp else None)
 
-        reg_reasons: list[str] = []
-        if sc.completion_rate < pol.min_completion_rate:
-            reg_reasons.append(
-                f"completion_rate={sc.completion_rate:.3f} < {pol.min_completion_rate:.3f}"
-            )
+        reg_reasons: list[str] = _validate_scenario_numeric_and_completion(
+            sc,
+            min_completion_rate=pol.min_completion_rate,
+        )
         if inc_tps_pct is not None and inc_tps_pct < -pol.max_tps_regression_pct:
             reg_reasons.append(
                 f"TPS regressed {inc_tps_pct:+.2f}% (limit -{pol.max_tps_regression_pct:.1f}%)"
@@ -355,12 +496,12 @@ def adjudicate_evalith_receipt(
         else 0.0
     )
 
-    if (pol.require_gates_pass and not candidate.gates.passed) or logprob_failed or any_regression:
+    if (pol.require_gates_pass and not effective_gates_passed) or logprob_failed or any_regression:
         status = EvalithVerdictStatus.REJECTED
     elif incumbent is None:
         status = (
             EvalithVerdictStatus.ACCEPTED
-            if candidate.gates.passed
+            if effective_gates_passed
             else EvalithVerdictStatus.REJECTED
         )
         if not reasons:
@@ -384,7 +525,7 @@ def adjudicate_evalith_receipt(
         status=status,
         geomean_gain=geomean_gain,
         weighted_tps_gain_pct=weighted_tps_gain,
-        gates_passed=candidate.gates.passed,
+        gates_passed=effective_gates_passed,
         reasons=reasons,
         cold_jit_warnings=list(candidate.cold_jit_findings),
         telemetry_anomalies=cand_anomalies,

@@ -1,0 +1,36 @@
+{
+  "abba_group_id": "ascend_950pr_wave26_abba",
+  "approval_state": "REJECTED",
+  "b1_vs_a1_status": "REJECTED",
+  "b1_vs_incumbent_status": "ACCEPTED",
+  "b2_vs_a2_status": "REJECTED",
+  "b2_vs_incumbent_status": "REJECTED",
+  "benchmark_contract_sha256": "6657569c9f1251694e1dae76cd0432075eb7070d606a747b757d2f6cb9b08fdf",
+  "experiment_id": "wave26-abba",
+  "leg_receipt_sha256": {
+    "A1": "b123b63a4b32e8811da01eab1ff2b6680996d908772b9a81cedb2bf1816f09ae",
+    "A2": "39af294c989bd863d8a5e5196f8d612ccfa2bff0c650174793e6b578e63409ad",
+    "B1": "593e9fa9bccba417ea60529de91e5ac4e7025985efafbb26d59673e851b31440",
+    "B2": "e26d2a563dbb09f23c4a68f20aa0f28cbcacbe76b0b1e06d637c984741c35f0f"
+  },
+  "leg_timestamps_utc": {
+    "A1": "2026-12-14T16:23:15+00:00",
+    "A2": "2026-12-14T16:37:48+00:00",
+    "B1": "2026-12-14T16:31:30+00:00",
+    "B2": "2026-12-14T16:34:40+00:00"
+  },
+  "legs": {
+    "A1": "3c20a0d4af",
+    "A2": "2bc3929a46",
+    "B1": "5f0e247484",
+    "B2": "d82a6e2735"
+  },
+  "policy_sha256": "b249343c8632dad03ec7f93d9ece5ffb442e79b84c999e285fc17ff71f4c18a2",
+  "reasons": [
+    "B1 (`5f0e247484`) vs A1 (`3c20a0d4af`)=REJECTED: c32_128_256: TTFT regressed +5.27% (limit +5.0%)",
+    "B2 (`d82a6e2735`) vs A2 (`2bc3929a46`)=REJECTED: b1_128_256: TPS regressed -16.84% (limit -3.0%); TPOT regressed +21.71% (limit +5.0%); l4k_4096_256_c4: TPS regressed -6.85% (limit -3.0%)",
+    "B2 (`d82a6e2735`) vs incumbent (`b7a6da2071`)=REJECTED: b1_128_256: TPS regressed -22.16% (limit -3.0%); TPOT regressed +29.51% (limit +5.0%)"
+  ],
+  "schema_version": "evolith.abba_verdict.v1",
+  "verdict": "REJECTED"
+}
