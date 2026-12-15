@@ -18,6 +18,12 @@ from evolith.targets.zstep.ascend import (
     AscendDieCpuBinding,
     build_ascend_a3_cpu_binding_plan,
 )
+from evolith.targets.zstep.dcu import (
+    DCU_BW1000_DSV41_TARGET,
+    DCU_BW1000_QWEN35_TARGET,
+    DCU_BW1000_QWEN4_TARGET,
+    DcuBW1000Policy,
+)
 from evolith.targets.zstep.sail import SAIL_DSV41_TARGET, SailPolicy
 from evolith.targets.zstep.sm120 import (
     SM120_DSV41_TARGET,
@@ -34,6 +40,10 @@ __all__ = [
     "Ascend910CPolicy",
     "Ascend950PRPolicy",
     "AscendDieCpuBinding",
+    "DCU_BW1000_DSV41_TARGET",
+    "DCU_BW1000_QWEN35_TARGET",
+    "DCU_BW1000_QWEN4_TARGET",
+    "DcuBW1000Policy",
     "EvolutionProfile",
     "SAIL_DSV41_TARGET",
     "SM120_DSV41_TARGET",

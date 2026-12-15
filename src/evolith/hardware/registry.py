@@ -260,6 +260,54 @@ register_accelerator(
 
 register_accelerator(
     AcceleratorSpec(
+        name="hygon_dcu_bw1000",
+        vendor="hygon",
+        arch="gfx936",
+        runtime="dtk-26.10+hip+rccl+dushmem+tilelang",
+        interconnect="hsw_all2all",
+        default_world_size=8,
+        docker_backend="dcu",
+        cache_env_vars=(
+            "TORCH_EXTENSIONS_DIR",
+            "TRITON_CACHE_DIR",
+            "TILELANG_CACHE_DIR",
+            "MIOPEN_USER_DB_PATH",
+        ),
+        microarch=RegisterMicroarchSpec(
+            regs_per_sm=196608,
+            max_regs_per_thread=256,
+            warpgroup_setmaxnreg_cap=None,
+            has_tensor_memory=False,
+            mma_execution_model="hcu_mmac_wave64",
+            spill_audit_tool="rocprofiler",
+            pipeline_priors=(
+                "wave64_uint4_skinny_gemv_m_le_8",
+                "lds_1kb_fp8_e4m3fn_lut_dequant",
+                "lds_mxfp4_e2m1_b32_lut_dequant",
+                "hsw_piecewise_1shot_2shot_p2p_allreduce",
+                "hip_graph_decode_bucket_capture",
+                "bf16_matrix_core_prefill_301tflops",
+            ),
+            peak_hbm_bw_gb_s=1843.2,
+            peak_dense_bf16_tflops=301.6,
+            practical_bw_eff=0.63,
+            practical_compute_eff=0.85,
+        ),
+    ),
+    aliases=(
+        "bw1000",
+        "bw1000_h",
+        "dcu",
+        "hygon",
+        "hygon_bw1000",
+        "hygon_dcu",
+        "gfx936",
+        "c3000",
+    ),
+)
+
+register_accelerator(
+    AcceleratorSpec(
         name="apple_metal_m4",
         vendor="apple",
         arch="apple_m4",
