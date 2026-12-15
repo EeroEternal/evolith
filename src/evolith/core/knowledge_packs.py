@@ -19,8 +19,10 @@ from collections.abc import Sequence
 import fnmatch
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
+import subprocess
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -54,8 +56,53 @@ KNOWLEDGE_PACKS_DIRNAME = "knowledge_packs"
 FACTS_JSONL_FILENAME = "facts.jsonl"
 GUARDS_JSON_FILENAME = "guards.json"
 BENCHMARK_PRIORS_FILENAME = "benchmark_priors.json"
+BENCHMARK_RECEIPTS_DIRNAME = "receipts"
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_STALL_OR_OOM_METRIC_FLAGS: tuple[str, ...] = (
+    "l32k_phase_stalled",
+    "l32k_phase647_stalled",
+    "l32k_oom_rejected",
+)
+
+
+def compute_prior_run_metrics_seal(
+    *,
+    run_key: str,
+    engine: str,
+    run_id: str,
+    receipt_sha256: str,
+    gates_passed: str,
+    metrics: dict[str, float | int],
+) -> str:
+    """Compute a deterministic canonical SHA-256 seal over immutable run provenance & metrics."""
+    payload = {
+        "engine": engine,
+        "gates_passed": gates_passed,
+        "metrics": {k: metrics[k] for k in sorted(metrics)},
+        "receipt_sha256": receipt_sha256,
+        "run_id": run_id,
+        "run_key": run_key,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _match_receipt_scenario(
+    rec: EvalithReceiptV1,
+    prefix: str,
+) -> EvalithScenarioMetrics | None:
+    by_sid = {s.scenario_id: s for s in rec.scenarios}
+    if prefix in by_sid:
+        return by_sid[prefix]
+    for sid, sc in by_sid.items():
+        if sid.startswith(f"{prefix}_"):
+            return sc
+    if prefix == "l32k_apc90":
+        for sid, sc in by_sid.items():
+            if sid.startswith("l32k_"):
+                return sc
+    return None
 
 
 _PRIOR_SCENARIO_SPECS: tuple[tuple[str, str], ...] = (
@@ -92,6 +139,9 @@ class BenchmarkPriorRun(BaseModel):
     gates_passed: str = Field(min_length=1)
     is_incumbent: bool = False
     previous_incumbent_run_key: str | None = None
+    abba_group_id: str | None = None
+    abba_role: Literal["A1", "B1", "B2", "A2"] | None = None
+    metrics_seal_sha256: str | None = None
     config_summary: str = ""
     metrics: dict[str, float | int] = Field(default_factory=dict)
 
@@ -109,6 +159,41 @@ class BenchmarkPriorRun(BaseModel):
                 "benchmark prior entries must carry measured scalar metrics | "
                 "Fix: populate single-run scenario metrics from the receipt JSON."
             )
+        if (self.abba_group_id is None) != (self.abba_role is None):
+            raise ValueError(
+                f"[Evolith-KDG-14] Incomplete AB/BA metadata on `{self.run_key}` "
+                f"(`abba_group_id={self.abba_group_id!r}`, `abba_role={self.abba_role!r}`) | "
+                "AB/BA leg identity requires both a non-empty `abba_group_id` and `abba_role` in {A1, B1, B2, A2} | "
+                "Fix: set both `abba_group_id` and `abba_role` together, or leave both null."
+            )
+        if self.abba_group_id is not None and not self.abba_group_id.strip():
+            raise ValueError(
+                f"[Evolith-KDG-14] Blank `abba_group_id` on `{self.run_key}` | "
+                "AB/BA experiments must declare a non-empty group identifier | "
+                "Fix: assign a non-empty `abba_group_id` shared by all 4 legs."
+            )
+        if self.metrics_seal_sha256 is not None:
+            if not _SHA256_HEX_RE.match(self.metrics_seal_sha256):
+                raise ValueError(
+                    f"[Evolith-KDG-11] Invalid `metrics_seal_sha256` `{self.metrics_seal_sha256}` on `{self.run_key}` | "
+                    "metrics seal must be a 64-hex SHA-256 digest | "
+                    "Fix: compute via `compute_prior_run_metrics_seal(...)`."
+                )
+            expected_seal = compute_prior_run_metrics_seal(
+                run_key=self.run_key,
+                engine=self.engine,
+                run_id=self.run_id,
+                receipt_sha256=self.receipt_sha256,
+                gates_passed=self.gates_passed,
+                metrics=self.metrics,
+            )
+            if self.metrics_seal_sha256 != expected_seal:
+                raise ValueError(
+                    f"[Evolith-KDG-11] Tampered metrics on `{self.run_key}` (`run_id={self.run_id}`): "
+                    f"`metrics_seal_sha256` `{self.metrics_seal_sha256[:12]}` != computed `{expected_seal[:12]}` | "
+                    "historical single-run metrics are sealed and immutable | "
+                    "Fix: restore exact measured receipt metrics instead of editing historical values."
+                )
         return self
 
     def to_evalith_receipt(
@@ -185,10 +270,34 @@ class HardwareBenchmarkPriors(BaseModel):
     model_family: str = ""
     model: str = ""
     evalith_suite: str = ""
+    min_archived_runs: int = Field(default=1, ge=1)
     runs: tuple[BenchmarkPriorRun, ...] = Field(min_length=1)
+
+    def _complete_lossless_receipt(self, run: BenchmarkPriorRun) -> EvalithReceiptV1 | None:
+        if not _gates_fraction_all_passed(run.gates_passed):
+            return None
+        if run.metrics.get("kv_fp8_calibrated_lossy"):
+            return None
+        if any(run.metrics.get(flag) for flag in _STALL_OR_OOM_METRIC_FLAGS):
+            return None
+        rec = run.to_evalith_receipt(
+            suite_id=self.evalith_suite,
+            model=self.model or self.model_family,
+            hardware=self.gpu_arch,
+        )
+        if rec is None or len(rec.scenarios) != len(_PRIOR_SCENARIO_SPECS):
+            return None
+        return rec
 
     @model_validator(mode="after")
     def _validate_priors_integrity(self) -> HardwareBenchmarkPriors:
+        if len(self.runs) < self.min_archived_runs:
+            raise ValueError(
+                f"[Evolith-KDG-11] `benchmark_priors.json` contains {len(self.runs)} runs < "
+                f"`min_archived_runs={self.min_archived_runs}` | "
+                "historical trials (including failed/rejected runs) must never be pruned from the lineage archive | "
+                "Fix: restore all deleted historical runs so `len(runs) >= min_archived_runs`."
+            )
         run_keys = [r.run_key for r in self.runs]
         if len(run_keys) != len(set(run_keys)):
             raise ValueError(
@@ -210,6 +319,16 @@ class HardwareBenchmarkPriors(BaseModel):
                 "incumbent baselines must come from a single unmixed execution receipt | "
                 "Fix: mark only the single active incumbent receipt `is_incumbent=True`."
             )
+        any_eligible_lossless = any(
+            self._complete_lossless_receipt(r) is not None for r in self.runs
+        )
+        if any_eligible_lossless and len(incumbents) == 0:
+            raise ValueError(
+                "[Evolith-KDG-12] No `is_incumbent=True` run found in `benchmark_priors.json` despite "
+                "archived eligible lossless 6-scenario receipt(s) | "
+                "clearing all `is_incumbent` flags bypasses Evolith's incumbent lineage governance | "
+                "Fix: mark the single verified undefeated lossless incumbent `is_incumbent=True`."
+            )
         if len(incumbents) == 1:
             idx_by_key = {r.run_key: idx for idx, r in enumerate(self.runs)}
             by_key = {r.run_key: r for r in self.runs}
@@ -227,44 +346,14 @@ class HardwareBenchmarkPriors(BaseModel):
                     "calibrated_lossy KV quantization must stay on an explicit lossy track | "
                     "Fix: keep the last ACCEPTED lossless receipt as `is_incumbent=True`."
                 )
-            if any(
-                inc.metrics.get(flag)
-                for flag in (
-                    "l32k_phase_stalled",
-                    "l32k_phase647_stalled",
-                    "l32k_oom_rejected",
-                )
-            ):
+            if any(inc.metrics.get(flag) for flag in _STALL_OR_OOM_METRIC_FLAGS):
                 raise ValueError(
                     f"[Evolith-KDG-12] Stalled or OOM-rejected run `{inc.run_key}` cannot serve as incumbent | "
                     "incumbent baselines must complete every scenario without timeout or OOM | "
                     "Fix: keep the last clean ACCEPTED lossless receipt as `is_incumbent=True`."
                 )
 
-            def _complete_lossless_receipt(run: BenchmarkPriorRun) -> EvalithReceiptV1 | None:
-                if not _gates_fraction_all_passed(run.gates_passed):
-                    return None
-                if run.metrics.get("kv_fp8_calibrated_lossy"):
-                    return None
-                if any(
-                    run.metrics.get(flag)
-                    for flag in (
-                        "l32k_phase_stalled",
-                        "l32k_phase647_stalled",
-                        "l32k_oom_rejected",
-                    )
-                ):
-                    return None
-                rec = run.to_evalith_receipt(
-                    suite_id=self.evalith_suite,
-                    model=self.model or self.model_family,
-                    hardware=self.gpu_arch,
-                )
-                if rec is None or len(rec.scenarios) != len(_PRIOR_SCENARIO_SPECS):
-                    return None
-                return rec
-
-            cand_receipt = _complete_lossless_receipt(inc)
+            cand_receipt = self._complete_lossless_receipt(inc)
             if cand_receipt is None:
                 raise ValueError(
                     f"[Evolith-KDG-12] Incumbent `{inc.run_key}` (`run_id={inc.run_id}`) lacks complete "
@@ -276,7 +365,7 @@ class HardwareBenchmarkPriors(BaseModel):
             eligible_indices = [
                 idx
                 for idx, r in enumerate(self.runs)
-                if r.engine == inc.engine and _complete_lossless_receipt(r) is not None
+                if r.engine == inc.engine and self._complete_lossless_receipt(r) is not None
             ]
             seed_idx = eligible_indices[0]
             inc_idx = idx_by_key[inc.run_key]
@@ -290,12 +379,19 @@ class HardwareBenchmarkPriors(BaseModel):
                 )
 
             chain_keys: set[str] = {inc.run_key}
+            hops: list[
+                tuple[
+                    int,
+                    BenchmarkPriorRun,
+                    EvalithReceiptV1,
+                    int,
+                    BenchmarkPriorRun,
+                    EvalithReceiptV1,
+                ]
+            ] = []
             cur_run = inc
             cur_idx = inc_idx
             cur_receipt = cand_receipt
-            first_prev_idx: int | None = None
-            first_prev_run: BenchmarkPriorRun | None = None
-            first_prev_receipt: EvalithReceiptV1 | None = None
 
             while cur_idx > seed_idx:
                 prev_key = (cur_run.previous_incumbent_run_key or "").strip()
@@ -322,7 +418,7 @@ class HardwareBenchmarkPriors(BaseModel):
                         "incumbent lineage must form a forward chronological DAG | "
                         "Fix: point `previous_incumbent_run_key` at the earlier approved incumbent."
                     )
-                prev_receipt = _complete_lossless_receipt(prev_run)
+                prev_receipt = self._complete_lossless_receipt(prev_run)
                 if prev_receipt is None:
                     raise ValueError(
                         f"[Evolith-KDG-12] `previous_incumbent_run_key={prev_key!r}` lacks complete 6-scenario "
@@ -339,10 +435,7 @@ class HardwareBenchmarkPriors(BaseModel):
                         "beating an external competitor never overrides Evolith's incumbent admission gate | "
                         f"Fix: keep `{prev_key}` as `is_incumbent=True` until a candidate achieves `ACCEPTED`."
                     )
-                if first_prev_idx is None:
-                    first_prev_idx = prev_idx
-                    first_prev_run = prev_run
-                    first_prev_receipt = prev_receipt
+                hops.append((prev_idx, prev_run, prev_receipt, cur_idx, cur_run, cur_receipt))
                 chain_keys.add(prev_key)
                 cur_run = prev_run
                 cur_idx = prev_idx
@@ -371,31 +464,32 @@ class HardwareBenchmarkPriors(BaseModel):
                     f"Fix: adjudicate `{inc.run_key}` directly against `{orphaned_lineage[-1]}`."
                 )
 
-            if (
-                first_prev_idx is not None
-                and first_prev_run is not None
-                and first_prev_receipt is not None
-            ):
-                for mid_idx in range(first_prev_idx + 1, inc_idx):
+            for (
+                hop_prev_idx,
+                hop_prev_run,
+                hop_prev_rec,
+                hop_cur_idx,
+                hop_cur_run,
+                hop_cur_rec,
+            ) in reversed(hops):
+                for mid_idx in range(hop_prev_idx + 1, hop_cur_idx):
                     mid_run = self.runs[mid_idx]
                     if mid_run.engine != inc.engine:
                         continue
-                    mid_receipt = _complete_lossless_receipt(mid_run)
+                    mid_receipt = self._complete_lossless_receipt(mid_run)
                     if mid_receipt is None:
                         continue
-                    mid_vs_prev = adjudicate_evalith_receipt(
-                        mid_receipt, incumbent=first_prev_receipt
-                    )
+                    mid_vs_prev = adjudicate_evalith_receipt(mid_receipt, incumbent=hop_prev_rec)
                     if mid_vs_prev.status == EvalithVerdictStatus.ACCEPTED:
-                        inc_vs_mid = adjudicate_evalith_receipt(cand_receipt, incumbent=mid_receipt)
-                        if inc_vs_mid.status != EvalithVerdictStatus.ACCEPTED:
+                        cur_vs_mid = adjudicate_evalith_receipt(hop_cur_rec, incumbent=mid_receipt)
+                        if cur_vs_mid.status != EvalithVerdictStatus.ACCEPTED:
                             raise ValueError(
-                                f"[Evolith-KDG-12] Incumbent `{inc.run_key}` points back to weaker baseline "
-                                f"`{first_prev_run.run_key}` while bypassing intermediate `ACCEPTED` run "
-                                f"`{mid_run.run_key}` (`{inc.run_key}` vs `{mid_run.run_key}` is "
-                                f"`{inc_vs_mid.status.value}`: {inc_vs_mid.failure_summary()}) | "
-                                "cherry-picking an older baseline to hide regressions against a stronger prior winner is forbidden | "
-                                f"Fix: keep `{mid_run.run_key}` as incumbent until `{inc.run_key}` beats `{mid_run.run_key}`."
+                                f"[Evolith-KDG-12] Lineage hop `{hop_prev_run.run_key}` -> `{hop_cur_run.run_key}` "
+                                f"bypassed intermediate `ACCEPTED` winner `{mid_run.run_key}` "
+                                f"(`{hop_cur_run.run_key}` vs `{mid_run.run_key}` is "
+                                f"`{cur_vs_mid.status.value}`: {cur_vs_mid.failure_summary()}) | "
+                                "cherry-picking an older baseline on any historical hop to hide regressions against a stronger prior winner is forbidden | "
+                                f"Fix: advance the incumbent chain through `{mid_run.run_key}` and only promote successors that beat it."
                             )
         leaks = scan_privacy_leaks(
             json.dumps(self.model_dump(mode="json"), sort_keys=True),
@@ -413,7 +507,14 @@ def verify_benchmark_priors_promotion(
     previous: HardwareBenchmarkPriors,
     candidate: HardwareBenchmarkPriors,
 ) -> None:
-    """Enforce append-only run preservation and direct `ACCEPTED` promotion over `previous.incumbent_run()`."""
+    """Enforce append-only immutable run preservation and direct `ACCEPTED` promotion over `previous.incumbent_run()`."""
+    if candidate.min_archived_runs < previous.min_archived_runs:
+        raise ValueError(
+            f"[Evolith-KDG-11] `min_archived_runs` lowered from {previous.min_archived_runs} to "
+            f"{candidate.min_archived_runs} | "
+            "the archive floor must monotonically preserve historical lineage | "
+            f"Fix: keep `min_archived_runs >= {previous.min_archived_runs}`."
+        )
     cand_by_key = {r.run_key: r for r in candidate.runs}
     for old_run in previous.runs:
         if old_run.run_key not in cand_by_key:
@@ -423,14 +524,38 @@ def verify_benchmark_priors_promotion(
                 "Fix: retain all historical runs (including failed or rejected trials)."
             )
         new_entry = cand_by_key[old_run.run_key]
-        if new_entry.run_id != old_run.run_id or new_entry.receipt_sha256 != old_run.receipt_sha256:
+        if (
+            new_entry.run_id != old_run.run_id
+            or new_entry.receipt_sha256 != old_run.receipt_sha256
+            or new_entry.engine != old_run.engine
+            or new_entry.gates_passed != old_run.gates_passed
+        ):
             raise ValueError(
-                f"[Evolith-KDG-11] Prior run `{old_run.run_key}` mutated `run_id`/`receipt_sha256` | "
+                f"[Evolith-KDG-11] Prior run `{old_run.run_key}` mutated immutable provenance "
+                "(`run_id`/`receipt_sha256`/`engine`/`gates_passed`) | "
                 "historical receipt provenance is immutable | "
                 "Fix: append a new `BenchmarkPriorRun` instead of mutating existing receipt bindings."
             )
+        if new_entry.metrics != old_run.metrics:
+            changed_keys = sorted(
+                k
+                for k in set(old_run.metrics) | set(new_entry.metrics)
+                if old_run.metrics.get(k) != new_entry.metrics.get(k)
+            )
+            raise ValueError(
+                f"[Evolith-KDG-11] Prior run `{old_run.run_key}` (`run_id={old_run.run_id}`) mutated "
+                f"historical `metrics` keys {changed_keys} | "
+                "retroactively editing archived benchmark metrics undermines Evolith's incumbent gate | "
+                "Fix: restore exact measured historical metrics and append a new run instead."
+            )
     old_inc = previous.incumbent_run()
     new_inc = candidate.incumbent_run()
+    if old_inc is not None and new_inc is None:
+        raise ValueError(
+            f"[Evolith-KDG-12] Active incumbent `{old_inc.run_key}` was cleared (`is_incumbent=False` on all runs) | "
+            "incumbent lineage cannot be erased | "
+            f"Fix: keep `{old_inc.run_key}` or a verified `ACCEPTED` successor marked `is_incumbent=True`."
+        )
     if old_inc is not None and new_inc is not None and new_inc.run_key != old_inc.run_key:
         if new_inc.previous_incumbent_run_key != old_inc.run_key:
             raise ValueError(
@@ -439,6 +564,175 @@ def verify_benchmark_priors_promotion(
                 "a successor incumbent must directly adjudicate against the active approved incumbent | "
                 f"Fix: set `previous_incumbent_run_key={old_inc.run_key!r}` on `{new_inc.run_key}`."
             )
+
+
+def _load_git_baseline_priors(
+    project_root: Path,
+    rel_priors: str,
+) -> list[tuple[str, HardwareBenchmarkPriors]]:
+    """Load validated prior snapshots from `HEAD` and `merge-base(HEAD, origin/main)` when inside a git repo."""
+    try:
+        top_proc = subprocess.run(
+            ["git", "-C", str(project_root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if top_proc.returncode != 0:
+        return []
+    try:
+        if Path(top_proc.stdout.strip()).resolve() != project_root.resolve():
+            return []
+    except OSError:
+        return []
+
+    candidate_refs: list[str] = ["HEAD"]
+    try:
+        mb_proc = subprocess.run(
+            ["git", "-C", str(project_root), "merge-base", "HEAD", "origin/main"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        head_proc = subprocess.run(
+            ["git", "-C", str(project_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if mb_proc.returncode == 0 and head_proc.returncode == 0:
+            mb_sha = mb_proc.stdout.strip()
+            head_sha = head_proc.stdout.strip()
+            if mb_sha and mb_sha != head_sha:
+                candidate_refs.append(mb_sha)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    baselines: list[tuple[str, HardwareBenchmarkPriors]] = []
+    for ref in candidate_refs:
+        try:
+            show_proc = subprocess.run(
+                ["git", "-C", str(project_root), "show", f"{ref}:{rel_priors}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if show_proc.returncode != 0 or not show_proc.stdout.strip():
+            continue
+        try:
+            parsed = HardwareBenchmarkPriors.model_validate_json(show_proc.stdout)
+        except Exception:
+            continue
+        baselines.append((ref, parsed))
+    return baselines
+
+
+def _verify_pack_raw_receipts(
+    project_root: Path,
+    pack_dir: Path,
+    priors: HardwareBenchmarkPriors,
+) -> list[str]:
+    """Verify SHA-256 and exact EvalithReceiptV1 metric parity for archived raw receipts under `<pack_dir>/receipts/`."""
+    violations: list[str] = []
+    receipts_dir = pack_dir / BENCHMARK_RECEIPTS_DIRNAME
+    if not receipts_dir.is_dir():
+        return violations
+
+    for receipt_path in sorted(receipts_dir.glob("*.json")):
+        rel_r = receipt_path.relative_to(project_root).as_posix()
+        try:
+            raw_text = receipt_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            violations.append(f"[Evolith-KDG-11] {rel_r}: unreadable receipt ({exc})")
+            continue
+        violations.extend(scan_privacy_leaks(raw_text, rel_r))
+
+    for run in priors.runs:
+        receipt_path = receipts_dir / f"{run.run_id}.json"
+        rel_r = receipt_path.relative_to(project_root).as_posix()
+        if not receipt_path.is_file():
+            if priors._complete_lossless_receipt(run) is not None:
+                violations.append(
+                    f"[Evolith-KDG-11] {rel_r}: missing raw receipt JSON for eligible lossless run "
+                    f"`{run.run_key}` (`run_id={run.run_id}`) | "
+                    "deleting raw receipt files bypasses cryptographic metric verification | "
+                    f"Fix: restore verbatim raw receipt JSON at `{rel_r}` matching `receipt_sha256`."
+                )
+            continue
+        raw_bytes = receipt_path.read_bytes()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != run.receipt_sha256:
+            violations.append(
+                f"[Evolith-KDG-11] {rel_r}: SHA-256 mismatch for `{run.run_key}` "
+                f"(`{actual_sha[:12]}` != pinned `{run.receipt_sha256[:12]}`) | "
+                "archived raw receipt bytes must match `run.receipt_sha256` verbatim | "
+                f"Fix: restore unmodified raw receipt JSON for `{run.run_id}`."
+            )
+            continue
+        try:
+            rec = EvalithReceiptV1.model_validate_json(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            violations.append(
+                f"[Evolith-KDG-11] {rel_r}: failed to parse `EvalithReceiptV1` ({exc})"
+            )
+            continue
+        if rec.run_id != run.run_id:
+            violations.append(
+                f"[Evolith-KDG-11] {rel_r}: receipt `run_id={rec.run_id!r}` != prior `run_id={run.run_id!r}` | "
+                "receipt file must belong to the declared run | "
+                "Fix: match filename, `run_id`, and `receipt_sha256` to the same receipt."
+            )
+        passed_cases = sum(1 for c in rec.gates.cases if c.passed)
+        total_cases = len(rec.gates.cases)
+        rec_gates = f"{passed_cases}/{total_cases}"
+        if total_cases > 0 and rec_gates != run.gates_passed:
+            violations.append(
+                f"[Evolith-KDG-11] {rel_r}: `gates_passed` mismatch on `{run.run_key}` "
+                f"(prior={run.gates_passed!r} != receipt={rec_gates!r}) | "
+                "gate pass fractions must exactly match the raw Evalith receipt | "
+                "Fix: sync `gates_passed` with the raw receipt."
+            )
+        is_eligible_clean = priors._complete_lossless_receipt(run) is not None
+        for prefix, _ in _PRIOR_SCENARIO_SPECS:
+            sc = _match_receipt_scenario(rec, prefix)
+            if sc is None:
+                if f"{prefix}_tps" in run.metrics:
+                    violations.append(
+                        f"[Evolith-KDG-11] {rel_r}: `{run.run_key}` declares `{prefix}_tps` absent from raw receipt"
+                    )
+                continue
+            for metric_key, expected_val in (
+                (f"{prefix}_tps", float(sc.output_tps)),
+                (f"{prefix}_ttft_ms", float(sc.ttft_mean_ms)),
+                (f"{prefix}_tpot_ms", float(sc.tpot_mean_ms)),
+                (f"{prefix}_p99_itl_ms", float(sc.itl_p99_ms)),
+            ):
+                if metric_key not in run.metrics:
+                    if is_eligible_clean:
+                        violations.append(
+                            f"[Evolith-KDG-11] {rel_r}: eligible run `{run.run_key}` omits `{metric_key}` "
+                            f"present in raw receipt ({expected_val}) | "
+                            "all 6 scenarios' TPS/TTFT/TPOT/p99-ITL must match raw receipts verbatim | "
+                            f"Fix: populate `{metric_key}={expected_val}` in `benchmark_priors.json`."
+                        )
+                    continue
+                prior_val = float(run.metrics[metric_key])
+                if not math.isclose(prior_val, expected_val, rel_tol=0.0, abs_tol=1e-6):
+                    violations.append(
+                        f"[Evolith-KDG-11] {rel_r}: `{run.run_key}` metric `{metric_key}={prior_val}` "
+                        f"!= raw receipt `{expected_val}` | "
+                        "benchmark_priors.json metrics must match the SHA-pinned raw EvalithReceiptV1 verbatim | "
+                        f"Fix: restore `{metric_key}={expected_val}` from `{rel_r}`."
+                    )
+    return violations
 
 
 _PACK_DIR_BY_CANONICAL_ARCH: dict[str, str] = {
@@ -600,7 +894,7 @@ def render_benchmark_priors_section(
         used += len(hdr) + 1
         ordered_runs = sorted(
             priors.runs,
-            key=lambda r: (0 if r.is_incumbent else (1 if r.engine != "zstep" else 2)),
+            key=lambda r: 0 if r.is_incumbent else (1 if r.engine != "zstep" else 2),
         )
         for run in ordered_runs:
             role = (
@@ -877,12 +1171,22 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                         "benchmark priors would load under the wrong hardware target | "
                         f"Fix: align `gpu_arch` with `{pack_dir.name}`."
                     )
+                violations.extend(_verify_pack_raw_receipts(project_root, pack_dir, priors))
+                for base_ref, base_priors in _load_git_baseline_priors(project_root, rel_priors):
+                    try:
+                        verify_benchmark_priors_promotion(base_priors, priors)
+                    except ValueError as exc:
+                        violations.append(f"{rel_priors} (vs git `{base_ref}`): {exc}")
             except Exception as exc:
                 violations.append(
                     f"[Evolith-KDG-11] {rel_priors}: invalid HardwareBenchmarkPriors ({exc})"
                 )
 
         priors_by_run_id = {r.run_id: r for r in priors.runs} if priors is not None else {}
+        priors_idx_by_run_id = (
+            {r.run_id: idx for idx, r in enumerate(priors.runs)} if priors is not None else {}
+        )
+        priors_by_key = {r.run_key: r for r in priors.runs} if priors is not None else {}
 
         facts_path = pack_dir / FACTS_JSONL_FILENAME
         if facts_path.is_file():
@@ -932,79 +1236,182 @@ def verify_repository_knowledge_packs(project_root: Path) -> list[str]:
                 if fact.evidence_kind == CausalEvidenceKind.VERIFIED_ABBA_WINNER:
                     witness = fact.minimized_witness or {}
                     abba_ids = witness.get("abba_run_ids")
-                    has_valid_abba_ids = (
+                    has_exact_4_distinct_abba_ids = (
                         isinstance(abba_ids, list)
-                        and len(abba_ids) >= 4
+                        and len(abba_ids) == 4
                         and all(isinstance(x, str) and x.strip() for x in abba_ids)
-                        and len({x.strip() for x in abba_ids}) >= 4
+                        and len({x.strip() for x in abba_ids}) == 4
                     )
                     has_tracked_rel = isinstance(
                         witness.get("tracked_evidence_relpath"), str
                     ) and bool(witness["tracked_evidence_relpath"].strip())
-                    if not (has_valid_abba_ids or has_tracked_rel):
-                        violations.append(
-                            f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
-                            "`evidence_kind='verified_abba_winner'` without 4-leg interleaved "
-                            "`abba_run_ids` or `tracked_evidence_relpath` in `minimized_witness` | "
-                            "single or 2-run paired repeats must not be mislabeled as AB/BA winners | "
-                            "Fix: use `evidence_kind='paired_repeat_winner'` unless backed by 4 "
-                            "distinct `[A1, B1, B2, A2]` `abba_run_ids`."
-                        )
-                    elif has_valid_abba_ids and priors is not None and isinstance(abba_ids, list):
-                        a1_id, b1_id, b2_id, a2_id = (str(x).strip() for x in abba_ids[:4])
-                        missing_legs = [
-                            rid
-                            for rid in (a1_id, b1_id, b2_id, a2_id)
-                            if rid not in priors_by_run_id
-                        ]
-                        if missing_legs:
+                    if not has_tracked_rel:
+                        if not has_exact_4_distinct_abba_ids:
                             violations.append(
-                                f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` references "
-                                f"unknown `abba_run_ids` {missing_legs} absent from `{BENCHMARK_PRIORS_FILENAME}` | "
-                                "AB/BA winner witnesses must anchor to archived single-run prior receipts | "
+                                f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
+                                "`evidence_kind='verified_abba_winner'` without exact 4 distinct interleaved "
+                                "`abba_run_ids` (`[A1, B1, B2, A2]`) or `tracked_evidence_relpath` in `minimized_witness` | "
+                                "single, 2-run, duplicate-leg, or padded-list witnesses must not be labeled verified_abba_winner | "
+                                "Fix: provide exact 4 distinct `[A1, B1, B2, A2]` `abba_run_ids` or downgrade `evidence_kind`."
+                            )
+                        elif priors is None:
+                            violations.append(
+                                f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
+                                f"`evidence_kind='verified_abba_winner'` with `abba_run_ids`, but "
+                                f"`{BENCHMARK_PRIORS_FILENAME}` is missing or invalid in `{pack_dir.name}/` | "
+                                "AB/BA winner witnesses cannot bypass adjudication when `benchmark_priors.json` is absent | "
                                 "Fix: archive all 4 `[A1, B1, B2, A2]` receipts in `benchmark_priors.json`."
                             )
-                        else:
-                            leg_receipts = {
-                                rid: priors_by_run_id[rid].to_evalith_receipt(
-                                    suite_id=priors.evalith_suite,
-                                    model=priors.model or priors.model_family,
-                                    hardware=priors.gpu_arch,
-                                )
-                                for rid in (a1_id, b1_id, b2_id, a2_id)
-                            }
-                            if any(
-                                rec is None or len(rec.scenarios) != len(_PRIOR_SCENARIO_SPECS)
-                                for rec in leg_receipts.values()
-                            ):
+                        elif isinstance(abba_ids, list):
+                            a1_id, b1_id, b2_id, a2_id = (str(x).strip() for x in abba_ids)
+                            leg_ids = (a1_id, b1_id, b2_id, a2_id)
+                            missing_legs = [rid for rid in leg_ids if rid not in priors_by_run_id]
+                            if missing_legs:
                                 violations.append(
-                                    f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` `abba_run_ids` "
-                                    f"{[a1_id, b1_id, b2_id, a2_id]} lack complete 6-scenario TTFT/TPOT/TPS metrics | "
-                                    "cannot verify AB/BA admission without complete scenario metrics | "
-                                    "Fix: populate full 6-scenario metrics or downgrade `evidence_kind`."
+                                    f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` references "
+                                    f"unknown `abba_run_ids` {missing_legs} absent from `{BENCHMARK_PRIORS_FILENAME}` | "
+                                    "AB/BA winner witnesses must anchor to archived single-run prior receipts | "
+                                    "Fix: archive all 4 `[A1, B1, B2, A2]` receipts in `benchmark_priors.json`."
                                 )
                             else:
-                                r_a1 = leg_receipts[a1_id]
-                                r_b1 = leg_receipts[b1_id]
-                                r_b2 = leg_receipts[b2_id]
-                                r_a2 = leg_receipts[a2_id]
-                                assert r_a1 is not None and r_b1 is not None
-                                assert r_b2 is not None and r_a2 is not None
-                                v_leg1 = adjudicate_evalith_receipt(r_b1, incumbent=r_a1)
-                                v_leg2 = adjudicate_evalith_receipt(r_b2, incumbent=r_a2)
-                                if (
-                                    v_leg1.status != EvalithVerdictStatus.ACCEPTED
-                                    or v_leg2.status != EvalithVerdictStatus.ACCEPTED
+                                legs = tuple(priors_by_run_id[rid] for rid in leg_ids)
+                                r_run_b1 = legs[1]
+                                failing_gates = [
+                                    f"{lg.run_id}({lg.gates_passed})"
+                                    for lg in legs
+                                    if not _gates_fraction_all_passed(lg.gates_passed)
+                                ]
+                                stalled_legs = [
+                                    lg.run_id
+                                    for lg in legs
+                                    if any(lg.metrics.get(f) for f in _STALL_OR_OOM_METRIC_FLAGS)
+                                ]
+                                engines = {lg.engine for lg in legs}
+                                lossy_tracks = {
+                                    bool(lg.metrics.get("kv_fp8_calibrated_lossy")) for lg in legs
+                                }
+                                leg_indices = [priors_idx_by_run_id[rid] for rid in leg_ids]
+                                group_ids = {lg.abba_group_id for lg in legs}
+                                roles = tuple(lg.abba_role for lg in legs)
+                                if failing_gates or stalled_legs:
+                                    violations.append(
+                                        f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` `abba_run_ids` "
+                                        f"contain failing/stalled legs (gates={failing_gates}, stalled={stalled_legs}) | "
+                                        "every AB/BA leg must pass 100% gates with zero stall/OOM flags | "
+                                        "Fix: downgrade `evidence_kind` or replace with clean 4-leg AB/BA receipts."
+                                    )
+                                elif len(engines) != 1 or len(lossy_tracks) != 1:
+                                    violations.append(
+                                        f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` `abba_run_ids` "
+                                        f"mix engines ({sorted(engines)}) or precision tracks (lossy={sorted(lossy_tracks)}) | "
+                                        "all 4 AB/BA legs must run the same engine and precision track | "
+                                        "Fix: compare legs within one engine and one precision track."
+                                    )
+                                elif not (
+                                    leg_indices[0]
+                                    < leg_indices[1]
+                                    < leg_indices[2]
+                                    < leg_indices[3]
                                 ):
                                     violations.append(
-                                        f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
-                                        f"`evidence_kind='verified_abba_winner'`, but paired AB/BA legs failed "
-                                        f"`adjudicate_evalith_receipt()` (`{b1_id}` vs `{a1_id}`={v_leg1.status.value}: "
-                                        f"{v_leg1.failure_summary()}; `{b2_id}` vs `{a2_id}`={v_leg2.status.value}: "
-                                        f"{v_leg2.failure_summary()}) | "
-                                        "multi-regime tradeoffs rejected by Evolith's own admission gate must never be labeled verified_abba_winner | "
-                                        "Fix: relabel `evidence_kind` to `'multi_regime_seesaw'` (or `'controlled_scout_probe'`)."
+                                        f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` `abba_run_ids` "
+                                        f"indices {leg_indices} are not strictly chronological (`A1 < B1 < B2 < A2`) | "
+                                        "interleaved AB/BA legs must execute in strict chronological order | "
+                                        "Fix: supply `[A1, B1, B2, A2]` in chronological execution order."
                                     )
+                                elif (
+                                    len(group_ids) != 1
+                                    or next(iter(group_ids)) is None
+                                    or roles != ("A1", "B1", "B2", "A2")
+                                ):
+                                    violations.append(
+                                        f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` `abba_run_ids` "
+                                        f"lack matching `abba_group_id` ({sorted(str(g) for g in group_ids)}) or exact "
+                                        f"`abba_role` tuple {roles!r} != ('A1', 'B1', 'B2', 'A2') | "
+                                        "unrelated historical runs cannot be stitched together as a fake AB/BA quartet | "
+                                        "Fix: tag all 4 interleaved legs with one shared `abba_group_id` and roles A1/B1/B2/A2."
+                                    )
+                                else:
+                                    leg_receipts = {
+                                        rid: priors_by_run_id[rid].to_evalith_receipt(
+                                            suite_id=priors.evalith_suite,
+                                            model=priors.model or priors.model_family,
+                                            hardware=priors.gpu_arch,
+                                        )
+                                        for rid in leg_ids
+                                    }
+                                    if any(
+                                        rec is None
+                                        or len(rec.scenarios) != len(_PRIOR_SCENARIO_SPECS)
+                                        for rec in leg_receipts.values()
+                                    ):
+                                        violations.append(
+                                            f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` `abba_run_ids` "
+                                            f"{list(leg_ids)} lack complete 6-scenario TTFT/TPOT/TPS metrics | "
+                                            "cannot verify AB/BA admission without complete scenario metrics | "
+                                            "Fix: populate full 6-scenario metrics or downgrade `evidence_kind`."
+                                        )
+                                    else:
+                                        r_a1 = leg_receipts[a1_id]
+                                        r_b1 = leg_receipts[b1_id]
+                                        r_b2 = leg_receipts[b2_id]
+                                        r_a2 = leg_receipts[a2_id]
+                                        assert r_a1 is not None and r_b1 is not None
+                                        assert r_b2 is not None and r_a2 is not None
+                                        v_leg1 = adjudicate_evalith_receipt(r_b1, incumbent=r_a1)
+                                        v_leg2 = adjudicate_evalith_receipt(r_b2, incumbent=r_a2)
+                                        if (
+                                            v_leg1.status != EvalithVerdictStatus.ACCEPTED
+                                            or v_leg2.status != EvalithVerdictStatus.ACCEPTED
+                                        ):
+                                            violations.append(
+                                                f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
+                                                f"`evidence_kind='verified_abba_winner'`, but paired AB/BA legs failed "
+                                                f"`adjudicate_evalith_receipt()` (`{b1_id}` vs `{a1_id}`={v_leg1.status.value}: "
+                                                f"{v_leg1.failure_summary()}; `{b2_id}` vs `{a2_id}`={v_leg2.status.value}: "
+                                                f"{v_leg2.failure_summary()}) | "
+                                                "multi-regime tradeoffs rejected by Evolith's own admission gate must never be labeled verified_abba_winner | "
+                                                "Fix: relabel `evidence_kind` to `'multi_regime_seesaw'` (or `'controlled_scout_probe'`)."
+                                            )
+                                        elif not bool(
+                                            r_run_b1.metrics.get("kv_fp8_calibrated_lossy")
+                                        ):
+                                            inc_run = priors.incumbent_run()
+                                            ref_inc: BenchmarkPriorRun | None = inc_run
+                                            if inc_run is not None and inc_run.run_id in (
+                                                b1_id,
+                                                b2_id,
+                                            ):
+                                                prev_k = inc_run.previous_incumbent_run_key
+                                                ref_inc = (
+                                                    priors_by_key.get(prev_k)
+                                                    if prev_k is not None
+                                                    else None
+                                                )
+                                            if ref_inc is not None:
+                                                ref_rec = priors._complete_lossless_receipt(ref_inc)
+                                                if ref_rec is not None:
+                                                    v_b1_inc = adjudicate_evalith_receipt(
+                                                        r_b1, incumbent=ref_rec
+                                                    )
+                                                    v_b2_inc = adjudicate_evalith_receipt(
+                                                        r_b2, incumbent=ref_rec
+                                                    )
+                                                    if (
+                                                        v_b1_inc.status
+                                                        != EvalithVerdictStatus.ACCEPTED
+                                                        or v_b2_inc.status
+                                                        != EvalithVerdictStatus.ACCEPTED
+                                                    ):
+                                                        violations.append(
+                                                            f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` "
+                                                            f"lossless AB/BA legs failed `adjudicate_evalith_receipt()` "
+                                                            f"against incumbent `{ref_inc.run_key}` (`{b1_id}`="
+                                                            f"{v_b1_inc.status.value}: {v_b1_inc.failure_summary()}; "
+                                                            f"`{b2_id}`={v_b2_inc.status.value}: {v_b2_inc.failure_summary()}) | "
+                                                            "a lossless AB/BA winner must beat both its paired A1/A2 legs and the approved incumbent | "
+                                                            "Fix: relabel `evidence_kind` to `'multi_regime_seesaw'` until both B1 and B2 beat the incumbent."
+                                                        )
                 if fact.minimized_witness and isinstance(
                     fact.minimized_witness.get("tracked_evidence_relpath"), str
                 ):

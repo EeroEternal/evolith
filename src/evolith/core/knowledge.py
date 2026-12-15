@@ -749,24 +749,22 @@ def distill_recipe_from_accepted_candidate(
 ) -> DistilledFact:
     """Deterministically distill a `CONSTRUCTIVE_RECIPE` capsule from a verified `ACCEPTED` winner."""
     clean_abba_ids = [r.strip() for r in abba_run_ids if r.strip()]
+    has_exact_4_abba = len(clean_abba_ids) == 4 and len(set(clean_abba_ids)) == 4
     resolved_evidence_kind = (
         evidence_kind
         if evidence_kind is not None
         else (
             CausalEvidenceKind.VERIFIED_ABBA_WINNER
-            if len(set(clean_abba_ids)) >= 4
+            if has_exact_4_abba
             else CausalEvidenceKind.PAIRED_REPEAT_WINNER
         )
     )
-    if (
-        resolved_evidence_kind == CausalEvidenceKind.VERIFIED_ABBA_WINNER
-        and len(set(clean_abba_ids)) < 4
-    ):
+    if resolved_evidence_kind == CausalEvidenceKind.VERIFIED_ABBA_WINNER and not has_exact_4_abba:
         raise ValueError(
             f"[Evolith-KDG-14] Candidate `{candidate_id}` cannot distill `evidence_kind='verified_abba_winner'` "
             f"with `abba_run_ids={clean_abba_ids!r}` | "
-            "verified_abba_winner requires 4 distinct interleaved `[A1, B1, B2, A2]` run IDs | "
-            "Fix: omit `evidence_kind` (defaults to `paired_repeat_winner`) or pass 4 distinct `abba_run_ids`."
+            "verified_abba_winner requires exact 4 distinct interleaved `[A1, B1, B2, A2]` run IDs | "
+            "Fix: omit `evidence_kind` (defaults to `paired_repeat_winner`) or pass exact 4 distinct `abba_run_ids`."
         )
     clean_hyp = sanitize_telemetry_text(hypothesis.strip() or "Verified performance optimization")
     clean_delta = sanitize_telemetry_text(metric_delta.strip())
