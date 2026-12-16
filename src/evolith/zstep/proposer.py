@@ -51,9 +51,7 @@ def parse_proposal_metadata(
     changed_lines: int = 0,
 ) -> ProposalMetadata:
     default_summary = (
-        f"{', '.join(changed_files)} ({changed_lines} LOC)"
-        if changed_files
-        else "Source patch"
+        f"{', '.join(changed_files)} ({changed_lines} LOC)" if changed_files else "Source patch"
     )
     matches = _PROPOSAL_JSON_RE.findall(output)
     if matches:
@@ -62,9 +60,7 @@ def parse_proposal_metadata(
             if isinstance(raw, dict):
                 raw_cut = raw.get("expected_cut_us")
                 raw_floor = raw.get("theoretical_floor_us")
-                expected_cut = (
-                    float(raw_cut) if isinstance(raw_cut, (int, float)) else None
-                )
+                expected_cut = float(raw_cut) if isinstance(raw_cut, (int, float)) else None
                 theoretical_floor = (
                     float(raw_floor) if isinstance(raw_floor, (int, float)) else None
                 )
@@ -139,6 +135,20 @@ class KimiCodeProposer:
         return output
 
 
+_DEFAULT_TARGET_MODEL_SENTINELS = frozenset(
+    {
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1214",
+        "deepseek-ai/deepseek-v4.1-flash",
+        "deepseek-ai/deepseek-v4.1-flash-1214",
+    }
+)
+
+
+def _is_target_workload_model_sentinel(model: str) -> bool:
+    return model.strip().lower() in _DEFAULT_TARGET_MODEL_SENTINELS
+
+
 class AgyCodeProposer:
     """Headless Antigravity CLI (`agy -p`) proposer for autonomous ZStep RSI rounds."""
 
@@ -158,7 +168,7 @@ class AgyCodeProposer:
             f"{self.task.local_timeout_sec}s",
         ]
         model = (self.task.proposer_model or "").strip()
-        if model and model != "DeepSeek-V4.1-Flash":
+        if model and not _is_target_workload_model_sentinel(model):
             cmd.extend(["--model", model])
         return cmd
 
@@ -323,7 +333,9 @@ def apply_search_replace_blocks(candidate_dir: Path, response_text: str) -> int:
                 f"SEARCH block did not match verbatim in `{rel}` (first line: {search_body.splitlines()[:1]})"
             )
         if original.count(search_body) > 1:
-            raise RuntimeError(f"SEARCH block matched multiple locations in `{rel}`; include more context")
+            raise RuntimeError(
+                f"SEARCH block matched multiple locations in `{rel}`; include more context"
+            )
         updated = original.replace(search_body, replace_body, 1)
         target.write_text(updated, encoding="utf-8")
         applied += 1
@@ -387,9 +399,7 @@ def _collect_apc_aligned_context(
             prefix = text[: cut_idx + 1] if cut_idx >= 0 else text[:max_file_chars]
             kept_lines = prefix.count("\n")
             total_lines = text.count("\n") + (0 if text.endswith("\n") else 1)
-            snippet = (
-                f"{prefix}# ... [TRUNCATED AT LINE {kept_lines} OF {total_lines}] ...\n"
-            )
+            snippet = f"{prefix}# ... [TRUNCATED AT LINE {kept_lines} OF {total_lines}] ...\n"
         else:
             snippet = text
         block = f"=== FILE: {rel_str} ===\n{snippet}\n"
@@ -437,9 +447,7 @@ class OpenAICompatibleProposer:
         self.api_base = (api_base or task.proposer_api_base).rstrip("/")
         self.model = model or task.proposer_model
         self.api_key = (
-            api_key
-            if api_key is not None
-            else os.environ.get("EVOLITH_PROPOSER_API_KEY", "")
+            api_key if api_key is not None else os.environ.get("EVOLITH_PROPOSER_API_KEY", "")
         )
         if max_tokens is not None:
             self.max_tokens = max_tokens
@@ -456,18 +464,14 @@ class OpenAICompatibleProposer:
             self.enable_thinking: bool | None = enable_thinking
         else:
             raw_think = os.environ.get("EVOLITH_PROPOSER_ENABLE_THINKING", "").strip().lower()
-            self.enable_thinking = (
-                False if raw_think in {"0", "false", "no", "off"} else None
-            )
+            self.enable_thinking = False if raw_think in {"0", "false", "no", "off"} else None
         self.transport = transport
 
     def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
         evidence_dir.mkdir(parents=True, exist_ok=True)
         (evidence_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
 
-        static_snapshot = _collect_apc_aligned_context(
-            candidate_dir, self.task.allowed_roots
-        )
+        static_snapshot = _collect_apc_aligned_context(candidate_dir, self.task.allowed_roots)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -562,14 +566,19 @@ class GeminiProposer:
         if task.proposer_api_base and "googleapis.com" in task.proposer_api_base:
             base = task.proposer_api_base.rstrip("/")
         self.api_base = base
-        raw_model = (model or task.proposer_model or "gemini-4-neon").strip()
+        task_prop = (task.proposer_model or "").strip()
+        if model:
+            raw_model = model.strip()
+        elif task_prop and not _is_target_workload_model_sentinel(task_prop):
+            raw_model = task_prop
+        else:
+            raw_model = "gemini-4-neon"
         self.model = raw_model.removeprefix("models/")
         self.api_key = (
             api_key
             if api_key is not None
             else (
-                os.environ.get("GEMINI_API_KEY")
-                or os.environ.get("EVOLITH_PROPOSER_API_KEY", "")
+                os.environ.get("GEMINI_API_KEY") or os.environ.get("EVOLITH_PROPOSER_API_KEY", "")
             )
         )
         self.max_output_tokens = max_output_tokens
@@ -585,9 +594,7 @@ class GeminiProposer:
 
         user_body = prompt
         if self.include_apc_snapshot:
-            static_snapshot = _collect_apc_aligned_context(
-                candidate_dir, self.task.allowed_roots
-            )
+            static_snapshot = _collect_apc_aligned_context(candidate_dir, self.task.allowed_roots)
             user_body = f"{static_snapshot}\n\n{prompt}"
 
         headers = {
@@ -614,13 +621,17 @@ class GeminiProposer:
         finish_reason = ""
         if self.transport is not None:
             url = f"{self.api_base}/models/{self.model}:generateContent"
-            with httpx.Client(timeout=float(self.task.local_timeout_sec), transport=self.transport) as client:
+            with httpx.Client(
+                timeout=float(self.task.local_timeout_sec), transport=self.transport
+            ) as client:
                 resp = client.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
                 body = resp.json()
             candidates = body.get("candidates") or []
             if not candidates or not isinstance(candidates[0], dict):
-                raise RuntimeError(f"Gemini proposer response missing `candidates[0]`: {str(body)[:300]}")
+                raise RuntimeError(
+                    f"Gemini proposer response missing `candidates[0]`: {str(body)[:300]}"
+                )
             cand0 = candidates[0]
             finish_reason = str(cand0.get("finishReason") or "")
             for p in ((cand0.get("content") or {}).get("parts")) or []:
@@ -636,7 +647,11 @@ class GeminiProposer:
                     visible_parts.clear()
                     try:
                         with client.stream("POST", url, headers=headers, json=payload) as resp:
-                            if resp.status_code == 400 and attempt == 0 and "thinkingConfig" in gen_cfg:
+                            if (
+                                resp.status_code == 400
+                                and attempt == 0
+                                and "thinkingConfig" in gen_cfg
+                            ):
                                 gen_cfg.pop("thinkingConfig", None)
                                 continue
                             resp.raise_for_status()
@@ -647,7 +662,11 @@ class GeminiProposer:
                                         if c.get("finishReason"):
                                             finish_reason = str(c["finishReason"])
                                         for p in ((c.get("content") or {}).get("parts")) or []:
-                                            if isinstance(p, dict) and p.get("text") and not p.get("thought", False):
+                                            if (
+                                                isinstance(p, dict)
+                                                and p.get("text")
+                                                and not p.get("thought", False)
+                                            ):
                                                 visible_parts.append(str(p["text"]))
                             break
                     except (httpx.ReadTimeout, httpx.RemoteProtocolError):
@@ -657,7 +676,9 @@ class GeminiProposer:
 
         (evidence_dir / "proposer.log").write_text(content, encoding="utf-8")
         if not content.strip():
-            raise RuntimeError(f"Gemini proposer returned empty visible text (finishReason={finish_reason})")
+            raise RuntimeError(
+                f"Gemini proposer returned empty visible text (finishReason={finish_reason})"
+            )
 
         if apply_search_replace_blocks(candidate_dir, content) > 0:
             return content

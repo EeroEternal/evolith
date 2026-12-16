@@ -382,7 +382,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert verify_repository_knowledge_packs(repo_root) == []
 
     facts_950 = load_knowledge_pack_facts(repo_root, hardware_arch="ascend_950pr")
-    assert len(facts_950) == 16
+    assert len(facts_950) == 18
     assert all(f.fingerprint.gpu_arch == "ascend_950pr" for f in facts_950)
     assert all(f.evidence_kind.value != "verified_abba_winner" for f in facts_950)
     abba_witness_facts = {
@@ -390,7 +390,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         for f in facts_950
         if f.minimized_witness and "abba_run_ids" in f.minimized_witness
     }
-    assert len(abba_witness_facts) == 2
+    assert len(abba_witness_facts) == 3
     assert (
         abba_witness_facts[
             "ascend_950pr.dp2_stochastic_ccu_replay_drain_pb8_prefill_and_bucketed_fp8_sfa"
@@ -414,12 +414,24 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         "abba_run_ids": ["8051a6cd9e", "d37cbfe3a2", "866c349b30", "82d9035fa0"]
     }
 
+    assert (
+        abba_witness_facts[
+            "ascend_950pr.dsv41_1214_per_row_kv_gather_startup_warmup_and_dsml_parity"
+        ].evidence_kind.value
+        == "multi_regime_seesaw"
+    )
+    assert abba_witness_facts[
+        "ascend_950pr.dsv41_1214_per_row_kv_gather_startup_warmup_and_dsml_parity"
+    ].minimized_witness == {
+        "abba_run_ids": ["05bbc1cf5b", "53b292c67c", "e48c064bde", "fd9c6c06b3"]
+    }
+
     w27_rule = abba_witness_facts[
         "ascend_950pr.ccu_graph_to_eager_drain_lcp_interned_mask_65k_and_fp8_chunk0"
     ].actionable_rule
     assert "1088->1280" in w27_rule and "768->1280" in w27_rule
 
-    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps 16/16 facts ACTIVE
+    # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps all 18/18 facts ACTIVE
     hw_dp2 = resolve_hardware_profile("ascend-8x950pr-dp2tp4-ep8")
     assert hw_dp2.canonical_topology_key() == "dp2_tp4_ep8"
     active_fp = build_zstep_invalidation_fingerprint(
@@ -432,15 +444,20 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         ),
     )
     freshness_list = [evaluate_fact_freshness(f, active_fp)[0] for f in facts_950]
-    assert freshness_list == [FactFreshness.ACTIVE] * 16
+    assert freshness_list == [FactFreshness.ACTIVE] * 18
 
     # Verify single-run benchmark_priors.json schema, preserved failed lineage, and Memory Ring wiring
     priors_tuple = load_knowledge_pack_benchmark_priors(
-        repo_root, hardware_arch="ascend_950pr", model_family="deepseek_v41"
+        repo_root,
+        hardware_arch="ascend_950pr",
+        model_family="deepseek_v41",
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
     )
     assert len(priors_tuple) == 1
-    assert len(priors_tuple[0].runs) == 45
+    assert len(priors_tuple[0].runs) == 47
     runs_by_id = {r.run_id: r for r in priors_tuple[0].runs}
+    assert runs_by_id["7210d4ed9f"].metrics["l4k_tps"] == 299.2
+    assert runs_by_id["7210d4ed9f"].metrics["l32k_apc90_tps"] == 201.6
     assert runs_by_id["32182f3fb4"].gates_passed == "6/7"
     assert runs_by_id["8b9c61bbda"].metrics["l32k_oom_rejected"] == 1
     assert runs_by_id["5c51deb4dc"].metrics["l32k_phase647_stalled"] == 1
@@ -480,7 +497,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert incumbent.is_deployment_approved is False
     assert priors_tuple[0].is_incumbent("5f0e247484") is True
     assert priors_tuple[0].is_verified_winner("5f0e247484") is False
-    assert priors_tuple[0].min_archived_runs == 45
+    assert priors_tuple[0].min_archived_runs == 47
     assert runs_by_id["3c20a0d4af"].abba_group_id == "ascend_950pr_wave26_abba"
     assert runs_by_id["3c20a0d4af"].abba_role == "A1"
     assert runs_by_id["5f0e247484"].abba_role == "B1"
@@ -855,7 +872,9 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         out_path = synth_pack / "receipts" / f"{dst_rid}.json"
         out_bytes = (json.dumps(raw, indent=2) + "\n").encode("utf-8")
         out_path.write_bytes(out_bytes)
-        return hashlib.sha256(out_bytes).hexdigest(), EvalithReceiptV1.model_validate_json(out_bytes)
+        return hashlib.sha256(out_bytes).hexdigest(), EvalithReceiptV1.model_validate_json(
+            out_bytes
+        )
 
     def _write_manifest(
         *,
@@ -909,10 +928,38 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     reg_doc = json.loads(reg_path.read_text(encoding="utf-8"))
     weak_recs: dict[str, EvalithReceiptV1] = {}
     for rk, rid, src_id, role, ts, ver in (
-        ("synth_a1", "aa00000001", "921ec3203d", "A1", "2026-12-15T01:00:00+00:00", "wave29_weak_a1"),
-        ("synth_b1", "aa00000002", "e1e7a5c9b2", "B1", "2026-12-15T01:05:00+00:00", "wave29_weak_b1"),
-        ("synth_b2", "aa00000003", "e1e7a5c9b2", "B2", "2026-12-15T01:10:00+00:00", "wave29_weak_b2"),
-        ("synth_a2", "aa00000004", "921ec3203d", "A2", "2026-12-15T01:15:00+00:00", "wave29_weak_a2"),
+        (
+            "synth_a1",
+            "aa00000001",
+            "921ec3203d",
+            "A1",
+            "2026-12-15T01:00:00+00:00",
+            "wave29_weak_a1",
+        ),
+        (
+            "synth_b1",
+            "aa00000002",
+            "e1e7a5c9b2",
+            "B1",
+            "2026-12-15T01:05:00+00:00",
+            "wave29_weak_b1",
+        ),
+        (
+            "synth_b2",
+            "aa00000003",
+            "e1e7a5c9b2",
+            "B2",
+            "2026-12-15T01:10:00+00:00",
+            "wave29_weak_b2",
+        ),
+        (
+            "synth_a2",
+            "aa00000004",
+            "921ec3203d",
+            "A2",
+            "2026-12-15T01:15:00+00:00",
+            "wave29_weak_a2",
+        ),
     ):
         sha, rec_obj = _clone_receipt_with_scale(src_id, rid, ts, ver)
         weak_recs[role] = rec_obj
@@ -963,10 +1010,42 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     # Positive AB/BA test: B1 and B2 beat both A1/A2 AND the active incumbent -> passes cleanly!
     good_recs: dict[str, EvalithReceiptV1] = {}
     for rk, rid, role, ts, ver, tps_s, lat_s in (
-        ("synth_good_a1", "bb00000001", "A1", "2026-12-15T02:00:00+00:00", "wave29_good_a1", 1.0, 1.0),
-        ("synth_good_b1", "bb00000002", "B1", "2026-12-15T02:05:00+00:00", "wave29_good_b1", 1.08, 0.95),
-        ("synth_good_b2", "bb00000003", "B2", "2026-12-15T02:10:00+00:00", "wave29_good_b2", 1.08, 0.95),
-        ("synth_good_a2", "bb00000004", "A2", "2026-12-15T02:15:00+00:00", "wave29_good_a2", 1.0, 1.0),
+        (
+            "synth_good_a1",
+            "bb00000001",
+            "A1",
+            "2026-12-15T02:00:00+00:00",
+            "wave29_good_a1",
+            1.0,
+            1.0,
+        ),
+        (
+            "synth_good_b1",
+            "bb00000002",
+            "B1",
+            "2026-12-15T02:05:00+00:00",
+            "wave29_good_b1",
+            1.08,
+            0.95,
+        ),
+        (
+            "synth_good_b2",
+            "bb00000003",
+            "B2",
+            "2026-12-15T02:10:00+00:00",
+            "wave29_good_b2",
+            1.08,
+            0.95,
+        ),
+        (
+            "synth_good_a2",
+            "bb00000004",
+            "A2",
+            "2026-12-15T02:15:00+00:00",
+            "wave29_good_a2",
+            1.0,
+            1.0,
+        ),
     ):
         sha, rec_obj = _clone_receipt_with_scale(
             "5f0e247484", rid, ts, ver, tps_scale=tps_s, lat_scale=lat_s
@@ -1013,7 +1092,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     export_facts_to_knowledge_pack([good_abba_fact], synth_pack, replace_existing=True)
     assert verify_repository_knowledge_packs(synth_repo) == []
 
-    for budget in (16000, 14000, 8000):
+    for budget in (18000, 16000, 14000, 8000):
         ring_text, injected_ids = load_memory_ring_with_ids(
             repo_root,
             hardware_arch=hw_dp2.gpu_arch,
@@ -1025,13 +1104,27 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         assert len(ring_text) <= budget
         assert "...[truncated]" not in ring_text
         assert "Agent 仅在受保护账本外围演化调度启发式与数据面算子。" in ring_text
-        if budget >= 16000:
+        if budget >= 18000:
             assert len(injected_ids) == len(facts_950)
+        if budget >= 16000:
+            assert len(injected_ids) >= 17
         if budget >= 14000:
-            assert len(injected_ids) >= 14
+            assert len(injected_ids) >= 13
             assert "[Verified Single-Run Hardware Benchmark Priors" in ring_text
             assert f"run_id={incumbent.run_id}" in ring_text
             assert "run_id=d83c366207" in ring_text
+
+    priors_1214 = load_knowledge_pack_benchmark_priors(
+        repo_root,
+        hardware_arch="ascend_950pr",
+        model_family="deepseek_v41",
+        model="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    )
+    assert len(priors_1214) == 1
+    assert priors_1214[0].model == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    incumbent_1214 = priors_1214[0].incumbent_run()
+    assert incumbent_1214 is not None
+    assert incumbent_1214.run_id == "668f14836b"
 
     guards_950 = load_knowledge_pack_guards(repo_root, hardware_arch="ascend_950pr")
     rule_ids = {g.rule_id for g in guards_950}

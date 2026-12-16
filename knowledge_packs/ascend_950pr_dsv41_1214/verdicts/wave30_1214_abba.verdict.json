@@ -1,0 +1,37 @@
+{
+  "abba_group_id": "ascend_950pr_dsv41_1214_wave30_abba",
+  "approval_state": "MULTI_REGIME_TRADEOFF",
+  "b1_vs_a1_status": "REJECTED",
+  "b1_vs_incumbent_status": "REJECTED",
+  "b2_vs_a2_status": "REJECTED",
+  "b2_vs_incumbent_status": "REJECTED",
+  "benchmark_contract_sha256": "a88dd0d092e3768de9c6b8dc1c3303595a47d72098321d95c349065a39b4489d",
+  "experiment_id": "wave30-1214-abba",
+  "leg_receipt_sha256": {
+    "A1": "7f0e356df2ef9728ac10c6c756b936624424153de7eb25e6f989d71aec180505",
+    "A2": "ed940993b4798dd97c2f096d2a92d4a0cf94362c531b82e7e3dd4fa95be4fbc2",
+    "B1": "e174d20df86ff6bd0fb48a5e7fe716e2898846a6ec1c794eb301505b82d43611",
+    "B2": "eb86a9141918c2b451f8cdb65469f6554942e537f8893d343e2143e752950975"
+  },
+  "leg_timestamps_utc": {
+    "A1": "2026-12-15T17:05:23+00:00",
+    "A2": "2026-12-15T17:14:26+00:00",
+    "B1": "2026-12-15T17:08:28+00:00",
+    "B2": "2026-12-15T17:11:28+00:00"
+  },
+  "legs": {
+    "A1": "668f14836b",
+    "A2": "43d9136746",
+    "B1": "d1e137fe21",
+    "B2": "1a7e976930"
+  },
+  "policy_sha256": "b249343c8632dad03ec7f93d9ece5ffb442e79b84c999e285fc17ff71f4c18a2",
+  "reasons": [
+    "B1 (`d1e137fe21`) vs A1 (`668f14836b`)=REJECTED: l4k_4096_256_c4: TTFT regressed +10.72% (limit +5.0%); l32k_32768_256_apc90_c2: TPS regressed -6.01% (limit -3.0%)",
+    "B2 (`1a7e976930`) vs A2 (`43d9136746`)=REJECTED: c64_128_256: TTFT regressed +30.08% (limit +5.0%)",
+    "B1 (`d1e137fe21`) vs incumbent (`668f14836b`)=REJECTED: l4k_4096_256_c4: TTFT regressed +10.72% (limit +5.0%); l32k_32768_256_apc90_c2: TPS regressed -6.01% (limit -3.0%)",
+    "B2 (`1a7e976930`) vs incumbent (`668f14836b`)=REJECTED: c64_128_256: TTFT regressed +29.54% (limit +5.0%); l32k_32768_256_apc90_c2: TPS regressed -4.09% (limit -3.0%)"
+  ],
+  "schema_version": "evolith.abba_verdict.v1",
+  "verdict": "REJECTED"
+}

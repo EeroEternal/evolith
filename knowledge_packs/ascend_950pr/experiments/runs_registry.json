@@ -39,7 +39,7 @@
     "min_gate_cases": 7,
     "min_external_gate_cases": 4
   },
-  "min_archived_runs": 45,
+  "min_archived_runs": 47,
   "runs": [
     {
       "run_key": "zstep_wave16_dprs_tpar",
@@ -1122,6 +1122,56 @@
       "auxiliary_metrics": {
         "apc_gates_unrecorded": 3,
         "l32k_apc_hit_rate_pct": 0.0
+      },
+      "historical_migration_note": null
+    },
+    {
+      "run_key": "zstep_wave30a_per_row_kv_mtp3_pfgraph",
+      "run_id": "ae1a7b7981",
+      "wave": "wave30a",
+      "engine": "zstep",
+      "precision_track": "lossless",
+      "topology": "dp2_tp4_ep8",
+      "receipt_relpath": "receipts/ae1a7b7981.json",
+      "receipt_sha256": "8075df2a47e45de150cecb74d4c12e8f0693f3ac0dbb4c87b0fe5648e0e5b919",
+      "witness_receipt_sha256": null,
+      "is_failstop_witness": false,
+      "is_external_reference": false,
+      "paired_group_id": null,
+      "abba_group_id": null,
+      "abba_role": null,
+      "config_summary": "Wave 30A scout (per-row copy_mla=0 KV gather + MTP3 fused scatter + mHC mean4 + pb>8 pfgraph): 7/7 PASS, C32=1804.4 (+5.0% vs Wave 26B1), L4K TPOT=8.59ms, t65536:b1 19.95->19.55ms; pb>8 startup 158s & dead rows>=64 DP_RS gate left small-batch on 8-rank WORLD_AR",
+      "auxiliary_metrics": {
+        "needle_4k_cold_s": 0.96,
+        "needle_32k_cold_s": 4.98,
+        "eager_prefill_chunk2048_ms": 438.2,
+        "spec_alpha": 0.3715,
+        "hbm_free_gib": 5.28
+      },
+      "historical_migration_note": null
+    },
+    {
+      "run_key": "zstep_wave30b_dprs_rows1_per_row_kv",
+      "run_id": "7210d4ed9f",
+      "wave": "wave30b",
+      "engine": "zstep",
+      "precision_track": "lossless",
+      "topology": "dp2_tp4_ep8",
+      "receipt_relpath": "receipts/7210d4ed9f.json",
+      "receipt_sha256": "9f2aa4b082563a1db8e5506d4a86a3f2b6b08987e227636594beb1066b5b629d",
+      "witness_receipt_sha256": null,
+      "is_failstop_witness": false,
+      "is_external_reference": false,
+      "paired_group_id": null,
+      "abba_group_id": null,
+      "abba_role": null,
+      "config_summary": "Wave 30B (rows>=1 DP2_RS+TP4_AR MoE fix + per-row copy_mla=0 KV gather + MTP3 scatter + mHC mean4 + rows>=1 Triton Indexer relu_wsum): 7/7 PASS, C10=853.3 (+8.1%), C32=1790.1 (+4.2%), L4K=299.2 (+12.8%, 8.01ms TPOT), L32K=201.6 (+3.0%, 6.95ms TPOT, 4.08x vllm); single-req B1 low-alpha nonce (128.4)",
+      "auxiliary_metrics": {
+        "needle_4k_cold_s": 0.94,
+        "needle_32k_cold_s": 5.0,
+        "eager_prefill_chunk2048_ms": 441.5,
+        "spec_alpha": 0.3825,
+        "hbm_free_gib": 5.28
       },
       "historical_migration_note": null
     }

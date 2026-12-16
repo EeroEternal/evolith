@@ -1,0 +1,37 @@
+{
+  "abba_group_id": "ascend_950pr_dsv41_1214_wave30c_abba",
+  "approval_state": "MULTI_REGIME_TRADEOFF",
+  "b1_vs_a1_status": "REJECTED",
+  "b1_vs_incumbent_status": "REJECTED",
+  "b2_vs_a2_status": "REJECTED",
+  "b2_vs_incumbent_status": "REJECTED",
+  "benchmark_contract_sha256": "a88dd0d092e3768de9c6b8dc1c3303595a47d72098321d95c349065a39b4489d",
+  "experiment_id": "wave30c-1214-abba",
+  "leg_receipt_sha256": {
+    "A1": "66b290b33919bb2d89967fc66916ef0dd5fd119201764a49cde1c484aeccd367",
+    "A2": "cab78d705405e14b98a59027de08fcb72acadcaa4f1dd492ff7fb483fc56d0f6",
+    "B1": "f617da1b981796aec5e37e0323107e330a607360a19a19c8e6222d0b552fb746",
+    "B2": "01ac10f4bb688a48da09a9f28fac93c0e301c2fffbfffbf02b621bdf905558ce"
+  },
+  "leg_timestamps_utc": {
+    "A1": "2026-12-15T23:51:32+00:00",
+    "A2": "2026-12-16T00:00:35+00:00",
+    "B1": "2026-12-15T23:54:34+00:00",
+    "B2": "2026-12-15T23:57:34+00:00"
+  },
+  "legs": {
+    "A1": "05bbc1cf5b",
+    "A2": "fd9c6c06b3",
+    "B1": "53b292c67c",
+    "B2": "e48c064bde"
+  },
+  "policy_sha256": "b249343c8632dad03ec7f93d9ece5ffb442e79b84c999e285fc17ff71f4c18a2",
+  "reasons": [
+    "B1 (`53b292c67c`) vs A1 (`05bbc1cf5b`)=REJECTED: b1_128_256: TPS regressed -10.15% (limit -3.0%); TPOT regressed +11.59% (limit +5.0%); c64_128_256: TPS regressed -7.67% (limit -3.0%); l32k_32768_256_apc90_c2: TPS regressed -9.43% (limit -3.0%); TPOT regressed +6.60% (limit +5.0%)",
+    "B2 (`e48c064bde`) vs A2 (`fd9c6c06b3`)=REJECTED: b1_128_256: TPS regressed -16.66% (limit -3.0%); TPOT regressed +20.54% (limit +5.0%); c64_128_256: TPS regressed -7.11% (limit -3.0%); l4k_4096_256_c4: TPS regressed -6.05% (limit -3.0%)",
+    "B1 (`53b292c67c`) vs incumbent (`668f14836b`)=REJECTED: l4k_4096_256_c4: TPS regressed -5.61% (limit -3.0%); TPOT regressed +8.85% (limit +5.0%); l32k_32768_256_apc90_c2: TPS regressed -29.84% (limit -3.0%); TPOT regressed +38.45% (limit +5.0%)",
+    "B2 (`e48c064bde`) vs incumbent (`668f14836b`)=REJECTED: b1_128_256: TPS regressed -11.81% (limit -3.0%); TPOT regressed +13.65% (limit +5.0%); l32k_32768_256_apc90_c2: TPOT regressed +5.39% (limit +5.0%)"
+  ],
+  "schema_version": "evolith.abba_verdict.v1",
+  "verdict": "REJECTED"
+}

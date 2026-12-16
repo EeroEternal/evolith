@@ -72,7 +72,9 @@ def _copy_950pr_repo(tmp_path: Path, name: str, *, with_git: bool = False) -> tu
     shutil.copytree(ASCEND_950_PACK, pack)
     if with_git:
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.email", "evolith-ci@example.com"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "evolith-ci@example.com"], cwd=repo, check=True
+        )
         subprocess.run(["git", "config", "user.name", "Evolith CI"], cwd=repo, check=True)
         subprocess.run(["git", "add", "."], cwd=repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "baseline"], cwd=repo, check=True)
@@ -80,7 +82,9 @@ def _copy_950pr_repo(tmp_path: Path, name: str, *, with_git: bool = False) -> tu
 
 
 def _load_incumbent_raw_dict(pack: Path = ASCEND_950_PACK) -> dict[str, Any]:
-    return json.loads((pack / "receipts" / f"{ACTIVE_INCUMBENT_ID}.json").read_text(encoding="utf-8"))
+    return json.loads(
+        (pack / "receipts" / f"{ACTIVE_INCUMBENT_ID}.json").read_text(encoding="utf-8")
+    )
 
 
 def _write_synthetic_receipt(
@@ -99,7 +103,16 @@ def _write_synthetic_receipt(
 def _scale_all_scenarios(raw_dict: dict[str, Any], tps_mult: float, lat_mult: float) -> None:
     for sc in raw_dict["scenarios"]:
         sc["output_tps"] = round(float(sc["output_tps"]) * tps_mult, 2)
-        for k in ("ttft_mean_ms", "ttft_p50_ms", "ttft_p90_ms", "ttft_p99_ms", "tpot_mean_ms", "tpot_p90_ms", "tpot_p99_ms", "itl_p99_ms"):
+        for k in (
+            "ttft_mean_ms",
+            "ttft_p50_ms",
+            "ttft_p90_ms",
+            "ttft_p99_ms",
+            "tpot_mean_ms",
+            "tpot_p90_ms",
+            "tpot_p99_ms",
+            "itl_p99_ms",
+        ):
             sc[k] = round(float(sc[k]) * lat_mult, 2)
 
 
@@ -260,8 +273,8 @@ def test_neg05_delete_all_receipts_dir_fails(tmp_path: Path) -> None:
 def test_neg06_delete_single_failed_or_lossy_or_failstop_receipt_fails(tmp_path: Path) -> None:
     """Case 6: Deleting ANY single failed, FP8 lossy, or failstop witness receipt MUST FAIL."""
     for target_file in (
-        "5c51deb4dc.json",        # stalled failed trial
-        "3e5b67304e.json",        # FP8 calibrated_lossy trial
+        "5c51deb4dc.json",  # stalled failed trial
+        "3e5b67304e.json",  # FP8 calibrated_lossy trial
         "32182f3fb4.failstop.json",  # historical 6/7 failstop witness
     ):
         repo, pack = _copy_950pr_repo(tmp_path, f"neg06_{target_file.replace('.', '_')}")
@@ -278,7 +291,9 @@ def test_neg07_delete_benchmark_priors_json_fails(tmp_path: Path) -> None:
     repo, pack = _copy_950pr_repo(tmp_path, "neg07")
     (pack / "benchmark_priors.json").unlink()
     violations = verify_repository_knowledge_packs(repo)
-    assert any("benchmark_priors.json" in v and "missing" in v.lower() for v in violations), violations
+    assert any("benchmark_priors.json" in v and "missing" in v.lower() for v in violations), (
+        violations
+    )
 
 
 def test_neg08_reorder_historical_runs_fails(tmp_path: Path) -> None:
@@ -321,7 +336,9 @@ def test_neg09_modify_historical_predecessor_fails(tmp_path: Path) -> None:
     doc["history_seal_sha256"] = None
     priors_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     violations = verify_repository_knowledge_packs(repo)
-    assert any("previous_incumbent_run_key" in v or "[Evolith-KDG-15]" in v for v in violations), violations
+    assert any("previous_incumbent_run_key" in v or "[Evolith-KDG-15]" in v for v in violations), (
+        violations
+    )
 
 
 def test_neg10_modify_historical_abba_role_or_group_fails(tmp_path: Path) -> None:
@@ -424,7 +441,9 @@ def test_neg13_cold_cache_spoofing_l32k_apc90_contract_fails(tmp_path: Path) -> 
     contract_errs = validate_benchmark_contract(
         cand_rec, expected_contract=registry.contract, is_external_reference=False
     )
-    assert any("[Evolith-KDG-13]" in e and "cache hit rate" in e for e in contract_errs), contract_errs
+    assert any("[Evolith-KDG-13]" in e and "cache hit rate" in e for e in contract_errs), (
+        contract_errs
+    )
 
     ledger = PromotionLedger.load(pack / "ledger" / "promotions.jsonl")
     new_ledger, ev = ledger.append_candidate_adjudication(
@@ -476,7 +495,9 @@ def test_neg14_single_run_tracked_evidence_relpath_spoofing_abba_winner_fails(
     export_facts_to_knowledge_pack([spoof_with_failed_abba], pack, replace_existing=True)
     v_both = verify_repository_knowledge_packs(repo)
     assert any("[Evolith-KDG-14]" in v and "single-run" in v for v in v_both), v_both
-    assert any("[Evolith-KDG-14]" in v and "abba_experiment_adjudication" in v for v in v_both), v_both
+    assert any("[Evolith-KDG-14]" in v and "abba_experiment_adjudication" in v for v in v_both), (
+        v_both
+    )
 
 
 def test_neg15_remote_ci_without_git_or_trusted_baseline_bundle_fails(
@@ -500,20 +521,21 @@ def test_neg15_remote_ci_without_git_or_trusted_baseline_bundle_fails(
     )
     bundle_path = remote_repo / ".evolith_trusted_baseline.json"
     with pytest.raises(ValueError, match="Evolith-KDG-12-BASELINE"):
-        export_trusted_baseline_bundle(
-            git_repo, baseline_ref="HEAD", require_trusted_baseline=True
-        )
+        export_trusted_baseline_bundle(git_repo, baseline_ref="HEAD", require_trusted_baseline=True)
     export_trusted_baseline_bundle(
         git_repo,
         baseline_ref="origin/main",
         output_path=bundle_path,
         require_trusted_baseline=True,
     )
-    assert verify_repository_knowledge_packs(
-        remote_repo,
-        baseline_path=bundle_path,
-        require_trusted_baseline=True,
-    ) == []
+    assert (
+        verify_repository_knowledge_packs(
+            remote_repo,
+            baseline_path=bundle_path,
+            require_trusted_baseline=True,
+        )
+        == []
+    )
 
     # 3. Also test unmigrated legacy Wave 24A baseline triggers deterministic [Evolith-KDG-12-MIGRATION]
     ledger_without_migration = PromotionLedger(
@@ -554,7 +576,9 @@ def test_neg15_remote_ci_without_git_or_trusted_baseline_bundle_fails(
         current_ledger=ledger_without_migration,
         current_ledger_lines=[],
     )
-    assert any("[Evolith-KDG-12-MIGRATION]" in e and "MIGRATION REQUIRED" in e for e in mig_errs), mig_errs
+    assert any("[Evolith-KDG-12-MIGRATION]" in e and "MIGRATION REQUIRED" in e for e in mig_errs), (
+        mig_errs
+    )
 
 
 def test_neg16_concurrent_promotion_after_incumbent_changed_requires_retest(
@@ -615,9 +639,9 @@ def test_global_monotonicity_property_historical_and_randomized(tmp_path: Path) 
     """
     ledger, ledger_errs = verify_promotion_ledger(ASCEND_950_PACK)
     assert ledger_errs == [] and ledger is not None
-    knowledge_pack = load_knowledge_pack_benchmark_priors(
-        REPO_ROOT, hardware_arch="ascend_950pr"
-    )[0]
+    knowledge_pack = load_knowledge_pack_benchmark_priors(REPO_ROOT, hardware_arch="ascend_950pr")[
+        0
+    ]
     registry = RunsRegistry.model_validate_json(
         (ASCEND_950_PACK / "experiments" / "runs_registry.json").read_text(encoding="utf-8")
     )
@@ -633,7 +657,9 @@ def test_global_monotonicity_property_historical_and_randomized(tmp_path: Path) 
             assert not knowledge_pack.is_incumbent(ev.candidate_run_id)
             assert not knowledge_pack.is_verified_winner(ev.candidate_run_id)
             continue
-        cand_raw = load_verified_receipt(ev.candidate_run_id, reg_entry.receipt_sha256, receipts_dir)
+        cand_raw = load_verified_receipt(
+            ev.candidate_run_id, reg_entry.receipt_sha256, receipts_dir
+        )
         inc_entry = next(r for r in registry.runs if r.run_id == ev.incumbent_run_id)
         inc_raw = load_verified_receipt(ev.incumbent_run_id, inc_entry.receipt_sha256, receipts_dir)
         assert isinstance(cand_raw, EvalithReceiptV1) and isinstance(inc_raw, EvalithReceiptV1)
@@ -654,7 +680,9 @@ def test_global_monotonicity_property_historical_and_randomized(tmp_path: Path) 
         is_deploy = knowledge_pack.is_deployment_approved(run.run_id)
         if is_winner or is_deploy:
             manifest = manifests_by_b1.get(run.run_id)
-            assert manifest is not None, f"winner {run.run_id} lacks registered ABBAExperimentManifest"
+            assert manifest is not None, (
+                f"winner {run.run_id} lacks registered ABBAExperimentManifest"
+            )
             abba_ev = ledger.abba_event_for(manifest.experiment_id)
             assert abba_ev is not None and abba_ev.verdict == "ACCEPTED"
             assert abba_ev.approval_state in VERIFIED_WINNER_APPROVAL_STATES
@@ -675,7 +703,10 @@ def test_global_monotonicity_property_historical_and_randomized(tmp_path: Path) 
             assert recomp_abba.approval_state in VERIFIED_WINNER_APPROVAL_STATES
 
     # Specific historical verdicts for archived Wave 26 / Wave 27 experiments
-    assert knowledge_pack.approval_state_for("5f0e247484") == CandidateApprovalState.SINGLE_RUN_ACCEPTED
+    assert (
+        knowledge_pack.approval_state_for("5f0e247484")
+        == CandidateApprovalState.SINGLE_RUN_ACCEPTED
+    )
     w26_ev = ledger.abba_event_for("wave26-abba")
     w27_ev = ledger.abba_event_for("wave27-abba")
     assert w26_ev is not None and w26_ev.verdict == "REJECTED"
@@ -840,9 +871,7 @@ def test_wave29b_abba_cross_candidate_spoofing_with_half_completion_fails(tmp_pa
             sc["completed_requests"] = 32
             sc["completion_rate"] = 0.5
     _, bad_sha, _ = _write_synthetic_receipt(pack, "badhalf001", bad_raw)
-    _append_registry_run(
-        pack, run_key="zstep_wave30_bad_half_cr", run_id="badhalf001", sha=bad_sha
-    )
+    _append_registry_run(pack, run_key="zstep_wave30_bad_half_cr", run_id="badhalf001", sha=bad_sha)
     _, errs = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
     assert errs == [], errs
 
@@ -855,7 +884,10 @@ def test_wave29b_abba_cross_candidate_spoofing_with_half_completion_fails(tmp_pa
     new_events = []
     prev_sha = "0" * 64
     for ev in orig_ledger.events:
-        if ev.event_kind == "abba_experiment_adjudication" and ev.experiment_id == "wave30-pass-abba":
+        if (
+            ev.event_kind == "abba_experiment_adjudication"
+            and ev.experiment_id == "wave30-pass-abba"
+        ):
             spoofed = make_ledger_event(
                 sequence=len(new_events),
                 previous_event_sha256=prev_sha,
@@ -1060,16 +1092,15 @@ def test_wave29b_incremental_append_only_ledger_sync_preserves_48_lines_byte_for
 ) -> None:
     """P1-4: Appending a Wave 30 failed trial AND a passing AB/BA quartet preserves lines 0..47 byte-for-byte."""
     repo, pack = _copy_950pr_repo(tmp_path, "w29b_p1_4", with_git=True)
-    subprocess.run(
-        ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True
-    )
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True)
     baseline_bundle = tmp_path / "w29b_p1_4_baseline.json"
     export_trusted_baseline_bundle(
         repo, baseline_ref="origin/main", output_path=baseline_bundle, require_trusted_baseline=True
     )
     ledger_path = pack / "ledger" / "promotions.jsonl"
     orig_lines = ledger_path.read_text(encoding="utf-8").splitlines()
-    assert len(orig_lines) == 48
+    n_orig = len(orig_lines)
+    assert n_orig >= 48
 
     # Part A: append a Wave 30 failed trial
     fail_dict = _load_incumbent_raw_dict(pack)
@@ -1081,8 +1112,8 @@ def test_wave29b_incremental_append_only_ledger_sync_preserves_48_lines_byte_for
     _, errs1 = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
     assert errs1 == [], errs1
     lines_after_fail = ledger_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines_after_fail) == 49
-    assert lines_after_fail[:48] == orig_lines
+    assert len(lines_after_fail) == n_orig + 1
+    assert lines_after_fail[:n_orig] == orig_lines
     assert (
         verify_repository_knowledge_packs(
             repo, baseline_path=baseline_bundle, require_trusted_baseline=True
@@ -1102,8 +1133,10 @@ def test_wave29b_incremental_append_only_ledger_sync_preserves_48_lines_byte_for
     priors2, errs2 = rebuild_benchmark_priors(pack, check=False, rebuild_ledger=True)
     assert errs2 == [] and priors2 is not None
     lines_after_abba = ledger_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines_after_abba) == 54  # 49 + 4 legs + 1 abba_experiment_adjudication
-    assert lines_after_abba[:48] == orig_lines
+    assert (
+        len(lines_after_abba) == n_orig + 6
+    )  # +1 failed + 4 legs + 1 abba_experiment_adjudication
+    assert lines_after_abba[:n_orig] == orig_lines
     assert priors2.is_verified_winner("w30winb10001") is True
     assert priors2.is_incumbent("w30winb10001") is True
     assert (
@@ -1285,3 +1318,112 @@ def test_wave29b_memory_ring_renders_incumbent_and_vllm_ascend_without_truncatin
             assert "run_id=d83c366207" in ring_text
         if budget >= 16000:
             assert len(injected_ids) >= 15
+
+
+def test_wave30_multi_pack_model_filtering_and_two_pass_priors_render(
+    tmp_path: Path,
+) -> None:
+    """Multi-model `ascend_950pr` + `ascend_950pr_dsv41_1214` packs render both incumbents & external refs without starvation."""
+    import shutil
+
+    from evolith.core.knowledge_packs import rebuild_benchmark_priors
+
+    repo, pack0 = _copy_950pr_repo(tmp_path, "w30_multipack")
+    pack1 = repo / "knowledge_packs" / "ascend_950pr_dsv41_1214"
+    pack1.mkdir(parents=True, exist_ok=True)
+    (pack1 / "receipts").mkdir(exist_ok=True)
+    (pack1 / "experiments").mkdir(exist_ok=True)
+
+    # Build a minimal verified 2-run (`vllm` + `zstep` incumbent) 1214 sibling pack
+    inc_raw = json.loads(
+        (pack0 / "receipts" / f"{ACTIVE_INCUMBENT_ID}.json").read_text(encoding="utf-8")
+    )
+    inc_raw["run_id"] = "1214zstep1"
+    inc_raw["fingerprint"]["model"] = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    vllm_raw = json.loads((pack0 / "receipts" / "d83c366207.json").read_text(encoding="utf-8"))
+    vllm_raw["run_id"] = "1214vllm01"
+    vllm_raw["fingerprint"]["model"] = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+
+    _, z_sha, _ = _write_synthetic_receipt(pack1, "1214zstep1", inc_raw)
+    _, v_sha, _ = _write_synthetic_receipt(pack1, "1214vllm01", vllm_raw)
+
+    reg0 = json.loads((pack0 / "experiments" / "runs_registry.json").read_text(encoding="utf-8"))
+    reg1 = {
+        "schema_version": reg0["schema_version"],
+        "gpu_arch": "ascend_950pr",
+        "soc": reg0["soc"],
+        "cann_version": reg0["cann_version"],
+        "aic_cores": reg0["aic_cores"],
+        "aiv_cores": reg0["aiv_cores"],
+        "hbm_gib_per_die": reg0["hbm_gib_per_die"],
+        "interconnect": reg0["interconnect"],
+        "topology_key": reg0["topology_key"],
+        "model_family": "deepseek_v41",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "evalith_suite": reg0["evalith_suite"],
+        "min_archived_runs": 2,
+        "contract": {**reg0["contract"], "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214"},
+        "runs": [
+            {
+                "run_key": "zstep_wave30_1214_b1",
+                "run_id": "1214zstep1",
+                "wave": "wave30",
+                "engine": "zstep",
+                "precision_track": "lossless",
+                "topology": reg0["topology_key"],
+                "receipt_relpath": "receipts/1214zstep1.json",
+                "receipt_sha256": z_sha,
+                "config_summary": "Wave 30 1214 candidate on 8x950PR",
+                "auxiliary_metrics": {},
+            },
+            {
+                "run_key": "vllm_ascend_1214_ref",
+                "run_id": "1214vllm01",
+                "wave": "external",
+                "engine": "vllm_ascend",
+                "precision_track": "external_reference",
+                "topology": reg0["topology_key"],
+                "receipt_relpath": "receipts/1214vllm01.json",
+                "receipt_sha256": v_sha,
+                "is_external_reference": True,
+                "config_summary": "vllm-ascend external baseline on 1214",
+                "auxiliary_metrics": {},
+            },
+        ],
+    }
+    (pack1 / "experiments" / "runs_registry.json").write_text(
+        json.dumps(reg1, indent=2) + "\n", encoding="utf-8"
+    )
+    shutil.copy2(pack0 / "guards.json", pack1 / "guards.json")
+    priors1, errs1 = rebuild_benchmark_priors(pack1, check=False, rebuild_ledger=True)
+    assert errs1 == [] and priors1 is not None
+
+    all_priors = load_knowledge_pack_benchmark_priors(repo, hardware_arch="ascend_950pr")
+    assert len(all_priors) == 2
+    only_1214 = load_knowledge_pack_benchmark_priors(
+        repo, hardware_arch="ascend_950pr", model="DeepSeek-V4.1-Flash-1214"
+    )
+    assert len(only_1214) == 1 and only_1214[0].model == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    only_base = load_knowledge_pack_benchmark_priors(
+        repo, hardware_arch="ascend_950pr", model="deepseek-ai/DeepSeek-V4.1-Flash"
+    )
+    assert len(only_base) == 1 and only_base[0].model == "deepseek-ai/DeepSeek-V4.1-Flash"
+
+    sec_single_950 = render_benchmark_priors_section(
+        repo,
+        hardware_arch="ascend_950pr",
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
+        max_chars=950,
+    )
+    assert len(sec_single_950) <= 950
+    assert "run_id=5f0e247484" in sec_single_950 and "run_id=d83c366207" in sec_single_950
+
+    sec_1200 = render_benchmark_priors_section(repo, hardware_arch="ascend_950pr", max_chars=1200)
+    assert len(sec_1200) <= 1200
+    for must_have in (
+        "run_id=5f0e247484",
+        "run_id=d83c366207",
+        "run_id=1214zstep1",
+        "run_id=1214vllm01",
+    ):
+        assert must_have in sec_1200, sec_1200

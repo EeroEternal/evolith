@@ -121,10 +121,11 @@ def load_memory_ring_with_ids(
     allowed_roots: tuple[str, ...] = (),
     *,
     hardware_arch: str | None = None,
-    max_chars: int = 16000,
+    max_chars: int = 18000,
     knowledge_dir: Path | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     model_family: str | None = None,
+    model: str | None = None,
     primitive_ids: tuple[str, ...] = (),
 ) -> tuple[str, tuple[str, ...]]:
     """Load memory ring sections and return `(rendered_text, injected_pack_fact_ids)`."""
@@ -172,9 +173,7 @@ def load_memory_ring_with_ids(
     tail_text = "\n\n".join(tail_sections)
     tail_reserve = (len(tail_text) + 2) if tail_text else 0
     header_budget = max(0, max_chars - tail_reserve)
-    fixed_header_chars = (
-        sum(len(s) + 2 for s in header_sections) if header_sections else 0
-    )
+    fixed_header_chars = sum(len(s) + 2 for s in header_sections) if header_sections else 0
     fact_budget = max(0, header_budget - fixed_header_chars)
 
     # 1a. Reserve verified single-run hardware benchmark priors first so incumbent & external
@@ -188,6 +187,7 @@ def load_memory_ring_with_ids(
             hardware_arch=hardware_arch,
             active_fingerprint=active_fingerprint,
             model_family=model_family,
+            model=model,
             max_chars=priors_reserve,
         )
         if priors_reserve > 0
@@ -266,10 +266,11 @@ def load_memory_ring(
     allowed_roots: tuple[str, ...] = (),
     *,
     hardware_arch: str | None = None,
-    max_chars: int = 16000,
+    max_chars: int = 18000,
     knowledge_dir: Path | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     model_family: str | None = None,
+    model: str | None = None,
     primitive_ids: tuple[str, ...] = (),
 ) -> str:
     """Load playbook laws, hardware skill pack, Git-tracked knowledge_packs, frozen FactLedger, stepping stones, and directives."""
@@ -281,6 +282,7 @@ def load_memory_ring(
         knowledge_dir=knowledge_dir,
         active_fingerprint=active_fingerprint,
         model_family=model_family,
+        model=model,
         primitive_ids=primitive_ids,
     )
     return rendered

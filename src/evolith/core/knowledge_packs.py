@@ -236,14 +236,20 @@ class BenchmarkPriorRun(BaseModel):
                 "only ACCEPTED ledger states may establish `is_incumbent=True` | "
                 "Fix: rebuild `benchmark_priors.json` from `ledger/promotions.jsonl`."
             )
-        if self.is_verified_abba_winner and self.approval_state not in VERIFIED_WINNER_APPROVAL_STATES:
+        if (
+            self.is_verified_abba_winner
+            and self.approval_state not in VERIFIED_WINNER_APPROVAL_STATES
+        ):
             raise ValueError(
                 f"[Evolith-KDG-14] Run `{self.run_key}` sets `is_verified_abba_winner=True` with "
                 f"`approval_state={self.approval_state.value}` | "
                 "only ABBA_VERIFIED or DEPLOYMENT_APPROVED runs may claim verified AB/BA winner status | "
                 "Fix: rebuild `benchmark_priors.json` from `ledger/promotions.jsonl`."
             )
-        if self.is_deployment_approved and self.approval_state != CandidateApprovalState.DEPLOYMENT_APPROVED:
+        if (
+            self.is_deployment_approved
+            and self.approval_state != CandidateApprovalState.DEPLOYMENT_APPROVED
+        ):
             raise ValueError(
                 f"[Evolith-KDG-12] Run `{self.run_key}` sets `is_deployment_approved=True` with "
                 f"`approval_state={self.approval_state.value}`"
@@ -557,7 +563,12 @@ def verify_benchmark_priors_promotion(
                 f"[Evolith-KDG-11] Prior run `{old_run.run_key}` (`run_id={old_run.run_id}`) mutated "
                 f"historical `metrics` keys {changed_keys}"
             )
-        for meta_field in ("abba_group_id", "abba_role", "paired_group_id", "previous_incumbent_run_key"):
+        for meta_field in (
+            "abba_group_id",
+            "abba_role",
+            "paired_group_id",
+            "previous_incumbent_run_key",
+        ):
             old_v = getattr(old_run, meta_field)
             new_v = getattr(new_entry, meta_field)
             if old_v is not None and new_v != old_v:
@@ -763,7 +774,9 @@ def rebuild_benchmark_priors(
         try:
             on_disk_dict = json.loads(priors_path.read_text(encoding="utf-8"))
         except Exception as exc:
-            return None, [f"[Evolith-KDG-15] Malformed `{pack_dir.name}/{BENCHMARK_PRIORS_FILENAME}`: {exc}"]
+            return None, [
+                f"[Evolith-KDG-15] Malformed `{pack_dir.name}/{BENCHMARK_PRIORS_FILENAME}`: {exc}"
+            ]
         generated_dict = generated.model_dump(mode="json")
         if on_disk_dict != generated_dict:
             return generated, [
@@ -823,7 +836,11 @@ def _verify_pack_raw_receipts(
             continue
 
         if isinstance(loaded, FailStopReceiptWitness):
-            if run.is_incumbent or run.is_verified_abba_winner or run.approval_state in PROMOTABLE_APPROVAL_STATES:
+            if (
+                run.is_incumbent
+                or run.is_verified_abba_winner
+                or run.approval_state in PROMOTABLE_APPROVAL_STATES
+            ):
                 violations.append(
                     f"[Evolith-KDG-12] Failstop witness `{run.run_key}` (`run_id={run.run_id}`) "
                     "cannot advance past REJECTED"
@@ -947,15 +964,22 @@ def load_knowledge_pack_guards(
     return tuple(by_id[k] for k in sorted(by_id))
 
 
+def _normalize_model_id(raw: str | None) -> str:
+    clean = (raw or "").strip().lower()
+    return clean.rsplit("/", 1)[-1] if clean else ""
+
+
 def load_knowledge_pack_benchmark_priors(
     project_root: Path,
     *,
     hardware_arch: str | None = None,
     model_family: str | None = None,
+    model: str | None = None,
 ) -> tuple[HardwareBenchmarkPriors, ...]:
     """Load and cryptographically verify `HardwareBenchmarkPriors` before runtime consumption."""
     priors_list: list[HardwareBenchmarkPriors] = []
     norm_mf = (model_family or "").strip().lower()
+    norm_model = _normalize_model_id(model)
     for pack_dir in discover_knowledge_pack_dirs(project_root, hardware_arch=hardware_arch):
         priors_path = pack_dir / BENCHMARK_PRIORS_FILENAME
         if not priors_path.is_file():
@@ -973,6 +997,10 @@ def load_knowledge_pack_benchmark_priors(
         ):
             continue
         priors_list.append(verified_priors)
+    if norm_model:
+        exact = [p for p in priors_list if _normalize_model_id(p.model) == norm_model]
+        if exact:
+            return tuple(exact)
     return tuple(priors_list)
 
 
@@ -988,12 +1016,28 @@ def _format_prior_run_metrics(metrics: dict[str, float | int]) -> str:
     return ", ".join(parts)
 
 
+def _format_prior_run_parts(run: BenchmarkPriorRun) -> tuple[str, str]:
+    role = (
+        f"INCUMBENT|{run.approval_state.value}"
+        if run.is_incumbent
+        else ("EXTERNAL_REF" if run.engine != "zstep" else run.approval_state.value)
+    )
+    metric_str = _format_prior_run_metrics(run.metrics)
+    core = (
+        f"  * [{role}] `{run.run_key}` (`run_id={run.run_id}`, gates={run.gates_passed}): "
+        f"{metric_str} tok/s"
+    )
+    cfg_tail = f" | {run.config_summary}" if run.config_summary else ""
+    return core, cfg_tail
+
+
 def render_benchmark_priors_section(
     project_root: Path,
     *,
     hardware_arch: str | None = None,
     active_fingerprint: InvalidationFingerprint | None = None,
     model_family: str | None = None,
+    model: str | None = None,
     max_chars: int = 1600,
 ) -> str:
     """Render APC-deterministic single-run benchmark priors for the RSI proposer prompt."""
@@ -1003,14 +1047,16 @@ def render_benchmark_priors_section(
         project_root,
         hardware_arch=hardware_arch,
         model_family=model_family,
+        model=model,
     )
     if not priors_tuple:
         return ""
 
-    lines: list[str] = [
-        "[Verified Single-Run Hardware Benchmark Priors (`knowledge_packs/*/benchmark_priors.json`)]"
-    ]
-    used = len(lines[0])
+    title = "[Verified Single-Run Hardware Benchmark Priors (`knowledge_packs/*/benchmark_priors.json`)]"
+    if len(title) > max_chars:
+        return ""
+
+    pack_specs: list[tuple[str, list[tuple[str, str]], list[tuple[str, str]]]] = []
     for priors in priors_tuple:
         topo_note = ""
         if active_fingerprint is not None:
@@ -1029,31 +1075,72 @@ def render_benchmark_priors_section(
             )
             + topo_note
         )
-        if used + len(hdr) + 1 > max_chars:
-            break
-        lines.append(hdr)
-        used += len(hdr) + 1
         ordered_runs = sorted(
             priors.runs,
             key=lambda r: 0 if r.is_incumbent else (1 if r.engine != "zstep" else 2),
         )
+        essentials: list[tuple[str, str]] = []
+        secondaries: list[tuple[str, str]] = []
         for run in ordered_runs:
-            role = (
-                f"INCUMBENT|{run.approval_state.value}"
-                if run.is_incumbent
-                else ("EXTERNAL_REF" if run.engine != "zstep" else run.approval_state.value)
-            )
-            metric_str = _format_prior_run_metrics(run.metrics)
-            cfg_tail = f" | {run.config_summary}" if run.config_summary else ""
-            bullet = (
-                f"  * [{role}] `{run.run_key}` (`run_id={run.run_id}`, gates={run.gates_passed}): "
-                f"{metric_str} tok/s{cfg_tail}"
-            )
+            parts = _format_prior_run_parts(run)
+            if run.is_incumbent or run.engine != "zstep":
+                essentials.append(parts)
+            else:
+                secondaries.append(parts)
+        if not essentials and secondaries:
+            essentials.append(secondaries.pop(0))
+        pack_specs.append((hdr, essentials, secondaries))
+
+    remaining_essential_bytes = sum(
+        (len(hdr) + 1 + sum(len(core) + 1 for core, _ in essentials))
+        for hdr, essentials, _ in pack_specs
+        if essentials
+    )
+
+    used = len(title)
+    pack_blocks: list[tuple[str, list[str], list[tuple[str, str]]]] = []
+    for hdr, essentials, secondaries in pack_specs:
+        if not essentials:
+            continue
+        remaining_essential_bytes -= len(hdr) + 1
+        if used + len(hdr) + 1 > max_chars:
+            break
+        used += len(hdr) + 1
+        rendered_bullets: list[str] = []
+        for core, cfg_tail in essentials:
+            remaining_essential_bytes -= len(core) + 1
+            if used + len(core) + 1 > max_chars:
+                break
+            avail_tail = max_chars - (used + len(core) + 1) - max(0, remaining_essential_bytes)
+            if cfg_tail and len(cfg_tail) <= avail_tail:
+                bullet = core + cfg_tail
+            elif cfg_tail and avail_tail >= 16:
+                bullet = core + cfg_tail[: avail_tail - 3].rstrip() + "..."
+            else:
+                bullet = core
+            rendered_bullets.append(bullet)
+            used += len(bullet) + 1
+        if rendered_bullets:
+            pack_blocks.append((hdr, rendered_bullets, secondaries))
+        else:
+            used -= len(hdr) + 1
+
+    # Pass 2: Append secondary historical trials with any remaining character budget.
+    for _, rendered_bullets, secondaries in pack_blocks:
+        for core, cfg_tail in secondaries:
+            bullet = core + cfg_tail
             if used + len(bullet) + 1 > max_chars:
                 break
-            lines.append(bullet)
+            rendered_bullets.append(bullet)
             used += len(bullet) + 1
-    return "\n".join(lines) if any(ln.startswith("  * ") for ln in lines) else ""
+
+    if not pack_blocks:
+        return ""
+    lines = [title]
+    for hdr, rendered_bullets, _ in pack_blocks:
+        lines.append(hdr)
+        lines.extend(rendered_bullets)
+    return "\n".join(lines)
 
 
 def render_knowledge_packs_with_ids(
@@ -1271,7 +1358,10 @@ def _verify_fact_abba_winner(
         and len({x.strip() for x in abba_ids}) == 4
     )
 
-    if isinstance(witness.get("tracked_evidence_relpath"), str) and witness["tracked_evidence_relpath"].strip():
+    if (
+        isinstance(witness.get("tracked_evidence_relpath"), str)
+        and witness["tracked_evidence_relpath"].strip()
+    ):
         ev_file = project_root / witness["tracked_evidence_relpath"].strip()
         if ev_file.is_file() and _is_single_run_evalith_receipt_json(ev_file):
             violations.append(
@@ -1382,7 +1472,9 @@ def _verify_fact_abba_winner(
         or abba_ev.approval_state not in VERIFIED_WINNER_APPROVAL_STATES
     ):
         ev_desc = (
-            f"{abba_ev.verdict}/{abba_ev.approval_state.value}" if abba_ev is not None else "missing"
+            f"{abba_ev.verdict}/{abba_ev.approval_state.value}"
+            if abba_ev is not None
+            else "missing"
         )
         violations.append(
             f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
@@ -1424,7 +1516,10 @@ def _verify_fact_abba_winner(
         run_by_id=reg_by_id,
         approved_incumbent_receipt=inc_raw,
     )
-    if verdict.verdict != "ACCEPTED" or verdict.approval_state not in VERIFIED_WINNER_APPROVAL_STATES:
+    if (
+        verdict.verdict != "ACCEPTED"
+        or verdict.approval_state not in VERIFIED_WINNER_APPROVAL_STATES
+    ):
         violations.append(
             f"[Evolith-KDG-14] {rel_facts}:{lineno}: `{fact.subject_key}` claims "
             f"`evidence_kind='verified_abba_winner'`, but raw 4-leg AB/BA adjudication failed "
@@ -1486,7 +1581,9 @@ def verify_repository_knowledge_packs(
 
     for pack_dir in discovered_dirs:
         pack_name = pack_dir.name
-        is_mandatory_pack = pack_name in MANDATORY_EVIDENCE_PACKS or pack_name in baseline_packs_with_priors
+        is_mandatory_pack = (
+            pack_name in MANDATORY_EVIDENCE_PACKS or pack_name in baseline_packs_with_priors
+        )
         pack_guards: list[DeclarativeGuardSpec] = list(common_guards)
         guards_path = pack_dir / GUARDS_JSON_FILENAME
         if guards_path.is_file():
@@ -1567,10 +1664,14 @@ def verify_repository_knowledge_packs(
 
         if registry_path.is_file():
             try:
-                reg_obj = RunsRegistry.model_validate_json(registry_path.read_text(encoding="utf-8"))
+                reg_obj = RunsRegistry.model_validate_json(
+                    registry_path.read_text(encoding="utf-8")
+                )
                 pack_contract = reg_obj.contract
             except Exception as exc:
-                violations.append(f"[Evolith-KDG-15] `{pack_name}/experiments/runs_registry.json`: {exc}")
+                violations.append(
+                    f"[Evolith-KDG-15] `{pack_name}/experiments/runs_registry.json`: {exc}"
+                )
 
         if ledger_path.is_file():
             ledger_lines = [
@@ -1605,7 +1706,13 @@ def verify_repository_knowledge_packs(
                     f"[Evolith-KDG-11] {rel_priors}: invalid HardwareBenchmarkPriors ({exc})"
                 )
 
-        if has_evidence_surface and verify_ledger and ledger_path.is_file() and registry_path.is_file() and receipts_dir.is_dir():
+        if (
+            has_evidence_surface
+            and verify_ledger
+            and ledger_path.is_file()
+            and registry_path.is_file()
+            and receipts_dir.is_dir()
+        ):
             ledger, ledger_errs = verify_promotion_ledger(pack_dir)
             violations.extend(ledger_errs)
             if not ledger_errs:
