@@ -297,6 +297,7 @@ def _build_receipt_index(
     tp4x2_rcpt: dict[str, Any],
 ) -> tuple[
     dict[tuple[str, str, int, bool, int, int], tuple[str, dict[str, list[tuple[int, float]]]]],
+    int,
     dict[str, float],
     dict[str, float],
 ]:
@@ -359,24 +360,39 @@ def _build_receipt_index(
             cmp_dual[parent_key][sub_key],
         )
 
-    # Phase-3 exact Hybrid APC warm vs cold receipt at `in=2560, out=64, c=1, tp8+mtp3_cap8+apc=True`
+    # Phase-3 exact Hybrid APC warm vs cold receipt: bind strictly to measured `avg_in` (2409),
+    # never to the nominal scenario key label (`in2560`), so unmeasured 2560 APC stays UNMEASURED.
     apc_2560 = p3_rcpt["e2e_http_2rep_tp8"]["apc_in2560_o64"]
-    cold_row = {
-        "mean_tps": float(apc_2560["cold_c1"]["output_tps"]),
-        "med_tpot_ms": float(apc_2560["cold_c1"]["med_tpot_ms"]),
-        "p99_itl_ms": float(apc_2560["cold_c1"]["p99_itl_ms"]),
-        "med_ttft_ms": float(apc_2560["cold_c1"]["med_ttft_ms"]),
-    }
+    cold_c1 = apc_2560["cold_c1"]
     warm_a = apc_2560["warm_c1_a"]
     warm_b = apc_2560["warm_c1_b"]
+    apc_measured_in = int(round(float(cold_c1["avg_in"])))
+    if (
+        int(round(float(warm_a["avg_in"]))) != apc_measured_in
+        or int(round(float(warm_b["avg_in"]))) != apc_measured_in
+    ):
+        raise ValueError(
+            "[BW1000-Receipt-02] Inconsistent avg_in across apc_in2560_o64 cold/warm entries"
+        )
+    cold_row = {
+        "mean_tps": float(cold_c1["output_tps"]),
+        "med_tpot_ms": float(cold_c1["med_tpot_ms"]),
+        "p99_itl_ms": float(cold_c1["p99_itl_ms"]),
+        "med_ttft_ms": float(cold_c1["med_ttft_ms"]),
+    }
     warm_row = {
         "mean_tps": round(0.5 * (float(warm_a["output_tps"]) + float(warm_b["output_tps"])), 2),
         "med_tpot_ms": round(0.5 * (float(warm_a["med_tpot_ms"]) + float(warm_b["med_tpot_ms"])), 2),
         "p99_itl_ms": max(float(warm_a["p99_itl_ms"]), float(warm_b["p99_itl_ms"])),
         "med_ttft_ms": round(0.5 * (float(warm_a["med_ttft_ms"]) + float(warm_b["med_ttft_ms"])), 2),
     }
-    _add_point(("tp8", "mtp", 8, True, 2560, 64), "phase3_http_apc_in2560_o64_cold", 1, cold_row)
-    return index, cold_row, warm_row
+    _add_point(
+        ("tp8", "mtp", 8, True, apc_measured_in, 64),
+        f"phase3_http_apc_in{apc_measured_in}_o64_cold",
+        1,
+        cold_row,
+    )
+    return index, apc_measured_in, cold_row, warm_row
 
 
 def select_bw1000_serving_policy(
@@ -420,7 +436,9 @@ def select_bw1000_serving_policy(
     has_hsw_receipts = hw.interconnect == "hsw_all2all"
     ar_algo = "hsw_piecewise" if has_hsw_receipts else "rccl"
 
-    receipt_index, apc2560_cold, apc2560_warm = _build_receipt_index(p4_rcpt, p3_rcpt, tp4x2_rcpt)
+    receipt_index, apc_measured_in, apc_cold, apc_warm = _build_receipt_index(
+        p4_rcpt, p3_rcpt, tp4x2_rcpt
+    )
 
     candidate_specs: list[tuple[TopologyMode, SpecMethodMode, int, int, bool]] = []
     if hw.num_devices == 8:
@@ -501,22 +519,22 @@ def select_bw1000_serving_policy(
         cohort = f"unmeasured_{topo}_{spec}_cap{cap}_apc{int(apc_on)}_in{in_tok}_o{out_tok}"
 
         if reuse > 0.0:
-            # Only `(tp8, mtp, cap=8, apc=True, in=2560, out=64, c=1)` has warm+cold APC silicon receipts.
-            if idx_key == ("tp8", "mtp", 8, True, 2560, 64) and conc == 1:
+            # Only `(tp8, mtp, cap=8, apc=True, in=apc_measured_in, out=64, c=1)` has warm+cold APC receipts.
+            if idx_key == ("tp8", "mtp", 8, True, apc_measured_in, 64) and conc == 1:
                 if reuse == 1.0:
-                    cohort = "phase3_http_apc_in2560_o64_warm"
+                    cohort = f"phase3_http_apc_in{apc_measured_in}_o64_warm"
                     ev_status = "MEASURED"
-                    tps_val = apc2560_warm["mean_tps"]
-                    tpot_val = apc2560_warm["med_tpot_ms"]
-                    p99_val = apc2560_warm["p99_itl_ms"]
-                    ttft_val = apc2560_warm["med_ttft_ms"]
+                    tps_val = apc_warm["mean_tps"]
+                    tpot_val = apc_warm["med_tpot_ms"]
+                    p99_val = apc_warm["p99_itl_ms"]
+                    ttft_val = apc_warm["med_ttft_ms"]
                 else:
-                    cohort = "phase3_http_apc_in2560_o64_blended_estimate"
+                    cohort = f"phase3_http_apc_in{apc_measured_in}_o64_blended_estimate"
                     ev_status = "ESTIMATED"
-                    tps_val = (1.0 - reuse) * apc2560_cold["mean_tps"] + reuse * apc2560_warm["mean_tps"]
-                    tpot_val = (1.0 - reuse) * apc2560_cold["med_tpot_ms"] + reuse * apc2560_warm["med_tpot_ms"]
-                    p99_val = max(apc2560_cold["p99_itl_ms"], apc2560_warm["p99_itl_ms"])
-                    ttft_val = (1.0 - reuse) * apc2560_cold["med_ttft_ms"] + reuse * apc2560_warm["med_ttft_ms"]
+                    tps_val = (1.0 - reuse) * apc_cold["mean_tps"] + reuse * apc_warm["mean_tps"]
+                    tpot_val = (1.0 - reuse) * apc_cold["med_tpot_ms"] + reuse * apc_warm["med_tpot_ms"]
+                    p99_val = max(apc_cold["p99_itl_ms"], apc_warm["p99_itl_ms"])
+                    ttft_val = (1.0 - reuse) * apc_cold["med_ttft_ms"] + reuse * apc_warm["med_ttft_ms"]
             elif not apc_on and idx_key in receipt_index:
                 # APC disabled cannot benefit from prefix reuse, so its cold receipt remains exact.
                 cohort, curves = receipt_index[idx_key]

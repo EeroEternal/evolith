@@ -348,7 +348,8 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert by_in128[("tp8", "none", 0, False)].slo_satisfied is True
     assert d_in128.selected.policy.spec_method == "none"
 
-    # P1-1 regression: in2560_c1_o64 MUST use exact in=2560/out=64 receipt (P99=7.35ms rejects BASE under <=7ms!)
+    # P1-1 regression: in2560_c1_o64 preserves Phase-4 BASE (P99=7.35ms rejects BASE under <=7ms!)
+    # AND keeps unmeasured 2560-token APC strictly UNMEASURED (Phase-3 APC avg_in is 2409, not 2560!).
     d_in2560 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=2560, mean_output_tokens=64),
         BW1000LatencySLO(max_p99_itl_ms=7.0, objective="max_throughput"),
@@ -357,18 +358,59 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
         (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size, c.policy.enable_prefix_caching): c
         for c in d_in2560.candidates
     }
+    assert by_in2560[("tp8", "none", 0, False)].evidence_status == "MEASURED"
     assert by_in2560[("tp8", "none", 0, False)].predicted_output_tps == 67.58
     assert by_in2560[("tp8", "none", 0, False)].predicted_ttft_ms == 554.50
     assert by_in2560[("tp8", "none", 0, False)].predicted_p99_itl_ms == 7.35
     assert by_in2560[("tp8", "none", 0, False)].slo_satisfied is False
+    assert by_in2560[("tp8", "mtp", 8, True)].evidence_status == "UNMEASURED"
+    assert by_in2560[("tp8", "mtp", 8, True)].slo_satisfied is False
     assert d_in2560.selected.slo_satisfied is False
 
-    # P1-2 regression: in=2560, out=64, reuse=0.9 MUST be ESTIMATED (never MEASURED!), refused strict admission,
+    # Reverse regression: unmeasured 2560-token APC MUST stay UNMEASURED even at reuse=0.9 or 1.0!
+    for unmeas_reuse in (0.0, 0.9, 1.0):
+        d_2560_apc = select_bw1000_serving_policy(
+            BW1000WorkloadProfile(
+                target_concurrency=1,
+                mean_input_tokens=2560,
+                mean_output_tokens=64,
+                prefix_reuse_ratio=unmeas_reuse,
+            ),
+            BW1000LatencySLO(max_ttft_ms=70.0, objective="max_throughput"),
+        )
+        apc_2560_cand = [
+            c
+            for c in d_2560_apc.candidates
+            if c.policy.topology == "tp8"
+            and c.policy.spec_method == "mtp"
+            and c.policy.max_spec_batch_size == 8
+            and c.policy.enable_prefix_caching is True
+        ][0]
+        assert apc_2560_cand.evidence_status == "UNMEASURED"
+        assert apc_2560_cand.slo_satisfied is False
+        assert apc_2560_cand in d_2560_apc.exploration_queue
+
+    # Exact avg_in=2409 APC anchor: reuse=0.0 -> MEASURED cold (807.52ms), reuse=0.9 -> ESTIMATED,
+    # reuse=1.0 -> MEASURED warm (68.37ms <= 70ms SLO)!
+    d_2409_cold = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(
+            target_concurrency=1, mean_input_tokens=2409, mean_output_tokens=64, prefix_reuse_ratio=0.0
+        ),
+        BW1000LatencySLO(max_ttft_ms=70.0, objective="max_throughput"),
+    )
+    apc_2409_cold = [
+        c for c in d_2409_cold.candidates if c.policy.enable_prefix_caching is True and c.policy.max_spec_batch_size == 8
+    ][0]
+    assert apc_2409_cold.evidence_status == "MEASURED"
+    assert apc_2409_cold.predicted_ttft_ms == 807.52
+    assert apc_2409_cold.slo_satisfied is False
+
+    # P1-2 regression: in=2409, out=64, reuse=0.9 MUST be ESTIMATED (never MEASURED!), refused strict admission,
     # and queued into exploration_queue with zero heuristic 1+0.35*reuse multiplier!
     d_reuse90 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(
             target_concurrency=1,
-            mean_input_tokens=2560,
+            mean_input_tokens=2409,
             mean_output_tokens=64,
             prefix_reuse_ratio=0.9,
         ),
@@ -458,15 +500,15 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert d_strict.selected.policy.topology == "tp8"
     assert d_strict.selected.policy.spec_method == "none"
 
-    # 3. Exact measured warm-APC workload (in=2560, out=64, reuse=1.0) -> admits Hybrid APC + MTP-3 cap=8
+    # 3. Exact measured warm-APC workload (avg_in=2409, out=64, reuse=1.0) -> admits Hybrid APC + MTP-3 cap=8
     d_apc = select_bw1000_serving_policy(
         BW1000WorkloadProfile(
             target_concurrency=1,
-            mean_input_tokens=2560,
+            mean_input_tokens=2409,
             mean_output_tokens=64,
             prefix_reuse_ratio=1.0,
         ),
-        BW1000LatencySLO(max_ttft_ms=100.0, max_p99_itl_ms=25.0, objective="min_latency"),
+        BW1000LatencySLO(max_ttft_ms=70.0, max_p99_itl_ms=25.0, objective="min_latency"),
     )
     assert d_apc.selected.evidence_status == "MEASURED"
     assert d_apc.selected.slo_satisfied is True
