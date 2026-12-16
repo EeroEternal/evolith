@@ -9,10 +9,14 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from evolith.core.evalith_receipt import (
+    ApprovedIncumbent,
+    EvalithEnduranceCertificationV1,
     EvalithReceiptV1,
     EvalithRegressionPolicy,
     EvalithVerdictStatus,
     EvalithVerdictV1,
+    TrustedAdmissionPolicy,
+    adjudicate_endurance_certification,
     adjudicate_evalith_receipt,
 )
 from evolith.core.trajectory import (
@@ -304,4 +308,178 @@ def ingest_evalith_receipt_into_archive(
         gdrive_folder_url=gdrive_folder_url,
         gdrive_synced_files=gdrive_synced_files,
         gdrive_sync_warning=gdrive_sync_warning,
+    )
+
+
+def ingest_endurance_certification_into_archive(
+    archive: ZStepArchive,
+    certification: EvalithEnduranceCertificationV1,
+    *,
+    approved_incumbent: ApprovedIncumbent | None,
+    evidence_root: Path,
+    admission_policy: TrustedAdmissionPolicy | None = None,
+    expected_candidate_version: str | None = None,
+    candidate_id: str | None = None,
+    patch_bytes: bytes = b"",
+    hypothesis: str = "",
+    parent_candidate_id: str | None = None,
+    upstream_sha: str = "",
+    plane: EvolutionPlane = EvolutionPlane.L2_SCHEDULER,
+    auto_sync_engines: bool | None = None,
+    zstep_repo: Path | None = None,
+    xengine_repo: Path | None = None,
+) -> EvalithArchiveIngestion:
+    """Adjudicate an `evalith.endurance_certification.v1` receipt and promote via canonical archive.
+
+    Binds the tested candidate version, approved incumbent identity, independent admission policy,
+    and candidate patch bytes before allowing `archive.accept_candidate()` and dual-engine patch
+    export/sync.
+    """
+    verdict = adjudicate_endurance_certification(
+        certification,
+        approved_incumbent=approved_incumbent,
+        admission_policy=admission_policy,
+    )
+
+    cand_fp = certification.candidate_fingerprint
+    if (
+        expected_candidate_version is not None
+        and verdict.status == EvalithVerdictStatus.ACCEPTED
+        and (cand_fp is None or cand_fp.version != expected_candidate_version)
+    ):
+        got_ver = cand_fp.version if cand_fp is not None else None
+        verdict = EvalithVerdictV1(
+            status=EvalithVerdictStatus.REJECTED,
+            weighted_tps_gain_pct=verdict.weighted_tps_gain_pct,
+            gates_passed=False,
+            reasons=[
+                f"candidate version mismatch: certified {got_ver!r} != "
+                f"expected_candidate_version {expected_candidate_version!r}"
+            ],
+        )
+
+    cert_short = (certification.certification_sha256 or "nocert")[:12]
+    cid = candidate_id or f"evalith-endurance-{cert_short}"
+    ev_dir = (evidence_root / cid).resolve()
+    ev_dir.mkdir(parents=True, exist_ok=True)
+
+    cert_path = ev_dir / "candidate.endurance_certification.v1.json"
+    verdict_path = ev_dir / "verdict.evalith.v1.json"
+    cert_path.write_text(certification.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    verdict_path.write_text(verdict.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    changed_lines, changed_files = _extract_patch_stats(patch_bytes)
+    source_hash = hashlib.sha256(
+        patch_bytes if patch_bytes else certification.model_dump_json().encode("utf-8")
+    ).hexdigest()[:16]
+    eng_label = cand_fp.engine if cand_fp is not None else "unknown"
+    ver_label = cand_fp.version if cand_fp is not None else "unknown"
+    hw_label = cand_fp.hardware if cand_fp is not None else "unknown"
+    tp_label = cand_fp.tp_size if cand_fp is not None else 1
+    model_label = cand_fp.model if cand_fp is not None else "unknown"
+    niche_key = f"(plane={plane.value},hw={hw_label},tp={tp_label},model={model_label})"
+    resolved_parent = (
+        parent_candidate_id
+        if parent_candidate_id is not None
+        else archive.current_parent(upstream_sha=upstream_sha or None)
+    )
+    generation = archive.next_generation()
+
+    archive.start_candidate(
+        candidate_id=cid,
+        generation=generation,
+        parent_id=resolved_parent,
+        patch=patch_bytes,
+        source_hash=source_hash,
+        plane=plane,
+        niche_key=niche_key,
+        changed_lines=changed_lines,
+        changed_files=changed_files,
+        hypothesis=hypothesis or f"Evalith endurance certified {eng_label} {ver_label}",
+        patch_summary=f"{eng_label} {ver_label} | endurance_cert | {verdict.metric_delta_summary()}",
+        evidence_dir=str(ev_dir),
+        upstream_sha=upstream_sha or ver_label,
+        origin="evalith_endurance",
+        gate_contract_sha256=certification.policy_sha256,
+    )
+
+    zstep_patch_path = ""
+    xengine_patch_path = ""
+    auto_synced_branches: list[str] = []
+    auto_sync_warning = ""
+
+    if verdict.status == EvalithVerdictStatus.ACCEPTED:
+        archive.accept_candidate(
+            cid,
+            str(ev_dir),
+            verdict.geomean_gain,
+            net_gate_ratio=1.0,
+            metric_delta=verdict.metric_delta_summary(),
+            gate_contract_json=certification.model_dump_json(),
+        )
+        archive_status = CandidateStatus.ACCEPTED.value
+
+        if patch_bytes:
+            dual_receipt = export_dual_engine_patches(
+                candidate_id=cid,
+                zstep_patch=patch_bytes,
+                evidence_dir=ev_dir,
+            )
+            zstep_patch_path = dual_receipt.zstep_patch_path
+            xengine_patch_path = dual_receipt.xengine_patch_path
+
+            should_sync = (
+                auto_sync_engines
+                if auto_sync_engines is not None
+                else os.environ.get("EVOLITH_AUTO_SYNC_ENGINES", "1") != "0"
+            )
+            if should_sync and zstep_repo is not None:
+                resolved_xengine = xengine_repo
+                if resolved_xengine is None:
+                    env_xe = os.environ.get("EVOLITH_XENGINE_REPO", "").strip()
+                    if env_xe:
+                        resolved_xengine = Path(env_xe).expanduser()
+                    else:
+                        sibling = zstep_repo.resolve().parent / "XEngine"
+                        if (sibling / ".git").exists():
+                            resolved_xengine = sibling
+                if resolved_xengine is not None:
+                    sync_res = sync_accepted_patch_to_worktree_branches(
+                        candidate_id=cid,
+                        zstep_patch=patch_bytes,
+                        zstep_repo=zstep_repo,
+                        xengine_repo=resolved_xengine,
+                        evidence_dir=ev_dir,
+                    )
+                    if sync_res.synced:
+                        auto_synced_branches.append(f"zstep:{sync_res.branch_name}")
+                        auto_synced_branches.append(f"XEngine:{sync_res.branch_name}")
+                    elif sync_res.error:
+                        auto_sync_warning = sync_res.error
+    else:
+        archive.finish_candidate(
+            cid,
+            CandidateStatus.VERIFY_REJECTED,
+            str(ev_dir),
+            verdict.failure_summary(),
+            geomean_gain=verdict.geomean_gain,
+            net_gate_ratio=0.0 if not verdict.gates_passed else 1.0,
+            metric_delta=verdict.metric_delta_summary(),
+        )
+        archive_status = CandidateStatus.VERIFY_REJECTED.value
+        if patch_bytes:
+            (ev_dir / "attempted.zstep.patch").write_bytes(patch_bytes)
+
+    return EvalithArchiveIngestion(
+        candidate_id=cid,
+        verdict=verdict,
+        archive_status=archive_status,
+        evidence_dir=str(ev_dir),
+        receipt_path=str(cert_path),
+        verdict_path=str(verdict_path),
+        parent_candidate_id=parent_candidate_id,
+        zstep_patch_path=zstep_patch_path,
+        xengine_patch_path=xengine_patch_path,
+        auto_synced_branches=auto_synced_branches,
+        auto_sync_warning=auto_sync_warning,
     )

@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from evolith.cli import app
 from evolith.core.evalith_receipt import (
+    ApprovedIncumbent,
     EvalithColdJitFinding,
     EvalithEnduranceCertificationV1,
     EvalithEndurancePairedEvidence,
@@ -22,6 +23,7 @@ from evolith.core.evalith_receipt import (
     EvalithRegressionPolicy,
     EvalithScenarioMetrics,
     EvalithVerdictStatus,
+    TrustedAdmissionPolicy,
     adjudicate_endurance_certification,
     adjudicate_evalith_receipt,
     load_endurance_certification_receipt,
@@ -29,7 +31,10 @@ from evolith.core.evalith_receipt import (
     verify_endurance_certification_evidence,
 )
 from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.evalith_bridge import ingest_evalith_receipt_into_archive
+from evolith.zstep.evalith_bridge import (
+    ingest_endurance_certification_into_archive,
+    ingest_evalith_receipt_into_archive,
+)
 from evolith.zstep.task import CandidateStatus
 
 _SAMPLE_ZSTEP_PATCH = b"""diff --git a/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py b/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
@@ -416,8 +421,87 @@ def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
     ok, errs = verify_endurance_certification_evidence(loaded)
     assert ok is True and errs == []
 
-    v_ok = adjudicate_endurance_certification(loaded, approved_incumbent_version="v1.6.4")
+    v_ok = adjudicate_endurance_certification(
+        loaded,
+        approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+        admission_policy=TrustedAdmissionPolicy(approved_policy_sha256=policy_sha),
+    )
     assert v_ok.status == EvalithVerdictStatus.ACCEPTED
 
-    v_wrong_inc = adjudicate_endurance_certification(loaded, approved_incumbent_version="v9.9.9")
+    # Missing approved_incumbent -> INCONCLUSIVE (never ACCEPTED!)
+    v_missing_inc = adjudicate_endurance_certification(loaded, approved_incumbent=None)
+    assert v_missing_inc.status == EvalithVerdictStatus.INCONCLUSIVE
+
+    # Unapproved incumbent -> REJECTED
+    v_wrong_inc = adjudicate_endurance_certification(
+        loaded,
+        approved_incumbent=ApprovedIncumbent(engine="zstep", version="v9.9.9"),
+    )
     assert v_wrong_inc.status == EvalithVerdictStatus.REJECTED
+
+    # Unapproved policy_sha256 -> REJECTED
+    v_wrong_pol = adjudicate_endurance_certification(
+        loaded,
+        approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+        admission_policy=TrustedAdmissionPolicy(approved_policy_sha256="0" * 64),
+    )
+    assert v_wrong_pol.status == EvalithVerdictStatus.REJECTED
+
+    # Two AB pairs (no BA) with weakened receipt policy require_ab_ba_order=False ->
+    # Evolith's independent TrustedAdmissionPolicy STILL blocks with INCONCLUSIVE!
+    weak_policy = {**policy, "require_ab_ba_order": False}
+    weak_pol_sha = hashlib.sha256(
+        json.dumps(weak_policy, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    weak_cert = cert_obj.model_copy(
+        update={
+            "policy_sha256": weak_pol_sha,
+            "ab_ba_evidence": [
+                cert_obj.ab_ba_evidence[0],
+                cert_obj.ab_ba_evidence[1].model_copy(
+                    update={
+                        "order": "AB",
+                        "incumbent_started_epoch_s": 40.0,
+                        "incumbent_finished_epoch_s": 50.0,
+                        "candidate_started_epoch_s": 51.0,
+                        "candidate_finished_epoch_s": 60.0,
+                    }
+                ),
+            ],
+            "verdict": cert_obj.verdict.model_copy(update={"policy": weak_policy}),
+        }
+    )
+    v_weak = adjudicate_endurance_certification(
+        weak_cert,
+        approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+    )
+    assert v_weak.status == EvalithVerdictStatus.INCONCLUSIVE
+
+    # Full archive ingestion via ingest_endurance_certification_into_archive()
+    with ZStepArchive(tmp_path / "cert_archive.sqlite") as archive:
+        ing_ok = ingest_endurance_certification_into_archive(
+            archive,
+            loaded,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            expected_candidate_version="v1.6.5",
+            evidence_root=tmp_path / "ev_ok",
+            patch_bytes=_SAMPLE_ZSTEP_PATCH,
+            auto_sync_engines=False,
+        )
+        assert ing_ok.verdict.status == EvalithVerdictStatus.ACCEPTED
+        assert ing_ok.archive_status == CandidateStatus.ACCEPTED.value
+        assert ing_ok.zstep_patch_path and Path(ing_ok.zstep_patch_path).is_file()
+        assert ing_ok.xengine_patch_path and Path(ing_ok.xengine_patch_path).is_file()
+
+        ing_mismatch = ingest_endurance_certification_into_archive(
+            archive,
+            loaded,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            expected_candidate_version="v-different",
+            evidence_root=tmp_path / "ev_bad",
+            patch_bytes=_SAMPLE_ZSTEP_PATCH,
+            auto_sync_engines=False,
+        )
+        assert ing_mismatch.verdict.status == EvalithVerdictStatus.REJECTED
+        assert ing_mismatch.archive_status == CandidateStatus.VERIFY_REJECTED.value
+        assert ing_mismatch.zstep_patch_path == ""

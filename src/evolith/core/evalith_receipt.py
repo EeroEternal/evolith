@@ -712,13 +712,38 @@ def load_endurance_certification_receipt(
     return cert
 
 
+class ApprovedIncumbent(BaseModel):
+    """Trusted approved incumbent identity required for formal certification promotion."""
+
+    engine: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    model: str | None = None
+    hardware: str | None = None
+    tp_size: int | None = Field(default=None, ge=1)
+
+
+class TrustedAdmissionPolicy(BaseModel):
+    """Independent Evolith-side certification rules (never weakened by receipt policy)."""
+
+    min_ab_ba_pairs: int = Field(default=2, ge=2)
+    require_balanced_ab_ba: bool = True
+    require_execution_timestamps: bool = True
+    require_serial_global_schedule: bool = True
+    approved_policy_sha256: str | None = None
+
+
 def verify_endurance_certification_evidence(
     cert: EvalithEnduranceCertificationV1,
     *,
-    expected_policy_sha256: str | None = None,
-    min_pairs: int = 2,
+    admission_policy: TrustedAdmissionPolicy | None = None,
 ) -> tuple[bool, list[str]]:
-    """Independently re-verify all AB/BA evidence, digests, and temporal invariants."""
+    """Independently re-verify AB/BA evidence, digests, and temporal invariants.
+
+    Enforces ``TrustedAdmissionPolicy`` independently of the policy embedded inside ``cert`` so
+    a weakened receipt policy (for example ``require_ab_ba_order=False``) can never bypass formal
+    AB/BA admission requirements.
+    """
+    pol = admission_policy or TrustedAdmissionPolicy()
     errors: list[str] = []
 
     if cert.receipt_kind != "certification":
@@ -736,21 +761,18 @@ def verify_endurance_certification_evidence(
         errors.append(
             f"policy_sha256 mismatch ({cert.policy_sha256} != {recomputed_policy})"
         )
-    if expected_policy_sha256 and cert.policy_sha256 != expected_policy_sha256:
-        errors.append(
-            f"policy_sha256 {cert.policy_sha256} != required {expected_policy_sha256}"
-        )
     if not cert.certification_sha256:
         errors.append("missing certification_sha256")
 
-    pol_min_pairs = int(cert.verdict.policy.get("min_ab_ba_pairs", min_pairs) or min_pairs)
-    req_pairs = max(min_pairs, pol_min_pairs)
+    pol_min_pairs = int(cert.verdict.policy.get("min_ab_ba_pairs", pol.min_ab_ba_pairs) or 0)
+    req_pairs = max(pol.min_ab_ba_pairs, pol_min_pairs)
     if len(cert.ab_ba_evidence) < req_pairs:
         errors.append(
             f"insufficient AB/BA evidence pairs ({len(cert.ab_ba_evidence)} < {req_pairs})"
         )
 
-    if cert.verdict.policy.get("require_ab_ba_order", True):
+    # Independent AB/BA balance enforcement (never weakened by receipt's require_ab_ba_order).
+    if pol.require_balanced_ab_ba or cert.verdict.policy.get("require_ab_ba_order", True):
         orders = [e.order for e in cert.ab_ba_evidence]
         if orders.count("AB") == 0 or orders.count("AB") != orders.count("BA"):
             errors.append(f"unbalanced AB/BA orders: {orders}")
@@ -758,8 +780,12 @@ def verify_endurance_certification_evidence(
     run_ids: list[str] = []
     digests: list[str] = []
     intervals: list[tuple[float, float, str]] = []
-    verify_order = bool(cert.verdict.policy.get("verify_execution_order", True))
-    serial_global = bool(cert.verdict.policy.get("require_serial_global_schedule", True))
+    verify_order = pol.require_execution_timestamps or bool(
+        cert.verdict.policy.get("verify_execution_order", True)
+    )
+    serial_global = pol.require_serial_global_schedule or bool(
+        cert.verdict.policy.get("require_serial_global_schedule", True)
+    )
 
     for idx, ev in enumerate(cert.ab_ba_evidence):
         run_ids.extend([ev.candidate_run_id, ev.incumbent_run_id])
@@ -816,34 +842,23 @@ def verify_endurance_certification_evidence(
 def adjudicate_endurance_certification(
     cert: EvalithEnduranceCertificationV1,
     *,
-    approved_incumbent_version: str | None = None,
-    approved_incumbent_engine: str | None = None,
-    expected_policy_sha256: str | None = None,
-    min_pairs: int = 2,
+    approved_incumbent: ApprovedIncumbent | None,
+    admission_policy: TrustedAdmissionPolicy | None = None,
 ) -> EvalithVerdictV1:
-    """Adjudicate an `evalith.endurance_certification.v1` receipt for formal promotion."""
-    ev_ok, ev_errors = verify_endurance_certification_evidence(
-        cert,
-        expected_policy_sha256=expected_policy_sha256,
-        min_pairs=min_pairs,
-    )
-    reasons = list(ev_errors)
+    """Adjudicate an `evalith.endurance_certification.v1` receipt against trusted Evolith config.
 
-    inc_mismatch = False
-    if approved_incumbent_version is not None:
-        got_ver = cert.incumbent_fingerprint.version if cert.incumbent_fingerprint else None
-        if got_ver != approved_incumbent_version:
-            inc_mismatch = True
-            reasons.append(
-                f"unapproved incumbent version {got_ver!r} != approved {approved_incumbent_version!r}"
-            )
-    if approved_incumbent_engine is not None:
-        got_eng = cert.incumbent_fingerprint.engine if cert.incumbent_fingerprint else None
-        if got_eng != approved_incumbent_engine:
-            inc_mismatch = True
-            reasons.append(
-                f"unapproved incumbent engine {got_eng!r} != approved {approved_incumbent_engine!r}"
-            )
+    Decision rules:
+    - Missing ``approved_incumbent`` -> ``INCONCLUSIVE`` (never ``ACCEPTED``).
+    - Incumbent engine/version/hardware/model/tp mismatch -> ``REJECTED``.
+    - Unapproved ``policy_sha256`` (when configured in ``admission_policy``) -> ``REJECTED``.
+    - Missing/invalid/unbalanced AB/BA evidence under independent ``TrustedAdmissionPolicy``
+      -> ``INCONCLUSIVE``.
+    - Underlying certification status ``REJECTED`` -> ``REJECTED``.
+    - All checks pass -> ``ACCEPTED``.
+    """
+    pol = admission_policy or TrustedAdmissionPolicy()
+    ev_ok, ev_errors = verify_endurance_certification_evidence(cert, admission_policy=pol)
+    reasons = list(ev_errors)
 
     goodput_deltas = [
         sv.goodput_delta_pct
@@ -852,20 +867,87 @@ def adjudicate_endurance_certification(
     ]
     primary_gain = round(sum(goodput_deltas) / len(goodput_deltas), 2) if goodput_deltas else None
 
-    if inc_mismatch or cert.status == EvalithVerdictStatus.REJECTED:
-        status = EvalithVerdictStatus.REJECTED
-    elif not ev_ok or not cert.certification_eligible or cert.status != EvalithVerdictStatus.ACCEPTED:
-        status = EvalithVerdictStatus.INCONCLUSIVE
+    if cert.status == EvalithVerdictStatus.REJECTED:
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.REJECTED,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons or list(cert.verdict.reasons) or ["Endurance certification REJECTED."],
+        )
+
+    if approved_incumbent is None:
+        reasons.insert(
+            0,
+            "missing approved_incumbent: formal certification requires a trusted baseline identity.",
+        )
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.INCONCLUSIVE,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons,
+        )
+
+    reject_reasons: list[str] = []
+    inc_fp = cert.incumbent_fingerprint
+    if inc_fp is None:
+        reject_reasons.append("certification receipt missing incumbent_fingerprint")
     else:
-        status = EvalithVerdictStatus.ACCEPTED
-        reasons = [
-            f"Endurance certification verified across {len(cert.ab_ba_evidence)} matched AB/BA "
-            f"pair(s) (policy_sha256={cert.policy_sha256[:12]})."
-        ]
+        if inc_fp.engine != approved_incumbent.engine:
+            reject_reasons.append(
+                f"unapproved incumbent engine {inc_fp.engine!r} != {approved_incumbent.engine!r}"
+            )
+        if inc_fp.version != approved_incumbent.version:
+            reject_reasons.append(
+                f"unapproved incumbent version {inc_fp.version!r} != {approved_incumbent.version!r}"
+            )
+        if approved_incumbent.model is not None and inc_fp.model != approved_incumbent.model:
+            reject_reasons.append(
+                f"incumbent model mismatch {inc_fp.model!r} != {approved_incumbent.model!r}"
+            )
+        if (
+            approved_incumbent.hardware is not None
+            and inc_fp.hardware != approved_incumbent.hardware
+        ):
+            reject_reasons.append(
+                f"incumbent hardware mismatch {inc_fp.hardware!r} != {approved_incumbent.hardware!r}"
+            )
+        if approved_incumbent.tp_size is not None and inc_fp.tp_size != approved_incumbent.tp_size:
+            reject_reasons.append(
+                f"incumbent tp_size mismatch {inc_fp.tp_size} != {approved_incumbent.tp_size}"
+            )
+
+    if (
+        pol.approved_policy_sha256 is not None
+        and cert.policy_sha256 != pol.approved_policy_sha256
+    ):
+        reject_reasons.append(
+            f"unapproved policy_sha256 {cert.policy_sha256} != {pol.approved_policy_sha256}"
+        )
+
+    if reject_reasons:
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.REJECTED,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=[*reject_reasons, *reasons],
+        )
+
+    if not ev_ok or not cert.certification_eligible or cert.status != EvalithVerdictStatus.ACCEPTED:
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.INCONCLUSIVE,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons or ["Endurance certification evidence incomplete or ineligible."],
+        )
 
     return EvalithVerdictV1(
-        status=status,
+        status=EvalithVerdictStatus.ACCEPTED,
         weighted_tps_gain_pct=primary_gain,
-        gates_passed=(status == EvalithVerdictStatus.ACCEPTED),
-        reasons=reasons,
+        gates_passed=True,
+        reasons=[
+            f"Endurance certification verified against approved incumbent "
+            f"{approved_incumbent.engine}@{approved_incumbent.version} across "
+            f"{len(cert.ab_ba_evidence)} matched AB/BA pair(s) "
+            f"(policy_sha256={cert.policy_sha256[:12]})."
+        ],
     )
