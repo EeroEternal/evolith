@@ -7,16 +7,18 @@ import re
 from typing import Any
 
 from evolith.targets.zstep.ascend import Ascend910CPolicy, Ascend950PRPolicy
+from evolith.targets.zstep.dcu import DcuBW1000Policy
 from evolith.targets.zstep.sail import SailPolicy
 from evolith.targets.registry import EvolutionProfile, load_profile
 from evolith.targets.zstep.sm120 import Sm120Policy
 
 _RAW_ENV_KEY_RE = re.compile(
-    r"^(?:ZSTEP|FLASHINFER|PRIMS|HCCL|ASCEND|PYTORCH_NPU|TASK_QUEUE)_[A-Z0-9_]+$"
+    r"^(?:ZSTEP|FLASHINFER|PRIMS|HCCL|ASCEND|PYTORCH_NPU|PYTORCH_CUDA|HSA|NCCL|TASK_QUEUE)_[A-Z0-9_]+$"
 )
 _BACKEND_BY_DOCKER: dict[str, str] = {
     "sail": "sail",
     "ascend": "ascend",
+    "dcu": "dcu",
 }
 _FALSY_OR_UNSET_ENV_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 _LOSSLESS_FORBIDDEN_BOOL_ENV_KEYS: tuple[str, ...] = (
@@ -110,6 +112,8 @@ def export_profile_for_nebula(
     env_map: dict[str, str] = {
         "ZSTEP_BACKEND": _BACKEND_BY_DOCKER.get(profile.docker_backend, "cuda"),
     }
+    if profile.docker_backend == "dcu":
+        env_map["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:False"
     policy_num_spec_tokens: int | None = None
     policy_max_spec_batch_size: int | None = None
     policy_max_prefill_chunk: int | None = None
@@ -161,6 +165,13 @@ def export_profile_for_nebula(
                         f"lossless profile {profile.name!r}"
                     )
                 env_map.update(ascend_policy.to_worker_env_dict())
+        elif (
+            profile.docker_backend == "dcu"
+            and raw_policy
+            and all(not _RAW_ENV_KEY_RE.match(k) for k in raw_policy)
+        ):
+            dcu_policy = DcuBW1000Policy(**raw_policy)
+            env_map.update(dcu_policy.to_env())
         elif (
             profile.docker_backend == "sm120"
             and raw_policy
@@ -225,12 +236,17 @@ def export_profile_for_nebula(
     )
 
     tp = world_size if world_size is not None else profile.hardware.default_world_size
+    apc_flag = (
+        "--no-enable-prefix-caching"
+        if profile.docker_backend == "dcu"
+        else "--enable-prefix-caching"
+    )
     extra_args = [
         "--world-size",
         str(tp),
         "--page-block-tokens",
         str(profile.model_family.page_block_tokens),
-        "--enable-prefix-caching",
+        apc_flag,
     ]
     if policy_max_prefill_chunk is not None and policy_max_prefill_chunk > 0:
         extra_args.extend(["--max-prefill-chunk", str(policy_max_prefill_chunk)])

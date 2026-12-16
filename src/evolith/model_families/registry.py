@@ -119,6 +119,34 @@ register_model_family(
 
 register_model_family(
     ModelFamilySpec(
+        name="qwen35_dense",
+        architecture="Qwen3.5 Dense Hybrid (GatedDeltaNet + Gated GQA + Dense SwiGLU)",
+        operator_families=(
+            "gdn_recurrent",
+            "attn_qkv_o_proj",
+            "dense_mlp",
+            "allreduce",
+            "lm_head",
+        ),
+        default_speculative_method="none",
+        default_num_spec_tokens=0,
+        page_block_tokens=16,
+        attention_geometry=AttentionGeometrySpec(
+            attention_kind="hybrid_gdn_gqa",
+            qk_nope_head_dim=192,
+            qk_rope_head_dim=64,
+            v_head_dim=256,
+            has_compressed_kv_latent=False,
+        ),
+        primitive_ids=(
+            "norm.rmsnorm_gemma_unit_offset",
+            "rope.neox_half_rotary_fp32",
+        ),
+    )
+)
+
+register_model_family(
+    ModelFamilySpec(
         name="qwen4_moe",
         architecture="Qwen4-35B-A3B MoE (GatedDeltaNet + QSA + 4-Stream HC + PLE + MoE + MTP)",
         operator_families=(

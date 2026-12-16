@@ -879,6 +879,7 @@ _PACK_DIR_BY_CANONICAL_ARCH: dict[str, str] = {
     "sail_ppu": "sail_ppu",
     "ascend_910c": "ascend_910c",
     "ascend_950pr": "ascend_950pr",
+    "hygon_bw1000": "hygon_bw1000",
     "rocm": "amd_rocm",
 }
 

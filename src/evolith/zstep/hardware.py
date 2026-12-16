@@ -214,6 +214,26 @@ BUILTIN_BENCHMARK_PROFILES: dict[str, BenchmarkProfile] = {
             "TASK_QUEUE_ENABLE": "1",
         },
     ),
+    "bw1000-qwen4": BenchmarkProfile(
+        profile_id="bw1000-qwen4",
+        description="8x Hygon DCU BW1000_H (gfx936, HSW) Qwen4-35B-A3B BF16 serving ladder",
+        screen_tiers="in128_c1:1:4:128:64;in512_c8:8:16:512:64",
+        verify_tiers=(
+            "in128_c1:1:4:128:128;in512_c1:1:4:512:128;in512_c8:8:16:512:128;"
+            "in512_c32:32:32:512:128;in512_c64:64:64:512:128;in2560_c1:1:4:2560:128"
+        ),
+        regime_phase="decode",
+        num_kv_pages=4096,
+        max_pages_per_seq=512,
+        env_overrides={
+            "ZSTEP_BACKEND": "dcu",
+            "ZSTEP_SPEC_METHOD": "none",
+            "ZSTEP_NUM_SPEC_TOKENS": "0",
+            "ZSTEP_DCU_AR_ALGO": "hsw_piecewise",
+            "ZSTEP_DCU_SKINNY_GEMV_MAX_M": "8",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+        },
+    ),
 }
 
 
@@ -239,6 +259,8 @@ class ZStepDeploymentProfile(BaseModel):
         "icnlink_p2p",
         "hccs_16die",
         "hccs_8npu",
+        "hsw_all2all",
+        "unknown",
     ] = "pcie_pxb_dual_numa"
     kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120"
     overlay_script: str = "scripts/prepare_sm120_overlay.sh"
@@ -308,6 +330,25 @@ BUILTIN_HARDWARE_PROFILES: dict[str, ZStepDeploymentProfile] = {
         numa_nodes=1,
         vram_per_gpu_mib=85651,
         interconnect="pcie_pxb_single_numa",
+    ),
+    "bw1000-8xhcu-tp8": ZStepDeploymentProfile(
+        profile_id="bw1000-8xhcu-tp8",
+        gpu_name="Hygon DCU BW1000_H (8-HCU)",
+        gpu_arch="gfx936",
+        compute_capability="gfx936",
+        world_size=8,
+        dp_size=1,
+        tp_size=8,
+        pp_size=1,
+        ep_size=8,
+        numa_nodes=2,
+        vram_per_gpu_mib=65520,
+        interconnect="hsw_all2all",
+        kernel_backend_dir="worker/zstep_worker/kernels_dcu",
+        overlay_script="",
+        max_single_pxb_bytes=256 * 1024 * 1024,
+        max_pp1_pxb_bytes=384 * 1024 * 1024,
+        max_pp2_pxb_bytes=512 * 1024 * 1024,
     ),
     "sm120-4x6000d-tp4": ZStepDeploymentProfile(
         profile_id="sm120-4x6000d-tp4",
@@ -824,6 +865,125 @@ def infer_ascend_hardware_profile_from_probe(
         vram_per_gpu_mib=vram_mib,
         interconnect=interconnect,
         kernel_backend_dir="worker/zstep_worker/kernels_ascend",
+        overlay_script="",
+        max_single_pxb_bytes=256 * 1024 * 1024,
+        max_pp1_pxb_bytes=384 * 1024 * 1024,
+        max_pp2_pxb_bytes=512 * 1024 * 1024,
+    )
+
+
+def _parse_dcu_interconnect_from_topo(
+    hy_smi_topo_output: str,
+    expected_hcu_ids: list[int],
+) -> Literal["hsw_all2all", "pcie_sys", "unknown"]:
+    """Strictly parse the N x N `hy-smi --showtopo` connectivity matrix.
+
+    Returns `"hsw_all2all"` only when all `N` expected devices appear with complete
+    `N`-column rows and every off-diagonal device pair (`N * (N - 1)` links) is HSW.
+    Empty or incomplete topology output fails stop as `"unknown"`; complete matrices
+    with any non-HSW off-diagonal link (including HSW+SYS islands) return `"pcie_sys"`.
+    """
+    import re
+
+    topo_clean = hy_smi_topo_output.strip()
+    if not topo_clean:
+        return "unknown"
+
+    unique_ids = sorted(set(expected_hcu_ids))
+    n = len(unique_ids)
+    if n <= 1:
+        return "pcie_sys"
+
+    # Parse matrix rows like `HCU[0]  None  HSW  HSW ...` or `HCU0  X  HSW  HSW ...`,
+    # ignoring header rows (`HCU0  HCU1  HCU2 ...`) and non-matrix legend lines.
+    row_links: dict[int, list[str]] = {}
+    for raw_line in topo_clean.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_row = re.match(r"^(?:HCU|DCU|GPU)\[?(\d+)\]?\s+(.+)$", line, flags=re.IGNORECASE)
+        if not m_row:
+            continue
+        row_id = int(m_row.group(1))
+        tokens = m_row.group(2).split()
+        # Skip header line whose cells are device labels (`HCU1`, `HCU[1]`, etc.).
+        if tokens and re.fullmatch(r"(?:HCU|DCU|GPU)\[?\d+\]?", tokens[0], flags=re.IGNORECASE):
+            continue
+        if len(tokens) < n:
+            return "unknown"
+        # Take the first N device-link columns (ignore any trailing NUMA/CPU affinity columns).
+        row_links[row_id] = [tok.upper() for tok in tokens[:n]]
+
+    if any(dev_id not in row_links for dev_id in unique_ids):
+        return "unknown"
+
+    off_diag_links: list[str] = []
+    for row_idx, dev_id in enumerate(unique_ids):
+        cells = row_links[dev_id]
+        for col_idx, link in enumerate(cells):
+            if col_idx == row_idx:
+                continue
+            off_diag_links.append(link)
+
+    if len(off_diag_links) != n * (n - 1):
+        return "unknown"
+    if all(re.fullmatch(r"HSW\d*", link) is not None for link in off_diag_links):
+        return "hsw_all2all"
+    return "pcie_sys"
+
+
+def infer_dcu_hardware_profile_from_probe(
+    hy_smi_output: str,
+    *,
+    hy_smi_mem_output: str = "",
+    hy_smi_topo_output: str = "",
+    dp_size: int = 1,
+) -> ZStepDeploymentProfile:
+    """Parse `hy-smi` / `--showmeminfo vram` / `--showtopo` into a BW1000 deployment profile."""
+    import re
+
+    hcu_ids: list[int] = []
+    for line in hy_smi_output.splitlines():
+        m_row = re.match(r"^\s*(\d+)\s+[\d.]+C\s+[\d.]+W\s+", line)
+        if m_row:
+            hcu_ids.append(int(m_row.group(1)))
+
+    if not hcu_ids:
+        for line in hy_smi_mem_output.splitlines():
+            m_mem_id = re.match(r"^\s*HCU\[(\d+)\]\s*:\s*vram Total Memory", line)
+            if m_mem_id:
+                hcu_ids.append(int(m_mem_id.group(1)))
+
+    if not hcu_ids:
+        raise ValueError("Empty or unrecognized `hy-smi` output")
+
+    vram_mibs: list[int] = []
+    for line in hy_smi_mem_output.splitlines():
+        m_vram = re.search(r"vram Total Memory \(MiB\):\s*(\d+)", line)
+        if m_vram:
+            vram_mibs.append(int(m_vram.group(1)))
+    vram_mib = min(vram_mibs) if vram_mibs else 65520
+
+    world_size = len(set(hcu_ids))
+    eff_dp = dp_size if (dp_size >= 1 and world_size % dp_size == 0) else 1
+    tp_size = world_size // eff_dp
+    interconnect = _parse_dcu_interconnect_from_topo(hy_smi_topo_output, hcu_ids)
+    topo_tag = f"dp{eff_dp}tp{tp_size}" if eff_dp > 1 else f"tp{tp_size}"
+
+    return ZStepDeploymentProfile(
+        profile_id=f"bw1000-{world_size}xhcu-{topo_tag}",
+        gpu_name=f"Hygon DCU BW1000_H ({world_size}-HCU)",
+        gpu_arch="gfx936",
+        compute_capability="gfx936",
+        world_size=world_size,
+        dp_size=eff_dp,
+        tp_size=tp_size,
+        pp_size=1,
+        ep_size=world_size,
+        numa_nodes=2 if world_size >= 8 else 1,
+        vram_per_gpu_mib=vram_mib,
+        interconnect=interconnect,
+        kernel_backend_dir="worker/zstep_worker/kernels_dcu",
         overlay_script="",
         max_single_pxb_bytes=256 * 1024 * 1024,
         max_pp1_pxb_bytes=384 * 1024 * 1024,
