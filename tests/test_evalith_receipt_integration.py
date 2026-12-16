@@ -10,6 +10,10 @@ from typer.testing import CliRunner
 from evolith.cli import app
 from evolith.core.evalith_receipt import (
     EvalithColdJitFinding,
+    EvalithEnduranceCertificationV1,
+    EvalithEndurancePairedEvidence,
+    EvalithEnduranceSeriesVerdict,
+    EvalithEnduranceVerdictPayload,
     EvalithEngineFingerprint,
     EvalithGateCaseResult,
     EvalithGateSuiteResult,
@@ -18,8 +22,11 @@ from evolith.core.evalith_receipt import (
     EvalithRegressionPolicy,
     EvalithScenarioMetrics,
     EvalithVerdictStatus,
+    adjudicate_endurance_certification,
     adjudicate_evalith_receipt,
+    load_endurance_certification_receipt,
     load_evalith_receipt,
+    verify_endurance_certification_evidence,
 )
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.evalith_bridge import ingest_evalith_receipt_into_archive
@@ -291,7 +298,7 @@ def test_measurement_without_incumbent_and_diagnostic_receipts_cannot_certify() 
     ).model_copy(update={"receipt_kind": "measurement", "certification_eligible": True})
     v_meas = adjudicate_evalith_receipt(meas)
     assert v_meas.status == EvalithVerdictStatus.INCONCLUSIVE
-    assert any("approved incumbent" in r for r in v_meas.reasons)
+    assert any("measurement receipts cannot certify" in r for r in v_meas.reasons)
 
     diag = _receipt(
         run_id="diag_only", version="v1.6.5", tps=373.1, ttft=16970.8, tpot=25.39
@@ -310,3 +317,107 @@ def test_measurement_without_incumbent_and_diagnostic_receipts_cannot_certify() 
     v_diag_inc = adjudicate_evalith_receipt(meas, incumbent=diag_inc)
     assert v_diag_inc.status == EvalithVerdictStatus.INCONCLUSIVE
 
+
+def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
+    tmp_path: Path,
+) -> None:
+    """P0-1: Two measurement receipts cannot promote directly; endurance certification receipt does."""
+    import hashlib
+    import json
+
+    meas_inc = _receipt(
+        run_id="m_inc", version="v1.6.4", tps=204.5, ttft=37833.0, tpot=39.91
+    ).model_copy(update={"receipt_kind": "measurement", "certification_eligible": True})
+    meas_cand = _receipt(
+        run_id="m_cand", version="v1.6.5", tps=373.1, ttft=16970.8, tpot=25.39
+    ).model_copy(update={"receipt_kind": "measurement", "certification_eligible": True})
+
+    # Measurement + Measurement incumbent MUST NOT promote directly!
+    v_pair = adjudicate_evalith_receipt(meas_cand, incumbent=meas_inc)
+    assert v_pair.status == EvalithVerdictStatus.INCONCLUSIVE
+
+    with ZStepArchive(tmp_path / "meas_archive.sqlite") as archive:
+        ing = ingest_evalith_receipt_into_archive(
+            archive,
+            meas_cand,
+            evidence_root=tmp_path / "ev",
+            incumbent=meas_inc,
+            patch_bytes=_SAMPLE_ZSTEP_PATCH,
+            auto_sync_engines=False,
+        )
+        assert ing.verdict.status == EvalithVerdictStatus.INCONCLUSIVE
+        assert ing.archive_status != CandidateStatus.ACCEPTED.value
+
+    # Build a valid evalith.endurance_certification.v1 JSON and verify full Evolith consumer chain.
+    policy = {
+        "min_ab_ba_pairs": 2,
+        "require_ab_ba_order": True,
+        "verify_execution_order": True,
+        "require_serial_global_schedule": True,
+    }
+    policy_sha = hashlib.sha256(
+        json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    cert_obj = EvalithEnduranceCertificationV1(
+        status=EvalithVerdictStatus.ACCEPTED,
+        certification_eligible=True,
+        policy_sha256=policy_sha,
+        candidate_fingerprint=meas_cand.fingerprint,
+        incumbent_fingerprint=meas_inc.fingerprint,
+        ab_ba_evidence=[
+            EvalithEndurancePairedEvidence(
+                order="AB",
+                candidate_run_id="c1",
+                candidate_content_sha256="a" * 32,
+                candidate_started_epoch_s=20.0,
+                candidate_finished_epoch_s=30.0,
+                incumbent_run_id="i1",
+                incumbent_content_sha256="b" * 32,
+                incumbent_started_epoch_s=10.0,
+                incumbent_finished_epoch_s=19.0,
+            ),
+            EvalithEndurancePairedEvidence(
+                order="BA",
+                candidate_run_id="c2",
+                candidate_content_sha256="c" * 32,
+                candidate_started_epoch_s=40.0,
+                candidate_finished_epoch_s=50.0,
+                incumbent_run_id="i2",
+                incumbent_content_sha256="d" * 32,
+                incumbent_started_epoch_s=51.0,
+                incumbent_finished_epoch_s=60.0,
+            ),
+        ],
+        verdict=EvalithEnduranceVerdictPayload(
+            status=EvalithVerdictStatus.ACCEPTED,
+            policy=policy,
+            series_verdicts={
+                "tool_use": EvalithEnduranceSeriesVerdict(
+                    series="tool_use",
+                    status=EvalithVerdictStatus.ACCEPTED,
+                    pair_count=2,
+                    orders_observed=["AB", "BA"],
+                    goodput_delta_pct=12.5,
+                )
+            },
+        ),
+    )
+    payload_dict = cert_obj.model_dump(mode="json")
+    payload_dict.pop("certification_sha256", None)
+    payload_dict.pop("created_at_utc", None)
+    cert_sha = hashlib.sha256(
+        json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    cert_obj = cert_obj.model_copy(update={"certification_sha256": cert_sha})
+
+    cert_path = tmp_path / "endurance_cert.json"
+    cert_path.write_text(cert_obj.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    loaded = load_endurance_certification_receipt(cert_path, enforce_privacy=True)
+    ok, errs = verify_endurance_certification_evidence(loaded)
+    assert ok is True and errs == []
+
+    v_ok = adjudicate_endurance_certification(loaded, approved_incumbent_version="v1.6.4")
+    assert v_ok.status == EvalithVerdictStatus.ACCEPTED
+
+    v_wrong_inc = adjudicate_endurance_certification(loaded, approved_incumbent_version="v9.9.9")
+    assert v_wrong_inc.status == EvalithVerdictStatus.REJECTED
