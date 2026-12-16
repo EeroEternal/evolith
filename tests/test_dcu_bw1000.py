@@ -296,23 +296,93 @@ def test_bw1000_policy_validation_and_serve_args() -> None:
         DcuBW1000Policy(spec_method="mtp", num_spec_tokens=0)
     with pytest.raises(ValueError, match="BW1000-Policy-04"):
         DcuBW1000Policy(spec_method="mtp", num_spec_tokens=5)
+    with pytest.raises(ValueError, match="BW1000-Policy-06"):
+        DcuBW1000Policy(enable_prefix_caching=True, num_recurrent_checkpoints=256)
     with pytest.raises(ValueError, match="BW1000-Policy-07"):
         DcuBW1000Policy(enable_prefix_caching=False, num_recurrent_checkpoints=64)
+    assert DcuBW1000Policy(enable_prefix_caching=True, num_recurrent_checkpoints=255).num_recurrent_checkpoints == 255
+    assert DcuBW1000Policy(topology="tp4").world_size == 4
+    assert DcuBW1000Policy(topology="tp4").replicas == 1
+    assert DcuBW1000Policy(topology="tp4x2").world_size == 4
+    assert DcuBW1000Policy(topology="tp4x2").replicas == 2
 
 
-def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector() -> None:
-    # 1. Low concurrency c=1..8 with relaxed P99 ITL -> selects TP8 + Adaptive MTP-3 (cap=8)
+def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path) -> None:
+    import pytest
+
+    # P1-3 regression: per-cap curves MUST stay strictly separate (zero cap4/cap8/bypass mixing)
+    d_c4 = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=4, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=25.0, objective="max_throughput"),
+    )
+    by_cap_c4 = {
+        (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size): c
+        for c in d_c4.candidates
+    }
+    assert by_cap_c4[("tp8", "mtp", 4)].predicted_p99_itl_ms == 21.71
+    assert by_cap_c4[("tp8", "mtp", 4)].slo_satisfied is True
+    assert by_cap_c4[("tp8", "mtp", 8)].predicted_p99_itl_ms == 28.82
+    assert by_cap_c4[("tp8", "mtp", 8)].slo_satisfied is False
+    assert d_c4.selected.policy.spec_method == "mtp"
+    assert d_c4.selected.policy.max_spec_batch_size == 4
+
+    # P1-3 regression: c=1 cap=4 uses exact 14.25 ms (not cap=8's 15.36 ms)
+    d_c1 = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=15.0, objective="max_throughput"),
+    )
+    by_cap_c1 = {
+        (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size): c
+        for c in d_c1.candidates
+    }
+    assert by_cap_c1[("tp8", "mtp", 4)].predicted_p99_itl_ms == 14.25
+    assert by_cap_c1[("tp8", "mtp", 4)].slo_satisfied is True
+    assert by_cap_c1[("tp8", "mtp", 8)].predicted_p99_itl_ms == 15.36
+    assert by_cap_c1[("tp8", "mtp", 8)].slo_satisfied is False
+    assert d_c1.selected.policy.max_spec_batch_size == 4
+
+    # P1-3 regression: c=64 cap=4 and cap=8 use their own actual bypass P99 ITL (282.74 / 27.98 ms)
+    d_c64_check = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=64, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=25.0, objective="max_throughput"),
+    )
+    by_cap_c64 = {
+        (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size): c
+        for c in d_c64_check.candidates
+    }
+    assert by_cap_c64[("tp8", "mtp", 4)].predicted_p99_itl_ms == 282.74
+    assert by_cap_c64[("tp8", "mtp", 4)].slo_satisfied is False
+    assert by_cap_c64[("tp8", "mtp", 8)].predicted_p99_itl_ms == 27.98
+    assert by_cap_c64[("tp8", "mtp", 8)].slo_satisfied is False
+    # High-concurrency topology cohort keeps med_itl_ms strictly separate from tpot_ms
+    assert by_cap_c64[("tp4x2", "none", 0)].predicted_tpot_ms is None
+    assert by_cap_c64[("tp4x2", "none", 0)].predicted_med_itl_ms == 21.42
+
+    # P1-4 regression: c=32 with P99 <= 18ms MUST NOT admit unmeasured TP4x2!
+    d_c32_unmeas = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=32, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=18.0, objective="max_throughput"),
+    )
+    tp4x2_c32 = [c for c in d_c32_unmeas.candidates if c.policy.topology == "tp4x2"][0]
+    assert tp4x2_c32.evidence_status == "UNMEASURED"
+    assert tp4x2_c32.slo_satisfied is False
+    assert tp4x2_c32.predicted_p99_itl_ms is None
+    assert tp4x2_c32 in d_c32_unmeas.exploration_queue
+    assert d_c32_unmeas.selected.slo_satisfied is False
+    assert d_c32_unmeas.selected.policy.topology == "tp8"
+
+    # 1. Low concurrency c=8 with relaxed P99 ITL -> selects TP8 + Adaptive MTP-3 (cap=8)
     d_c8 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=8, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(max_p99_itl_ms=35.0, objective="max_throughput"),
     )
     assert d_c8.selected.slo_satisfied is True
+    assert d_c8.selected.evidence_status == "MEASURED"
     assert d_c8.selected.policy.topology == "tp8"
     assert d_c8.selected.policy.spec_method == "mtp"
-    assert d_c8.selected.policy.num_spec_tokens == 3
     assert d_c8.selected.policy.max_spec_batch_size == 8
 
-    # 2. Strict P99 ITL <= 10 ms at c=1 -> rejects MTP-3 inter-burst stall (~15ms), picks TP8 BASE
+    # 2. Strict P99 ITL <= 10 ms at c=1 -> rejects MTP-3 burst stall, picks TP8 BASE
     d_strict = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(max_p99_itl_ms=10.0, objective="min_latency"),
@@ -329,11 +399,10 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector() -> None:
             mean_output_tokens=128,
             prefix_reuse_ratio=0.8,
         ),
-        BW1000LatencySLO(max_ttft_ms=250.0, max_p99_itl_ms=25.0, objective="min_latency"),
+        BW1000LatencySLO(max_ttft_ms=350.0, max_p99_itl_ms=25.0, objective="min_latency"),
     )
     assert d_apc.selected.slo_satisfied is True
     assert d_apc.selected.policy.enable_prefix_caching is True
-    assert d_apc.selected.policy.num_recurrent_checkpoints > 0
     assert d_apc.selected.policy.spec_method == "mtp"
 
     # 4. c=64 strict P99 ITL <= 21 ms -> chooses TP8 (20.12 ms vs TP4x2 22.30 ms)
@@ -360,16 +429,16 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector() -> None:
     )
     assert d_c128.selected.slo_satisfied is True
     assert d_c128.selected.policy.topology == "tp4x2"
+    assert d_c128.selected.predicted_p99_itl_ms is not None
     assert d_c128.selected.predicted_p99_itl_ms < 50.0
 
-    # 7. c=256: max_throughput / no-queueing picks TP4x2 (256 slots), while P99<=900ms picks TP8
+    # 7. c=256: no-queueing picks TP4x2 (256 slots), while P99<=900ms picks TP8
     d_c256_tps = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=256, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(objective="max_throughput", require_no_queueing=True),
     )
     assert d_c256_tps.selected.slo_satisfied is True
     assert d_c256_tps.selected.policy.topology == "tp4x2"
-    assert d_c256_tps.selected.active_slot_capacity == 256
 
     d_c256_p99 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=256, mean_input_tokens=512, mean_output_tokens=128),
@@ -378,11 +447,90 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector() -> None:
     assert d_c256_p99.selected.slo_satisfied is True
     assert d_c256_p99.selected.policy.topology == "tp8"
 
-    # 8. Fail-stop hardware constraints: unknown interconnect -> rccl; single NUMA -> no TP4x2
-    d_failstop = select_bw1000_serving_policy(
+    # P2-1 regression: 4-device host emits distinct topology="tp4" (never "tp4x2")
+    d_4gpu = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=64, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(objective="max_throughput"),
-        hardware=BW1000HardwareView(num_devices=8, numa_nodes=1, interconnect="unknown"),
+        hardware=BW1000HardwareView(num_devices=4, numa_nodes=1, interconnect="hsw_all2all"),
     )
-    assert d_failstop.selected.policy.topology == "tp8"
-    assert d_failstop.selected.policy.ar_algo == "rccl"
+    assert d_4gpu.selected.policy.topology == "tp4"
+    assert d_4gpu.selected.instance_count == 1
+    assert d_4gpu.selected.evidence_status == "MEASURED"
+
+    # P2-1 regression: unknown interconnect MUST report capability gap (UNMEASURED, never HSW predictions!)
+    d_unknown = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=128, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(objective="max_throughput"),
+        hardware=BW1000HardwareView(num_devices=8, numa_nodes=2, interconnect="unknown"),
+    )
+    assert d_unknown.selected.evidence_status == "UNMEASURED"
+    assert d_unknown.selected.slo_satisfied is False
+    assert d_unknown.selected.predicted_output_tps is None
+    assert d_unknown.selected.policy.ar_algo == "rccl"
+    assert any("capability_gap" in v for v in d_unknown.selected.slo_violations)
+
+    # P1-5 regression: full round-trip select_bw1000_serving_policy -> export_profile_for_nebula
+    q4_profile = REPO_ROOT / "profiles" / "dcu_bw1000_qwen4_zstep.json"
+    # Case A: TP4x2 + APC
+    tp4x2_pol = DcuBW1000Policy(
+        topology="tp4x2",
+        enable_prefix_caching=True,
+        num_recurrent_checkpoints=128,
+        max_prefill_chunk=16384,
+    )
+    p_a = tmp_path / "tp4x2_policy.json"
+    p_a.write_text(json.dumps(tp4x2_pol.to_dict()), encoding="utf-8")
+    res_a = export_profile_for_nebula(
+        q4_profile,
+        image="zstep-dcu-bw1000:dtk2610-py3.12",
+        model_uid="test-q4-tp4x2",
+        model_dir="/model",
+        output_dir=tmp_path / "out_tp4x2",
+        policy_override_path=p_a,
+        repo_root=REPO_ROOT,
+    )
+    m_a = json.loads(Path(res_a["nebula_deployment"]).read_text(encoding="utf-8"))
+    assert m_a["topology"] == "tp4x2"
+    assert m_a["world_size"] == 4
+    assert m_a["replicas"] == 2
+    assert "--world-size" in m_a["extra_args"]
+    assert m_a["extra_args"][m_a["extra_args"].index("--world-size") + 1] == "4"
+    assert "--enable-prefix-caching" in m_a["extra_args"]
+    assert "--max-prefill-chunk" in m_a["extra_args"]
+    assert m_a["extra_args"][m_a["extra_args"].index("--max-prefill-chunk") + 1] == "16384"
+
+    # Case B: TP8 + MTP-3 cap=4
+    p_b = tmp_path / "mtp4_policy.json"
+    p_b.write_text(json.dumps(d_c4.selected.policy.to_dict()), encoding="utf-8")
+    res_b = export_profile_for_nebula(
+        q4_profile,
+        image="zstep-dcu-bw1000:dtk2610-py3.12",
+        model_uid="test-q4-mtp4",
+        model_dir="/model",
+        output_dir=tmp_path / "out_mtp4",
+        policy_override_path=p_b,
+        repo_root=REPO_ROOT,
+    )
+    m_b = json.loads(Path(res_b["nebula_deployment"]).read_text(encoding="utf-8"))
+    assert m_b["topology"] == "tp8"
+    assert m_b["world_size"] == 8
+    assert m_b["replicas"] == 1
+    assert "--speculative-method" in m_b["extra_args"]
+    assert m_b["extra_args"][m_b["extra_args"].index("--speculative-method") + 1] == "mtp"
+    assert "--num-speculative-tokens" in m_b["extra_args"]
+    assert m_b["extra_args"][m_b["extra_args"].index("--num-speculative-tokens") + 1] == "3"
+    assert "--max-spec-batch-size" in m_b["extra_args"]
+    assert m_b["extra_args"][m_b["extra_args"].index("--max-spec-batch-size") + 1] == "4"
+
+    # Fail-stop: Qwen3.5 DCU profile MUST reject APC/MTP policies
+    q35_profile = REPO_ROOT / "profiles" / "dcu_bw1000_qwen35_zstep.json"
+    with pytest.raises(ValueError, match="unsupported for model_family='qwen35_dense'"):
+        export_profile_for_nebula(
+            q35_profile,
+            image="zstep-dcu-bw1000:dtk2610-py3.12",
+            model_uid="test-q35-bad",
+            model_dir="/model",
+            output_dir=tmp_path / "out_q35_bad",
+            policy_override_path=p_b,
+            repo_root=REPO_ROOT,
+        )

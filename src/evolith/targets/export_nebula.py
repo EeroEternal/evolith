@@ -119,6 +119,7 @@ def export_profile_for_nebula(
     policy_max_prefill_chunk: int | None = None
     policy_spec_high_batch_threshold: int | None = None
     policy_spec_high_batch_tokens: int | None = None
+    dcu_policy: DcuBW1000Policy | None = None
 
     policy_file: Path | None = policy_override_path
     if policy_file is None and profile.approved_policy_path:
@@ -171,7 +172,21 @@ def export_profile_for_nebula(
             and all(not _RAW_ENV_KEY_RE.match(k) for k in raw_policy)
         ):
             dcu_policy = DcuBW1000Policy(**raw_policy)
+            if profile.model_family.name != "qwen4_moe":
+                if dcu_policy.enable_prefix_caching:
+                    raise ValueError(
+                        f"DcuBW1000Policy enable_prefix_caching=True is unsupported for "
+                        f"model_family={profile.model_family.name!r} on DCU (only qwen4_moe is verified)"
+                    )
+                if dcu_policy.spec_method != "none":
+                    raise ValueError(
+                        f"DcuBW1000Policy spec_method={dcu_policy.spec_method!r} is unsupported for "
+                        f"model_family={profile.model_family.name!r} on DCU (only qwen4_moe is verified)"
+                    )
             env_map.update(dcu_policy.to_env())
+            policy_max_prefill_chunk = dcu_policy.max_prefill_chunk
+            policy_num_spec_tokens = dcu_policy.num_spec_tokens
+            policy_max_spec_batch_size = dcu_policy.max_spec_batch_size
         elif (
             profile.docker_backend == "sm120"
             and raw_policy
@@ -235,12 +250,28 @@ def export_profile_for_nebula(
         encoding="utf-8",
     )
 
-    tp = world_size if world_size is not None else profile.hardware.default_world_size
-    apc_flag = (
-        "--no-enable-prefix-caching"
-        if profile.docker_backend == "dcu"
-        else "--enable-prefix-caching"
+    if world_size is not None:
+        tp = world_size
+    elif dcu_policy is not None:
+        tp = dcu_policy.world_size
+    else:
+        tp = profile.hardware.default_world_size
+
+    effective_replicas = (
+        dcu_policy.replicas if (dcu_policy is not None and replicas == 1) else replicas
     )
+    if dcu_policy is not None:
+        apc_flag = (
+            "--enable-prefix-caching"
+            if dcu_policy.enable_prefix_caching
+            else "--no-enable-prefix-caching"
+        )
+    else:
+        apc_flag = (
+            "--no-enable-prefix-caching"
+            if profile.docker_backend == "dcu"
+            else "--enable-prefix-caching"
+        )
     extra_args = [
         "--world-size",
         str(tp),
@@ -251,7 +282,9 @@ def export_profile_for_nebula(
     if policy_max_prefill_chunk is not None and policy_max_prefill_chunk > 0:
         extra_args.extend(["--max-prefill-chunk", str(policy_max_prefill_chunk)])
 
-    effective_spec_method = profile.nebula_speculative_method
+    effective_spec_method = (
+        dcu_policy.spec_method if dcu_policy is not None else profile.nebula_speculative_method
+    )
     if env_map.get("ZSTEP_SPEC_METHOD", "").strip().lower() == "none":
         effective_spec_method = "none"
     effective_num_spec_tokens = (
@@ -295,10 +328,13 @@ def export_profile_for_nebula(
         "precision_track": profile_track,
         "docker_image": image,
         "dockerfile": profile.docker_dockerfile,
-        "replicas": replicas,
+        "replicas": effective_replicas,
         "extra_args": extra_args,
         "env": env_map,
     }
+    if dcu_policy is not None:
+        deployment["topology"] = dcu_policy.topology
+        deployment["world_size"] = tp
     manifest_path = output_dir / "nebula-deployment.json"
     manifest_path.write_text(json.dumps(deployment, indent=2) + "\n", encoding="utf-8")
 
