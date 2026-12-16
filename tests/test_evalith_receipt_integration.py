@@ -282,3 +282,31 @@ def test_evalith_ingest_cli_end_to_end(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert '"ACCEPTED"' in res.output
+
+
+def test_measurement_without_incumbent_and_diagnostic_receipts_cannot_certify() -> None:
+    """P0-1: single measurement without incumbent & diagnostic receipts MUST NOT be ACCEPTED."""
+    meas = _receipt(
+        run_id="meas_only", version="v1.6.5", tps=373.1, ttft=16970.8, tpot=25.39
+    ).model_copy(update={"receipt_kind": "measurement", "certification_eligible": True})
+    v_meas = adjudicate_evalith_receipt(meas)
+    assert v_meas.status == EvalithVerdictStatus.INCONCLUSIVE
+    assert any("approved incumbent" in r for r in v_meas.reasons)
+
+    diag = _receipt(
+        run_id="diag_only", version="v1.6.5", tps=373.1, ttft=16970.8, tpot=25.39
+    ).model_copy(
+        update={
+            "receipt_kind": "diagnostic",
+            "certification_eligible": False,
+            "certification_block_reasons": ["diagnostic_only_run_cannot_certify"],
+        }
+    )
+    inc = _receipt(run_id="inc_ok", version="v1.6.4", tps=204.5, ttft=37833.0, tpot=39.91)
+    v_diag = adjudicate_evalith_receipt(diag, incumbent=inc)
+    assert v_diag.status == EvalithVerdictStatus.INCONCLUSIVE
+
+    diag_inc = inc.model_copy(update={"receipt_kind": "diagnostic", "certification_eligible": False})
+    v_diag_inc = adjudicate_evalith_receipt(meas, incumbent=diag_inc)
+    assert v_diag_inc.status == EvalithVerdictStatus.INCONCLUSIVE
+

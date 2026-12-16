@@ -117,6 +117,9 @@ class EvalithReceiptV1(BaseModel):
     run_id: str
     created_at_utc: str = ""
     suite_id: str
+    receipt_kind: Literal["certification", "measurement", "diagnostic"] = "certification"
+    certification_eligible: bool = True
+    certification_block_reasons: list[str] = Field(default_factory=list)
     fingerprint: EvalithEngineFingerprint
     gates: EvalithGateSuiteResult
     scenarios: list[EvalithScenarioMetrics] = Field(default_factory=list)
@@ -496,16 +499,44 @@ def adjudicate_evalith_receipt(
         else 0.0
     )
 
+    cand_not_cert_eligible = (
+        candidate.receipt_kind == "diagnostic"
+        or not candidate.certification_eligible
+        or bool(candidate.fingerprint.extra_flags.get("diagnostic_only"))
+    )
+    inc_not_cert_eligible = incumbent is not None and (
+        incumbent.receipt_kind == "diagnostic"
+        or not incumbent.certification_eligible
+        or bool(incumbent.fingerprint.extra_flags.get("diagnostic_only"))
+    )
+
     if (pol.require_gates_pass and not effective_gates_passed) or logprob_failed or any_regression:
         status = EvalithVerdictStatus.REJECTED
-    elif incumbent is None:
-        status = (
-            EvalithVerdictStatus.ACCEPTED
-            if effective_gates_passed
-            else EvalithVerdictStatus.REJECTED
+    elif cand_not_cert_eligible:
+        status = EvalithVerdictStatus.INCONCLUSIVE
+        block_detail = (
+            "; ".join(candidate.certification_block_reasons)
+            if candidate.certification_block_reasons
+            else f"receipt_kind={candidate.receipt_kind}"
         )
-        if not reasons:
-            reasons.append("Gates passed; accepted without incumbent baseline.")
+        reasons.append(f"Candidate receipt is not certification-eligible ({block_detail}).")
+    elif inc_not_cert_eligible:
+        status = EvalithVerdictStatus.INCONCLUSIVE
+        reasons.append("Incumbent receipt is diagnostic or not certification-eligible.")
+    elif incumbent is None:
+        if candidate.receipt_kind == "measurement":
+            status = EvalithVerdictStatus.INCONCLUSIVE
+            reasons.append(
+                "Measurement receipt requires a matched approved incumbent for certification."
+            )
+        else:
+            status = (
+                EvalithVerdictStatus.ACCEPTED
+                if effective_gates_passed
+                else EvalithVerdictStatus.REJECTED
+            )
+            if not reasons:
+                reasons.append("Gates passed; accepted without incumbent baseline.")
     elif weighted_tps_gain is None:
         status = EvalithVerdictStatus.INCONCLUSIVE
         reasons.append("No overlapping scenarios between candidate and incumbent receipts.")
