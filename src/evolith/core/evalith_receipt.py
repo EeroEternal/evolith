@@ -8,14 +8,15 @@ Python-level coupling.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import shutil
 import subprocess
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from evolith.core.knowledge import scan_privacy_leaks
 
@@ -27,6 +28,8 @@ class EvalithVerdictStatus(str, Enum):
 
 
 class EvalithEngineFingerprint(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     engine: str = Field(min_length=1)
     version: str = "unknown"
     model: str = Field(min_length=1)
@@ -117,6 +120,9 @@ class EvalithReceiptV1(BaseModel):
     run_id: str
     created_at_utc: str = ""
     suite_id: str
+    receipt_kind: Literal["certification", "measurement", "diagnostic"] = "certification"
+    certification_eligible: bool = True
+    certification_block_reasons: list[str] = Field(default_factory=list)
     fingerprint: EvalithEngineFingerprint
     gates: EvalithGateSuiteResult
     scenarios: list[EvalithScenarioMetrics] = Field(default_factory=list)
@@ -496,8 +502,39 @@ def adjudicate_evalith_receipt(
         else 0.0
     )
 
+    cand_not_cert_eligible = (
+        candidate.receipt_kind == "diagnostic"
+        or not candidate.certification_eligible
+        or bool(candidate.fingerprint.extra_flags.get("diagnostic_only"))
+    )
+    inc_not_cert_eligible = incumbent is not None and (
+        incumbent.receipt_kind == "diagnostic"
+        or not incumbent.certification_eligible
+        or bool(incumbent.fingerprint.extra_flags.get("diagnostic_only"))
+    )
+
     if (pol.require_gates_pass and not effective_gates_passed) or logprob_failed or any_regression:
         status = EvalithVerdictStatus.REJECTED
+    elif cand_not_cert_eligible:
+        status = EvalithVerdictStatus.INCONCLUSIVE
+        block_detail = (
+            "; ".join(candidate.certification_block_reasons)
+            if candidate.certification_block_reasons
+            else f"receipt_kind={candidate.receipt_kind}"
+        )
+        reasons.append(f"Candidate receipt is not certification-eligible ({block_detail}).")
+    elif inc_not_cert_eligible:
+        status = EvalithVerdictStatus.INCONCLUSIVE
+        reasons.append("Incumbent receipt is diagnostic or not certification-eligible.")
+    elif candidate.receipt_kind == "measurement" or (
+        incumbent is not None and incumbent.receipt_kind == "measurement"
+    ):
+        status = EvalithVerdictStatus.INCONCLUSIVE
+        reasons.append(
+            "Single-run measurement receipts cannot certify promotion directly; "
+            "run repeated AB/BA endurance comparison (`evalith endurance-compare --cert-out`) "
+            "and adjudicate via `adjudicate_endurance_certification()`."
+        )
     elif incumbent is None:
         status = (
             EvalithVerdictStatus.ACCEPTED
@@ -565,3 +602,443 @@ def run_evalith_subprocess(
     output = (proc.stdout + "\n" + proc.stderr).strip()
     receipt = load_evalith_receipt(receipt_out) if receipt_out.is_file() else None
     return proc.returncode, output, receipt
+
+
+# =============================================================================
+# Endurance Comparative Certification Receipt (`evalith.endurance_certification.v1`)
+# =============================================================================
+
+
+class CandidateArtifactIdentity(BaseModel):
+    """Immutable tested candidate implementation identity bound to certification evidence."""
+
+    engine: str = Field(min_length=1)
+    upstream_commit: str = Field(min_length=1)
+    candidate_commit: str = Field(min_length=1)
+    patch_sha256: str = Field(min_length=64, max_length=64)
+    source_tree_sha256: str = ""
+    build_artifact_sha256: str = ""
+
+
+class EvalithEndurancePairedEvidence(BaseModel):
+    """Immutable AB/BA pair provenance inside an Evalith endurance certification receipt."""
+
+    model_config = ConfigDict(extra="allow")
+
+    order: Literal["AB", "BA"]
+    candidate_run_id: str = Field(min_length=1)
+    candidate_content_sha256: str = Field(min_length=16)
+    candidate_integrity_sha256: str = ""
+    candidate_started_epoch_s: float = 0.0
+    candidate_finished_epoch_s: float = 0.0
+    incumbent_run_id: str = Field(min_length=1)
+    incumbent_content_sha256: str = Field(min_length=16)
+    incumbent_integrity_sha256: str = ""
+    incumbent_started_epoch_s: float = 0.0
+    incumbent_finished_epoch_s: float = 0.0
+    workload_id: str = ""
+    schedule_sha256: str = ""
+
+
+class EvalithEnduranceSeriesVerdict(BaseModel):
+    """Per-series AB/BA comparison verdict inside an endurance certification receipt."""
+
+    model_config = ConfigDict(extra="allow")
+
+    series: Literal["tool_use", "synthetic_replay"]
+    status: EvalithVerdictStatus
+    diagnostic_blocked: bool = False
+    pair_count: int = 0
+    orders_observed: list[str] = Field(default_factory=list)
+    cold_ttft: dict[str, Any] | None = None
+    warm_ttft: dict[str, Any] | None = None
+    tpot_p95_delta_pct: float | None = None
+    task_completion_p95_delta_pct: float | None = None
+    goodput_delta_pct: float | None = None
+    cold_faster_warm_tail_worse: bool = False
+    phase_deltas: list[dict[str, Any]] = Field(default_factory=list)
+    gate_or_resource_failures: list[str] = Field(default_factory=list)
+    regression_reasons: list[str] = Field(default_factory=list)
+    compatibility_issues: list[str] = Field(default_factory=list)
+    insufficiency_issues: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class EvalithEnduranceVerdictPayload(BaseModel):
+    """Embedded `evalith.endurance_verdict.v1` payload inside a certification receipt."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: Literal["evalith.endurance_verdict.v1"] = "evalith.endurance_verdict.v1"
+    status: EvalithVerdictStatus
+    policy: dict[str, Any]
+    series_verdicts: dict[str, EvalithEnduranceSeriesVerdict] = Field(default_factory=dict)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class EvalithEnduranceCertificationV1(BaseModel):
+    """Wire contract for `evalith.endurance_certification.v1` emitted by `certify_endurance_runs`."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: Literal["evalith.endurance_certification.v1"] = (
+        "evalith.endurance_certification.v1"
+    )
+    evalith_version: str = "0.4.0"
+    created_at_utc: str = ""
+    receipt_kind: Literal["certification"] = "certification"
+    status: EvalithVerdictStatus
+    certification_eligible: bool
+    policy_sha256: str = Field(min_length=16)
+    certification_sha256: str = ""
+    candidate_fingerprint: EvalithEngineFingerprint | None = None
+    incumbent_fingerprint: EvalithEngineFingerprint | None = None
+    ab_ba_evidence: list[EvalithEndurancePairedEvidence] = Field(default_factory=list)
+    verdict: EvalithEnduranceVerdictPayload
+    _raw_json: str | None = PrivateAttr(default=None)
+
+    def canonical_json(self) -> str:
+        """Return lossless raw JSON preserving the exact signed certification payload."""
+        if self._raw_json is not None:
+            return self._raw_json
+        return self.model_dump_json(indent=2) + "\n"
+
+
+def extract_certified_artifact_fields(cert: EvalithEnduranceCertificationV1) -> dict[str, str]:
+    """Extract signed candidate artifact identity fields embedded in the certification receipt."""
+    fields: dict[str, str] = {}
+    cand_art = getattr(cert, "candidate_artifact", None)
+    if isinstance(cand_art, dict):
+        for key in (
+            "engine",
+            "upstream_commit",
+            "candidate_commit",
+            "patch_sha256",
+            "source_tree_sha256",
+            "build_artifact_sha256",
+        ):
+            val = cand_art.get(key)
+            if isinstance(val, str) and val.strip():
+                fields[key] = val.strip()
+    if cert.candidate_fingerprint is not None:
+        ef = cert.candidate_fingerprint.extra_flags or {}
+        for key in (
+            "upstream_commit",
+            "candidate_commit",
+            "patch_sha256",
+            "source_tree_sha256",
+            "build_artifact_sha256",
+        ):
+            val = ef.get(key)
+            if key not in fields and isinstance(val, str) and val.strip():
+                fields[key] = val.strip()
+    return fields
+
+
+def _compute_endurance_policy_sha256(policy: dict[str, Any]) -> str:
+    raw = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_endurance_certification_sha256(raw_payload: dict[str, Any]) -> str:
+    data = dict(raw_payload)
+    data.pop("certification_sha256", None)
+    data.pop("created_at_utc", None)
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_endurance_certification_receipt(
+    path: Path,
+    *,
+    enforce_privacy: bool = True,
+) -> EvalithEnduranceCertificationV1:
+    """Load, privacy-scan, and validate an `evalith.endurance_certification.v1` JSON file."""
+    raw = path.read_text(encoding="utf-8")
+    if enforce_privacy:
+        leaks = scan_privacy_leaks(raw, str(path))
+        if leaks:
+            raise ValueError(
+                "[Evolith-Evalith-Priv-02] Unsanitized Evalith endurance certification rejected | "
+                f"violations: {'; '.join(leaks)} | "
+                "Fix: scrub certification receipt via `evalith scrub-check` before ingesting."
+            )
+    parsed_dict = json.loads(raw)
+    cert = EvalithEnduranceCertificationV1.model_validate(parsed_dict)
+    if cert.certification_sha256:
+        recomputed = _compute_endurance_certification_sha256(parsed_dict)
+        if cert.certification_sha256 != recomputed:
+            raise ValueError(
+                "[Evolith-Evalith-Cert-01] Certification receipt integrity digest mismatch | "
+                f"stored={cert.certification_sha256} != recomputed={recomputed} | "
+                "Fix: re-emit certification via `evalith endurance-compare --cert-out`."
+            )
+    cert._raw_json = json.dumps(parsed_dict, indent=2) + "\n"
+    return cert
+
+
+class ApprovedIncumbent(BaseModel):
+    """Trusted approved incumbent identity required for formal certification promotion."""
+
+    engine: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    model: str | None = None
+    hardware: str | None = None
+    tp_size: int | None = Field(default=None, ge=1)
+
+
+class TrustedAdmissionPolicy(BaseModel):
+    """Independent Evolith-side certification rules (never weakened by receipt policy)."""
+
+    min_ab_ba_pairs: int = Field(default=2, ge=2)
+    require_balanced_ab_ba: bool = True
+    require_execution_timestamps: bool = True
+    require_serial_global_schedule: bool = True
+    approved_policy_sha256: str | None = None
+    require_approved_policy_sha256: bool = True
+
+
+def verify_endurance_certification_evidence(
+    cert: EvalithEnduranceCertificationV1,
+    *,
+    admission_policy: TrustedAdmissionPolicy | None = None,
+) -> tuple[bool, list[str]]:
+    """Independently re-verify AB/BA evidence, digests, and temporal invariants.
+
+    Enforces ``TrustedAdmissionPolicy`` independently of the policy embedded inside ``cert`` so
+    a weakened receipt policy (for example ``require_ab_ba_order=False``) can never bypass formal
+    AB/BA admission requirements.
+    """
+    pol = admission_policy or TrustedAdmissionPolicy()
+    errors: list[str] = []
+
+    if cert.receipt_kind != "certification":
+        errors.append(f"unexpected receipt_kind={cert.receipt_kind!r}")
+    if cert.status != cert.verdict.status:
+        errors.append(
+            f"status mismatch: cert.status={cert.status.value} != "
+            f"verdict.status={cert.verdict.status.value}"
+        )
+    if cert.candidate_fingerprint is None or cert.incumbent_fingerprint is None:
+        errors.append("missing candidate or incumbent fingerprint")
+
+    recomputed_policy = _compute_endurance_policy_sha256(cert.verdict.policy)
+    if cert.policy_sha256 != recomputed_policy:
+        errors.append(
+            f"policy_sha256 mismatch ({cert.policy_sha256} != {recomputed_policy})"
+        )
+    if not cert.certification_sha256:
+        errors.append("missing certification_sha256")
+    else:
+        payload = json.loads(cert.canonical_json())
+        if cert.certification_sha256 != _compute_endurance_certification_sha256(payload):
+            errors.append("certification digest mismatch at adjudication")
+        # Loaded receipts preserve the producer's JSON, including absent optional fields.
+        snapshot = EvalithEnduranceCertificationV1.model_validate(payload)
+        if snapshot.model_dump(mode="json") != cert.model_dump(mode="json"):
+            errors.append("certification changed after loading")
+
+    pol_min_pairs = int(cert.verdict.policy.get("min_ab_ba_pairs", pol.min_ab_ba_pairs) or 0)
+    req_pairs = max(pol.min_ab_ba_pairs, pol_min_pairs)
+    if len(cert.ab_ba_evidence) < req_pairs:
+        errors.append(
+            f"insufficient AB/BA evidence pairs ({len(cert.ab_ba_evidence)} < {req_pairs})"
+        )
+
+    # Independent AB/BA balance enforcement (never weakened by receipt's require_ab_ba_order).
+    if pol.require_balanced_ab_ba or cert.verdict.policy.get("require_ab_ba_order", True):
+        orders = [e.order for e in cert.ab_ba_evidence]
+        if orders.count("AB") == 0 or orders.count("AB") != orders.count("BA"):
+            errors.append(f"unbalanced AB/BA orders: {orders}")
+
+    run_ids: list[str] = []
+    digests: list[str] = []
+    intervals: list[tuple[float, float, str]] = []
+    verify_order = pol.require_execution_timestamps or bool(
+        cert.verdict.policy.get("verify_execution_order", True)
+    )
+    serial_global = pol.require_serial_global_schedule or bool(
+        cert.verdict.policy.get("require_serial_global_schedule", True)
+    )
+
+    for idx, ev in enumerate(cert.ab_ba_evidence):
+        run_ids.extend([ev.candidate_run_id, ev.incumbent_run_id])
+        digests.extend([ev.candidate_content_sha256, ev.incumbent_content_sha256])
+        if verify_order:
+            c_ok = 0.0 < ev.candidate_started_epoch_s < ev.candidate_finished_epoch_s
+            i_ok = 0.0 < ev.incumbent_started_epoch_s < ev.incumbent_finished_epoch_s
+            if not (c_ok and i_ok):
+                errors.append(f"pair[{idx}]: missing or invalid execution timestamps")
+            else:
+                if ev.order == "AB" and ev.incumbent_finished_epoch_s > ev.candidate_started_epoch_s:
+                    errors.append(f"pair[{idx}]: AB temporal order/overlap violation")
+                if ev.order == "BA" and ev.candidate_finished_epoch_s > ev.incumbent_started_epoch_s:
+                    errors.append(f"pair[{idx}]: BA temporal order/overlap violation")
+                intervals.append(
+                    (ev.candidate_started_epoch_s, ev.candidate_finished_epoch_s, f"pair[{idx}].cand")
+                )
+                intervals.append(
+                    (ev.incumbent_started_epoch_s, ev.incumbent_finished_epoch_s, f"pair[{idx}].inc")
+                )
+
+    if len(set(run_ids)) != len(run_ids):
+        errors.append("duplicate run_id detected in AB/BA evidence")
+    if len(set(digests)) != len(digests):
+        errors.append("duplicate report content_sha256 detected in AB/BA evidence")
+
+    if verify_order and serial_global and intervals:
+        ordered = sorted(intervals, key=lambda x: (x[0], x[1]))
+        for prev, curr in zip(ordered, ordered[1:], strict=False):
+            if curr[0] < prev[1]:
+                errors.append(
+                    f"interpair execution overlap: {curr[2]} ({curr[0]}) < {prev[2]} ({prev[1]})"
+                )
+
+    if not cert.verdict.series_verdicts:
+        errors.append("no series_verdicts present")
+    for sname, sv in cert.verdict.series_verdicts.items():
+        if sv.status != EvalithVerdictStatus.ACCEPTED or sv.series != sname:
+            errors.append(f"series {sname} has inconsistent status or identity")
+        if sv.pair_count != len(cert.ab_ba_evidence):
+            errors.append(f"series {sname} pair count differs from evidence")
+        if sv.diagnostic_blocked:
+            errors.append(f"series {sname} marked diagnostic_blocked")
+        if sv.cold_faster_warm_tail_worse:
+            errors.append(f"series {sname} triggered cold_faster_warm_tail_worse")
+        if sv.gate_or_resource_failures:
+            errors.append(f"series {sname} has gate/resource failures")
+        if sv.regression_reasons:
+            errors.append(f"series {sname} has regressions")
+        if sv.compatibility_issues:
+            errors.append(f"series {sname} has compatibility issues")
+        if sv.insufficiency_issues:
+            errors.append(f"series {sname} has insufficiency issues")
+
+    return len(errors) == 0, errors
+
+
+def adjudicate_endurance_certification(
+    cert: EvalithEnduranceCertificationV1,
+    *,
+    approved_incumbent: ApprovedIncumbent | None,
+    admission_policy: TrustedAdmissionPolicy | None = None,
+) -> EvalithVerdictV1:
+    """Adjudicate an `evalith.endurance_certification.v1` receipt against trusted Evolith config.
+
+    Decision rules:
+    - Missing ``approved_incumbent`` -> ``INCONCLUSIVE`` (never ``ACCEPTED``).
+    - Incumbent engine/version/hardware/model/tp mismatch -> ``REJECTED``.
+    - Unapproved ``policy_sha256`` (when configured in ``admission_policy``) -> ``REJECTED``.
+    - Missing/invalid/unbalanced AB/BA evidence under independent ``TrustedAdmissionPolicy``
+      -> ``INCONCLUSIVE``.
+    - Underlying certification status ``REJECTED`` -> ``REJECTED``.
+    - All checks pass -> ``ACCEPTED``.
+    """
+    pol = admission_policy or TrustedAdmissionPolicy()
+    ev_ok, ev_errors = verify_endurance_certification_evidence(cert, admission_policy=pol)
+    reasons = list(ev_errors)
+
+    goodput_deltas = [
+        sv.goodput_delta_pct
+        for sv in cert.verdict.series_verdicts.values()
+        if sv.goodput_delta_pct is not None
+    ]
+    primary_gain = round(sum(goodput_deltas) / len(goodput_deltas), 2) if goodput_deltas else None
+
+    if cert.status == EvalithVerdictStatus.REJECTED:
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.REJECTED,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons or list(cert.verdict.reasons) or ["Endurance certification REJECTED."],
+        )
+
+    if approved_incumbent is None:
+        reasons.insert(
+            0,
+            "missing approved_incumbent: formal certification requires a trusted baseline identity.",
+        )
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.INCONCLUSIVE,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons,
+        )
+
+    reject_reasons: list[str] = []
+    inc_fp = cert.incumbent_fingerprint
+    if inc_fp is None:
+        reject_reasons.append("certification receipt missing incumbent_fingerprint")
+    else:
+        if inc_fp.engine != approved_incumbent.engine:
+            reject_reasons.append(
+                f"unapproved incumbent engine {inc_fp.engine!r} != {approved_incumbent.engine!r}"
+            )
+        if inc_fp.version != approved_incumbent.version:
+            reject_reasons.append(
+                f"unapproved incumbent version {inc_fp.version!r} != {approved_incumbent.version!r}"
+            )
+        if approved_incumbent.model is not None and inc_fp.model != approved_incumbent.model:
+            reject_reasons.append(
+                f"incumbent model mismatch {inc_fp.model!r} != {approved_incumbent.model!r}"
+            )
+        if (
+            approved_incumbent.hardware is not None
+            and inc_fp.hardware != approved_incumbent.hardware
+        ):
+            reject_reasons.append(
+                f"incumbent hardware mismatch {inc_fp.hardware!r} != {approved_incumbent.hardware!r}"
+            )
+        if approved_incumbent.tp_size is not None and inc_fp.tp_size != approved_incumbent.tp_size:
+            reject_reasons.append(
+                f"incumbent tp_size mismatch {inc_fp.tp_size} != {approved_incumbent.tp_size}"
+            )
+
+    if (
+        pol.approved_policy_sha256 is not None
+        and cert.policy_sha256 != pol.approved_policy_sha256
+    ):
+        reject_reasons.append(
+            f"unapproved policy_sha256 {cert.policy_sha256} != {pol.approved_policy_sha256}"
+        )
+
+    if reject_reasons:
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.REJECTED,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=[*reject_reasons, *reasons],
+        )
+
+    if pol.require_approved_policy_sha256 and pol.approved_policy_sha256 is None:
+        reasons.insert(
+            0,
+            "missing approved_policy_sha256 in TrustedAdmissionPolicy: formal certification "
+            "requires an Evolith-approved policy digest.",
+        )
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.INCONCLUSIVE,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons,
+        )
+
+    if not ev_ok or not cert.certification_eligible or cert.status != EvalithVerdictStatus.ACCEPTED:
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.INCONCLUSIVE,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons or ["Endurance certification evidence incomplete or ineligible."],
+        )
+
+    return EvalithVerdictV1(
+        status=EvalithVerdictStatus.ACCEPTED,
+        weighted_tps_gain_pct=primary_gain,
+        gates_passed=True,
+        reasons=[
+            f"Endurance certification verified against approved incumbent "
+            f"{approved_incumbent.engine}@{approved_incumbent.version} across "
+            f"{len(cert.ab_ba_evidence)} matched AB/BA pair(s) "
+            f"(policy_sha256={cert.policy_sha256[:12]})."
+        ],
+    )
