@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -242,8 +243,8 @@ def _load_bw1000_receipts(
     tp8_path = receipts_dir / "bw1000_gen3_tp8_chunk16k.json"
     tp4x2_path = receipts_dir / "bw1000_gen3_tp4x2_vs_solo_tp4.json"
     p3_path = receipts_dir / "bw1000_phase3_timeline_apc_mtp.json"
-    p4_path = receipts_dir / "bw1000_phase4_kernel_fusion_receipt.json"
-    for p in (tp8_path, tp4x2_path, p3_path, p4_path):
+    p5_path = receipts_dir / "bw1000_phase5_swizzle_db_splitv_receipt.json"
+    for p in (tp8_path, tp4x2_path, p3_path, p5_path):
         if not p.is_file():
             raise FileNotFoundError(
                 f"[BW1000-Receipt-01] Missing tracked silicon receipt {p} "
@@ -254,7 +255,7 @@ def _load_bw1000_receipts(
         json.loads(tp8_path.read_text(encoding="utf-8")),
         json.loads(tp4x2_path.read_text(encoding="utf-8")),
         json.loads(p3_path.read_text(encoding="utf-8")),
-        json.loads(p4_path.read_text(encoding="utf-8")),
+        json.loads(p5_path.read_text(encoding="utf-8")),
     )
 
 
@@ -292,7 +293,7 @@ def _parse_scenario_key(key: str) -> tuple[int, int, int] | None:
 
 
 def _build_receipt_index(
-    p4_rcpt: dict[str, Any],
+    p5_rcpt: dict[str, Any],
     p3_rcpt: dict[str, Any],
     tp4x2_rcpt: dict[str, Any],
 ) -> tuple[
@@ -303,7 +304,7 @@ def _build_receipt_index(
 ]:
     """Index silicon receipts strictly by `(topology, spec_method, cap, apc_enabled, in_tok, out_tok)`.
 
-    Guarantees zero cross-workload, cross-cap, or cross-APC contamination.
+    Guarantees zero cross-workload, cross-cap, cross-APC, or nominal-vs-actual `avg_in` contamination.
     """
     index: dict[
         tuple[str, str, int, bool, int, int], tuple[str, dict[str, list[tuple[int, float]]]]
@@ -326,19 +327,55 @@ def _build_receipt_index(
         curves["p99"].append((conc, float(row["p99_itl_ms"])))
         curves["ttft"].append((conc, float(row["med_ttft_ms"])))
 
-    p4_http = p4_rcpt["e2e_http_2rep"]
-    p4_tiers: tuple[tuple[str, TopologyMode, SpecMethodMode, int, bool, str], ...] = (
-        ("tp8_base", "tp8", "none", 0, False, "phase4_http_tp8_base"),
-        ("tp8_mtp3_cap4", "tp8", "mtp", 4, False, "phase4_http_mtp3_cap4"),
-        ("tp8_mtp3_cap8_apc", "tp8", "mtp", 8, True, "phase4_http_mtp3_cap8_apc"),
-        ("tp4x2_numa_pinned", "tp4x2", "none", 0, False, "phase4_http_tp4x2"),
+    p5_http = p5_rcpt["e2e_http_2rep"]
+    p5_tiers: tuple[tuple[str, TopologyMode, SpecMethodMode, int, bool, str], ...] = (
+        ("tp8_base", "tp8", "none", 0, False, "phase5_http_tp8_base"),
+        ("tp8_mtp3_cap4", "tp8", "mtp", 4, False, "phase5_http_mtp3_cap4"),
+        ("tp8_mtp3_cap8_apc", "tp8", "mtp", 8, True, "phase5_http_mtp3_cap8_apc"),
+        ("tp4x2_numa_pinned", "tp4x2", "none", 0, False, "phase5_http_tp4x2"),
     )
-    for tier_name, topo, spec, cap, apc_on, cohort_prefix in p4_tiers:
-        for sc_key, row in p4_http.get(tier_name, {}).items():
+    for tier_name, topo, spec, cap, apc_on, cohort_prefix in p5_tiers:
+        for sc_key, row in p5_http.get(tier_name, {}).items():
             parsed = _parse_scenario_key(sc_key)
             if parsed is None:
                 continue
             in_tok, conc, out_tok = parsed
+            if "avg_in" not in row:
+                raise ValueError(
+                    f"[BW1000-Receipt-03] Missing exact avg_in on {tier_name}.{sc_key} "
+                    "| Phase-5 receipts require tokenizer-verified prompt lengths "
+                    "| Fix: record avg_in matching the scenario input token count."
+                )
+            measured_in = float(row["avg_in"])
+            if not math.isfinite(measured_in) or measured_in != float(in_tok):
+                raise ValueError(
+                    f"[BW1000-Receipt-03] Prompt-length mismatch on {tier_name}.{sc_key}: "
+                    f"avg_in={row['avg_in']!r} != exact in_tok={in_tok} "
+                    "| prevents binding rounded or mismatched prompt lengths as MEASURED "
+                    "| Fix: re-measure with exact tokenizer-calibrated prompts."
+                )
+            for bound_key, expected_val in (
+                ("min_input_tokens", in_tok),
+                ("max_input_tokens", in_tok),
+                ("min_output_tokens", out_tok),
+                ("max_output_tokens", out_tok),
+            ):
+                if bound_key in row:
+                    bound_val = float(row[bound_key])
+                    if not math.isfinite(bound_val) or bound_val != float(expected_val):
+                        raise ValueError(
+                            f"[BW1000-Receipt-03] Per-request token bound mismatch on "
+                            f"{tier_name}.{sc_key}: {bound_key}={row[bound_key]!r} != {expected_val} "
+                            "| average length alone cannot hide per-request token variance "
+                            "| Fix: ensure every request matches target token count."
+                        )
+            if "completed_requests" in row:
+                comp_reqs = int(row["completed_requests"])
+                if comp_reqs < conc:
+                    raise ValueError(
+                        f"[BW1000-Receipt-03] Incomplete request cohort on {tier_name}.{sc_key}: "
+                        f"completed_requests={comp_reqs} < conc={conc}"
+                    )
             _add_point(
                 (topo, spec, cap, apc_on, in_tok, out_tok),
                 f"{cohort_prefix}_in{in_tok}_o{out_tok}",
@@ -366,14 +403,18 @@ def _build_receipt_index(
     cold_c1 = apc_2560["cold_c1"]
     warm_a = apc_2560["warm_c1_a"]
     warm_b = apc_2560["warm_c1_b"]
-    apc_measured_in = int(round(float(cold_c1["avg_in"])))
+    cold_avg = float(cold_c1["avg_in"])
+    warm_a_avg = float(warm_a["avg_in"])
+    warm_b_avg = float(warm_b["avg_in"])
     if (
-        int(round(float(warm_a["avg_in"]))) != apc_measured_in
-        or int(round(float(warm_b["avg_in"]))) != apc_measured_in
+        not (math.isfinite(cold_avg) and cold_avg.is_integer())
+        or warm_a_avg != cold_avg
+        or warm_b_avg != cold_avg
     ):
         raise ValueError(
-            "[BW1000-Receipt-02] Inconsistent avg_in across apc_in2560_o64 cold/warm entries"
+            "[BW1000-Receipt-02] Inconsistent or non-integer avg_in across apc_in2560_o64 cold/warm entries"
         )
+    apc_measured_in = int(cold_avg)
     cold_row = {
         "mean_tps": float(cold_c1["output_tps"]),
         "med_tpot_ms": float(cold_c1["med_tpot_ms"]),
@@ -415,7 +456,7 @@ def select_bw1000_serving_policy(
     slo_cfg = slo or BW1000LatencySLO()
     hw = hardware or BW1000HardwareView()
     rdir = receipts_dir or _DEFAULT_RECEIPTS_DIR
-    _tp8_rcpt, tp4x2_rcpt, p3_rcpt, p4_rcpt = _load_bw1000_receipts(rdir)
+    _tp8_rcpt, tp4x2_rcpt, p3_rcpt, p5_rcpt = _load_bw1000_receipts(rdir)
 
     if workload.model_family != "qwen4_moe":
         raise ValueError(
@@ -437,7 +478,7 @@ def select_bw1000_serving_policy(
     ar_algo = "hsw_piecewise" if has_hsw_receipts else "rccl"
 
     receipt_index, apc_measured_in, apc_cold, apc_warm = _build_receipt_index(
-        p4_rcpt, p3_rcpt, tp4x2_rcpt
+        p5_rcpt, p3_rcpt, tp4x2_rcpt
     )
 
     candidate_specs: list[tuple[TopologyMode, SpecMethodMode, int, int, bool]] = []
@@ -684,7 +725,7 @@ def select_bw1000_serving_policy(
         exploration_queue=tuple(exploration_queue),
         rationale=tuple(rationale),
         evidence_receipts=(
-            "knowledge_packs/hygon_bw1000/evidence/bw1000_phase4_kernel_fusion_receipt.json",
+            "knowledge_packs/hygon_bw1000/evidence/bw1000_phase5_swizzle_db_splitv_receipt.json",
             "knowledge_packs/hygon_bw1000/evidence/bw1000_phase3_timeline_apc_mtp.json",
             "knowledge_packs/hygon_bw1000/evidence/bw1000_gen3_tp4x2_vs_solo_tp4.json",
         ),

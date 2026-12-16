@@ -60,7 +60,7 @@ def test_bw1000_knowledge_pack_loads_and_validates() -> None:
 
     facts = load_knowledge_pack_facts(REPO_ROOT, hardware_arch="gfx936")
     bw_facts = [f for f in facts if f.fingerprint.gpu_arch == "gfx936"]
-    assert len(bw_facts) >= 9
+    assert len(bw_facts) >= 15
 
     guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="gfx936")
     rule_ids = {g.rule_id for g in guards}
@@ -69,6 +69,7 @@ def test_bw1000_knowledge_pack_loads_and_validates() -> None:
     assert "DG-BW1000-DTK2610-EXPANDABLE-SEGMENTS-01" in rule_ids
     assert "DG-BW1000-HIPBLAS-BATCHED-VS-STRIDED-01" in rule_ids
     assert "DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01" in rule_ids
+    assert "DG-BW1000-MMAC-KPHASE-NO-TILE-ID-01" in rule_ids
     assert "DG-BW1000-NO-HOST-GFX-MACRO-01" in rule_ids
 
 
@@ -266,6 +267,65 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     )
     assert not evaluate_guard_on_patch(macro_guard, mixed_good_macro)
 
+    # Phase-5 ratchet: MMAC tile_id guard catches k_phase/h_group/n_blk seeded from tile_id
+    # even when legal pure-eid swizzle lines exist in the same patch.
+    mmac_guard = guards_by_id["DG-BW1000-MMAC-KPHASE-NO-TILE-ID-01"]
+    mixed_bad_mmac = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -2100,0 +2101,6 @@\n"
+        "+void dcu_qwen4_moe_fc2_mmac_mixed(int eid, int tile_id, int k_steps) {\n"
+        "+  const int n_blk_idx = (blockIdx.y + eid) % 4;\n"
+        "+  const int k_phase = (eid + tile_id) % k_steps;\n"
+        "+}\n"
+    )
+    assert evaluate_guard_on_patch(mmac_guard, mixed_bad_mmac), (
+        "MMAC tile_id guard must catch k_phase seeded from atomicAdd tile_id even alongside valid eid swizzle"
+    )
+
+    multiline_bad_kphase = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -2100,0 +2101,5 @@\n"
+        "+void dcu_qwen4_moe_fc2_mmac_ml(int eid, int tile_id, int k_steps) {\n"
+        "+  const int k_phase = (eid +\n"
+        "+      tile_id) % k_steps;\n"
+        "+}\n"
+    )
+    assert evaluate_guard_on_patch(mmac_guard, multiline_bad_kphase), (
+        "MMAC tile_id guard must catch multi-line k_phase assignment referencing tile_id"
+    )
+
+    multiline_bad_nblk = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -2100,0 +2101,7 @@\n"
+        "+void dcu_qwen4_moe_fc1_mmac_ml(int eid, int tile_id, int n_blocks) {\n"
+        "+  const int n_blk_idx =\n"
+        "+      (n_blocks > 1)\n"
+        "+          ? ((static_cast<int>(blockIdx.y) + tile_id) % n_blocks)\n"
+        "+          : 0;\n"
+        "+}\n"
+    )
+    assert evaluate_guard_on_patch(mmac_guard, multiline_bad_nblk), (
+        "MMAC tile_id guard must catch multi-line ternary n_blk_idx assignment referencing tile_id"
+    )
+
+    good_mmac = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -2100,0 +2101,10 @@\n"
+        "+void dcu_qwen4_moe_fc2_mmac_good(int eid, int tile_id, int n_blocks) {\n"
+        "+  const int n_blk_idx =\n"
+        "+      (n_blocks > 1)\n"
+        "+          ? ((static_cast<int>(blockIdx.y) + eid) % n_blocks)\n"
+        "+          : 0;\n"
+        "+  const int base_idx = tile_id * 16;\n"
+        "+  const int h_group = (blockIdx.y + eid * 3) & 7;\n"
+        "+}\n"
+    )
+    assert not evaluate_guard_on_patch(mmac_guard, good_mmac)
+
 
 def test_bw1000_policy_validation_and_serve_args() -> None:
     import pytest
@@ -313,15 +373,15 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     # P1-3 regression: per-(cap, apc) curves MUST stay strictly separate (zero cap4/cap8/APC mixing)
     d_c4 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=4, mean_input_tokens=512, mean_output_tokens=128),
-        BW1000LatencySLO(max_p99_itl_ms=28.0, objective="max_throughput"),
+        BW1000LatencySLO(max_p99_itl_ms=34.0, objective="max_throughput"),
     )
     by_cap_c4 = {
         (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size, c.policy.enable_prefix_caching): c
         for c in d_c4.candidates
     }
-    assert by_cap_c4[("tp8", "mtp", 4, False)].predicted_p99_itl_ms == 25.28
+    assert by_cap_c4[("tp8", "mtp", 4, False)].predicted_p99_itl_ms == 32.03
     assert by_cap_c4[("tp8", "mtp", 4, False)].slo_satisfied is True
-    assert by_cap_c4[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 30.39
+    assert by_cap_c4[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 36.61
     assert by_cap_c4[("tp8", "mtp", 8, True)].slo_satisfied is False
     # P1-2 regression: cap=8 with APC=False has no receipt and MUST be UNMEASURED (never reuses cap8_apc!)
     assert by_cap_c4[("tp8", "mtp", 8, False)].evidence_status == "UNMEASURED"
@@ -330,7 +390,7 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert d_c4.selected.policy.spec_method == "mtp"
     assert d_c4.selected.policy.max_spec_batch_size == 4
 
-    # P1-1 regression: in128_c1_o128 MUST use exact in=128/out=128 receipt (P99=40.53ms rejects cap8 under <=20ms!)
+    # P1-1 regression: in128_c1_o128 MUST use exact avg_in=128/out=128 receipt (P99=30.67ms rejects cap8 under <=20ms!)
     d_in128 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=128, mean_output_tokens=128),
         BW1000LatencySLO(max_p99_itl_ms=20.0, objective="max_throughput"),
@@ -339,16 +399,16 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
         (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size, c.policy.enable_prefix_caching): c
         for c in d_in128.candidates
     }
-    assert by_in128[("tp8", "mtp", 8, True)].predicted_output_tps == 208.02
-    assert by_in128[("tp8", "mtp", 8, True)].predicted_ttft_ms == 109.60
-    assert by_in128[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 40.53
+    assert by_in128[("tp8", "mtp", 8, True)].predicted_output_tps == 196.38
+    assert by_in128[("tp8", "mtp", 8, True)].predicted_ttft_ms == 62.86
+    assert by_in128[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 30.67
     assert by_in128[("tp8", "mtp", 8, True)].slo_satisfied is False
-    assert by_in128[("tp8", "none", 0, False)].predicted_output_tps == 145.80
-    assert by_in128[("tp8", "none", 0, False)].predicted_p99_itl_ms == 6.87
+    assert by_in128[("tp8", "none", 0, False)].predicted_output_tps == 157.74
+    assert by_in128[("tp8", "none", 0, False)].predicted_p99_itl_ms == 7.25
     assert by_in128[("tp8", "none", 0, False)].slo_satisfied is True
     assert d_in128.selected.policy.spec_method == "none"
 
-    # P1-1 regression: in2560_c1_o64 preserves Phase-4 BASE (P99=7.35ms rejects BASE under <=7ms!)
+    # P1-1 regression: in2560_c1_o64 preserves exact avg_in=2560 Phase-5 BASE (P99=7.75ms rejects BASE under <=7ms!)
     # AND keeps unmeasured 2560-token APC strictly UNMEASURED (Phase-3 APC avg_in is 2409, not 2560!).
     d_in2560 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=2560, mean_output_tokens=64),
@@ -359,9 +419,9 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
         for c in d_in2560.candidates
     }
     assert by_in2560[("tp8", "none", 0, False)].evidence_status == "MEASURED"
-    assert by_in2560[("tp8", "none", 0, False)].predicted_output_tps == 67.58
-    assert by_in2560[("tp8", "none", 0, False)].predicted_ttft_ms == 554.50
-    assert by_in2560[("tp8", "none", 0, False)].predicted_p99_itl_ms == 7.35
+    assert by_in2560[("tp8", "none", 0, False)].predicted_output_tps == 83.55
+    assert by_in2560[("tp8", "none", 0, False)].predicted_ttft_ms == 353.75
+    assert by_in2560[("tp8", "none", 0, False)].predicted_p99_itl_ms == 7.75
     assert by_in2560[("tp8", "none", 0, False)].slo_satisfied is False
     assert by_in2560[("tp8", "mtp", 8, True)].evidence_status == "UNMEASURED"
     assert by_in2560[("tp8", "mtp", 8, True)].slo_satisfied is False
@@ -426,7 +486,7 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert any("estimated_only" in v for v in apc_r90.slo_violations)
     assert apc_r90 in d_reuse90.exploration_queue
 
-    # P1-3 regression: c=1 cap=8+apc uses exact 19.50 ms vs cap=4's 25.40 ms (strictly per-cap)
+    # P1-3 regression: c=1 cap=4 uses exact 18.30 ms vs cap=8+apc's 29.17 ms (strictly per-cap)
     d_c1 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(max_p99_itl_ms=22.0, objective="max_throughput"),
@@ -435,55 +495,67 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
         (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size, c.policy.enable_prefix_caching): c
         for c in d_c1.candidates
     }
-    assert by_cap_c1[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 19.50
-    assert by_cap_c1[("tp8", "mtp", 8, True)].slo_satisfied is True
-    assert by_cap_c1[("tp8", "mtp", 4, False)].predicted_p99_itl_ms == 25.40
-    assert by_cap_c1[("tp8", "mtp", 4, False)].slo_satisfied is False
-    assert d_c1.selected.policy.max_spec_batch_size == 8
+    assert by_cap_c1[("tp8", "mtp", 4, False)].predicted_p99_itl_ms == 18.30
+    assert by_cap_c1[("tp8", "mtp", 4, False)].slo_satisfied is True
+    assert by_cap_c1[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 29.17
+    assert by_cap_c1[("tp8", "mtp", 8, True)].slo_satisfied is False
+    assert d_c1.selected.policy.max_spec_batch_size == 4
 
-    # P1-3 regression: c=64 cap=4 and cap=8+apc use their own actual bypass P99 ITL (37.43 / 24.81 ms)
+    # P1-3 regression: c=64 cap=4 and cap=8+apc use their own actual bypass P99 ITL (31.95 / 34.03 ms)
     d_c64_check = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=64, mean_input_tokens=512, mean_output_tokens=128),
-        BW1000LatencySLO(max_p99_itl_ms=25.0, objective="max_throughput"),
+        BW1000LatencySLO(max_p99_itl_ms=33.0, objective="max_throughput"),
     )
     by_cap_c64 = {
         (c.policy.topology, c.policy.spec_method, c.policy.max_spec_batch_size, c.policy.enable_prefix_caching): c
         for c in d_c64_check.candidates
     }
-    assert by_cap_c64[("tp8", "mtp", 4, False)].predicted_p99_itl_ms == 37.43
-    assert by_cap_c64[("tp8", "mtp", 4, False)].slo_satisfied is False
-    assert by_cap_c64[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 24.81
-    assert by_cap_c64[("tp8", "mtp", 8, True)].slo_satisfied is True
-    # Phase-4 unified receipt records BOTH med_tpot_ms and med_itl_ms separately without aliasing
-    assert by_cap_c64[("tp4x2", "none", 0, False)].predicted_tpot_ms == 18.58
-    assert by_cap_c64[("tp4x2", "none", 0, False)].predicted_med_itl_ms == 17.66
+    assert by_cap_c64[("tp8", "mtp", 4, False)].predicted_p99_itl_ms == 31.95
+    assert by_cap_c64[("tp8", "mtp", 4, False)].slo_satisfied is True
+    assert by_cap_c64[("tp8", "mtp", 8, True)].predicted_p99_itl_ms == 34.03
+    assert by_cap_c64[("tp8", "mtp", 8, True)].slo_satisfied is False
+    # Phase-5 unified receipt records BOTH med_tpot_ms and med_itl_ms separately without aliasing
+    assert by_cap_c64[("tp4x2", "none", 0, False)].predicted_tpot_ms == 18.59
+    assert by_cap_c64[("tp4x2", "none", 0, False)].predicted_med_itl_ms == 15.69
 
-    # P1-4 regression: c=16 with P99 <= 14ms MUST NOT admit unmeasured TP4x2!
-    d_c16_unmeas = select_bw1000_serving_policy(
-        BW1000WorkloadProfile(target_concurrency=16, mean_input_tokens=512, mean_output_tokens=128),
+    # P1-4 regression: c=8 with P99 <= 14ms MUST NOT admit unmeasured TP4x2!
+    d_c8_unmeas = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=8, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(max_p99_itl_ms=14.0, objective="max_throughput"),
     )
-    tp4x2_c16 = [c for c in d_c16_unmeas.candidates if c.policy.topology == "tp4x2"][0]
-    assert tp4x2_c16.evidence_status == "UNMEASURED"
-    assert tp4x2_c16.slo_satisfied is False
-    assert tp4x2_c16.predicted_p99_itl_ms is None
-    assert tp4x2_c16 in d_c16_unmeas.exploration_queue
+    tp4x2_c8 = [c for c in d_c8_unmeas.candidates if c.policy.topology == "tp4x2"][0]
+    assert tp4x2_c8.evidence_status == "UNMEASURED"
+    assert tp4x2_c8.slo_satisfied is False
+    assert tp4x2_c8.predicted_p99_itl_ms is None
+    assert tp4x2_c8 in d_c8_unmeas.exploration_queue
 
-    # Phase-4 new measured anchor: c=32 TP4x2 is now genuinely MEASURED (1603.36 tok/s, P99=17.66ms)
+    # Phase-5 new measured anchor: c=16 TP4x2 is now genuinely MEASURED (1058.30 tok/s, P99=14.01ms)
+    d_c16_meas = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=16, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=15.0, objective="max_throughput"),
+    )
+    tp4x2_c16 = [c for c in d_c16_meas.candidates if c.policy.topology == "tp4x2"][0]
+    assert tp4x2_c16.evidence_status == "MEASURED"
+    assert tp4x2_c16.predicted_output_tps == 1058.30
+    assert tp4x2_c16.predicted_p99_itl_ms == 14.01
+    assert tp4x2_c16.slo_satisfied is True
+    assert d_c16_meas.selected.policy.topology == "tp4x2"
+
+    # Phase-5 c=32 TP4x2 anchor: 1592.38 tok/s, P99=18.83ms
     d_c32_meas = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=32, mean_input_tokens=512, mean_output_tokens=128),
-        BW1000LatencySLO(max_p99_itl_ms=18.0, objective="max_throughput"),
+        BW1000LatencySLO(max_p99_itl_ms=19.0, objective="max_throughput"),
     )
     tp4x2_c32 = [c for c in d_c32_meas.candidates if c.policy.topology == "tp4x2"][0]
     assert tp4x2_c32.evidence_status == "MEASURED"
-    assert tp4x2_c32.predicted_output_tps == 1603.36
-    assert tp4x2_c32.predicted_p99_itl_ms == 17.66
+    assert tp4x2_c32.predicted_output_tps == 1592.38
+    assert tp4x2_c32.predicted_p99_itl_ms == 18.83
     assert tp4x2_c32.slo_satisfied is True
 
     # 1. Low concurrency c=8 with relaxed P99 ITL -> selects TP8 + Adaptive MTP-3 (cap=8)
     d_c8 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=8, mean_input_tokens=512, mean_output_tokens=128),
-        BW1000LatencySLO(max_p99_itl_ms=35.0, objective="max_throughput"),
+        BW1000LatencySLO(max_p99_itl_ms=50.0, objective="max_throughput"),
     )
     assert d_c8.selected.slo_satisfied is True
     assert d_c8.selected.evidence_status == "MEASURED"
@@ -491,10 +563,10 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert d_c8.selected.policy.spec_method == "mtp"
     assert d_c8.selected.policy.max_spec_batch_size == 8
 
-    # 2. Strict P99 ITL <= 10 ms at c=1 -> rejects MTP-3 burst stall, picks TP8 BASE
+    # 2. Strict P99 ITL <= 14 ms at c=1 -> rejects MTP-3 burst stall (18.30 / 29.17 ms), picks TP8 BASE (12.18 ms)
     d_strict = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
-        BW1000LatencySLO(max_p99_itl_ms=10.0, objective="min_latency"),
+        BW1000LatencySLO(max_p99_itl_ms=14.0, objective="min_latency"),
     )
     assert d_strict.selected.slo_satisfied is True
     assert d_strict.selected.policy.topology == "tp8"
@@ -516,7 +588,7 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert d_apc.selected.policy.spec_method == "mtp"
     assert d_apc.selected.predicted_ttft_ms == 68.37
 
-    # 4. c=64 max throughput with P99 ITL <= 25 ms -> chooses TP4x2 (2389.11 tok/s, P99=24.22ms)
+    # 4. c=64 max throughput with P99 ITL <= 25 ms -> chooses TP4x2 (2522.12 tok/s, P99=22.03ms)
     d_c64_tps = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=64, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(max_p99_itl_ms=25.0, objective="max_throughput"),
@@ -524,8 +596,9 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert d_c64_tps.selected.slo_satisfied is True
     assert d_c64_tps.selected.policy.topology == "tp4x2"
     assert d_c64_tps.selected.instance_count == 2
+    assert d_c64_tps.selected.predicted_output_tps == 2522.12
 
-    # 5. c=128 strict P99 ITL <= 50 ms -> chooses TP4x2 (3480.07 tok/s, P99=31.21ms vs TP8 677.39ms)
+    # 5. c=128 strict P99 ITL <= 50 ms -> chooses TP4x2 (3511.44 tok/s, P99=38.66ms vs TP8 646.26ms)
     d_c128 = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=128, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(max_p99_itl_ms=50.0, objective="max_throughput"),
@@ -535,14 +608,52 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert d_c128.selected.predicted_p99_itl_ms is not None
     assert d_c128.selected.predicted_p99_itl_ms < 50.0
 
-    # 6. c=256: no-queueing picks TP4x2 (256 slots, 4168.86 tok/s) while TP8 is UNMEASURED/over-capacity
+    # 6. c=256: no-queueing picks TP4x2 (256 slots, 4255.10 tok/s) while TP8 is UNMEASURED/over-capacity
     d_c256_tps = select_bw1000_serving_policy(
         BW1000WorkloadProfile(target_concurrency=256, mean_input_tokens=512, mean_output_tokens=128),
         BW1000LatencySLO(objective="max_throughput", require_no_queueing=True),
     )
     assert d_c256_tps.selected.slo_satisfied is True
     assert d_c256_tps.selected.policy.topology == "tp4x2"
-    assert d_c256_tps.selected.predicted_output_tps == 4168.86
+    assert d_c256_tps.selected.predicted_output_tps == 4255.10
+
+    # Ratchet [BW1000-Receipt-03]: selector MUST fail-stop when receipt avg_in disagrees with scenario key,
+    # including fractional rounding drift (511.75, 512.5) and per-request min/max token variance.
+    bad_dir = tmp_path / "bad_receipts"
+    bad_dir.mkdir()
+    src_dir = REPO_ROOT / "knowledge_packs" / "hygon_bw1000" / "evidence"
+    for fname in (
+        "bw1000_gen3_tp8_chunk16k.json",
+        "bw1000_gen3_tp4x2_vs_solo_tp4.json",
+        "bw1000_phase3_timeline_apc_mtp.json",
+    ):
+        (bad_dir / fname).write_text((src_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    p5_orig = json.loads(
+        (src_dir / "bw1000_phase5_swizzle_db_splitv_receipt.json").read_text(encoding="utf-8")
+    )
+    for bad_avg in (383.0, 511.75, 512.5):
+        p5_mut = json.loads(json.dumps(p5_orig))
+        p5_mut["e2e_http_2rep"]["tp8_base"]["in512_c1_o128"]["avg_in"] = bad_avg
+        (bad_dir / "bw1000_phase5_swizzle_db_splitv_receipt.json").write_text(
+            json.dumps(p5_mut), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="BW1000-Receipt-03"):
+            select_bw1000_serving_policy(
+                BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
+                receipts_dir=bad_dir,
+            )
+    # Average 512.0 hiding per-request variance (511..513) must also fail-stop
+    p5_var = json.loads(json.dumps(p5_orig))
+    p5_var["e2e_http_2rep"]["tp8_base"]["in512_c1_o128"]["min_input_tokens"] = 511
+    p5_var["e2e_http_2rep"]["tp8_base"]["in512_c1_o128"]["max_input_tokens"] = 513
+    (bad_dir / "bw1000_phase5_swizzle_db_splitv_receipt.json").write_text(
+        json.dumps(p5_var), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="BW1000-Receipt-03"):
+        select_bw1000_serving_policy(
+            BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
+            receipts_dir=bad_dir,
+        )
 
     # P2-1 regression: 4-device host emits distinct topology="tp4" (never "tp4x2")
     d_4gpu = select_bw1000_serving_policy(

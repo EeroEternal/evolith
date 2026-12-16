@@ -39,7 +39,7 @@ GuardCategory = Literal[
 ]
 
 GuardScope = Literal["added_lines", "hotpath_py_fn", "py_module_ast"]
-GuardMatcherKind = Literal["stripped_regex", "py_ast_call", "py_ast_attr"]
+GuardMatcherKind = Literal["stripped_regex", "stripped_block_regex", "py_ast_call", "py_ast_attr"]
 
 _RULE_ID_RE = re.compile(r"^[A-Z][A-Z0-9_-]{2,47}$")
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*[+*][^()]*\)[+*]")
@@ -221,7 +221,7 @@ class DeclarativeGuardSpec(BaseModel):
                 f"`file_globs` `{self.file_globs}` | self-test witness would be vacuously skipped | "
                 "Fix: align `positive_bad_file` with `file_globs`."
             )
-        if self.matcher_kind == "stripped_regex":
+        if self.matcher_kind in ("stripped_regex", "stripped_block_regex"):
             _validate_safe_regex(self.forbidden_pattern, "forbidden_pattern")
         else:
             ident = self.forbidden_pattern.strip()
@@ -342,7 +342,12 @@ def _evaluate_ast_scope(
     stripped_lines = strip_comments_preserving_lines(source_text, is_python=True)
     unless_re = re.compile(spec.unless_accompanied_by) if spec.unless_accompanied_by else None
     forb_re = (
-        re.compile(spec.forbidden_pattern) if spec.matcher_kind == "stripped_regex" else None
+        re.compile(
+            spec.forbidden_pattern,
+            re.MULTILINE if spec.matcher_kind == "stripped_block_regex" else 0,
+        )
+        if spec.matcher_kind in ("stripped_regex", "stripped_block_regex")
+        else None
     )
     matches: list[GuardMatch] = []
 
@@ -362,7 +367,25 @@ def _evaluate_ast_scope(
         if unless_re is not None and unless_re.search(region_text):
             continue
 
-        if forb_re is not None:
+        if forb_re is not None and spec.matcher_kind == "stripped_block_regex":
+            for m in forb_re.finditer(region_text):
+                start_off = region_text[: m.start()].count("\n")
+                end_off = region_text[: m.end()].count("\n")
+                span_lines = range(start_ln + start_off, start_ln + end_off + 1)
+                if added_linenos is not None and not any(ln in added_linenos for ln in span_lines):
+                    continue
+                lineno = start_ln + start_off
+                matches.append(
+                    GuardMatch(
+                        rule_id=spec.rule_id,
+                        category=spec.category,
+                        file_path=rel_path,
+                        lineno=lineno,
+                        message=spec.format_message(lineno),
+                    )
+                )
+                break
+        elif forb_re is not None:
             for offset, sline in enumerate(stripped_lines[start_ln - 1 : end_ln]):
                 lineno = start_ln + offset
                 if added_linenos is not None and lineno not in added_linenos:
@@ -445,7 +468,22 @@ def evaluate_guard_on_patch(
         if unless_re is not None and unless_re.search(stripped_block):
             continue
 
-        if spec.matcher_kind == "stripped_regex":
+        if spec.matcher_kind == "stripped_block_regex":
+            forb_re = re.compile(spec.forbidden_pattern, re.MULTILINE)
+            m = forb_re.search(stripped_block)
+            if m is not None:
+                line_idx = stripped_block[: m.start()].count("\n")
+                orig_ln = numbered_lines[min(line_idx, len(numbered_lines) - 1)][0]
+                matches.append(
+                    GuardMatch(
+                        rule_id=spec.rule_id,
+                        category=spec.category,
+                        file_path=rel_path,
+                        lineno=orig_ln,
+                        message=spec.format_message(orig_ln),
+                    )
+                )
+        elif spec.matcher_kind == "stripped_regex":
             forb_re = re.compile(spec.forbidden_pattern)
             for (orig_ln, _), sline in zip(numbered_lines, stripped_lines, strict=False):
                 if sline and forb_re.search(sline):
@@ -504,16 +542,20 @@ def evaluate_guard_on_source_tree(
         is_py = rel.endswith(".py")
         if spec.scope in ("hotpath_py_fn", "py_module_ast") and is_py:
             matches.extend(_evaluate_ast_scope(spec, rel, source, None))
-        elif spec.scope == "added_lines" and spec.matcher_kind == "stripped_regex":
+        elif spec.scope == "added_lines" and spec.matcher_kind in (
+            "stripped_regex",
+            "stripped_block_regex",
+        ):
             # Only check file-level baseline cleanliness when no local accompaniment clause is required,
             # or evaluate per-file comment-stripped text.
             stripped_lines = strip_comments_preserving_lines(source, is_python=is_py)
             block = "\n".join(stripped_lines)
             if unless_re is not None and unless_re.search(block):
                 continue
-            forb_re = re.compile(spec.forbidden_pattern)
-            for ln, sline in enumerate(stripped_lines, start=1):
-                if sline and forb_re.search(sline):
+            if spec.matcher_kind == "stripped_block_regex":
+                m = re.compile(spec.forbidden_pattern, re.MULTILINE).search(block)
+                if m is not None:
+                    ln = block[: m.start()].count("\n") + 1
                     matches.append(
                         GuardMatch(
                             rule_id=spec.rule_id,
@@ -523,7 +565,20 @@ def evaluate_guard_on_source_tree(
                             message=spec.format_message(ln),
                         )
                     )
-                    break
+            else:
+                forb_re = re.compile(spec.forbidden_pattern)
+                for ln, sline in enumerate(stripped_lines, start=1):
+                    if sline and forb_re.search(sline):
+                        matches.append(
+                            GuardMatch(
+                                rule_id=spec.rule_id,
+                                category=spec.category,
+                                file_path=rel,
+                                lineno=ln,
+                                message=spec.format_message(ln),
+                            )
+                        )
+                        break
     return matches
 
 
