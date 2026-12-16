@@ -171,6 +171,33 @@
     },
     {
       "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-BW1000-MMAC-KPHASE-NO-TILE-ID-01",
+      "category": "execution_context",
+      "gpu_arch": "gfx936",
+      "file_globs": [
+        "worker/zstep_worker/kernels_dcu/csrc/**/*.hip"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "\\b(?:k_phase|h_group|n_blk(?:_idx)?)\\s*=\\s*[^\\n;]*\\btile_id\\b",
+      "unless_accompanied_by": null,
+      "hotpath_fn_prefixes": [
+        "dcu_qwen4_moe_"
+      ],
+      "violated_invariant": "Seeding MMAC MoE K-phase or swizzle group from atomicAdd-assigned tile_id",
+      "why_it_fails": "Verified on 8x BW1000_H (batch=18 real-weight TP4/TP8 parity): align_tiles assigns tokens to tiles via wave-order atomicAdd, so seeding K-reduction order or swizzle group from tile_id makes BF16 reduction non-deterministic across runs and breaks multi-request greedy parity",
+      "canonical_fix": "Swizzle output N-blocks or H-groups strictly as a pure function of expert id `eid` and `blockIdx.y` (e.g., `(blockIdx.y + eid) % n_blocks` or `(blockIdx.y + eid * 3) & 7`) while keeping canonical `K = 0..K_max` reduction order",
+      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip",
+      "positive_bad_snippet": "void dcu_qwen4_moe_fc2_mmac_bad(int eid, int tile_id, int k_steps) {\n  const int k_phase = (eid + tile_id) % k_steps;\n}",
+      "negative_good_snippet": "void dcu_qwen4_moe_fc2_mmac_good(int eid, int blk_y) {\n  const int h_group = (blk_y + eid * 3) & 7;\n}",
+      "source_failure_ids": [
+        "bw1000-mmac-tile-id-kphase-nondeterminism"
+      ],
+      "supersedes_fact_subjects": [],
+      "saved_gpu_hours_estimate": 2.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
       "rule_id": "DG-BW1000-NO-HOST-GFX-MACRO-01",
       "category": "execution_context",
       "gpu_arch": "gfx936",
