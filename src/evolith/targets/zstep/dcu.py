@@ -236,11 +236,14 @@ class BW1000SelectionDecision:
     evidence_receipts: tuple[str, ...]
 
 
-def _load_bw1000_receipts(receipts_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+def _load_bw1000_receipts(
+    receipts_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     tp8_path = receipts_dir / "bw1000_gen3_tp8_chunk16k.json"
     tp4x2_path = receipts_dir / "bw1000_gen3_tp4x2_vs_solo_tp4.json"
     p3_path = receipts_dir / "bw1000_phase3_timeline_apc_mtp.json"
-    for p in (tp8_path, tp4x2_path, p3_path):
+    p4_path = receipts_dir / "bw1000_phase4_kernel_fusion_receipt.json"
+    for p in (tp8_path, tp4x2_path, p3_path, p4_path):
         if not p.is_file():
             raise FileNotFoundError(
                 f"[BW1000-Receipt-01] Missing tracked silicon receipt {p} "
@@ -251,6 +254,7 @@ def _load_bw1000_receipts(receipts_dir: Path) -> tuple[dict[str, Any], dict[str,
         json.loads(tp8_path.read_text(encoding="utf-8")),
         json.loads(tp4x2_path.read_text(encoding="utf-8")),
         json.loads(p3_path.read_text(encoding="utf-8")),
+        json.loads(p4_path.read_text(encoding="utf-8")),
     )
 
 
@@ -274,23 +278,27 @@ def _eval_bounded_curve(
     return None, "UNMEASURED"
 
 
-def _extract_phase3_http_curve(
+def _extract_http_curve(
     tier_map: dict[str, dict[str, Any]],
+    anchors: tuple[tuple[int, str], ...],
 ) -> dict[str, list[tuple[int, float]]]:
-    """Extract strictly per-configuration `(tps, tpot, p99, ttft)` curves from Phase-3 HTTP receipt."""
-    anchors = (
-        (1, "in512_c1_o128"),
-        (4, "in512_c4_o128"),
-        (8, "in512_c8_o128"),
-        (16, "in512_c16_o128"),
-        (32, "in512_c32_o128"),
-        (64, "in512_c64_o128"),
-    )
-    out: dict[str, list[tuple[int, float]]] = {"tps": [], "tpot": [], "p99": [], "ttft": []}
+    """Extract strictly per-configuration `(tps, tpot, med_itl, p99, ttft)` curves from a receipt."""
+    out: dict[str, list[tuple[int, float]]] = {
+        "tps": [],
+        "tpot": [],
+        "med_itl": [],
+        "p99": [],
+        "ttft": [],
+    }
     for c_val, key in anchors:
+        if key not in tier_map:
+            continue
         row = tier_map[key]
         out["tps"].append((c_val, float(row["mean_tps"])))
-        out["tpot"].append((c_val, float(row["med_tpot_ms"])))
+        if "med_tpot_ms" in row:
+            out["tpot"].append((c_val, float(row["med_tpot_ms"])))
+        if "med_itl_ms" in row:
+            out["med_itl"].append((c_val, float(row["med_itl_ms"])))
         out["p99"].append((c_val, float(row["p99_itl_ms"])))
         out["ttft"].append((c_val, float(row["med_ttft_ms"])))
     return out
@@ -316,7 +324,7 @@ def select_bw1000_serving_policy(
     slo_cfg = slo or BW1000LatencySLO()
     hw = hardware or BW1000HardwareView()
     rdir = receipts_dir or _DEFAULT_RECEIPTS_DIR
-    _tp8_rcpt, tp4x2_rcpt, p3_rcpt = _load_bw1000_receipts(rdir)
+    _tp8_rcpt, tp4x2_rcpt, p3_rcpt, p4_rcpt = _load_bw1000_receipts(rdir)
 
     if workload.model_family != "qwen4_moe":
         raise ValueError(
@@ -336,60 +344,33 @@ def select_bw1000_serving_policy(
     has_hsw_receipts = hw.interconnect == "hsw_all2all"
     ar_algo = "hsw_piecewise" if has_hsw_receipts else "rccl"
 
-    # 1. Per-configuration Phase-3 HTTP curves (c in [1, 64], exact TPOT + P99 ITL per cap)
+    # 1. Unified Phase-4 apples-to-apples HTTP curves (exact per-cap & per-topology receipts)
     p3_http = p3_rcpt["e2e_http_2rep_tp8"]
-    curves_p3_base = _extract_phase3_http_curve(p3_http["base"])
-    curves_p3_cap4 = _extract_phase3_http_curve(p3_http["mtp3_cap4"])
-    curves_p3_cap8 = _extract_phase3_http_curve(p3_http["mtp3_cap8_apc"])
+    p4_http = p4_rcpt["e2e_http_2rep"]
+    p4_tp8_anchors = (
+        (1, "in512_c1_o128"),
+        (4, "in512_c4_o128"),
+        (8, "in512_c8_o128"),
+        (16, "in512_c16_o128"),
+        (32, "in512_c32_o128"),
+        (64, "in512_c64_o128"),
+        (128, "in512_c128_o128"),
+    )
+    p4_tp4x2_anchors = (
+        (32, "in512_c32_o128"),
+        (64, "in512_c64_o128"),
+        (128, "in512_c128_o128"),
+        (256, "in512_c256_o128"),
+    )
+    curves_p4_base = _extract_http_curve(p4_http["tp8_base"], p4_tp8_anchors)
+    curves_p4_cap4 = _extract_http_curve(p4_http["tp8_mtp3_cap4"], p4_tp8_anchors)
+    curves_p4_cap8 = _extract_http_curve(p4_http["tp8_mtp3_cap8_apc"], p4_tp8_anchors)
+    curves_p4_tp4x2 = _extract_http_curve(p4_http["tp4x2_numa_pinned"], p4_tp4x2_anchors)
     apc_warm_factor = 1.0 / float(p3_http["apc_in2560_o64"]["ttft_speedup"])
     input_scale = max(0.35, float(workload.mean_input_tokens) / 512.0)
 
-    # 2. Apples-to-apples Gen-3 topology comparison curves (c in [64, 256] for TP8/TP4x2; [32, 128] for TP4)
+    # 2. Solo 4-card TP4 curve from Gen-3 receipt (c in [32, 128])
     cmp_dual = tp4x2_rcpt["comparison_2rep"]
-    curves_gen3_tp8 = {
-        "tps": [
-            (64, float(cmp_dual["c64"]["tp8_chunk16k"]["mean_tps"])),
-            (128, float(cmp_dual["c128"]["tp8_chunk16k"]["mean_tps"])),
-            (256, float(cmp_dual["c256"]["tp8_chunk16k_128slot_queue"]["mean_tps"])),
-        ],
-        "med_itl": [
-            (64, float(cmp_dual["c64"]["tp8_chunk16k"]["med_itl_ms"])),
-            (128, float(cmp_dual["c128"]["tp8_chunk16k"]["med_itl_ms"])),
-            (256, float(cmp_dual["c256"]["tp8_chunk16k_128slot_queue"]["med_itl_ms"])),
-        ],
-        "p99": [
-            (64, float(cmp_dual["c64"]["tp8_chunk16k"]["p99_itl_ms"])),
-            (128, float(cmp_dual["c128"]["tp8_chunk16k"]["p99_itl_ms"])),
-            (256, float(cmp_dual["c256"]["tp8_chunk16k_128slot_queue"]["p99_itl_ms"])),
-        ],
-        "ttft": [
-            (64, float(cmp_dual["c64"]["tp8_chunk16k"]["med_ttft_ms"])),
-            (128, float(cmp_dual["c128"]["tp8_chunk16k"]["med_ttft_ms"])),
-            (256, float(cmp_dual["c256"]["tp8_chunk16k_128slot_queue"]["med_ttft_ms"])),
-        ],
-    }
-    curves_gen3_tp4x2 = {
-        "tps": [
-            (64, float(cmp_dual["c64"]["dual_tp4x2_2x32"]["combined_tps"])),
-            (128, float(cmp_dual["c128"]["dual_tp4x2_2x64"]["combined_tps"])),
-            (256, float(cmp_dual["c256"]["dual_tp4x2_2x128"]["combined_tps"])),
-        ],
-        "med_itl": [
-            (64, float(cmp_dual["c64"]["dual_tp4x2_2x32"]["med_itl_ms"])),
-            (128, float(cmp_dual["c128"]["dual_tp4x2_2x64"]["med_itl_ms"])),
-            (256, float(cmp_dual["c256"]["dual_tp4x2_2x128"]["med_itl_ms"])),
-        ],
-        "p99": [
-            (64, float(cmp_dual["c64"]["dual_tp4x2_2x32"]["p99_itl_ms"])),
-            (128, float(cmp_dual["c128"]["dual_tp4x2_2x64"]["p99_itl_ms"])),
-            (256, float(cmp_dual["c256"]["dual_tp4x2_2x128"]["p99_itl_ms"])),
-        ],
-        "ttft": [
-            (64, float(cmp_dual["c64"]["dual_tp4x2_2x32"]["med_ttft_ms"])),
-            (128, float(cmp_dual["c128"]["dual_tp4x2_2x64"]["med_ttft_ms"])),
-            (256, float(cmp_dual["c256"]["dual_tp4x2_2x128"]["med_ttft_ms"])),
-        ],
-    }
     curves_gen3_tp4 = {
         "tps": [
             (32, float(cmp_dual["c64"]["solo_tp4_c32"]["mean_tps"])),
@@ -479,36 +460,33 @@ def select_bw1000_serving_policy(
         tpot_val: float | None = None
         med_itl_val: float | None = None
         if topo == "tp8" and spec == "mtp" and cap == 4:
-            cohort = "phase3_http_mtp3_cap4"
-            tps_val, ev_status = _eval_bounded_curve(curves_p3_cap4["tps"], conc)
-            tpot_val, _ = _eval_bounded_curve(curves_p3_cap4["tpot"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_p3_cap4["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_p3_cap4["ttft"], conc)
+            cohort = "phase4_http_mtp3_cap4"
+            tps_val, ev_status = _eval_bounded_curve(curves_p4_cap4["tps"], conc)
+            tpot_val, _ = _eval_bounded_curve(curves_p4_cap4["tpot"], conc)
+            med_itl_val, _ = _eval_bounded_curve(curves_p4_cap4["med_itl"], conc)
+            p99_val, _ = _eval_bounded_curve(curves_p4_cap4["p99"], conc)
+            ttft_raw, _ = _eval_bounded_curve(curves_p4_cap4["ttft"], conc)
         elif topo == "tp8" and spec == "mtp" and cap == 8:
-            cohort = "phase3_http_mtp3_cap8"
-            tps_val, ev_status = _eval_bounded_curve(curves_p3_cap8["tps"], conc)
-            tpot_val, _ = _eval_bounded_curve(curves_p3_cap8["tpot"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_p3_cap8["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_p3_cap8["ttft"], conc)
+            cohort = "phase4_http_mtp3_cap8"
+            tps_val, ev_status = _eval_bounded_curve(curves_p4_cap8["tps"], conc)
+            tpot_val, _ = _eval_bounded_curve(curves_p4_cap8["tpot"], conc)
+            med_itl_val, _ = _eval_bounded_curve(curves_p4_cap8["med_itl"], conc)
+            p99_val, _ = _eval_bounded_curve(curves_p4_cap8["p99"], conc)
+            ttft_raw, _ = _eval_bounded_curve(curves_p4_cap8["ttft"], conc)
         elif topo == "tp8" and spec == "none":
-            if conc >= 64 and hw.numa_nodes >= 2:
-                cohort = "gen3_topology_c64_c256"
-                tps_val, ev_status = _eval_bounded_curve(curves_gen3_tp8["tps"], conc)
-                med_itl_val, _ = _eval_bounded_curve(curves_gen3_tp8["med_itl"], conc)
-                p99_val, _ = _eval_bounded_curve(curves_gen3_tp8["p99"], conc)
-                ttft_raw, _ = _eval_bounded_curve(curves_gen3_tp8["ttft"], conc)
-            else:
-                cohort = "phase3_http_base"
-                tps_val, ev_status = _eval_bounded_curve(curves_p3_base["tps"], conc)
-                tpot_val, _ = _eval_bounded_curve(curves_p3_base["tpot"], conc)
-                p99_val, _ = _eval_bounded_curve(curves_p3_base["p99"], conc)
-                ttft_raw, _ = _eval_bounded_curve(curves_p3_base["ttft"], conc)
+            cohort = "phase4_http_tp8_base"
+            tps_val, ev_status = _eval_bounded_curve(curves_p4_base["tps"], conc)
+            tpot_val, _ = _eval_bounded_curve(curves_p4_base["tpot"], conc)
+            med_itl_val, _ = _eval_bounded_curve(curves_p4_base["med_itl"], conc)
+            p99_val, _ = _eval_bounded_curve(curves_p4_base["p99"], conc)
+            ttft_raw, _ = _eval_bounded_curve(curves_p4_base["ttft"], conc)
         elif topo == "tp4x2":
-            cohort = "gen3_topology_c64_c256"
-            tps_val, ev_status = _eval_bounded_curve(curves_gen3_tp4x2["tps"], conc)
-            med_itl_val, _ = _eval_bounded_curve(curves_gen3_tp4x2["med_itl"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_gen3_tp4x2["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_gen3_tp4x2["ttft"], conc)
+            cohort = "phase4_http_tp4x2_c32_c256"
+            tps_val, ev_status = _eval_bounded_curve(curves_p4_tp4x2["tps"], conc)
+            tpot_val, _ = _eval_bounded_curve(curves_p4_tp4x2["tpot"], conc)
+            med_itl_val, _ = _eval_bounded_curve(curves_p4_tp4x2["med_itl"], conc)
+            p99_val, _ = _eval_bounded_curve(curves_p4_tp4x2["p99"], conc)
+            ttft_raw, _ = _eval_bounded_curve(curves_p4_tp4x2["ttft"], conc)
         else:
             cohort = "gen3_solo_tp4_c32_c128"
             tps_val, ev_status = _eval_bounded_curve(curves_gen3_tp4["tps"], conc)
@@ -643,9 +621,9 @@ def select_bw1000_serving_policy(
         exploration_queue=tuple(exploration_queue),
         rationale=tuple(rationale),
         evidence_receipts=(
-            "knowledge_packs/hygon_bw1000/evidence/bw1000_gen3_tp8_chunk16k.json",
-            "knowledge_packs/hygon_bw1000/evidence/bw1000_gen3_tp4x2_vs_solo_tp4.json",
+            "knowledge_packs/hygon_bw1000/evidence/bw1000_phase4_kernel_fusion_receipt.json",
             "knowledge_packs/hygon_bw1000/evidence/bw1000_phase3_timeline_apc_mtp.json",
+            "knowledge_packs/hygon_bw1000/evidence/bw1000_gen3_tp4x2_vs_solo_tp4.json",
         ),
     )
 
