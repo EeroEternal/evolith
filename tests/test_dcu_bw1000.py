@@ -15,7 +15,14 @@ from evolith.hardware import get_accelerator, resolve_accelerator_by_arch
 from evolith.hardware.skill_packs import resolve_skill_pack
 from evolith.targets import load_profile
 from evolith.targets.export_nebula import export_profile_for_nebula
-from evolith.targets.zstep.dcu import DcuBW1000Policy
+from evolith.targets.zstep.dcu import (
+    BW1000_PHASE3_STRATEGY_SPACE,
+    BW1000HardwareView,
+    BW1000LatencySLO,
+    BW1000WorkloadProfile,
+    DcuBW1000Policy,
+    select_bw1000_serving_policy,
+)
 from evolith.zstep.hardware import (
     BUILTIN_BENCHMARK_PROFILES,
     BUILTIN_HARDWARE_PROFILES,
@@ -258,3 +265,124 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
         "+}\n"
     )
     assert not evaluate_guard_on_patch(macro_guard, mixed_good_macro)
+
+
+def test_bw1000_policy_validation_and_serve_args() -> None:
+    import pytest
+
+    base = DcuBW1000Policy()
+    assert "--no-enable-prefix-caching" in base.to_serve_args()
+    assert "--speculative-method" in base.to_serve_args()
+    assert "none" in base.to_serve_args()
+
+    mtp_apc = DcuBW1000Policy(
+        topology="tp8",
+        enable_prefix_caching=True,
+        num_recurrent_checkpoints=128,
+        spec_method="mtp",
+        num_spec_tokens=3,
+        max_spec_batch_size=8,
+    )
+    args = mtp_apc.to_serve_args()
+    assert "--enable-prefix-caching" in args
+    assert "--num-speculative-tokens" in args and "3" in args
+    assert "--max-spec-batch-size" in args and "8" in args
+    assert BW1000_PHASE3_STRATEGY_SPACE["max_spec_batch_size"] == (0, 1, 2, 4, 8)
+    assert BW1000_PHASE3_STRATEGY_SPACE["num_spec_tokens"] == (0, 1, 2, 3)
+
+    with pytest.raises(ValueError, match="BW1000-Policy-03"):
+        DcuBW1000Policy(spec_method="none", num_spec_tokens=3)
+    with pytest.raises(ValueError, match="BW1000-Policy-04"):
+        DcuBW1000Policy(spec_method="mtp", num_spec_tokens=0)
+    with pytest.raises(ValueError, match="BW1000-Policy-04"):
+        DcuBW1000Policy(spec_method="mtp", num_spec_tokens=5)
+    with pytest.raises(ValueError, match="BW1000-Policy-07"):
+        DcuBW1000Policy(enable_prefix_caching=False, num_recurrent_checkpoints=64)
+
+
+def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector() -> None:
+    # 1. Low concurrency c=1..8 with relaxed P99 ITL -> selects TP8 + Adaptive MTP-3 (cap=8)
+    d_c8 = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=8, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=35.0, objective="max_throughput"),
+    )
+    assert d_c8.selected.slo_satisfied is True
+    assert d_c8.selected.policy.topology == "tp8"
+    assert d_c8.selected.policy.spec_method == "mtp"
+    assert d_c8.selected.policy.num_spec_tokens == 3
+    assert d_c8.selected.policy.max_spec_batch_size == 8
+
+    # 2. Strict P99 ITL <= 10 ms at c=1 -> rejects MTP-3 inter-burst stall (~15ms), picks TP8 BASE
+    d_strict = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=10.0, objective="min_latency"),
+    )
+    assert d_strict.selected.slo_satisfied is True
+    assert d_strict.selected.policy.topology == "tp8"
+    assert d_strict.selected.policy.spec_method == "none"
+
+    # 3. Long shared-prefix workload (in=2560, reuse=0.8, tight TTFT SLO) -> enables Hybrid APC + MTP-3
+    d_apc = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(
+            target_concurrency=1,
+            mean_input_tokens=2560,
+            mean_output_tokens=128,
+            prefix_reuse_ratio=0.8,
+        ),
+        BW1000LatencySLO(max_ttft_ms=250.0, max_p99_itl_ms=25.0, objective="min_latency"),
+    )
+    assert d_apc.selected.slo_satisfied is True
+    assert d_apc.selected.policy.enable_prefix_caching is True
+    assert d_apc.selected.policy.num_recurrent_checkpoints > 0
+    assert d_apc.selected.policy.spec_method == "mtp"
+
+    # 4. c=64 strict P99 ITL <= 21 ms -> chooses TP8 (20.12 ms vs TP4x2 22.30 ms)
+    d_c64_slo = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=64, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=21.0, objective="max_throughput"),
+    )
+    assert d_c64_slo.selected.slo_satisfied is True
+    assert d_c64_slo.selected.policy.topology == "tp8"
+
+    # 5. c=64 max throughput with P99 ITL <= 30 ms -> chooses TP4x2 (+11.4% throughput)
+    d_c64_tps = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=64, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=30.0, objective="max_throughput"),
+    )
+    assert d_c64_tps.selected.slo_satisfied is True
+    assert d_c64_tps.selected.policy.topology == "tp4x2"
+    assert d_c64_tps.selected.instance_count == 2
+
+    # 6. c=128 strict P99 ITL <= 50 ms -> chooses TP4x2 (34.47 ms vs TP8 832.95 ms)
+    d_c128 = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=128, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=50.0, objective="max_throughput"),
+    )
+    assert d_c128.selected.slo_satisfied is True
+    assert d_c128.selected.policy.topology == "tp4x2"
+    assert d_c128.selected.predicted_p99_itl_ms < 50.0
+
+    # 7. c=256: max_throughput / no-queueing picks TP4x2 (256 slots), while P99<=900ms picks TP8
+    d_c256_tps = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=256, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(objective="max_throughput", require_no_queueing=True),
+    )
+    assert d_c256_tps.selected.slo_satisfied is True
+    assert d_c256_tps.selected.policy.topology == "tp4x2"
+    assert d_c256_tps.selected.active_slot_capacity == 256
+
+    d_c256_p99 = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=256, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(max_p99_itl_ms=900.0, objective="max_throughput"),
+    )
+    assert d_c256_p99.selected.slo_satisfied is True
+    assert d_c256_p99.selected.policy.topology == "tp8"
+
+    # 8. Fail-stop hardware constraints: unknown interconnect -> rccl; single NUMA -> no TP4x2
+    d_failstop = select_bw1000_serving_policy(
+        BW1000WorkloadProfile(target_concurrency=64, mean_input_tokens=512, mean_output_tokens=128),
+        BW1000LatencySLO(objective="max_throughput"),
+        hardware=BW1000HardwareView(num_devices=8, numa_nodes=1, interconnect="unknown"),
+    )
+    assert d_failstop.selected.policy.topology == "tp8"
+    assert d_failstop.selected.policy.ar_algo == "rccl"
