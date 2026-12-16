@@ -13,7 +13,7 @@ from evolith.targets.registry import register_target
 TopologyMode = Literal["tp8", "tp4x2", "tp4"]
 SpecMethodMode = Literal["none", "mtp"]
 SelectionObjective = Literal["max_throughput", "min_latency", "balanced"]
-EvidenceStatus = Literal["MEASURED", "INTERPOLATED", "UNMEASURED"]
+EvidenceStatus = Literal["MEASURED", "INTERPOLATED", "ESTIMATED", "UNMEASURED"]
 
 # zstep SHM `replay_mask` is `u8` with `0xFF` reserved as the no-save sentinel (slots 0..254 -> max 255).
 ZSTEP_MAX_RECURRENT_CHECKPOINTS: int = 255
@@ -278,30 +278,105 @@ def _eval_bounded_curve(
     return None, "UNMEASURED"
 
 
-def _extract_http_curve(
-    tier_map: dict[str, dict[str, Any]],
-    anchors: tuple[tuple[int, str], ...],
-) -> dict[str, list[tuple[int, float]]]:
-    """Extract strictly per-configuration `(tps, tpot, med_itl, p99, ttft)` curves from a receipt."""
-    out: dict[str, list[tuple[int, float]]] = {
-        "tps": [],
-        "tpot": [],
-        "med_itl": [],
-        "p99": [],
-        "ttft": [],
-    }
-    for c_val, key in anchors:
-        if key not in tier_map:
-            continue
-        row = tier_map[key]
-        out["tps"].append((c_val, float(row["mean_tps"])))
+def _parse_scenario_key(key: str) -> tuple[int, int, int] | None:
+    """Parse canonical receipt keys like `in512_c64_o128` into `(in_tok, conc, out_tok)`."""
+    parts = key.split("_")
+    if len(parts) != 3:
+        return None
+    if not (parts[0].startswith("in") and parts[1].startswith("c") and parts[2].startswith("o")):
+        return None
+    try:
+        return int(parts[0][2:]), int(parts[1][1:]), int(parts[2][1:])
+    except ValueError:
+        return None
+
+
+def _build_receipt_index(
+    p4_rcpt: dict[str, Any],
+    p3_rcpt: dict[str, Any],
+    tp4x2_rcpt: dict[str, Any],
+) -> tuple[
+    dict[tuple[str, str, int, bool, int, int], tuple[str, dict[str, list[tuple[int, float]]]]],
+    dict[str, float],
+    dict[str, float],
+]:
+    """Index silicon receipts strictly by `(topology, spec_method, cap, apc_enabled, in_tok, out_tok)`.
+
+    Guarantees zero cross-workload, cross-cap, or cross-APC contamination.
+    """
+    index: dict[
+        tuple[str, str, int, bool, int, int], tuple[str, dict[str, list[tuple[int, float]]]]
+    ] = {}
+
+    def _add_point(
+        key: tuple[str, str, int, bool, int, int],
+        cohort: str,
+        conc: int,
+        row: dict[str, Any],
+    ) -> None:
+        if key not in index:
+            index[key] = (cohort, {"tps": [], "tpot": [], "med_itl": [], "p99": [], "ttft": []})
+        curves = index[key][1]
+        curves["tps"].append((conc, float(row["mean_tps"])))
         if "med_tpot_ms" in row:
-            out["tpot"].append((c_val, float(row["med_tpot_ms"])))
+            curves["tpot"].append((conc, float(row["med_tpot_ms"])))
         if "med_itl_ms" in row:
-            out["med_itl"].append((c_val, float(row["med_itl_ms"])))
-        out["p99"].append((c_val, float(row["p99_itl_ms"])))
-        out["ttft"].append((c_val, float(row["med_ttft_ms"])))
-    return out
+            curves["med_itl"].append((conc, float(row["med_itl_ms"])))
+        curves["p99"].append((conc, float(row["p99_itl_ms"])))
+        curves["ttft"].append((conc, float(row["med_ttft_ms"])))
+
+    p4_http = p4_rcpt["e2e_http_2rep"]
+    p4_tiers: tuple[tuple[str, TopologyMode, SpecMethodMode, int, bool, str], ...] = (
+        ("tp8_base", "tp8", "none", 0, False, "phase4_http_tp8_base"),
+        ("tp8_mtp3_cap4", "tp8", "mtp", 4, False, "phase4_http_mtp3_cap4"),
+        ("tp8_mtp3_cap8_apc", "tp8", "mtp", 8, True, "phase4_http_mtp3_cap8_apc"),
+        ("tp4x2_numa_pinned", "tp4x2", "none", 0, False, "phase4_http_tp4x2"),
+    )
+    for tier_name, topo, spec, cap, apc_on, cohort_prefix in p4_tiers:
+        for sc_key, row in p4_http.get(tier_name, {}).items():
+            parsed = _parse_scenario_key(sc_key)
+            if parsed is None:
+                continue
+            in_tok, conc, out_tok = parsed
+            _add_point(
+                (topo, spec, cap, apc_on, in_tok, out_tok),
+                f"{cohort_prefix}_in{in_tok}_o{out_tok}",
+                conc,
+                row,
+            )
+
+    # Solo 4-card TP4 receipt anchors (`in=512, out=128, c=32/64/128, apc=False`)
+    cmp_dual = tp4x2_rcpt["comparison_2rep"]
+    for conc, parent_key, sub_key in (
+        (32, "c64", "solo_tp4_c32"),
+        (64, "c128", "solo_tp4_c64"),
+        (128, "c256", "solo_tp4_c128"),
+    ):
+        _add_point(
+            ("tp4", "none", 0, False, 512, 128),
+            "gen3_solo_tp4_in512_o128",
+            conc,
+            cmp_dual[parent_key][sub_key],
+        )
+
+    # Phase-3 exact Hybrid APC warm vs cold receipt at `in=2560, out=64, c=1, tp8+mtp3_cap8+apc=True`
+    apc_2560 = p3_rcpt["e2e_http_2rep_tp8"]["apc_in2560_o64"]
+    cold_row = {
+        "mean_tps": float(apc_2560["cold_c1"]["output_tps"]),
+        "med_tpot_ms": float(apc_2560["cold_c1"]["med_tpot_ms"]),
+        "p99_itl_ms": float(apc_2560["cold_c1"]["p99_itl_ms"]),
+        "med_ttft_ms": float(apc_2560["cold_c1"]["med_ttft_ms"]),
+    }
+    warm_a = apc_2560["warm_c1_a"]
+    warm_b = apc_2560["warm_c1_b"]
+    warm_row = {
+        "mean_tps": round(0.5 * (float(warm_a["output_tps"]) + float(warm_b["output_tps"])), 2),
+        "med_tpot_ms": round(0.5 * (float(warm_a["med_tpot_ms"]) + float(warm_b["med_tpot_ms"])), 2),
+        "p99_itl_ms": max(float(warm_a["p99_itl_ms"]), float(warm_b["p99_itl_ms"])),
+        "med_ttft_ms": round(0.5 * (float(warm_a["med_ttft_ms"]) + float(warm_b["med_ttft_ms"])), 2),
+    }
+    _add_point(("tp8", "mtp", 8, True, 2560, 64), "phase3_http_apc_in2560_o64_cold", 1, cold_row)
+    return index, cold_row, warm_row
 
 
 def select_bw1000_serving_policy(
@@ -339,81 +414,40 @@ def select_bw1000_serving_policy(
 
     conc = workload.target_concurrency
     reuse = workload.prefix_reuse_ratio
-    enable_apc_opt = reuse >= 0.25 and workload.mean_input_tokens >= 256
-    apc_ckpts = 128 if enable_apc_opt else 0
+    in_tok = workload.mean_input_tokens
+    out_tok = workload.mean_output_tokens
+    apc_ckpts = 128
     has_hsw_receipts = hw.interconnect == "hsw_all2all"
     ar_algo = "hsw_piecewise" if has_hsw_receipts else "rccl"
 
-    # 1. Unified Phase-4 apples-to-apples HTTP curves (exact per-cap & per-topology receipts)
-    p3_http = p3_rcpt["e2e_http_2rep_tp8"]
-    p4_http = p4_rcpt["e2e_http_2rep"]
-    p4_tp8_anchors = (
-        (1, "in512_c1_o128"),
-        (4, "in512_c4_o128"),
-        (8, "in512_c8_o128"),
-        (16, "in512_c16_o128"),
-        (32, "in512_c32_o128"),
-        (64, "in512_c64_o128"),
-        (128, "in512_c128_o128"),
-    )
-    p4_tp4x2_anchors = (
-        (32, "in512_c32_o128"),
-        (64, "in512_c64_o128"),
-        (128, "in512_c128_o128"),
-        (256, "in512_c256_o128"),
-    )
-    curves_p4_base = _extract_http_curve(p4_http["tp8_base"], p4_tp8_anchors)
-    curves_p4_cap4 = _extract_http_curve(p4_http["tp8_mtp3_cap4"], p4_tp8_anchors)
-    curves_p4_cap8 = _extract_http_curve(p4_http["tp8_mtp3_cap8_apc"], p4_tp8_anchors)
-    curves_p4_tp4x2 = _extract_http_curve(p4_http["tp4x2_numa_pinned"], p4_tp4x2_anchors)
-    apc_warm_factor = 1.0 / float(p3_http["apc_in2560_o64"]["ttft_speedup"])
-    input_scale = max(0.35, float(workload.mean_input_tokens) / 512.0)
-
-    # 2. Solo 4-card TP4 curve from Gen-3 receipt (c in [32, 128])
-    cmp_dual = tp4x2_rcpt["comparison_2rep"]
-    curves_gen3_tp4 = {
-        "tps": [
-            (32, float(cmp_dual["c64"]["solo_tp4_c32"]["mean_tps"])),
-            (64, float(cmp_dual["c128"]["solo_tp4_c64"]["mean_tps"])),
-            (128, float(cmp_dual["c256"]["solo_tp4_c128"]["mean_tps"])),
-        ],
-        "med_itl": [
-            (32, float(cmp_dual["c64"]["solo_tp4_c32"]["med_itl_ms"])),
-            (64, float(cmp_dual["c128"]["solo_tp4_c64"]["med_itl_ms"])),
-            (128, float(cmp_dual["c256"]["solo_tp4_c128"]["med_itl_ms"])),
-        ],
-        "p99": [
-            (32, float(cmp_dual["c64"]["solo_tp4_c32"]["p99_itl_ms"])),
-            (64, float(cmp_dual["c128"]["solo_tp4_c64"]["p99_itl_ms"])),
-            (128, float(cmp_dual["c256"]["solo_tp4_c128"]["p99_itl_ms"])),
-        ],
-        "ttft": [
-            (32, float(cmp_dual["c64"]["solo_tp4_c32"]["med_ttft_ms"])),
-            (64, float(cmp_dual["c128"]["solo_tp4_c64"]["med_ttft_ms"])),
-            (128, float(cmp_dual["c256"]["solo_tp4_c128"]["med_ttft_ms"])),
-        ],
-    }
-
-    def _effective_ttft(base_ttft_512: float, apc_on: bool) -> float:
-        cold_ttft = base_ttft_512 * input_scale
-        if not apc_on or reuse <= 0.0:
-            return round(cold_ttft, 2)
-        warm_ttft = max(16.91, cold_ttft * apc_warm_factor)
-        return round((1.0 - reuse) * cold_ttft + reuse * warm_ttft, 2)
+    receipt_index, apc2560_cold, apc2560_warm = _build_receipt_index(p4_rcpt, p3_rcpt, tp4x2_rcpt)
 
     candidate_specs: list[tuple[TopologyMode, SpecMethodMode, int, int, bool]] = []
-    apc_choices = (True, False) if enable_apc_opt else (False,)
     if hw.num_devices == 8:
-        for apc_on in apc_choices:
-            candidate_specs.append(("tp8", "none", 0, 0, apc_on))
-            candidate_specs.append(("tp8", "mtp", 3, 4, apc_on))
-            candidate_specs.append(("tp8", "mtp", 3, 8, apc_on))
+        # Always evaluate exact APC-off and APC-on variants explicitly so APC receipts never cross-alias.
+        candidate_specs.extend(
+            [
+                ("tp8", "none", 0, 0, False),
+                ("tp8", "mtp", 3, 4, False),
+                ("tp8", "mtp", 3, 8, False),
+                ("tp8", "mtp", 3, 8, True),
+            ]
+        )
+        if reuse > 0.0:
+            candidate_specs.extend(
+                [
+                    ("tp8", "none", 0, 0, True),
+                    ("tp8", "mtp", 3, 4, True),
+                ]
+            )
         if hw.numa_nodes >= 2:
-            for apc_on in apc_choices:
-                candidate_specs.append(("tp4x2", "none", 0, 0, apc_on))
+            candidate_specs.append(("tp4x2", "none", 0, 0, False))
+            if reuse > 0.0:
+                candidate_specs.append(("tp4x2", "none", 0, 0, True))
     else:
-        for apc_on in apc_choices:
-            candidate_specs.append(("tp4", "none", 0, 0, apc_on))
+        candidate_specs.append(("tp4", "none", 0, 0, False))
+        if reuse > 0.0:
+            candidate_specs.append(("tp4", "none", 0, 0, True))
 
     estimates: list[BW1000CandidateEstimate] = []
     exploration_queue: list[BW1000CandidateEstimate] = []
@@ -456,48 +490,53 @@ def select_bw1000_serving_policy(
             exploration_queue.append(est)
             continue
 
-        # Select strictly matched receipt curve (never cross-mixing cap or benchmark cohorts)
+        # Look up strictly matched `(topology, spec, cap, apc_on, in_tok, out_tok)` receipt slice.
+        idx_key = (topo, spec, cap, apc_on, in_tok, out_tok)
+        tps_val: float | None = None
         tpot_val: float | None = None
         med_itl_val: float | None = None
-        if topo == "tp8" and spec == "mtp" and cap == 4:
-            cohort = "phase4_http_mtp3_cap4"
-            tps_val, ev_status = _eval_bounded_curve(curves_p4_cap4["tps"], conc)
-            tpot_val, _ = _eval_bounded_curve(curves_p4_cap4["tpot"], conc)
-            med_itl_val, _ = _eval_bounded_curve(curves_p4_cap4["med_itl"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_p4_cap4["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_p4_cap4["ttft"], conc)
-        elif topo == "tp8" and spec == "mtp" and cap == 8:
-            cohort = "phase4_http_mtp3_cap8"
-            tps_val, ev_status = _eval_bounded_curve(curves_p4_cap8["tps"], conc)
-            tpot_val, _ = _eval_bounded_curve(curves_p4_cap8["tpot"], conc)
-            med_itl_val, _ = _eval_bounded_curve(curves_p4_cap8["med_itl"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_p4_cap8["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_p4_cap8["ttft"], conc)
-        elif topo == "tp8" and spec == "none":
-            cohort = "phase4_http_tp8_base"
-            tps_val, ev_status = _eval_bounded_curve(curves_p4_base["tps"], conc)
-            tpot_val, _ = _eval_bounded_curve(curves_p4_base["tpot"], conc)
-            med_itl_val, _ = _eval_bounded_curve(curves_p4_base["med_itl"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_p4_base["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_p4_base["ttft"], conc)
-        elif topo == "tp4x2":
-            cohort = "phase4_http_tp4x2_c32_c256"
-            tps_val, ev_status = _eval_bounded_curve(curves_p4_tp4x2["tps"], conc)
-            tpot_val, _ = _eval_bounded_curve(curves_p4_tp4x2["tpot"], conc)
-            med_itl_val, _ = _eval_bounded_curve(curves_p4_tp4x2["med_itl"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_p4_tp4x2["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_p4_tp4x2["ttft"], conc)
-        else:
-            cohort = "gen3_solo_tp4_c32_c128"
-            tps_val, ev_status = _eval_bounded_curve(curves_gen3_tp4["tps"], conc)
-            med_itl_val, _ = _eval_bounded_curve(curves_gen3_tp4["med_itl"], conc)
-            p99_val, _ = _eval_bounded_curve(curves_gen3_tp4["p99"], conc)
-            ttft_raw, _ = _eval_bounded_curve(curves_gen3_tp4["ttft"], conc)
+        p99_val: float | None = None
+        ttft_val: float | None = None
+        ev_status: EvidenceStatus = "UNMEASURED"
+        cohort = f"unmeasured_{topo}_{spec}_cap{cap}_apc{int(apc_on)}_in{in_tok}_o{out_tok}"
 
-        if ev_status == "UNMEASURED" or tps_val is None or p99_val is None or ttft_raw is None:
+        if reuse > 0.0:
+            # Only `(tp8, mtp, cap=8, apc=True, in=2560, out=64, c=1)` has warm+cold APC silicon receipts.
+            if idx_key == ("tp8", "mtp", 8, True, 2560, 64) and conc == 1:
+                if reuse == 1.0:
+                    cohort = "phase3_http_apc_in2560_o64_warm"
+                    ev_status = "MEASURED"
+                    tps_val = apc2560_warm["mean_tps"]
+                    tpot_val = apc2560_warm["med_tpot_ms"]
+                    p99_val = apc2560_warm["p99_itl_ms"]
+                    ttft_val = apc2560_warm["med_ttft_ms"]
+                else:
+                    cohort = "phase3_http_apc_in2560_o64_blended_estimate"
+                    ev_status = "ESTIMATED"
+                    tps_val = (1.0 - reuse) * apc2560_cold["mean_tps"] + reuse * apc2560_warm["mean_tps"]
+                    tpot_val = (1.0 - reuse) * apc2560_cold["med_tpot_ms"] + reuse * apc2560_warm["med_tpot_ms"]
+                    p99_val = max(apc2560_cold["p99_itl_ms"], apc2560_warm["p99_itl_ms"])
+                    ttft_val = (1.0 - reuse) * apc2560_cold["med_ttft_ms"] + reuse * apc2560_warm["med_ttft_ms"]
+            elif not apc_on and idx_key in receipt_index:
+                # APC disabled cannot benefit from prefix reuse, so its cold receipt remains exact.
+                cohort, curves = receipt_index[idx_key]
+                tps_val, ev_status = _eval_bounded_curve(curves["tps"], conc)
+                tpot_val, _ = _eval_bounded_curve(curves["tpot"], conc)
+                med_itl_val, _ = _eval_bounded_curve(curves["med_itl"], conc)
+                p99_val, _ = _eval_bounded_curve(curves["p99"], conc)
+                ttft_val, _ = _eval_bounded_curve(curves["ttft"], conc)
+        elif idx_key in receipt_index:
+            cohort, curves = receipt_index[idx_key]
+            tps_val, ev_status = _eval_bounded_curve(curves["tps"], conc)
+            tpot_val, _ = _eval_bounded_curve(curves["tpot"], conc)
+            med_itl_val, _ = _eval_bounded_curve(curves["med_itl"], conc)
+            p99_val, _ = _eval_bounded_curve(curves["p99"], conc)
+            ttft_val, _ = _eval_bounded_curve(curves["ttft"], conc)
+
+        if ev_status == "UNMEASURED" or tps_val is None or p99_val is None or ttft_val is None:
             violations.append(
-                f"unmeasured_configuration: {topo} spec={spec}(cap={cap}) has no silicon receipt "
-                f"covering c={conc} under cohort={cohort}"
+                f"unmeasured_configuration: {topo} spec={spec}(cap={cap}) apc={apc_on} has no "
+                f"silicon receipt covering in={in_tok}, out={out_tok}, c={conc}, reuse={reuse:.2f}"
             )
             est = BW1000CandidateEstimate(
                 policy=policy,
@@ -517,11 +556,11 @@ def select_bw1000_serving_policy(
             exploration_queue.append(est)
             continue
 
-        ttft_eff = _effective_ttft(ttft_raw, apc_on)
-        tps_eff = tps_val
-        if apc_on and reuse >= 0.5 and workload.mean_input_tokens >= 2048 and conc <= 8:
-            tps_eff *= 1.0 + 0.35 * reuse
-
+        if ev_status == "ESTIMATED":
+            violations.append(
+                f"estimated_only: blended prefix_reuse={reuse:.2f} is estimated from cold/warm "
+                "receipts and requires direct silicon measurement for strict SLO admission"
+            )
         if slo_cfg.require_no_queueing and conc > slot_cap:
             violations.append(f"concurrency {conc} exceeds active_slot_capacity {slot_cap}")
         if slo_cfg.max_p99_itl_ms is not None and p99_val > slo_cfg.max_p99_itl_ms:
@@ -533,29 +572,35 @@ def select_bw1000_serving_policy(
                 )
             elif tpot_val > slo_cfg.max_tpot_ms:
                 violations.append(f"tpot {tpot_val:.2f}ms > SLO {slo_cfg.max_tpot_ms:.2f}ms")
-        if slo_cfg.max_ttft_ms is not None and ttft_eff > slo_cfg.max_ttft_ms:
-            violations.append(f"ttft {ttft_eff:.2f}ms > SLO {slo_cfg.max_ttft_ms:.2f}ms")
+        if slo_cfg.max_ttft_ms is not None and ttft_val > slo_cfg.max_ttft_ms:
+            violations.append(f"ttft {ttft_val:.2f}ms > SLO {slo_cfg.max_ttft_ms:.2f}ms")
 
-        estimates.append(
-            BW1000CandidateEstimate(
-                policy=policy,
-                instance_count=inst_count,
-                active_slot_capacity=slot_cap,
-                evidence_status=ev_status,
-                benchmark_cohort=cohort,
-                predicted_output_tps=round(tps_eff, 2),
-                predicted_tpot_ms=round(tpot_val, 2) if tpot_val is not None else None,
-                predicted_med_itl_ms=round(med_itl_val, 2) if med_itl_val is not None else None,
-                predicted_p99_itl_ms=round(p99_val, 2),
-                predicted_ttft_ms=round(ttft_eff, 2),
-                slo_satisfied=(len(violations) == 0),
-                slo_violations=tuple(violations),
-            )
+        est = BW1000CandidateEstimate(
+            policy=policy,
+            instance_count=inst_count,
+            active_slot_capacity=slot_cap,
+            evidence_status=ev_status,
+            benchmark_cohort=cohort,
+            predicted_output_tps=round(tps_val, 2),
+            predicted_tpot_ms=round(tpot_val, 2) if tpot_val is not None else None,
+            predicted_med_itl_ms=round(med_itl_val, 2) if med_itl_val is not None else None,
+            predicted_p99_itl_ms=round(p99_val, 2),
+            predicted_ttft_ms=round(ttft_val, 2),
+            slo_satisfied=(len(violations) == 0),
+            slo_violations=tuple(violations),
         )
+        estimates.append(est)
+        if ev_status == "ESTIMATED":
+            exploration_queue.append(est)
 
     feasible = [e for e in estimates if e.slo_satisfied]
-    measured_pool = [e for e in estimates if e.evidence_status != "UNMEASURED"]
-    pool = feasible if feasible else (measured_pool if measured_pool else estimates)
+    measured_pool = [e for e in estimates if e.evidence_status in ("MEASURED", "INTERPOLATED")]
+    estimated_pool = [e for e in estimates if e.evidence_status == "ESTIMATED"]
+    pool = (
+        feasible
+        if feasible
+        else (measured_pool if measured_pool else (estimated_pool if estimated_pool else estimates))
+    )
 
     def _latency_proxy(e: BW1000CandidateEstimate) -> float:
         if e.predicted_tpot_ms is not None:

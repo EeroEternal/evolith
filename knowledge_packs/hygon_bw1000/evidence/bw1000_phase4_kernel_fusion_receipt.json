@@ -25,6 +25,7 @@
     "duration_s": 79.53
   },
   "hipgraph_8gpu_decode_ms": {
+    "note": "All entries measure regular decode graphs (is_decode=True); M4_ctx512 is decode-bucket M=4, distinct from MTP-3 verify graph (is_decode=False, has_save_slots=True).",
     "M1_ctx512": {"phase3_ms": 6.512, "phase4_ms": 5.982, "speedup": 1.089},
     "M1_ctx2560": {"phase3_ms": 7.463, "phase4_ms": 6.643, "speedup": 1.123},
     "M4_ctx512": {"phase3_ms": 9.537, "phase4_ms": 8.129, "speedup": 1.173},
@@ -83,7 +84,7 @@
         "M32": {"incumbent_ms": 2.527, "hyb_lt_mmac_up_ms": 2.656},
         "M64": {"incumbent_ms": 2.717, "hyb_lt_mmac_up_ms": 2.877}
       },
-      "root_cause": "Inside HIPGraph (no host launch floor), hipblasLt Split-K GEMM on [260,8192] and [8192,256] saturates 80 CUs, whereas BN=16 MMAC down only launches 17 blocks and 32-barrier MMAC up trails by 3%-9%; pruned to preserve single fastest path."
+      "root_cause": "Inside HIPGraph (no host launch floor), hipblasLt Split-K GEMM on [260,8192] and [8192,256] saturates 80 CUs: Hybrid hipblasLt+MMAC_up scored 0.91x-1.00x (1.977-2.877ms vs 1.891-2.717ms) while multi-row GEMV scored 0.44x-0.81x (2.326-4.973ms vs 1.891-2.183ms at M=2,4,8); pruned to preserve single fastest path."
     }
   ],
   "e2e_http_2rep": {
