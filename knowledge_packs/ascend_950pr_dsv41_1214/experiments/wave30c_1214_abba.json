@@ -1,0 +1,28 @@
+{
+  "abba_group_id": "ascend_950pr_dsv41_1214_wave30c_abba",
+  "baseline_config_fingerprint": "c85865edff02b844a9cb338e394f0347f6d2dc203b4597ba65fe26631bba568b",
+  "candidate_config_fingerprint": "6d1f99dcbf44cddd61cea389c5bca5b12ad8e76cbe3cb1ea0cb31e399ac250dd",
+  "candidate_tradeoff_note": "Startup _warmup_per_row_kv_gather_kernels eliminated 100% of C64/L4K ragged tail-chunk Triton JIT TTFT spikes (C10=871.9 [126.5ms TTFT], C32=1811.4, C64 TTFT 386.8ms, L32K=189.0 [+32.9% vs A2]), while run-nonce spec_alpha swings kept single-leg floor at MULTI_REGIME_TRADEOFF.",
+  "execution_order": [
+    "A1",
+    "B1",
+    "B2",
+    "A2"
+  ],
+  "experiment_id": "wave30c-1214-abba",
+  "hardware_target": "huawei-ascend-950pr-8x",
+  "legs": {
+    "A1": "05bbc1cf5b",
+    "A2": "fd9c6c06b3",
+    "B1": "53b292c67c",
+    "B2": "e48c064bde"
+  },
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "precision_track": "lossless",
+  "preregistered_at_utc": "2026-12-15T23:12:21+00:00",
+  "protocol": "ABBA",
+  "reference_incumbent_run_id": "668f14836b",
+  "registration_sha256": "7ba6a8773a7b6f716f82757228edba843647d28b988bc3af07402b62df88b63d",
+  "schema_version": "evolith.abba_manifest.v1",
+  "suite_id": "dsv41_ascend_950pr_h2h"
+}

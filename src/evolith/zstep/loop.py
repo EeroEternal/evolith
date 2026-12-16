@@ -288,10 +288,7 @@ class ZStepRSILoop:
             and active_campaign.campaign_id
             in {"zs-ledger-locked", "t2-1-step-overlap", "t2-4-agent-adaptive-kv-sched"}
             and (target_dir / "crates/zs-kv/src/ledger.rs").is_file()
-        ) or (
-            active_campaign is not None
-            and active_campaign.campaign_id == "zs-ledger-locked"
-        )
+        ) or (active_campaign is not None and active_campaign.campaign_id == "zs-ledger-locked")
         run_formal_verification(
             target_dir,
             evidence_dir,
@@ -397,9 +394,7 @@ class ZStepRSILoop:
             if hw.pp_size > 1
             else f"TP={hw.tp_size}, {hw.gpu_arch.upper()}, {hw.world_size}×{hw.gpu_name}"
         )
-        hidden_labels = {
-            item.split(":", 1)[0] for item in task.verify_tiers.split(";") if item
-        }
+        hidden_labels = {item.split(":", 1)[0] for item in task.verify_tiers.split(";") if item}
         compressed_history = self.archive.compressed_lineage_memory(
             limit=8,
             hidden_tier_labels=hidden_labels,
@@ -417,18 +412,14 @@ class ZStepRSILoop:
             phase_map=phase_map,
             baseline_cache_dir=task.baseline_cache_dir,
         )
-        campaign_section = (
-            f"\n{active_campaign.blueprint}\n" if active_campaign is not None else ""
-        )
+        campaign_section = f"\n{active_campaign.blueprint}\n" if active_campaign is not None else ""
         active_fp = build_zstep_invalidation_fingerprint(
             candidate_dir,
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
             topology_key=hw.canonical_topology_key(),
             watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
-            runtime_tags=infer_runtime_tags_from_task(
-                task.image, gpu_arch=hw.gpu_arch
-            ),
+            runtime_tags=infer_runtime_tags_from_task(task.image, gpu_arch=hw.gpu_arch),
         )
         try:
             mf_prims = get_model_family(task.model_type).primitive_ids
@@ -441,6 +432,7 @@ class ZStepRSILoop:
             knowledge_dir=task.knowledge_dir if task.enable_second_order_distillation else None,
             active_fingerprint=active_fp,
             model_family=task.model_type,
+            model=task.model_id,
             primitive_ids=mf_prims,
         )
         self._last_injected_fact_ids: tuple[str, ...] = injected_fact_ids
@@ -478,7 +470,7 @@ class ZStepRSILoop:
             if active_campaign is not None
             else "(plane=<l1_kernel|l2_scheduler>,focus=<short_tag>)"
         )
-        return f"""Parent: {parent_id or 'frozen-zstep-baseline'}
+        return f"""Parent: {parent_id or "frozen-zstep-baseline"}
 Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
 
 Strict Modification Contract:
@@ -707,8 +699,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             raise RuntimeError("candidate source hash changed before verification")
         if (
             expected_baseline_hash
-            and hashlib.sha256(baseline_archive.read_bytes()).hexdigest()
-            != expected_baseline_hash
+            and hashlib.sha256(baseline_archive.read_bytes()).hexdigest() != expected_baseline_hash
         ):
             raise RuntimeError("baseline source hash changed before verification")
         cand_row = self.archive.get_candidate(candidate_id)
@@ -771,9 +762,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             decision.model_dump_json(indent=2),
             encoding="utf-8",
         )
-        verify_gpu_hours = (
-            verify_elapsed_sec / 3600.0
-        ) * float(eff_task.resolved_hardware_profile().world_size)
+        verify_gpu_hours = (verify_elapsed_sec / 3600.0) * float(
+            eff_task.resolved_hardware_profile().world_size
+        )
         if decision.accepted:
             self.archive.accept_candidate(
                 candidate_id,
@@ -784,9 +775,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 gpu_hours=verify_gpu_hours,
                 gate_contract_json=gate_contract_json,
             )
-            self.archive.record_fact_accepted_outcomes(
-                getattr(self, "_last_injected_fact_ids", ())
-            )
+            self.archive.record_fact_accepted_outcomes(getattr(self, "_last_injected_fact_ids", ()))
             accepted_row = self.archive.get_candidate(candidate_id)
             accepted_patch_raw = accepted_row.get("patch")
             if isinstance(accepted_patch_raw, (bytes, bytearray, memoryview)):
@@ -839,7 +828,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 if isinstance(raw_files, str):
                     try:
                         parsed_files = json.loads(raw_files)
-                        changed_files = [str(x) for x in parsed_files] if isinstance(parsed_files, list) else []
+                        changed_files = (
+                            [str(x) for x in parsed_files] if isinstance(parsed_files, list) else []
+                        )
                     except ValueError:
                         changed_files = []
                 elif isinstance(raw_files, (list, tuple)):
@@ -848,7 +839,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     changed_files = []
                 recipe = distill_recipe_from_accepted_candidate(
                     candidate_id=candidate_id,
-                    hypothesis=str(cand_row.get("hypothesis") or cand_row.get("patch_summary") or ""),
+                    hypothesis=str(
+                        cand_row.get("hypothesis") or cand_row.get("patch_summary") or ""
+                    ),
                     metric_delta=decision.metric_delta,
                     geomean_gain=decision.geomean_gain,
                     changed_files=changed_files,
@@ -901,9 +894,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             )
             evidence_dir = self.task.state_dir / "evidence" / candidate_id
             evidence_dir.mkdir(parents=True, exist_ok=False)
-            self.archive.register_attempt(
-                candidate_id, generation, parent_id, str(evidence_dir)
-            )
+            self.archive.register_attempt(candidate_id, generation, parent_id, str(evidence_dir))
             stage = "propose"
             try:
                 _ws = int(self.task.resolved_hardware_profile().world_size)
@@ -1252,9 +1243,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     candidate_dir = self.workspace.create_candidate(
                         candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
                     )
-                skill_pack = resolve_skill_pack(
-                    hw.gpu_arch, project_root=active_task.project_root
-                )
+                skill_pack = resolve_skill_pack(hw.gpu_arch, project_root=active_task.project_root)
                 step_phase_map = build_step_phase_map(
                     candidate_dir,
                     baseline_cache_dir=self.task.baseline_cache_dir,
@@ -1470,7 +1459,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     stage = "screen"
                     costs.begin("gpu_smoke")
                     self.remote.gpu_smoke(candidate_id, candidate_archive)
-                if active_task.hot_prescreen_script is not None and hasattr(self.remote, "run_probe"):
+                if active_task.hot_prescreen_script is not None and hasattr(
+                    self.remote, "run_probe"
+                ):
                     stage = "screen"
                     costs.begin("hot_prescreen")
                     self._run_hot_prescreen_and_gate(
@@ -1576,11 +1567,13 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     dec_file = evidence_dir / "decision.json"
                     if dec_file.is_file():
                         dec_text = dec_file.read_text(encoding="utf-8", errors="replace").lower()
-                        if "exact_token_match_rate" in dec_text or "mismatch" in dec_text or "logit drift" in dec_text:
+                        if (
+                            "exact_token_match_rate" in dec_text
+                            or "mismatch" in dec_text
+                            or "logit drift" in dec_text
+                        ):
                             cold_parity_ok = False
-                    HotScreenAgreementLedger(
-                        active_task.hot_screen_agreement_path
-                    ).record(
+                    HotScreenAgreementLedger(active_task.hot_screen_agreement_path).record(
                         HotScreenAgreementEntry(
                             candidate_id=candidate_id,
                             hot_screen_winner=True,
@@ -1625,18 +1618,14 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         if "workload_obs" in locals()
                         else 0.10
                     )
-                    touched = (
-                        patch_stats.changed_files if "patch_stats" in locals() else ()
-                    )
+                    touched = patch_stats.changed_files if "patch_stats" in locals() else ()
                     self.archive.record_envelope_gap(
                         EnvelopeGap(
                             candidate_id=candidate_id,
                             target_engine="zstep",
                             plane=EvolutionPlane.L2_SCHEDULER,
                             category=EnvelopeGapCategory.PINNED_CONTRACT_BOUNDARY,
-                            blocked_by_boundary=(
-                                touched[0] if touched else "pinned_spec_contract"
-                            ),
+                            blocked_by_boundary=(touched[0] if touched else "pinned_spec_contract"),
                             attempted_optimization=str(error)[:240],
                             observed_bottleneck_share=min(1.0, max(0.0, top_share)),
                             required_rung="human_contract_extension",
@@ -1644,9 +1633,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         )
                     )
                 self._write_failure(evidence_dir, error)
-                self.archive.finish_candidate(
-                    candidate_id, status, str(evidence_dir), str(error)
-                )
+                self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(status)
                 if is_fail_stop or stage in {
@@ -1679,9 +1666,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             interconnect=hw.interconnect,
             topology_key=hw.canonical_topology_key(),
             watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
-            runtime_tags=infer_runtime_tags_from_task(
-                active_task.image, gpu_arch=hw.gpu_arch
-            ),
+            runtime_tags=infer_runtime_tags_from_task(active_task.image, gpu_arch=hw.gpu_arch),
         )
         facts = distill_facts_from_scout_telemetry(
             payload,
@@ -1712,9 +1697,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
             topology_key=hw.canonical_topology_key(),
-            runtime_tags=infer_runtime_tags_from_task(
-                eff_task.image, gpu_arch=hw.gpu_arch
-            ),
+            runtime_tags=infer_runtime_tags_from_task(eff_task.image, gpu_arch=hw.gpu_arch),
         )
         niche = str(cand_row.get("niche_key") or "(plane=auto,target=deepseek_v41)")
         distilled = []
@@ -1754,9 +1737,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             gpu_arch=hw.gpu_arch,
             interconnect=hw.interconnect,
             topology_key=hw.canonical_topology_key(),
-            runtime_tags=infer_runtime_tags_from_task(
-                self.task.image, gpu_arch=hw.gpu_arch
-            ),
+            runtime_tags=infer_runtime_tags_from_task(self.task.image, gpu_arch=hw.gpu_arch),
         )
         ledger = FactLedger(self.task.knowledge_dir)
         two_strike_facts = distill_facts_from_two_strike_niches(
@@ -1788,9 +1769,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 self.task.state_dir / "capability-unlock-rfcs.json",
             )
         cand_count = len(self.archive.list_candidates())
-        flywheel = evaluate_self_hosting_flywheel(
-            [self.task.proposer_backend] * cand_count
-        )
+        flywheel = evaluate_self_hosting_flywheel([self.task.proposer_backend] * cand_count)
         (self.task.state_dir / "self-hosting-flywheel.json").write_text(
             json.dumps(
                 {
@@ -1829,16 +1808,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
 
         evidence_raw = str(row["evidence_dir"] or "")
         evidence_dir = (
-            Path(evidence_raw)
-            if evidence_raw
-            else self.task.state_dir / "evidence" / candidate_id
+            Path(evidence_raw) if evidence_raw else self.task.state_dir / "evidence" / candidate_id
         )
         baseline_archive = evidence_dir / "baseline.tar.gz"
         candidate_archive = evidence_dir / "candidate.tar.gz"
         if not baseline_archive.is_file() or not candidate_archive.is_file():
-            raise FileNotFoundError(
-                f"Frozen archives missing for {candidate_id} in {evidence_dir}"
-            )
+            raise FileNotFoundError(f"Frozen archives missing for {candidate_id} in {evidence_dir}")
 
         expected_hash = str(row["source_hash"] or "")
         actual_hash = hashlib.sha256(candidate_archive.read_bytes()).hexdigest()
@@ -1881,7 +1856,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 if active_task.enable_gpu_smoke and hasattr(self.remote, "gpu_smoke"):
                     stage = "screen"
                     self.remote.gpu_smoke(candidate_id, candidate_archive)
-                if active_task.hot_prescreen_script is not None and hasattr(self.remote, "run_probe"):
+                if active_task.hot_prescreen_script is not None and hasattr(
+                    self.remote, "run_probe"
+                ):
                     stage = "screen"
                     self._run_hot_prescreen_and_gate(
                         candidate_id,
@@ -1892,9 +1869,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 baseline_screen: Path | None = None
                 if hasattr(self.remote, "screen_baseline"):
                     stage = "baseline_screen"
-                    baseline_screen = self.remote.screen_baseline(
-                        baseline_hash, baseline_archive
-                    )
+                    baseline_screen = self.remote.screen_baseline(baseline_hash, baseline_archive)
                 stage = "screen"
                 self._run_screen_and_gate(
                     candidate_id,
@@ -1935,14 +1910,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 CandidateStatus.FAILED
                 if isinstance(error, (RemotePreflightError, RemoteInfraError))
                 else (
-                    CandidateStatus.SCREEN_REJECTED
-                    if stage == "screen"
-                    else CandidateStatus.FAILED
+                    CandidateStatus.SCREEN_REJECTED if stage == "screen" else CandidateStatus.FAILED
                 )
             )
             self._write_failure(evidence_dir, error)
-            self.archive.finish_candidate(
-                candidate_id, status, str(evidence_dir), str(error)
-            )
+            self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
             self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
             return status

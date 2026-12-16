@@ -146,9 +146,7 @@ def test_patch_proposer_applies_unified_diff_and_emits_metadata(tmp_path: Path) 
     subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
 
     target.write_text("x = 2\n", encoding="utf-8")
-    diff_bytes = subprocess.run(
-        ["git", "diff"], cwd=repo, check=True, capture_output=True
-    ).stdout
+    diff_bytes = subprocess.run(["git", "diff"], cwd=repo, check=True, capture_output=True).stdout
     subprocess.run(["git", "checkout", "--", "."], cwd=repo, check=True)
 
     patch_file = tmp_path / "opt.patch"
@@ -374,7 +372,10 @@ def test_gemini_proposer_includes_cuda_sources_and_applies_neon_diff(tmp_path: P
         repo, "Optimize shm_ar.cu", tmp_path / "ev-gemini"
     )
     assert "__launch_bounds__(256)" in cu_file.read_text(encoding="utf-8")
-    assert seen_req["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
+    assert (
+        seen_req["url"]
+        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
+    )
     assert seen_req["api_key_hdr"] == "gem-key"
     body = seen_req["json"]
     assert isinstance(body, dict)
@@ -457,7 +458,7 @@ def test_agy_code_proposer_builds_safe_headless_cmd_and_scrubs_secrets(
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "Path('agy_inv.json').write_text(json.dumps({'args': sys.argv[1:], 'cf': os.environ.get('CF_EMAIL_API_TOKEN'), 'ssh': os.environ.get('SSHPASS')}))\n"
-        "print('EVOLITH_PROPOSAL_JSON: {\"hypothesis\": \"Agy opt\", \"niche_key\": \"(plane=l1_kernel)\", \"patch_summary\": \"ok\"}')\n",
+        'print(\'EVOLITH_PROPOSAL_JSON: {"hypothesis": "Agy opt", "niche_key": "(plane=l1_kernel)", "patch_summary": "ok"}\')\n',
         encoding="utf-8",
     )
     fake_agy.chmod(0o755)
@@ -470,10 +471,17 @@ def test_agy_code_proposer_builds_safe_headless_cmd_and_scrubs_secrets(
 
     cand_dir = tmp_path / "cand"
     cand_dir.mkdir()
-    out = AgyCodeProposer(task, executable=str(fake_agy)).propose(cand_dir, "Optimize Qwen4", tmp_path / "ev-agy")
+    out = AgyCodeProposer(task, executable=str(fake_agy)).propose(
+        cand_dir, "Optimize Qwen4", tmp_path / "ev-agy"
+    )
     assert "Agy opt" in out
     inv = json.loads((cand_dir / "agy_inv.json").read_text(encoding="utf-8"))
-    assert inv["args"][:4] == ["-p", "Optimize Qwen4", "--dangerously-skip-permissions", "--output-format"]
+    assert inv["args"][:4] == [
+        "-p",
+        "Optimize Qwen4",
+        "--dangerously-skip-permissions",
+        "--output-format",
+    ]
     assert "--model" not in inv["args"]
     assert inv["cf"] is None and inv["ssh"] is None
 
@@ -481,3 +489,9 @@ def test_agy_code_proposer_builds_safe_headless_cmd_and_scrubs_secrets(
     custom_cmd = AgyCodeProposer(custom_task, executable=str(fake_agy))._build_cmd("Prompt")
     assert "--model" in custom_cmd and "gemini-4-neon" in custom_cmd
 
+    for target_sentinel in ("DeepSeek-V4.1-Flash-1214", "deepseek-ai/DeepSeek-V4.1-Flash-1214"):
+        t_1214 = make_task(tmp_path, proposer_backend="agy", proposer_model=target_sentinel)
+        assert "--model" not in AgyCodeProposer(t_1214, executable=str(fake_agy))._build_cmd(
+            "Prompt"
+        )
+        assert GeminiProposer(t_1214, api_key="gem-key").model == "gemini-4-neon"

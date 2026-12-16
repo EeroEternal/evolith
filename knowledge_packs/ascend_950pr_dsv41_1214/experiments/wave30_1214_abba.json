@@ -1,0 +1,28 @@
+{
+  "abba_group_id": "ascend_950pr_dsv41_1214_wave30_abba",
+  "baseline_config_fingerprint": "1968e717e6d03a16cfd07304882629e5520a94762d9d8f2a79eaf09b5318f55f",
+  "candidate_config_fingerprint": "11313150a97b11f2105a173959cd57eec4326897652b2893794ef8e77e0d0e34",
+  "candidate_tradeoff_note": "Multi-regime tradeoff: B1/B2 cut verify step time -4%..-6% and lift C32/C64/L4K (+3.42%/+2.09% weighted TPS), but un-prewarmed ragged tail-chunk Triton KV gather spiked first-seen TTFT (+115..139ms) and prompt-nonce spec_alpha variance exceeded -3% single-leg floor.",
+  "execution_order": [
+    "A1",
+    "B1",
+    "B2",
+    "A2"
+  ],
+  "experiment_id": "wave30-1214-abba",
+  "hardware_target": "huawei-ascend-950pr-8x",
+  "legs": {
+    "A1": "668f14836b",
+    "A2": "43d9136746",
+    "B1": "d1e137fe21",
+    "B2": "1a7e976930"
+  },
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "precision_track": "lossless",
+  "preregistered_at_utc": "2026-12-15T17:00:43+00:00",
+  "protocol": "ABBA",
+  "reference_incumbent_run_id": "668f14836b",
+  "registration_sha256": "8855bb575a889a279259fbdefd1db51ce82f33fa1cbe352e09cf29a8e569becb",
+  "schema_version": "evolith.abba_manifest.v1",
+  "suite_id": "dsv41_ascend_950pr_h2h"
+}

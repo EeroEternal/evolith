@@ -1,0 +1,26 @@
+{
+  "engine": "vllm_ascend",
+  "extra_metrics": {
+    "needle_32k_cold_s": 7.075,
+    "needle_32k_warm_apc_s": 7.035,
+    "needle_4k_cold_s": 1.343,
+    "needle_4k_warm_apc_s": 1.332,
+    "warm_apc_cached_tokens": 0
+  },
+  "failed_case_ids": [
+    "needle_4k_repeated_warm_apc",
+    "needle_32k_long_warm_apc",
+    "misaligned_concurrent_apc"
+  ],
+  "gate_passed_cases": 4,
+  "gate_total_cases": 7,
+  "gates_passed": false,
+  "hardware": "huawei-ascend-950pr-8x",
+  "legacy_stdout_sha256": "7122f734425780855532fe0d34b6f5a85e81e8ac0eaab5301939ce351b1b2f17",
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "reason": "vllm-ascend v0.30.0-a5-at625x2 failed all 3/7 warm/concurrent APC gates on DeepSeek-V4.1-Flash-1214 (32K warm 7.035s vs cold 7.075s, cached_tokens=0)",
+  "run_id": "ea92807936",
+  "run_key": "vllm_ascend_1214_fullgates_apc_failed",
+  "schema_version": "evolith.failstop_witness.v1",
+  "suite_id": "dsv41_ascend_950pr_h2h"
+}
