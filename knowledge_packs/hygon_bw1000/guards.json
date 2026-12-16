@@ -124,7 +124,7 @@
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
       "forbidden_pattern": "const\\s+int\\s+start\\s*=\\s*rank\\s*\\*\\s*chunk\\s*;",
-      "unless_accompanied_by": "blk_start",
+      "unless_accompanied_by": null,
       "hotpath_fn_prefixes": [
         "hsw_allreduce_2shot"
       ],
@@ -180,14 +180,14 @@
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
-      "forbidden_pattern": "defined\\(__gfx936__\\)",
-      "unless_accompanied_by": "__builtin_amdgcn_mmac|__HIP_DEVICE_COMPILE__|__device__",
+      "forbidden_pattern": "^\\s*#\\s*(?:if|ifdef)\\b(?!.*__HIP_DEVICE_COMPILE__).*__gfx9(?:36|28)__",
+      "unless_accompanied_by": null,
       "hotpath_fn_prefixes": [
         "zstep_dcu_"
       ],
-      "violated_invariant": "Gating host hipLaunchKernelGGL dispatch on __gfx936__ in .hip files",
-      "why_it_fails": "hipcc defines __gfx936__ only during the device compilation pass, not the host pass; guarding host extern C launchers on defined(__gfx936__) silently compiles out the fast kernel path and falls back to slow scalar kernels (causing a 7x regression on BW1000_H)",
-      "canonical_fix": "Pass an explicit host+device compile macro (e.g. -DZSTEP_DCU_HAS_MMAC=1) from hip_runtime.py for host launchers and restrict defined(__gfx936__) strictly to __device__ intrinsic wrappers",
+      "violated_invariant": "Guarding preprocessor branches on bare __gfx936__/__gfx928__ without __HIP_DEVICE_COMPILE__ (or gating host hipLaunchKernelGGL on device-only macros)",
+      "why_it_fails": "hipcc defines __gfx936__/__gfx928__ only during the device compilation pass, not the host pass; bare defined(__gfx936__) silently compiles out host extern C launchers and falls back to slow scalar kernels (7x regression on BW1000_H)",
+      "canonical_fix": "Pass an explicit host+device compile macro (e.g. -DZSTEP_DCU_HAS_MMAC=1) from hip_runtime.py for host launchers, and pair any __device__ intrinsic check with defined(__HIP_DEVICE_COMPILE__) on the same #if line",
       "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/bad.hip",
       "positive_bad_snippet": "hipError_t zstep_dcu_bad_launch() {\n#if defined(__gfx936__)\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
       "negative_good_snippet": "hipError_t zstep_dcu_good_launch() {\n#if defined(ZSTEP_DCU_HAS_MMAC) && ZSTEP_DCU_HAS_MMAC\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
