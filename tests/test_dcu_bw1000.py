@@ -53,7 +53,7 @@ def test_bw1000_knowledge_pack_loads_and_validates() -> None:
 
     facts = load_knowledge_pack_facts(REPO_ROOT, hardware_arch="gfx936")
     bw_facts = [f for f in facts if f.fingerprint.gpu_arch == "gfx936"]
-    assert len(bw_facts) >= 7
+    assert len(bw_facts) >= 9
 
     guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="gfx936")
     rule_ids = {g.rule_id for g in guards}
@@ -61,6 +61,8 @@ def test_bw1000_knowledge_pack_loads_and_validates() -> None:
     assert "DG-BW1000-HIP-BFLOAT16-HEADER-01" in rule_ids
     assert "DG-BW1000-DTK2610-EXPANDABLE-SEGMENTS-01" in rule_ids
     assert "DG-BW1000-HIPBLAS-BATCHED-VS-STRIDED-01" in rule_ids
+    assert "DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01" in rule_ids
+    assert "DG-BW1000-NO-HOST-GFX-MACRO-01" in rule_ids
 
 
 def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -> None:

@@ -115,6 +115,33 @@
     },
     {
       "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01",
+      "category": "execution_context",
+      "gpu_arch": "gfx936",
+      "file_globs": [
+        "worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "const\\s+int\\s+start\\s*=\\s*rank\\s*\\*\\s*chunk\\s*;",
+      "unless_accompanied_by": "blk_start",
+      "hotpath_fn_prefixes": [
+        "hsw_allreduce_2shot"
+      ],
+      "violated_invariant": "Indexing peer staging buffers across different blockIdx.x slices after a per-block hsw_block_barrier in 2-shot HSW AllReduce",
+      "why_it_fails": "Verified on 8x BW1000_H: hsw_block_barrier synchronizes only matching blockIdx.x across peer ranks; when global rank*chunk is not aligned to gridDim.x*blockDim.x (e.g. rows=19, chunk=608), Phase 2/3 read indices written by unsynchronized peer blocks, causing non-deterministic output corruption",
+      "canonical_fix": "Partition [0, n_vec8) into disjoint contiguous per-block slices [blk_start, blk_end) first, then split blk_len across world_size ranks inside each block so every phase stays strictly within blockIdx.x",
+      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip",
+      "positive_bad_snippet": "void hsw_allreduce_2shot_bad(int rank, int chunk) {\n  const int start = rank * chunk;\n}",
+      "negative_good_snippet": "void hsw_allreduce_2shot_good(int rank, int blk_start, int r_chunk) {\n  const int r_start = blk_start + rank * r_chunk;\n}",
+      "source_failure_ids": [
+        "bw1000-hsw-2shot-cross-block-barrier-race"
+      ],
+      "supersedes_fact_subjects": [],
+      "saved_gpu_hours_estimate": 2.0
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
       "rule_id": "DG-BW1000-LMHEAD-NT-VS-NN-01",
       "category": "execution_context",
       "gpu_arch": "gfx936",
@@ -141,6 +168,34 @@
       ],
       "supersedes_fact_subjects": [],
       "saved_gpu_hours_estimate": 0.5
+    },
+    {
+      "schema_version": "evolith.guard_spec.v2",
+      "rule_id": "DG-BW1000-NO-HOST-GFX-MACRO-01",
+      "category": "execution_context",
+      "gpu_arch": "gfx936",
+      "file_globs": [
+        "worker/zstep_worker/kernels_dcu/csrc/**/*.hip",
+        "worker/zstep_worker/kernels_dcu/csrc/**/*.cpp"
+      ],
+      "scope": "added_lines",
+      "matcher_kind": "stripped_regex",
+      "forbidden_pattern": "defined\\(__gfx936__\\)",
+      "unless_accompanied_by": "__builtin_amdgcn_mmac|__HIP_DEVICE_COMPILE__|__device__",
+      "hotpath_fn_prefixes": [
+        "zstep_dcu_"
+      ],
+      "violated_invariant": "Gating host hipLaunchKernelGGL dispatch on __gfx936__ in .hip files",
+      "why_it_fails": "hipcc defines __gfx936__ only during the device compilation pass, not the host pass; guarding host extern C launchers on defined(__gfx936__) silently compiles out the fast kernel path and falls back to slow scalar kernels (causing a 7x regression on BW1000_H)",
+      "canonical_fix": "Pass an explicit host+device compile macro (e.g. -DZSTEP_DCU_HAS_MMAC=1) from hip_runtime.py for host launchers and restrict defined(__gfx936__) strictly to __device__ intrinsic wrappers",
+      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/bad.hip",
+      "positive_bad_snippet": "hipError_t zstep_dcu_bad_launch() {\n#if defined(__gfx936__)\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
+      "negative_good_snippet": "hipError_t zstep_dcu_good_launch() {\n#if defined(ZSTEP_DCU_HAS_MMAC) && ZSTEP_DCU_HAS_MMAC\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
+      "source_failure_ids": [
+        "bw1000-hipcc-host-pass-gfx936-macro-silent-fallback"
+      ],
+      "supersedes_fact_subjects": [],
+      "saved_gpu_hours_estimate": 1.0
     },
     {
       "schema_version": "evolith.guard_spec.v2",
