@@ -53,7 +53,7 @@ def test_bw1000_knowledge_pack_loads_and_validates() -> None:
 
     facts = load_knowledge_pack_facts(REPO_ROOT, hardware_arch="gfx936")
     bw_facts = [f for f in facts if f.fingerprint.gpu_arch == "gfx936"]
-    assert len(bw_facts) >= 7
+    assert len(bw_facts) >= 9
 
     guards = load_knowledge_pack_guards(REPO_ROOT, hardware_arch="gfx936")
     rule_ids = {g.rule_id for g in guards}
@@ -61,6 +61,8 @@ def test_bw1000_knowledge_pack_loads_and_validates() -> None:
     assert "DG-BW1000-HIP-BFLOAT16-HEADER-01" in rule_ids
     assert "DG-BW1000-DTK2610-EXPANDABLE-SEGMENTS-01" in rule_ids
     assert "DG-BW1000-HIPBLAS-BATCHED-VS-STRIDED-01" in rule_ids
+    assert "DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01" in rule_ids
+    assert "DG-BW1000-NO-HOST-GFX-MACRO-01" in rule_ids
 
 
 def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -> None:
@@ -182,3 +184,77 @@ def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -
     assert policy_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
 
     assert prof.kernel_backend_dir == "worker/zstep_worker/kernels_dcu"
+
+
+def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> None:
+    """Ratchet: ensure neither Phase-2 guard is bypassed by unrelated legal lines in the same file."""
+    from evolith.core.guard_dsl import evaluate_guard_on_patch
+
+    guards_by_id = {
+        g.rule_id: g for g in load_knowledge_pack_guards(REPO_ROOT, hardware_arch="gfx936")
+    }
+    hsw_guard = guards_by_id["DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01"]
+    macro_guard = guards_by_id["DG-BW1000-NO-HOST-GFX-MACRO-01"]
+
+    # Mixed HSW patch: adds unrelated `blk_start` alongside forbidden `const int start = rank * chunk;`
+    mixed_bad_hsw = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "@@ -100,0 +101,4 @@\n"
+        "+void hsw_allreduce_2shot_mixed(int rank, int chunk) {\n"
+        "+  const int blk_start = 0;\n"
+        "+  const int start = rank * chunk;\n"
+        "+}\n"
+    )
+    assert evaluate_guard_on_patch(hsw_guard, mixed_bad_hsw), (
+        "HSW guard must catch `const int start = rank * chunk;` even when `blk_start` is present"
+    )
+
+    good_hsw = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "@@ -100,0 +101,4 @@\n"
+        "+void hsw_allreduce_2shot_good(int rank, int blk_start, int r_chunk) {\n"
+        "+  const int r_start = blk_start + rank * r_chunk;\n"
+        "+}\n"
+    )
+    assert not evaluate_guard_on_patch(hsw_guard, good_hsw)
+
+    # Mixed host-macro patch: adds a valid `__device__` helper using __HIP_DEVICE_COMPILE__ + __gfx936__
+    # AND a bad host launcher using bare __gfx936__ in the same patch
+    mixed_bad_macro = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -10,0 +11,10 @@\n"
+        "+__device__ void helper_ok() {\n"
+        "+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)\n"
+        "+  __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);\n"
+        "+#endif\n"
+        "+}\n"
+        "+hipError_t zstep_dcu_bad_launch() {\n"
+        "+#if defined(__gfx936__)\n"
+        "+  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n"
+        "+#endif\n"
+        "+}\n"
+    )
+    assert evaluate_guard_on_patch(macro_guard, mixed_bad_macro), (
+        "Host-macro guard must catch bare #if defined(__gfx936__) around hipLaunchKernelGGL even "
+        "when a valid __device__ helper is added in the same patch"
+    )
+
+    mixed_good_macro = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -10,0 +11,10 @@\n"
+        "+__device__ void helper_ok() {\n"
+        "+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)\n"
+        "+  __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);\n"
+        "+#endif\n"
+        "+}\n"
+        "+hipError_t zstep_dcu_good_launch() {\n"
+        "+#if defined(ZSTEP_DCU_HAS_MMAC) && ZSTEP_DCU_HAS_MMAC\n"
+        "+  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n"
+        "+#endif\n"
+        "+}\n"
+    )
+    assert not evaluate_guard_on_patch(macro_guard, mixed_good_macro)

@@ -1,0 +1,80 @@
+{
+  "schema_version": "evolith.bw1000_silicon_receipt.v1",
+  "companion_zstep_pr": "https://github.com/EeroEternal/zstep/pull/307",
+  "hardware": {
+    "accelerator": "Hygon DCU BW1000_H",
+    "gpu_arch": "gfx936",
+    "world_size": 8,
+    "numa_mapping": {"numa0": "HCU 0-3", "numa1": "HCU 4-7"},
+    "interconnect": "hsw_all2all",
+    "dtk_version": "26.10"
+  },
+  "model": {
+    "id": "Qwen/Qwen4-35B-A3B",
+    "model_type": "qwen4_moe",
+    "precision": "bf16"
+  },
+  "run_config": {
+    "max_prefill_chunk": 16384,
+    "num_kv_pages": 12288,
+    "input_len": 512,
+    "output_len": 128,
+    "warmup_prompts": 16,
+    "repeats": 2,
+    "prefix_caching": false,
+    "max_seqs_per_instance": 128
+  },
+  "comparison_2rep": {
+    "c64": {
+      "solo_tp4_c32": {"reps_tps": [1139.96, 1105.31], "mean_tps": 1122.63, "med_ttft_ms": 953.76, "med_itl_ms": 21.44, "p99_itl_ms": 22.33},
+      "dual_tp4x2_2x32": {
+        "inst_a_reps": [1140.77, 1105.89],
+        "inst_b_reps": [1140.27, 1104.99],
+        "combined_tps": 2245.96,
+        "total_tps": 11229.8,
+        "solo_retention_pct": [100.06, 100.00],
+        "med_ttft_ms": 953.6,
+        "med_itl_ms": 21.42,
+        "p99_itl_ms": 22.30
+      },
+      "tp8_chunk16k": {"reps_tps": [2003.37, 2028.11], "mean_tps": 2015.74, "med_ttft_ms": 813.64, "med_itl_ms": 19.28, "p99_itl_ms": 20.12},
+      "dual_vs_tp8_ratio": 1.114
+    },
+    "c128": {
+      "solo_tp4_c64": {"reps_tps": [1421.88, 1400.26], "mean_tps": 1411.07, "med_ttft_ms": 952.83, "med_itl_ms": 31.48, "p99_itl_ms": 33.61},
+      "dual_tp4x2_2x64": {
+        "inst_a_reps": [1421.89, 1400.00],
+        "inst_b_reps": [1421.31, 1399.22],
+        "combined_tps": 2821.21,
+        "total_tps": 14106.0,
+        "solo_retention_pct": [99.99, 99.94],
+        "med_ttft_ms": 953.3,
+        "med_itl_ms": 31.50,
+        "p99_itl_ms": 34.47
+      },
+      "tp8_chunk16k": {"reps_tps": [2541.42, 2540.90], "mean_tps": 2541.16, "med_ttft_ms": 1643.50, "med_itl_ms": 24.99, "p99_itl_ms": 832.95},
+      "dual_vs_tp8_ratio": 1.110
+    },
+    "c256": {
+      "capacity_note": "Single TP=8 instance is capped at max_seqs=128 (queues 128 of 256 requests), whereas TP4x2 provides 256 concurrent active sequence slots (2x128); the +38.8% delta reflects both topology and active-slot capacity.",
+      "solo_tp4_c128": {"reps_tps": [1762.04, 1762.57], "mean_tps": 1762.30, "med_ttft_ms": 1925.50, "med_itl_ms": 43.73, "p99_itl_ms": 976.58},
+      "dual_tp4x2_2x128": {
+        "inst_a_reps": [1761.73, 1761.65],
+        "inst_b_reps": [1761.85, 1762.35],
+        "combined_tps": 3523.79,
+        "total_tps": 17618.9,
+        "solo_retention_pct": [99.97, 99.99],
+        "med_ttft_ms": 1925.6,
+        "med_itl_ms": 43.77,
+        "p99_itl_ms": 976.67
+      },
+      "tp8_chunk16k_128slot_queue": {"reps_tps": [2545.79, 2532.35], "mean_tps": 2539.07, "med_ttft_ms": 815.15, "med_itl_ms": 25.16, "p99_itl_ms": 839.90},
+      "dual_vs_tp8_ratio": 1.388
+    }
+  },
+  "slo_tradeoffs": {
+    "c64_p99_itl": "TP=8 lower (20.12 ms vs 22.30 ms); TP4x2 higher throughput (+11.4%)",
+    "c128_p99_itl": "TP4x2 much lower (34.47 ms vs 832.95 ms) and higher throughput (+11.0%)",
+    "c256_p99_itl": "TP=8 lower (839.90 ms vs 976.67 ms); TP4x2 higher throughput (+38.8%) with 256 active slots"
+  }
+}

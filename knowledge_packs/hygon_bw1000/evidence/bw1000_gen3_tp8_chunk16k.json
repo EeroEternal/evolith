@@ -1,0 +1,60 @@
+{
+  "schema_version": "evolith.bw1000_silicon_receipt.v1",
+  "companion_zstep_pr": "https://github.com/EeroEternal/zstep/pull/307",
+  "hardware": {
+    "accelerator": "Hygon DCU BW1000_H",
+    "gpu_arch": "gfx936",
+    "world_size": 8,
+    "interconnect": "hsw_all2all",
+    "hbm_gib_per_device": 63.98,
+    "dtk_version": "26.10",
+    "pytorch_version": "2.11.0+hip7.2.26365"
+  },
+  "model": {
+    "id": "Qwen/Qwen4-35B-A3B",
+    "model_type": "qwen4_moe",
+    "precision": "bf16"
+  },
+  "run_config": {
+    "topology": "tp8",
+    "max_prefill_chunk": 16384,
+    "num_kv_pages": 12288,
+    "warmup_prompts": 16,
+    "repeats": 2,
+    "prefix_caching": false,
+    "speculative_method": "none"
+  },
+  "operator_microbenchmarks_40L": {
+    "moe_mmac_vs_gen2_ms": {
+      "M8": {"gen2": 4.30, "gen3": 3.11, "speedup": 1.38},
+      "M16": {"gen2": 8.01, "gen3": 3.71, "speedup": 2.16},
+      "M24": {"gen2": 9.92, "gen3": 3.91, "speedup": 2.54},
+      "M32": {"gen2": 10.66, "gen3": 4.43, "speedup": 2.41},
+      "M64": {"gen2": 13.12, "gen3": 6.25, "speedup": 2.10},
+      "M128": {"gen2": 16.44, "gen3": 8.36, "speedup": 1.97}
+    },
+    "hc_mix_m1_80x_hipgraph_ms": {"gen2": 1.63, "gen3": 1.15, "speedup": 1.42},
+    "dist_topk_tp8_us": {
+      "M64": {"full_gather": 4099.3, "dist_topk": 1947.4, "speedup": 2.10, "exact": true},
+      "M128": {"full_gather": 7624.6, "dist_topk": 1952.2, "speedup": 3.91, "exact": true}
+    }
+  },
+  "e2e_tiers_2rep": {
+    "in128_c1_o128": {"gen2_tps": 137.11, "reps_tps": [145.67, 148.05], "mean_tps": 146.86, "med_ttft_ms": 43.11, "mean_tpot_ms": 6.51, "p99_itl_ms": 7.07},
+    "in512_c1_o128": {"gen2_tps": 126.75, "reps_tps": [133.39, 132.93], "mean_tps": 133.16, "med_ttft_ms": 114.46, "mean_tpot_ms": 6.66, "p99_itl_ms": 6.90},
+    "in512_c8_o128": {"gen2_tps": 531.43, "reps_tps": [585.80, 582.45], "mean_tps": 584.12, "med_ttft_ms": 281.30, "mean_tpot_ms": 11.59, "p99_itl_ms": 12.27},
+    "in2560_c1_o64": {"gen2_tps": 74.27, "reps_tps": [77.25, 77.29], "mean_tps": 77.27, "med_ttft_ms": 348.85, "mean_tpot_ms": 7.60, "p99_itl_ms": 8.70},
+    "in2560_c1_o128": {"reps_tps": [97.50, 97.52], "mean_tps": 97.51, "med_ttft_ms": 348.80, "mean_tpot_ms": 7.59, "p99_itl_ms": 8.38},
+    "in512_c32": {"gen2_tps": 1089.32, "reps_tps": [1494.57, 1564.40], "mean_tps": 1529.49, "med_ttft_ms": 814.09, "med_itl_ms": 14.73, "p99_itl_ms": 15.11},
+    "in512_c64": {"gen2_tps": 1483.64, "reps_tps": [2003.37, 2028.11], "mean_tps": 2015.74, "med_ttft_ms": 813.64, "med_itl_ms": 19.28, "p99_itl_ms": 20.12},
+    "in512_c128": {"reps_tps": [2541.42, 2540.90], "mean_tps": 2541.16, "med_ttft_ms": 1643.50, "med_itl_ms": 24.99, "p99_itl_ms": 832.95},
+    "in512_c256_128slot_queue": {"reps_tps": [2545.79, 2532.35], "mean_tps": 2539.07, "med_ttft_ms": 815.15, "med_itl_ms": 25.16, "p99_itl_ms": 839.90}
+  },
+  "parity_receipts": {
+    "mmac_boundary_skew_hipgraph_pass": "30/30 (max_abs<=0.00195 vs FP32, aligned uint2 stride-68 LDS stores)",
+    "hsw_2shot_8gpu_random_stress_pass": "450/450 (M=17..963, <=1 ULP BF16)",
+    "qsa_long_context_pass": "6/6 (seq=2048..16384, score_diff=0.0, top512_sum_err=0.0)",
+    "dist_topk_8gpu_edges_pass": "6/6 (ties/const/penalty/mask/top_p, exact=True, lp_err=0.0)",
+    "e2e_back_to_back_repeat_determinism": "576/576 (100.00%, 8 prompts x 24 tokens x 3 modes Run A == Run B)"
+  }
+}
