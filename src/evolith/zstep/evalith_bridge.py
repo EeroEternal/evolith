@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from evolith.core.evalith_receipt import (
     ApprovedIncumbent,
+    CandidateArtifactIdentity,
     EvalithEnduranceCertificationV1,
     EvalithReceiptV1,
     EvalithRegressionPolicy,
@@ -18,6 +19,7 @@ from evolith.core.evalith_receipt import (
     TrustedAdmissionPolicy,
     adjudicate_endurance_certification,
     adjudicate_evalith_receipt,
+    extract_certified_artifact_fields,
 )
 from evolith.core.trajectory import (
     build_trajectory_record,
@@ -319,6 +321,7 @@ def ingest_endurance_certification_into_archive(
     evidence_root: Path,
     admission_policy: TrustedAdmissionPolicy | None = None,
     expected_candidate_version: str | None = None,
+    candidate_artifact: CandidateArtifactIdentity | None = None,
     candidate_id: str | None = None,
     patch_bytes: bytes = b"",
     hypothesis: str = "",
@@ -332,8 +335,9 @@ def ingest_endurance_certification_into_archive(
     """Adjudicate an `evalith.endurance_certification.v1` receipt and promote via canonical archive.
 
     Binds the tested candidate version, approved incumbent identity, independent admission policy,
-    and candidate patch bytes before allowing `archive.accept_candidate()` and dual-engine patch
-    export/sync.
+    and cryptographic patch/artifact identity (`patch_sha256`) before allowing
+    `archive.accept_candidate()` and dual-engine patch export/sync. Preserves the lossless raw
+    certification JSON so archived certificates reload with identical SHA256 digests.
     """
     verdict = adjudicate_endurance_certification(
         certification,
@@ -358,19 +362,86 @@ def ingest_endurance_certification_into_archive(
             ],
         )
 
+    # P0-1: Bind submitted patch_bytes & CandidateArtifactIdentity to signed certification evidence.
+    if verdict.status == EvalithVerdictStatus.ACCEPTED:
+        signed_artifact = extract_certified_artifact_fields(certification)
+        certified_patch_sha = signed_artifact.get("patch_sha256", "")
+        if not patch_bytes:
+            verdict = EvalithVerdictV1(
+                status=EvalithVerdictStatus.INCONCLUSIVE,
+                weighted_tps_gain_pct=verdict.weighted_tps_gain_pct,
+                gates_passed=False,
+                reasons=[
+                    "patchless measurement archived for observation only: formal promotion "
+                    "requires patch_bytes bound to a signed patch_sha256."
+                ],
+            )
+        else:
+            actual_patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+            artifact_rejects: list[str] = []
+            if not certified_patch_sha:
+                verdict = EvalithVerdictV1(
+                    status=EvalithVerdictStatus.INCONCLUSIVE,
+                    weighted_tps_gain_pct=verdict.weighted_tps_gain_pct,
+                    gates_passed=False,
+                    reasons=[
+                        "missing certified patch_sha256 in certification receipt: formal patch "
+                        "promotion requires tested candidate artifact identity signed inside the "
+                        "certification receipt."
+                    ],
+                )
+            else:
+                if certified_patch_sha != actual_patch_sha:
+                    artifact_rejects.append(
+                        f"candidate patch_sha256 mismatch: submitted patch {actual_patch_sha} != "
+                        f"certified {certified_patch_sha}"
+                    )
+                if candidate_artifact is not None:
+                    if candidate_artifact.patch_sha256 != actual_patch_sha:
+                        artifact_rejects.append(
+                            f"candidate_artifact.patch_sha256 mismatch: "
+                            f"{candidate_artifact.patch_sha256} != {actual_patch_sha}"
+                        )
+                    if cand_fp is not None and candidate_artifact.engine != cand_fp.engine:
+                        artifact_rejects.append(
+                            f"candidate_artifact.engine mismatch: "
+                            f"{candidate_artifact.engine!r} != {cand_fp.engine!r}"
+                        )
+                    for key in (
+                        "upstream_commit",
+                        "candidate_commit",
+                        "source_tree_sha256",
+                        "build_artifact_sha256",
+                    ):
+                        signed_val = signed_artifact.get(key)
+                        prov_val = getattr(candidate_artifact, key, "")
+                        if signed_val and prov_val and signed_val != prov_val:
+                            artifact_rejects.append(
+                                f"candidate_artifact.{key} mismatch: {prov_val!r} != {signed_val!r}"
+                            )
+                if artifact_rejects:
+                    verdict = EvalithVerdictV1(
+                        status=EvalithVerdictStatus.REJECTED,
+                        weighted_tps_gain_pct=verdict.weighted_tps_gain_pct,
+                        gates_passed=False,
+                        reasons=artifact_rejects,
+                    )
+
     cert_short = (certification.certification_sha256 or "nocert")[:12]
     cid = candidate_id or f"evalith-endurance-{cert_short}"
     ev_dir = (evidence_root / cid).resolve()
     ev_dir.mkdir(parents=True, exist_ok=True)
 
+    # P0-2: Persist lossless canonical certification JSON so archive reloads verify bit-for-bit.
+    raw_cert_json = certification.canonical_json()
     cert_path = ev_dir / "candidate.endurance_certification.v1.json"
     verdict_path = ev_dir / "verdict.evalith.v1.json"
-    cert_path.write_text(certification.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    cert_path.write_text(raw_cert_json, encoding="utf-8")
     verdict_path.write_text(verdict.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
     changed_lines, changed_files = _extract_patch_stats(patch_bytes)
     source_hash = hashlib.sha256(
-        patch_bytes if patch_bytes else certification.model_dump_json().encode("utf-8")
+        patch_bytes if patch_bytes else raw_cert_json.encode("utf-8")
     ).hexdigest()[:16]
     eng_label = cand_fp.engine if cand_fp is not None else "unknown"
     ver_label = cand_fp.version if cand_fp is not None else "unknown"
@@ -415,7 +486,7 @@ def ingest_endurance_certification_into_archive(
             verdict.geomean_gain,
             net_gate_ratio=1.0,
             metric_delta=verdict.metric_delta_summary(),
-            gate_contract_json=certification.model_dump_json(),
+            gate_contract_json=raw_cert_json,
         )
         archive_status = CandidateStatus.ACCEPTED.value
 

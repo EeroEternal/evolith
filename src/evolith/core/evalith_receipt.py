@@ -16,7 +16,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from evolith.core.knowledge import scan_privacy_leaks
 
@@ -28,6 +28,8 @@ class EvalithVerdictStatus(str, Enum):
 
 
 class EvalithEngineFingerprint(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     engine: str = Field(min_length=1)
     version: str = "unknown"
     model: str = Field(min_length=1)
@@ -607,8 +609,21 @@ def run_evalith_subprocess(
 # =============================================================================
 
 
+class CandidateArtifactIdentity(BaseModel):
+    """Immutable tested candidate implementation identity bound to certification evidence."""
+
+    engine: str = Field(min_length=1)
+    upstream_commit: str = Field(min_length=1)
+    candidate_commit: str = Field(min_length=1)
+    patch_sha256: str = Field(min_length=64, max_length=64)
+    source_tree_sha256: str = ""
+    build_artifact_sha256: str = ""
+
+
 class EvalithEndurancePairedEvidence(BaseModel):
     """Immutable AB/BA pair provenance inside an Evalith endurance certification receipt."""
+
+    model_config = ConfigDict(extra="allow")
 
     order: Literal["AB", "BA"]
     candidate_run_id: str = Field(min_length=1)
@@ -628,13 +643,20 @@ class EvalithEndurancePairedEvidence(BaseModel):
 class EvalithEnduranceSeriesVerdict(BaseModel):
     """Per-series AB/BA comparison verdict inside an endurance certification receipt."""
 
+    model_config = ConfigDict(extra="allow")
+
     series: Literal["tool_use", "synthetic_replay"]
     status: EvalithVerdictStatus
     diagnostic_blocked: bool = False
     pair_count: int = 0
     orders_observed: list[str] = Field(default_factory=list)
+    cold_ttft: dict[str, Any] | None = None
+    warm_ttft: dict[str, Any] | None = None
+    tpot_p95_delta_pct: float | None = None
+    task_completion_p95_delta_pct: float | None = None
     goodput_delta_pct: float | None = None
     cold_faster_warm_tail_worse: bool = False
+    phase_deltas: list[dict[str, Any]] = Field(default_factory=list)
     gate_or_resource_failures: list[str] = Field(default_factory=list)
     regression_reasons: list[str] = Field(default_factory=list)
     compatibility_issues: list[str] = Field(default_factory=list)
@@ -645,6 +667,8 @@ class EvalithEnduranceSeriesVerdict(BaseModel):
 class EvalithEnduranceVerdictPayload(BaseModel):
     """Embedded `evalith.endurance_verdict.v1` payload inside a certification receipt."""
 
+    model_config = ConfigDict(extra="allow")
+
     schema_version: Literal["evalith.endurance_verdict.v1"] = "evalith.endurance_verdict.v1"
     status: EvalithVerdictStatus
     policy: dict[str, Any]
@@ -654,6 +678,8 @@ class EvalithEnduranceVerdictPayload(BaseModel):
 
 class EvalithEnduranceCertificationV1(BaseModel):
     """Wire contract for `evalith.endurance_certification.v1` emitted by `certify_endurance_runs`."""
+
+    model_config = ConfigDict(extra="allow")
 
     schema_version: Literal["evalith.endurance_certification.v1"] = (
         "evalith.endurance_certification.v1"
@@ -669,6 +695,44 @@ class EvalithEnduranceCertificationV1(BaseModel):
     incumbent_fingerprint: EvalithEngineFingerprint | None = None
     ab_ba_evidence: list[EvalithEndurancePairedEvidence] = Field(default_factory=list)
     verdict: EvalithEnduranceVerdictPayload
+    _raw_json: str | None = PrivateAttr(default=None)
+
+    def canonical_json(self) -> str:
+        """Return lossless raw JSON preserving the exact signed certification payload."""
+        if self._raw_json is not None:
+            return self._raw_json
+        return self.model_dump_json(indent=2) + "\n"
+
+
+def extract_certified_artifact_fields(cert: EvalithEnduranceCertificationV1) -> dict[str, str]:
+    """Extract signed candidate artifact identity fields embedded in the certification receipt."""
+    fields: dict[str, str] = {}
+    cand_art = getattr(cert, "candidate_artifact", None)
+    if isinstance(cand_art, dict):
+        for key in (
+            "engine",
+            "upstream_commit",
+            "candidate_commit",
+            "patch_sha256",
+            "source_tree_sha256",
+            "build_artifact_sha256",
+        ):
+            val = cand_art.get(key)
+            if isinstance(val, str) and val.strip():
+                fields[key] = val.strip()
+    if cert.candidate_fingerprint is not None:
+        ef = cert.candidate_fingerprint.extra_flags or {}
+        for key in (
+            "upstream_commit",
+            "candidate_commit",
+            "patch_sha256",
+            "source_tree_sha256",
+            "build_artifact_sha256",
+        ):
+            val = ef.get(key)
+            if key not in fields and isinstance(val, str) and val.strip():
+                fields[key] = val.strip()
+    return fields
 
 
 def _compute_endurance_policy_sha256(policy: dict[str, Any]) -> str:
@@ -709,6 +773,7 @@ def load_endurance_certification_receipt(
                 f"stored={cert.certification_sha256} != recomputed={recomputed} | "
                 "Fix: re-emit certification via `evalith endurance-compare --cert-out`."
             )
+    cert._raw_json = json.dumps(parsed_dict, indent=2) + "\n"
     return cert
 
 
@@ -730,6 +795,7 @@ class TrustedAdmissionPolicy(BaseModel):
     require_execution_timestamps: bool = True
     require_serial_global_schedule: bool = True
     approved_policy_sha256: str | None = None
+    require_approved_policy_sha256: bool = True
 
 
 def verify_endurance_certification_evidence(
@@ -930,6 +996,19 @@ def adjudicate_endurance_certification(
             weighted_tps_gain_pct=primary_gain,
             gates_passed=False,
             reasons=[*reject_reasons, *reasons],
+        )
+
+    if pol.require_approved_policy_sha256 and pol.approved_policy_sha256 is None:
+        reasons.insert(
+            0,
+            "missing approved_policy_sha256 in TrustedAdmissionPolicy: formal certification "
+            "requires an Evolith-approved policy digest.",
+        )
+        return EvalithVerdictV1(
+            status=EvalithVerdictStatus.INCONCLUSIVE,
+            weighted_tps_gain_pct=primary_gain,
+            gates_passed=False,
+            reasons=reasons,
         )
 
     if not ev_ok or not cert.certification_eligible or cert.status != EvalithVerdictStatus.ACCEPTED:

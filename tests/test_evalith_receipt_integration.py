@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from evolith.cli import app
 from evolith.core.evalith_receipt import (
     ApprovedIncumbent,
+    CandidateArtifactIdentity,
     EvalithColdJitFinding,
     EvalithEnduranceCertificationV1,
     EvalithEndurancePairedEvidence,
@@ -363,11 +364,22 @@ def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
     policy_sha = hashlib.sha256(
         json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+    sample_patch_sha = hashlib.sha256(_SAMPLE_ZSTEP_PATCH).hexdigest()
+    cand_fp = meas_cand.fingerprint.model_copy(
+        update={
+            "extra_flags": {
+                **meas_cand.fingerprint.extra_flags,
+                "patch_sha256": sample_patch_sha,
+                "upstream_commit": "a6819fa",
+                "candidate_commit": "c0ffee1",
+            }
+        }
+    )
     cert_obj = EvalithEnduranceCertificationV1(
         status=EvalithVerdictStatus.ACCEPTED,
         certification_eligible=True,
         policy_sha256=policy_sha,
-        candidate_fingerprint=meas_cand.fingerprint,
+        candidate_fingerprint=cand_fp,
         incumbent_fingerprint=meas_inc.fingerprint,
         ab_ba_evidence=[
             EvalithEndurancePairedEvidence(
@@ -402,7 +414,12 @@ def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
                     status=EvalithVerdictStatus.ACCEPTED,
                     pair_count=2,
                     orders_observed=["AB", "BA"],
+                    cold_ttft={"candidate_p50": 300.0, "incumbent_p50": 310.0},
+                    warm_ttft={"candidate_p50": 55.0, "incumbent_p50": 80.0},
+                    tpot_p95_delta_pct=-4.2,
+                    task_completion_p95_delta_pct=-6.1,
                     goodput_delta_pct=12.5,
+                    phase_deltas=[{"phase": "phase4_delayed_resume", "regressed": False}],
                 )
             },
         ),
@@ -421,21 +438,34 @@ def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
     ok, errs = verify_endurance_certification_evidence(loaded)
     assert ok is True and errs == []
 
+    trusted_pol = TrustedAdmissionPolicy(approved_policy_sha256=policy_sha)
     v_ok = adjudicate_endurance_certification(
         loaded,
         approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
-        admission_policy=TrustedAdmissionPolicy(approved_policy_sha256=policy_sha),
+        admission_policy=trusted_pol,
     )
     assert v_ok.status == EvalithVerdictStatus.ACCEPTED
 
+    # P2-1: Missing approved_policy_sha256 under default TrustedAdmissionPolicy -> INCONCLUSIVE!
+    v_missing_pol = adjudicate_endurance_certification(
+        loaded,
+        approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+    )
+    assert v_missing_pol.status == EvalithVerdictStatus.INCONCLUSIVE
+
     # Missing approved_incumbent -> INCONCLUSIVE (never ACCEPTED!)
-    v_missing_inc = adjudicate_endurance_certification(loaded, approved_incumbent=None)
+    v_missing_inc = adjudicate_endurance_certification(
+        loaded,
+        approved_incumbent=None,
+        admission_policy=trusted_pol,
+    )
     assert v_missing_inc.status == EvalithVerdictStatus.INCONCLUSIVE
 
     # Unapproved incumbent -> REJECTED
     v_wrong_inc = adjudicate_endurance_certification(
         loaded,
         approved_incumbent=ApprovedIncumbent(engine="zstep", version="v9.9.9"),
+        admission_policy=trusted_pol,
     )
     assert v_wrong_inc.status == EvalithVerdictStatus.REJECTED
 
@@ -474,16 +504,25 @@ def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
     v_weak = adjudicate_endurance_certification(
         weak_cert,
         approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+        admission_policy=TrustedAdmissionPolicy(approved_policy_sha256=weak_pol_sha),
     )
     assert v_weak.status == EvalithVerdictStatus.INCONCLUSIVE
 
     # Full archive ingestion via ingest_endurance_certification_into_archive()
+    cand_art = CandidateArtifactIdentity(
+        engine="zstep",
+        upstream_commit="a6819fa",
+        candidate_commit="c0ffee1",
+        patch_sha256=sample_patch_sha,
+    )
     with ZStepArchive(tmp_path / "cert_archive.sqlite") as archive:
         ing_ok = ingest_endurance_certification_into_archive(
             archive,
             loaded,
             approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            admission_policy=trusted_pol,
             expected_candidate_version="v1.6.5",
+            candidate_artifact=cand_art,
             evidence_root=tmp_path / "ev_ok",
             patch_bytes=_SAMPLE_ZSTEP_PATCH,
             auto_sync_engines=False,
@@ -493,15 +532,217 @@ def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
         assert ing_ok.zstep_patch_path and Path(ing_ok.zstep_patch_path).is_file()
         assert ing_ok.xengine_patch_path and Path(ing_ok.xengine_patch_path).is_file()
 
+        # P0-2: Archived certification file MUST reload cleanly with intact SHA256 & replay verdict!
+        reloaded = load_endurance_certification_receipt(
+            Path(ing_ok.receipt_path), enforce_privacy=True
+        )
+        assert reloaded.certification_sha256 == loaded.certification_sha256
+        assert reloaded.verdict.series_verdicts["tool_use"].phase_deltas == [
+            {"phase": "phase4_delayed_resume", "regressed": False}
+        ]
+        replayed = adjudicate_endurance_certification(
+            reloaded,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            admission_policy=trusted_pol,
+        )
+        assert replayed.status == EvalithVerdictStatus.ACCEPTED
+
+        # P0-1: Same certificate CANNOT promote a DIFFERENT patch (BLOCK_V=64 -> 128)!
+        diff_patch = _SAMPLE_ZSTEP_PATCH.replace(b"+BLOCK_V = 32", b"+BLOCK_V = 128")
+        ing_diff_patch = ingest_endurance_certification_into_archive(
+            archive,
+            loaded,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            admission_policy=trusted_pol,
+            expected_candidate_version="v1.6.5",
+            evidence_root=tmp_path / "ev_diff_patch",
+            candidate_id="cand-diff-patch",
+            patch_bytes=diff_patch,
+            auto_sync_engines=False,
+        )
+        assert ing_diff_patch.verdict.status == EvalithVerdictStatus.REJECTED
+        assert ing_diff_patch.archive_status == CandidateStatus.VERIFY_REJECTED.value
+        assert ing_diff_patch.zstep_patch_path == ""
+
+        # P0-1: Patchless observation run archived without deployable patch promotion -> INCONCLUSIVE!
+        ing_patchless = ingest_endurance_certification_into_archive(
+            archive,
+            loaded,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            admission_policy=trusted_pol,
+            expected_candidate_version="v1.6.5",
+            evidence_root=tmp_path / "ev_patchless",
+            candidate_id="cand-patchless",
+            patch_bytes=b"",
+            auto_sync_engines=False,
+        )
+        assert ing_patchless.verdict.status == EvalithVerdictStatus.INCONCLUSIVE
+        assert ing_patchless.archive_status == CandidateStatus.VERIFY_REJECTED.value
+        assert ing_patchless.zstep_patch_path == ""
+
+        # Version mismatch -> REJECTED
         ing_mismatch = ingest_endurance_certification_into_archive(
             archive,
             loaded,
             approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            admission_policy=trusted_pol,
             expected_candidate_version="v-different",
             evidence_root=tmp_path / "ev_bad",
+            candidate_id="cand-ver-mismatch",
             patch_bytes=_SAMPLE_ZSTEP_PATCH,
             auto_sync_engines=False,
         )
         assert ing_mismatch.verdict.status == EvalithVerdictStatus.REJECTED
         assert ing_mismatch.archive_status == CandidateStatus.VERIFY_REJECTED.value
         assert ing_mismatch.zstep_patch_path == ""
+
+
+def test_certification_missing_patch_identity_and_lossless_roundtrip_with_extra_evalith_fields(
+    tmp_path: Path,
+) -> None:
+    """P0-1 & P0-2: Missing signed patch_sha256 -> INCONCLUSIVE; Evalith extra fields round-trip."""
+    import hashlib
+    import json
+
+    policy = {
+        "min_ab_ba_pairs": 2,
+        "require_ab_ba_order": True,
+        "verify_execution_order": True,
+        "require_serial_global_schedule": True,
+    }
+    policy_sha = hashlib.sha256(
+        json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    # Construct raw Evalith-style JSON containing ALL extra Evalith fields & NO patch_sha256
+    raw_payload: dict[str, object] = {
+        "schema_version": "evalith.endurance_certification.v1",
+        "evalith_version": "0.4.0",
+        "created_at_utc": "2026-12-16T10:00:00+00:00",
+        "receipt_kind": "certification",
+        "status": "ACCEPTED",
+        "certification_eligible": True,
+        "policy_sha256": policy_sha,
+        "candidate_fingerprint": {
+            "engine": "zstep",
+            "version": "v1.6.5",
+            "model": "DeepSeek-V4.1-Flash",
+            "hardware": "sm120-rtx6000d",
+            "tp_size": 8,
+            "extra_flags": {},
+        },
+        "incumbent_fingerprint": {
+            "engine": "zstep",
+            "version": "v1.6.4",
+            "model": "DeepSeek-V4.1-Flash",
+            "hardware": "sm120-rtx6000d",
+            "tp_size": 8,
+            "extra_flags": {},
+        },
+        "ab_ba_evidence": [
+            {
+                "order": "AB",
+                "candidate_run_id": "c1",
+                "candidate_content_sha256": "a" * 32,
+                "candidate_integrity_sha256": "1" * 32,
+                "candidate_started_epoch_s": 20.0,
+                "candidate_finished_epoch_s": 30.0,
+                "incumbent_run_id": "i1",
+                "incumbent_content_sha256": "b" * 32,
+                "incumbent_integrity_sha256": "2" * 32,
+                "incumbent_started_epoch_s": 10.0,
+                "incumbent_finished_epoch_s": 19.0,
+                "workload_id": "wl-1",
+                "schedule_sha256": "s" * 16,
+            },
+            {
+                "order": "BA",
+                "candidate_run_id": "c2",
+                "candidate_content_sha256": "c" * 32,
+                "candidate_integrity_sha256": "3" * 32,
+                "candidate_started_epoch_s": 40.0,
+                "candidate_finished_epoch_s": 50.0,
+                "incumbent_run_id": "i2",
+                "incumbent_content_sha256": "d" * 32,
+                "incumbent_integrity_sha256": "4" * 32,
+                "incumbent_started_epoch_s": 51.0,
+                "incumbent_finished_epoch_s": 60.0,
+                "workload_id": "wl-2",
+                "schedule_sha256": "t" * 16,
+            },
+        ],
+        "verdict": {
+            "schema_version": "evalith.endurance_verdict.v1",
+            "status": "ACCEPTED",
+            "policy": policy,
+            "series_verdicts": {
+                "tool_use": {
+                    "series": "tool_use",
+                    "status": "ACCEPTED",
+                    "diagnostic_blocked": False,
+                    "pair_count": 2,
+                    "orders_observed": ["AB", "BA"],
+                    "cold_ttft": {"candidate_p50": 295.0, "incumbent_p50": 300.0},
+                    "warm_ttft": {"candidate_p50": 55.0, "incumbent_p50": 80.0},
+                    "tpot_p95_delta_pct": -1.5,
+                    "task_completion_p95_delta_pct": -3.2,
+                    "goodput_delta_pct": 11.0,
+                    "cold_faster_warm_tail_worse": False,
+                    "phase_deltas": [
+                        {"phase": "phase2_interleaved_long", "regressed": False},
+                        {"phase": "phase4_delayed_resume", "regressed": False},
+                    ],
+                    "gate_or_resource_failures": [],
+                    "regression_reasons": [],
+                    "compatibility_issues": [],
+                    "insufficiency_issues": [],
+                    "reasons": [],
+                    "future_evalith_extension_field": {"preserved": True},
+                }
+            },
+            "reasons": [],
+        },
+    }
+    hashable = dict(raw_payload)
+    hashable.pop("created_at_utc", None)
+    raw_payload["certification_sha256"] = hashlib.sha256(
+        json.dumps(hashable, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    orig_path = tmp_path / "orig_evalith_cert.json"
+    orig_path.write_text(json.dumps(raw_payload, indent=2) + "\n", encoding="utf-8")
+
+    # P0-2: Load -> model_dump_json() roundtrip -> reload MUST preserve exact digest & all fields!
+    loaded = load_endurance_certification_receipt(orig_path, enforce_privacy=True)
+    roundtrip_path = tmp_path / "roundtrip_cert.json"
+    roundtrip_path.write_text(loaded.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    reloaded = load_endurance_certification_receipt(roundtrip_path, enforce_privacy=True)
+    assert reloaded.certification_sha256 == loaded.certification_sha256
+    sv = reloaded.verdict.series_verdicts["tool_use"]
+    assert sv.cold_ttft == {"candidate_p50": 295.0, "incumbent_p50": 300.0}
+    assert sv.warm_ttft == {"candidate_p50": 55.0, "incumbent_p50": 80.0}
+    assert sv.tpot_p95_delta_pct == -1.5
+    assert sv.task_completion_p95_delta_pct == -3.2
+    assert len(sv.phase_deltas) == 2
+
+    # P0-1: Certificate WITHOUT signed patch_sha256 MUST return INCONCLUSIVE when promoting patch!
+    trusted_pol = TrustedAdmissionPolicy(approved_policy_sha256=policy_sha)
+    with ZStepArchive(tmp_path / "no_patch_id_archive.sqlite") as archive:
+        ing = ingest_endurance_certification_into_archive(
+            archive,
+            loaded,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+            admission_policy=trusted_pol,
+            expected_candidate_version="v1.6.5",
+            evidence_root=tmp_path / "ev_no_patch_id",
+            patch_bytes=_SAMPLE_ZSTEP_PATCH,
+            auto_sync_engines=False,
+        )
+        assert ing.verdict.status == EvalithVerdictStatus.INCONCLUSIVE
+        assert ing.archive_status == CandidateStatus.VERIFY_REJECTED.value
+        assert ing.zstep_patch_path == ""
+
+        # P0-2: Even on INCONCLUSIVE archive record, persisted certification JSON reloads cleanly!
+        reloaded_archived = load_endurance_certification_receipt(
+            Path(ing.receipt_path), enforce_privacy=True
+        )
+        assert reloaded_archived.certification_sha256 == loaded.certification_sha256
