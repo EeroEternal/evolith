@@ -446,6 +446,17 @@ def test_single_measurement_pair_cannot_promote_and_certification_receipt_works(
     )
     assert v_ok.status == EvalithVerdictStatus.ACCEPTED
 
+    modified = loaded.model_copy(deep=True)
+    assert modified.candidate_fingerprint is not None
+    modified.candidate_fingerprint.extra_flags["patch_sha256"] = "f" * 64
+    changed = adjudicate_endurance_certification(
+        modified,
+        approved_incumbent=ApprovedIncumbent(engine="zstep", version="v1.6.4"),
+        admission_policy=trusted_pol,
+    )
+    assert changed.status == EvalithVerdictStatus.INCONCLUSIVE
+    assert "certification changed after loading" in changed.reasons
+
     # P2-1: Missing approved_policy_sha256 under default TrustedAdmissionPolicy -> INCONCLUSIVE!
     v_missing_pol = adjudicate_endurance_certification(
         loaded,

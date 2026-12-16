@@ -829,6 +829,14 @@ def verify_endurance_certification_evidence(
         )
     if not cert.certification_sha256:
         errors.append("missing certification_sha256")
+    else:
+        payload = json.loads(cert.canonical_json())
+        if cert.certification_sha256 != _compute_endurance_certification_sha256(payload):
+            errors.append("certification digest mismatch at adjudication")
+        # Loaded receipts preserve the producer's JSON, including absent optional fields.
+        snapshot = EvalithEnduranceCertificationV1.model_validate(payload)
+        if snapshot.model_dump(mode="json") != cert.model_dump(mode="json"):
+            errors.append("certification changed after loading")
 
     pol_min_pairs = int(cert.verdict.policy.get("min_ab_ba_pairs", pol.min_ab_ba_pairs) or 0)
     req_pairs = max(pol.min_ab_ba_pairs, pol_min_pairs)
@@ -889,6 +897,10 @@ def verify_endurance_certification_evidence(
     if not cert.verdict.series_verdicts:
         errors.append("no series_verdicts present")
     for sname, sv in cert.verdict.series_verdicts.items():
+        if sv.status != EvalithVerdictStatus.ACCEPTED or sv.series != sname:
+            errors.append(f"series {sname} has inconsistent status or identity")
+        if sv.pair_count != len(cert.ab_ba_evidence):
+            errors.append(f"series {sname} pair count differs from evidence")
         if sv.diagnostic_blocked:
             errors.append(f"series {sname} marked diagnostic_blocked")
         if sv.cold_faster_warm_tail_worse:
