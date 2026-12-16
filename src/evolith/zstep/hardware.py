@@ -872,6 +872,66 @@ def infer_ascend_hardware_profile_from_probe(
     )
 
 
+def _parse_dcu_interconnect_from_topo(
+    hy_smi_topo_output: str,
+    expected_hcu_ids: list[int],
+) -> Literal["hsw_all2all", "pcie_sys", "unknown"]:
+    """Strictly parse the N x N `hy-smi --showtopo` connectivity matrix.
+
+    Returns `"hsw_all2all"` only when all `N` expected devices appear with complete
+    `N`-column rows and every off-diagonal device pair (`N * (N - 1)` links) is HSW.
+    Empty or incomplete topology output fails stop as `"unknown"`; complete matrices
+    with any non-HSW off-diagonal link (including HSW+SYS islands) return `"pcie_sys"`.
+    """
+    import re
+
+    topo_clean = hy_smi_topo_output.strip()
+    if not topo_clean:
+        return "unknown"
+
+    unique_ids = sorted(set(expected_hcu_ids))
+    n = len(unique_ids)
+    if n <= 1:
+        return "pcie_sys"
+
+    # Parse matrix rows like `HCU[0]  None  HSW  HSW ...` or `HCU0  X  HSW  HSW ...`,
+    # ignoring header rows (`HCU0  HCU1  HCU2 ...`) and non-matrix legend lines.
+    row_links: dict[int, list[str]] = {}
+    for raw_line in topo_clean.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_row = re.match(r"^(?:HCU|DCU|GPU)\[?(\d+)\]?\s+(.+)$", line, flags=re.IGNORECASE)
+        if not m_row:
+            continue
+        row_id = int(m_row.group(1))
+        tokens = m_row.group(2).split()
+        # Skip header line whose cells are device labels (`HCU1`, `HCU[1]`, etc.).
+        if tokens and re.fullmatch(r"(?:HCU|DCU|GPU)\[?\d+\]?", tokens[0], flags=re.IGNORECASE):
+            continue
+        if len(tokens) < n:
+            return "unknown"
+        # Take the first N device-link columns (ignore any trailing NUMA/CPU affinity columns).
+        row_links[row_id] = [tok.upper() for tok in tokens[:n]]
+
+    if any(dev_id not in row_links for dev_id in unique_ids):
+        return "unknown"
+
+    off_diag_links: list[str] = []
+    for row_idx, dev_id in enumerate(unique_ids):
+        cells = row_links[dev_id]
+        for col_idx, link in enumerate(cells):
+            if col_idx == row_idx:
+                continue
+            off_diag_links.append(link)
+
+    if len(off_diag_links) != n * (n - 1):
+        return "unknown"
+    if all(re.fullmatch(r"HSW\d*", link) is not None for link in off_diag_links):
+        return "hsw_all2all"
+    return "pcie_sys"
+
+
 def infer_dcu_hardware_profile_from_probe(
     hy_smi_output: str,
     *,
@@ -907,13 +967,7 @@ def infer_dcu_hardware_profile_from_probe(
     world_size = len(set(hcu_ids))
     eff_dp = dp_size if (dp_size >= 1 and world_size % dp_size == 0) else 1
     tp_size = world_size // eff_dp
-    topo_clean = hy_smi_topo_output.strip()
-    if not topo_clean:
-        interconnect: Literal["hsw_all2all", "pcie_sys", "unknown"] = "unknown"
-    elif "HSW" in topo_clean:
-        interconnect = "hsw_all2all"
-    else:
-        interconnect = "pcie_sys"
+    interconnect = _parse_dcu_interconnect_from_topo(hy_smi_topo_output, hcu_ids)
     topo_tag = f"dp{eff_dp}tp{tp_size}" if eff_dp > 1 else f"tp{tp_size}"
 
     return ZStepDeploymentProfile(

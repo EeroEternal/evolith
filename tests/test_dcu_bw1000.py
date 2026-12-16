@@ -113,11 +113,20 @@ def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -
     sample_mem = "\n".join(
         f"HCU[{i}] : vram Total Memory (MiB): 65520" for i in range(8)
     )
-    sample_topo = "HCU[0]    None      HSW       HSW       HSW"
+    full_hsw_topo = "\n".join(
+        [
+            "          " + "  ".join(f"HCU[{j}]" for j in range(8)),
+            *[
+                f"HCU[{i}]    "
+                + "  ".join("None" if i == j else "HSW" for j in range(8))
+                for i in range(8)
+            ],
+        ]
+    )
     prof = infer_dcu_hardware_profile_from_probe(
         sample_hy_smi,
         hy_smi_mem_output=sample_mem,
-        hy_smi_topo_output=sample_topo,
+        hy_smi_topo_output=full_hsw_topo,
     )
     assert prof.profile_id == "bw1000-8xhcu-tp8"
     assert prof.gpu_arch == "gfx936"
@@ -133,10 +142,38 @@ def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -
     )
     assert prof_unknown.interconnect == "unknown"
 
+    # Fail-stop: single-row / truncated topology matrix for an 8-HCU host must be unknown.
+    prof_truncated = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output="HCU[0]    None  HSW  HSW  HSW  HSW  HSW  HSW  HSW",
+    )
+    assert prof_truncated.interconnect == "unknown"
+
+    # Fail-stop: mixed HSW + SYS topology (two 4-HCU HSW islands over SYS) is NOT hsw_all2all.
+    mixed_hsw_sys_topo = "\n".join(
+        f"HCU[{i}]    "
+        + "  ".join(
+            "None" if i == j else ("HSW" if (i // 4) == (j // 4) else "SYS")
+            for j in range(8)
+        )
+        for i in range(8)
+    )
+    prof_mixed = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output=mixed_hsw_sys_topo,
+    )
+    assert prof_mixed.interconnect == "pcie_sys"
+
+    full_sys_topo = "\n".join(
+        f"HCU[{i}]    " + "  ".join("None" if i == j else "SYS" for j in range(8))
+        for i in range(8)
+    )
     prof_pcie = infer_dcu_hardware_profile_from_probe(
         sample_hy_smi,
         hy_smi_mem_output=sample_mem,
-        hy_smi_topo_output="HCU[0]    None      SYS       SYS",
+        hy_smi_topo_output=full_sys_topo,
     )
     assert prof_pcie.interconnect == "pcie_sys"
 
