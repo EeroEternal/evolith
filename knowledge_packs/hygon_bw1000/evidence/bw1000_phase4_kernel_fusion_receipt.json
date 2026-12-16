@@ -1,0 +1,133 @@
+{
+  "schema_version": "evolith.bw1000_silicon_receipt.v1",
+  "phase": "phase4_kernel_fusion_and_topology_anchors",
+  "hardware": {
+    "accelerator": "Hygon DCU BW1000_H",
+    "gpu_arch": "gfx936",
+    "world_size": 8,
+    "numa_mapping": {"numa0": "HCU 0-3", "numa1": "HCU 4-7"},
+    "interconnect": "hsw_all2all",
+    "hbm_gib_per_device": 63.98,
+    "dtk_version": "26.10",
+    "pytorch_version": "2.11.0+hip7.2.26365"
+  },
+  "model": {
+    "id": "Qwen/Qwen4-35B-A3B",
+    "model_type": "qwen4_moe",
+    "precision": "bf16",
+    "mtp_tensors_in_checkpoint": 31
+  },
+  "gpu_correctness_regression": {
+    "suite": "worker/tests/phase3/test_dcu_qwen4_phase3_gpu.py",
+    "scenarios_passed": 7,
+    "scenarios_total": 7,
+    "status": "PASSED",
+    "duration_s": 79.53
+  },
+  "hipgraph_8gpu_decode_ms": {
+    "note": "All entries measure regular decode graphs (is_decode=True); M4_ctx512 is decode-bucket M=4, distinct from MTP-3 verify graph (is_decode=False, has_save_slots=True).",
+    "M1_ctx512": {"phase3_ms": 6.512, "phase4_ms": 5.982, "speedup": 1.089},
+    "M1_ctx2560": {"phase3_ms": 7.463, "phase4_ms": 6.643, "speedup": 1.123},
+    "M4_ctx512": {"phase3_ms": 9.537, "phase4_ms": 8.129, "speedup": 1.173},
+    "M8_ctx512": {"phase3_ms": 10.808, "phase4_ms": 8.934, "speedup": 1.210},
+    "M16_ctx512": {"phase3_ms": null, "phase4_ms": 10.474, "speedup": null},
+    "M32_ctx512": {"phase3_ms": 12.794, "phase4_ms": 11.704, "speedup": 1.093},
+    "M64_ctx512": {"phase3_ms": 15.229, "phase4_ms": 14.040, "speedup": 1.085}
+  },
+  "hipgraph_operator_microbench_ms": {
+    "router_topk8_shared_act_40x_single_wave64": {
+      "incumbent_ms": 0.550,
+      "phase4_ms": 0.379,
+      "speedup": 1.451,
+      "parity": "exact_incl_ties_and_padding"
+    },
+    "moe_experts_40x": {
+      "M1": {"u4_decode_ms": 0.493, "pipe_mmac_ms": 1.643},
+      "M4": {"u4_decode_ms": 1.065, "pipe_mmac_ms": 2.329},
+      "M8": {"u4_decode_ms": 1.995, "pipe_mmac_ms": 2.947},
+      "M16": {"u4_decode_ms": 3.684, "pipe_mmac_ms": 4.409},
+      "M32": {"u4_decode_ms": 7.013, "pipe_mmac_ms": 5.851},
+      "M64": {"u4_decode_ms": 13.584, "pipe_mmac_ms": 7.903},
+      "selected_crossover": "rows <= 16 when inter_local % 64 == 0"
+    },
+    "gdn_decode_30x": {
+      "M1": {"splitv_2x_ms": 0.331, "fused_ms": 0.940, "speedup": 2.84},
+      "M4": {"splitv_2x_ms": 0.339, "fused_ms": 0.943, "speedup": 2.78},
+      "M8": {"splitv_2x_ms": 0.350, "fused_ms": 0.943, "speedup": 2.69},
+      "M16": {"splitv_2x_ms": 0.430, "fused_ms": 0.958, "speedup": 2.23},
+      "M32": {"splitv_2x_ms": 0.609, "fused_ms": 1.145, "speedup": 1.88},
+      "M64": {"splitv_2x_ms": 1.115, "fused_ms": 1.388, "speedup": 1.24},
+      "selected_crossover": "num_active_rows <= 64"
+    },
+    "qsa_decode_sparse_10x_exp2f_hoisted": {
+      "M1_ctx512_s64": 0.355,
+      "M1_ctx2560_s32": 1.048,
+      "M1_ctx2560_s64": 0.784,
+      "M1_ctx8192_s64": 0.926,
+      "M1_ctx16384_s64": 1.171,
+      "M8_ctx512_s16": 0.524,
+      "M32_ctx512_s8": 1.046,
+      "M64_ctx512_s8": 1.620,
+      "M64_ctx2560_s8": 7.057
+    }
+  },
+  "rejected_negative_trials": [
+    {
+      "trial_id": "bw1000-phase4-hc-mix-multirow-mmac",
+      "hypothesis": "Fuse HC Mix down/up projections for M=2..64 via register-blocked multi-row GEMV or gfx936 MMAC 16x16x16 to beat hipblasLt + glue kernels inside HIPGraph.",
+      "outcome": "REJECTED_AND_PRUNED",
+      "hipgraph_80x_ms": {
+        "M2": {"incumbent_ms": 1.891, "hyb_lt_mmac_up_ms": 1.977, "multirow_gemv_ms": 2.326},
+        "M4": {"incumbent_ms": 2.045, "hyb_lt_mmac_up_ms": 2.051, "multirow_gemv_ms": 3.878},
+        "M8": {"incumbent_ms": 2.183, "hyb_lt_mmac_up_ms": 2.244, "multirow_gemv_ms": 4.973},
+        "M16": {"incumbent_ms": 2.291, "hyb_lt_mmac_up_ms": 2.515},
+        "M32": {"incumbent_ms": 2.527, "hyb_lt_mmac_up_ms": 2.656},
+        "M64": {"incumbent_ms": 2.717, "hyb_lt_mmac_up_ms": 2.877}
+      },
+      "root_cause": "Inside HIPGraph (no host launch floor), hipblasLt Split-K GEMM on [260,8192] and [8192,256] saturates 80 CUs: Hybrid hipblasLt+MMAC_up scored 0.91x-1.00x (1.977-2.877ms vs 1.891-2.717ms) while multi-row GEMV scored 0.44x-0.81x (2.326-4.973ms vs 1.891-2.183ms at M=2,4,8); pruned to preserve single fastest path."
+    }
+  ],
+  "e2e_http_2rep": {
+    "run_config": {
+      "max_prefill_chunk": 16384,
+      "num_kv_pages": 12288,
+      "max_seqs": 128,
+      "output_len": 128,
+      "repeats": 2,
+      "prompt_uniqueness": "unique_per_request"
+    },
+    "tp8_base": {
+      "in128_c1_o128": {"reps_tps": [146.44, 145.15], "mean_tps": 145.80, "med_ttft_ms": 108.55, "med_tpot_ms": 6.05, "med_itl_ms": 6.04, "p99_itl_ms": 6.87},
+      "in512_c1_o128": {"reps_tps": [135.65, 135.71], "mean_tps": 135.68, "med_ttft_ms": 171.64, "med_tpot_ms": 6.08, "med_itl_ms": 6.07, "p99_itl_ms": 6.76},
+      "in512_c4_o128": {"reps_tps": [347.44, 348.07], "mean_tps": 347.75, "med_ttft_ms": 400.02, "med_tpot_ms": 8.43, "med_itl_ms": 8.42, "p99_itl_ms": 10.02},
+      "in512_c8_o128": {"reps_tps": [612.80, 616.64], "mean_tps": 614.72, "med_ttft_ms": 463.40, "med_tpot_ms": 9.46, "med_itl_ms": 9.45, "p99_itl_ms": 12.98},
+      "in512_c16_o128": {"reps_tps": [1012.20, 1010.22], "mean_tps": 1011.21, "med_ttft_ms": 578.78, "med_tpot_ms": 11.37, "med_itl_ms": 11.34, "p99_itl_ms": 14.49},
+      "in512_c32_o128": {"reps_tps": [1631.47, 1628.86], "mean_tps": 1630.16, "med_ttft_ms": 867.67, "med_tpot_ms": 12.90, "med_itl_ms": 12.88, "p99_itl_ms": 18.11},
+      "in512_c64_o128": {"reps_tps": [2241.86, 2263.09], "mean_tps": 2252.48, "med_ttft_ms": 1402.83, "med_tpot_ms": 17.44, "med_itl_ms": 16.09, "p99_itl_ms": 25.93},
+      "in512_c128_o128": {"reps_tps": [2708.19, 2734.89], "mean_tps": 2721.54, "med_ttft_ms": 2512.96, "med_tpot_ms": 27.27, "med_itl_ms": 21.33, "p99_itl_ms": 677.39},
+      "in2560_c1_o64": {"reps_tps": [67.65, 67.50], "mean_tps": 67.58, "med_ttft_ms": 554.50, "med_tpot_ms": 6.23, "med_itl_ms": 6.21, "p99_itl_ms": 7.35}
+    },
+    "tp8_mtp3_cap8_apc": {
+      "in128_c1_o128": {"reps_tps": [207.45, 208.59], "mean_tps": 208.02, "med_ttft_ms": 109.60, "med_tpot_ms": 3.98, "med_itl_ms": 0.02, "p99_itl_ms": 40.53},
+      "in512_c1_o128": {"reps_tps": [183.53, 178.90], "mean_tps": 181.22, "med_ttft_ms": 177.45, "med_tpot_ms": 4.17, "med_itl_ms": 0.02, "p99_itl_ms": 19.50},
+      "in512_c4_o128": {"reps_tps": [380.36, 399.22], "mean_tps": 389.79, "med_ttft_ms": 435.28, "med_tpot_ms": 6.51, "med_itl_ms": 0.01, "p99_itl_ms": 30.39},
+      "in512_c8_o128": {"reps_tps": [722.38, 716.44], "mean_tps": 719.41, "med_ttft_ms": 512.65, "med_tpot_ms": 6.49, "med_itl_ms": 0.01, "p99_itl_ms": 29.74},
+      "in512_c16_o128": {"reps_tps": [993.52, 1000.57], "mean_tps": 997.05, "med_ttft_ms": 603.67, "med_tpot_ms": 11.39, "med_itl_ms": 11.38, "p99_itl_ms": 13.43},
+      "in512_c32_o128": {"reps_tps": [1512.27, 1505.54], "mean_tps": 1508.90, "med_ttft_ms": 769.23, "med_tpot_ms": 15.12, "med_itl_ms": 13.01, "p99_itl_ms": 17.00},
+      "in512_c64_o128": {"reps_tps": [2230.97, 2229.50], "mean_tps": 2230.23, "med_ttft_ms": 1627.99, "med_tpot_ms": 16.02, "med_itl_ms": 16.01, "p99_itl_ms": 24.81}
+    },
+    "tp8_mtp3_cap4": {
+      "in128_c1_o128": {"reps_tps": [201.34, 206.53], "mean_tps": 203.94, "med_ttft_ms": 108.47, "med_tpot_ms": 4.08, "med_itl_ms": 0.02, "p99_itl_ms": 40.29},
+      "in512_c1_o128": {"reps_tps": [183.21, 179.35], "mean_tps": 181.28, "med_ttft_ms": 175.46, "med_tpot_ms": 4.18, "med_itl_ms": 0.02, "p99_itl_ms": 25.40},
+      "in512_c4_o128": {"reps_tps": [416.16, 401.25], "mean_tps": 408.71, "med_ttft_ms": 437.73, "med_tpot_ms": 6.26, "med_itl_ms": 0.01, "p99_itl_ms": 25.28},
+      "in512_c8_o128": {"reps_tps": [604.37, 602.83], "mean_tps": 603.60, "med_ttft_ms": 482.25, "med_tpot_ms": 9.55, "med_itl_ms": 9.52, "p99_itl_ms": 11.68},
+      "in512_c64_o128": {"reps_tps": [2202.69, 2109.14], "mean_tps": 2155.91, "med_ttft_ms": 1596.99, "med_tpot_ms": 17.24, "med_itl_ms": 16.01, "p99_itl_ms": 37.43}
+    },
+    "tp4x2_numa_pinned": {
+      "in512_c32_o128": {"reps_tps": [1597.20, 1609.52], "mean_tps": 1603.36, "med_ttft_ms": 653.58, "med_tpot_ms": 14.93, "med_itl_ms": 14.98, "p99_itl_ms": 17.66},
+      "in512_c64_o128": {"reps_tps": [2415.61, 2362.60], "mean_tps": 2389.11, "med_ttft_ms": 969.94, "med_tpot_ms": 18.58, "med_itl_ms": 17.66, "p99_itl_ms": 24.22},
+      "in512_c128_o128": {"reps_tps": [3494.31, 3465.83], "mean_tps": 3480.07, "med_ttft_ms": 1950.61, "med_tpot_ms": 21.55, "med_itl_ms": 21.61, "p99_itl_ms": 31.21},
+      "in512_c256_o128": {"reps_tps": [4169.52, 4168.21], "mean_tps": 4168.86, "med_ttft_ms": 2110.22, "med_tpot_ms": 44.21, "med_itl_ms": 31.02, "p99_itl_ms": 660.84}
+    }
+  }
+}
