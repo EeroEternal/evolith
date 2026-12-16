@@ -283,11 +283,43 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
         "MMAC tile_id guard must catch k_phase seeded from atomicAdd tile_id even alongside valid eid swizzle"
     )
 
+    multiline_bad_kphase = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -2100,0 +2101,5 @@\n"
+        "+void dcu_qwen4_moe_fc2_mmac_ml(int eid, int tile_id, int k_steps) {\n"
+        "+  const int k_phase = (eid +\n"
+        "+      tile_id) % k_steps;\n"
+        "+}\n"
+    )
+    assert evaluate_guard_on_patch(mmac_guard, multiline_bad_kphase), (
+        "MMAC tile_id guard must catch multi-line k_phase assignment referencing tile_id"
+    )
+
+    multiline_bad_nblk = (
+        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "@@ -2100,0 +2101,7 @@\n"
+        "+void dcu_qwen4_moe_fc1_mmac_ml(int eid, int tile_id, int n_blocks) {\n"
+        "+  const int n_blk_idx =\n"
+        "+      (n_blocks > 1)\n"
+        "+          ? ((static_cast<int>(blockIdx.y) + tile_id) % n_blocks)\n"
+        "+          : 0;\n"
+        "+}\n"
+    )
+    assert evaluate_guard_on_patch(mmac_guard, multiline_bad_nblk), (
+        "MMAC tile_id guard must catch multi-line ternary n_blk_idx assignment referencing tile_id"
+    )
+
     good_mmac = (
         "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
         "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
-        "@@ -2100,0 +2101,6 @@\n"
-        "+void dcu_qwen4_moe_fc2_mmac_good(int eid, int tile_id) {\n"
+        "@@ -2100,0 +2101,10 @@\n"
+        "+void dcu_qwen4_moe_fc2_mmac_good(int eid, int tile_id, int n_blocks) {\n"
+        "+  const int n_blk_idx =\n"
+        "+      (n_blocks > 1)\n"
+        "+          ? ((static_cast<int>(blockIdx.y) + eid) % n_blocks)\n"
+        "+          : 0;\n"
         "+  const int base_idx = tile_id * 16;\n"
         "+  const int h_group = (blockIdx.y + eid * 3) & 7;\n"
         "+}\n"
@@ -585,7 +617,8 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert d_c256_tps.selected.policy.topology == "tp4x2"
     assert d_c256_tps.selected.predicted_output_tps == 4255.10
 
-    # Ratchet [BW1000-Receipt-03]: selector MUST fail-stop when receipt avg_in disagrees with scenario key.
+    # Ratchet [BW1000-Receipt-03]: selector MUST fail-stop when receipt avg_in disagrees with scenario key,
+    # including fractional rounding drift (511.75, 512.5) and per-request min/max token variance.
     bad_dir = tmp_path / "bad_receipts"
     bad_dir.mkdir()
     src_dir = REPO_ROOT / "knowledge_packs" / "hygon_bw1000" / "evidence"
@@ -595,12 +628,26 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
         "bw1000_phase3_timeline_apc_mtp.json",
     ):
         (bad_dir / fname).write_text((src_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
-    p5_mut = json.loads(
+    p5_orig = json.loads(
         (src_dir / "bw1000_phase5_swizzle_db_splitv_receipt.json").read_text(encoding="utf-8")
     )
-    p5_mut["e2e_http_2rep"]["tp8_base"]["in512_c1_o128"]["avg_in"] = 383.0
+    for bad_avg in (383.0, 511.75, 512.5):
+        p5_mut = json.loads(json.dumps(p5_orig))
+        p5_mut["e2e_http_2rep"]["tp8_base"]["in512_c1_o128"]["avg_in"] = bad_avg
+        (bad_dir / "bw1000_phase5_swizzle_db_splitv_receipt.json").write_text(
+            json.dumps(p5_mut), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="BW1000-Receipt-03"):
+            select_bw1000_serving_policy(
+                BW1000WorkloadProfile(target_concurrency=1, mean_input_tokens=512, mean_output_tokens=128),
+                receipts_dir=bad_dir,
+            )
+    # Average 512.0 hiding per-request variance (511..513) must also fail-stop
+    p5_var = json.loads(json.dumps(p5_orig))
+    p5_var["e2e_http_2rep"]["tp8_base"]["in512_c1_o128"]["min_input_tokens"] = 511
+    p5_var["e2e_http_2rep"]["tp8_base"]["in512_c1_o128"]["max_input_tokens"] = 513
     (bad_dir / "bw1000_phase5_swizzle_db_splitv_receipt.json").write_text(
-        json.dumps(p5_mut), encoding="utf-8"
+        json.dumps(p5_var), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="BW1000-Receipt-03"):
         select_bw1000_serving_policy(

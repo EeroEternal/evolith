@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -345,17 +346,39 @@ def _build_receipt_index(
                     "| Phase-5 receipts require tokenizer-verified prompt lengths "
                     "| Fix: record avg_in matching the scenario input token count."
                 )
-            measured_in = int(round(float(row["avg_in"])))
-            if measured_in != in_tok:
+            measured_in = float(row["avg_in"])
+            if not math.isfinite(measured_in) or measured_in != float(in_tok):
                 raise ValueError(
                     f"[BW1000-Receipt-03] Prompt-length mismatch on {tier_name}.{sc_key}: "
-                    f"avg_in={row['avg_in']} != nominal in_tok={in_tok} "
-                    "| prevents binding mismatched prompt lengths as MEASURED "
-                    "| Fix: re-measure with exact tokenizer-calibrated prompts or bind to measured_in."
+                    f"avg_in={row['avg_in']!r} != exact in_tok={in_tok} "
+                    "| prevents binding rounded or mismatched prompt lengths as MEASURED "
+                    "| Fix: re-measure with exact tokenizer-calibrated prompts."
                 )
+            for bound_key, expected_val in (
+                ("min_input_tokens", in_tok),
+                ("max_input_tokens", in_tok),
+                ("min_output_tokens", out_tok),
+                ("max_output_tokens", out_tok),
+            ):
+                if bound_key in row:
+                    bound_val = float(row[bound_key])
+                    if not math.isfinite(bound_val) or bound_val != float(expected_val):
+                        raise ValueError(
+                            f"[BW1000-Receipt-03] Per-request token bound mismatch on "
+                            f"{tier_name}.{sc_key}: {bound_key}={row[bound_key]!r} != {expected_val} "
+                            "| average length alone cannot hide per-request token variance "
+                            "| Fix: ensure every request matches target token count."
+                        )
+            if "completed_requests" in row:
+                comp_reqs = int(row["completed_requests"])
+                if comp_reqs < conc:
+                    raise ValueError(
+                        f"[BW1000-Receipt-03] Incomplete request cohort on {tier_name}.{sc_key}: "
+                        f"completed_requests={comp_reqs} < conc={conc}"
+                    )
             _add_point(
-                (topo, spec, cap, apc_on, measured_in, out_tok),
-                f"{cohort_prefix}_in{measured_in}_o{out_tok}",
+                (topo, spec, cap, apc_on, in_tok, out_tok),
+                f"{cohort_prefix}_in{in_tok}_o{out_tok}",
                 conc,
                 row,
             )
@@ -380,14 +403,18 @@ def _build_receipt_index(
     cold_c1 = apc_2560["cold_c1"]
     warm_a = apc_2560["warm_c1_a"]
     warm_b = apc_2560["warm_c1_b"]
-    apc_measured_in = int(round(float(cold_c1["avg_in"])))
+    cold_avg = float(cold_c1["avg_in"])
+    warm_a_avg = float(warm_a["avg_in"])
+    warm_b_avg = float(warm_b["avg_in"])
     if (
-        int(round(float(warm_a["avg_in"]))) != apc_measured_in
-        or int(round(float(warm_b["avg_in"]))) != apc_measured_in
+        not (math.isfinite(cold_avg) and cold_avg.is_integer())
+        or warm_a_avg != cold_avg
+        or warm_b_avg != cold_avg
     ):
         raise ValueError(
-            "[BW1000-Receipt-02] Inconsistent avg_in across apc_in2560_o64 cold/warm entries"
+            "[BW1000-Receipt-02] Inconsistent or non-integer avg_in across apc_in2560_o64 cold/warm entries"
         )
+    apc_measured_in = int(cold_avg)
     cold_row = {
         "mean_tps": float(cold_c1["output_tps"]),
         "med_tpot_ms": float(cold_c1["med_tpot_ms"]),

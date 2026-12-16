@@ -178,8 +178,8 @@
         "worker/zstep_worker/kernels_dcu/csrc/**/*.hip"
       ],
       "scope": "added_lines",
-      "matcher_kind": "stripped_regex",
-      "forbidden_pattern": "\\b(?:k_phase|h_group|n_blk(?:_idx)?)\\s*=\\s*[^\\n;]*\\btile_id\\b",
+      "matcher_kind": "stripped_block_regex",
+      "forbidden_pattern": "\\b(?:k_phase|h_group|n_blk(?:_idx)?)\\s*=[^;{}]{0,256}\\btile_id\\b",
       "unless_accompanied_by": null,
       "hotpath_fn_prefixes": [
         "dcu_qwen4_moe_"
