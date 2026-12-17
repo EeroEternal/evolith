@@ -27,9 +27,10 @@ boundaries strictly explicit (`AGENTS.md`):
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -504,4 +505,317 @@ def verify_tensorlean_proof_bundle(
         ring0_math_sha256=ring0_sha,
         lake_invoked=False,
         violations=(),
+    )
+
+
+class ConditionScaledErrorReport(BaseModel):
+    """Lachesis/Higham condition-number-aware weighted-sum error evaluation (`[Evolith-TL-04]`).
+
+    Bounds `|cand - exact| <= eps * A + delta * M + subnormal_floor`, where `A = sum_j |w_j * v_j|`
+    is the un-cancelled magnitude sum and `M = max_j |v_j|` is peak operand magnitude (`DETAILS.md`
+    `errorO`, `SealKV/Theorem.lean`). Avoids false rejections when signed terms cancel (`A >> |O|`)
+    while enforcing tight unit-roundoff bounds on un-cancelled outputs.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    passed: bool
+    candidate_value: float
+    exact_value: float
+    abs_error: float
+    magnitude_sum: float
+    max_term_magnitude: float
+    condition_number: float
+    allowed_bound: float
+    bound_utilization: float
+    naive_rel_error_vs_output: float
+    diagnostic: str | None = None
+
+
+def evaluate_condition_scaled_error_bound(
+    candidate_value: float,
+    weights: Sequence[float],
+    values: Sequence[float],
+    *,
+    eps_rel_mag: float | None = None,
+    delta_max_val: float = 0.0,
+    subnormal_floor: float = 2.0**-25,
+    spec_tol: TensorLeanToleranceSpec | None = None,
+    context_label: str = "weighted_reduction",
+) -> ConditionScaledErrorReport:
+    """Evaluate `candidate_value` against exact `sum_j w_j * v_j` using condition-scaled bounds."""
+    if len(weights) != len(values):
+        raise ValueError(
+            f"weights length ({len(weights)}) != values length ({len(values)})"
+        )
+    exact_val = math.fsum(float(w) * float(v) for w, v in zip(weights, values, strict=True))
+    mag_sum = math.fsum(abs(float(w) * float(v)) for w, v in zip(weights, values, strict=True))
+    max_term = max((abs(float(v)) for v in values), default=0.0)
+
+    if eps_rel_mag is not None:
+        eff_eps = float(eps_rel_mag)
+    elif spec_tol is not None:
+        eff_out = spec_tol.output_dtype or spec_tol.dtype
+        u_out = _UNIT_ROUNDOFF[eff_out]
+        u_acc = _UNIT_ROUNDOFF[spec_tol.accumulate_dtype]
+        eff_eps = 3.0 * u_out + higham_gamma(max(len(values), spec_tol.reduction_depth), u_acc)
+    else:
+        eff_eps = 3.0 * _UNIT_ROUNDOFF["fp16"] + higham_gamma(max(1, len(values)), _UNIT_ROUNDOFF["fp32"])
+
+    allowed = eff_eps * mag_sum + float(delta_max_val) * max_term + float(subnormal_floor)
+    denom_out = max(abs(exact_val), 1e-30)
+    cond_num = mag_sum / denom_out if mag_sum > 0.0 else 1.0
+
+    if not math.isfinite(candidate_value):
+        return ConditionScaledErrorReport(
+            passed=False,
+            candidate_value=candidate_value,
+            exact_value=exact_val,
+            abs_error=math.inf,
+            magnitude_sum=mag_sum,
+            max_term_magnitude=max_term,
+            condition_number=cond_num,
+            allowed_bound=allowed,
+            bound_utilization=math.inf,
+            naive_rel_error_vs_output=math.inf,
+            diagnostic=(
+                f"[Evolith-TL-04] `{context_label}` emitted non-finite output `{candidate_value}` "
+                f"(exact={exact_val:.6g}, A={mag_sum:.6g}) "
+                "| non-finite NaN/Inf output violates Ring-0 numerical finiteness contract "
+                "| Fix: guard `-inf` masked tiles and accumulate reductions in FP32."
+            ),
+        )
+
+    abs_err = abs(float(candidate_value) - exact_val)
+    naive_rel = abs_err / denom_out
+    util = abs_err / allowed if allowed > 0.0 else (0.0 if abs_err == 0.0 else math.inf)
+    if abs_err > allowed:
+        return ConditionScaledErrorReport(
+            passed=False,
+            candidate_value=float(candidate_value),
+            exact_value=exact_val,
+            abs_error=abs_err,
+            magnitude_sum=mag_sum,
+            max_term_magnitude=max_term,
+            condition_number=cond_num,
+            allowed_bound=allowed,
+            bound_utilization=util,
+            naive_rel_error_vs_output=naive_rel,
+            diagnostic=(
+                f"[Evolith-TL-04] `{context_label}` error |cand - exact| = {abs_err:.6g} exceeds "
+                f"condition-scaled bound {allowed:.6g} (utilization={util:.2f}x, A={mag_sum:.6g}, "
+                f"M={max_term:.6g}, cond={cond_num:.2f}) "
+                "| kernel roundoff/truncation exceeds legal IEEE/TensorCore accumulation envelope "
+                "| Fix: accumulate inner products and online rescaling in FP32 before final output cast."
+            ),
+        )
+
+    return ConditionScaledErrorReport(
+        passed=True,
+        candidate_value=float(candidate_value),
+        exact_value=exact_val,
+        abs_error=abs_err,
+        magnitude_sum=mag_sum,
+        max_term_magnitude=max_term,
+        condition_number=cond_num,
+        allowed_bound=allowed,
+        bound_utilization=util,
+        naive_rel_error_vs_output=naive_rel,
+        diagnostic=None,
+    )
+
+
+class FactoredMoeRouterReport(BaseModel):
+    """Two-stage factored grouped Top-K MoE router verification receipt (`[Evolith-TL-05]`).
+
+    Models `Lachesis/Proofs/Router/Theorem.lean` (`FlashInfer` DeepSeek-V3/V4 256-expert router):
+    1. `scores_within_approx_envelope`: each computed sigmoid/biased score lies within PTX
+       `tanh.approx.f32` (`2^-11`) + BF16/FP32 bias rounding tolerance of the input logits.
+    2. `ranking_exact_given_scores`: conditioned on the biased scores the kernel actually
+       computed, the selected top-`K` experts from the top-`K_g` groups are 100% exact,
+       distinct, sorted descending, and tie-broken deterministically to smaller index (`+0 > -0`).
+    3. `weights_within_div_approx_envelope`: optional normalized weights lie within PTX
+       `div.approx.f32` (`2-ULP`) + BF16 output rounding envelope.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    passed: bool
+    scores_within_approx_envelope: bool
+    ranking_exact_given_scores: bool
+    weights_within_div_approx_envelope: bool
+    expected_winning_groups: tuple[int, ...] = ()
+    expected_expert_ids: tuple[int, ...] = ()
+    actual_expert_ids: tuple[int, ...] = ()
+    max_sigmoid_envelope_excess: float = 0.0
+    max_weight_error: float = 0.0
+    violations: tuple[str, ...] = ()
+
+
+def _ieee_score_rank_key(score: float, index: int) -> tuple[float, int, int]:
+    """Lachesis `Ahead` total order: higher score first, `+0.0` ahead of `-0.0`, smaller index on ties."""
+    zero_sign_rank = (1 if math.copysign(1.0, score) > 0.0 else 0) if score == 0.0 else 1
+    return (score, zero_sign_rank, -index)
+
+
+def verify_factored_moe_router_contract(
+    *,
+    logits: Sequence[float],
+    computed_sigmoids: Sequence[float],
+    computed_biased_scores: Sequence[float],
+    selected_expert_ids: Sequence[int],
+    biases: Sequence[float] | None = None,
+    num_groups: int = 8,
+    topk_groups: int = 4,
+    topk_experts: int = 8,
+    group_top_m: int = 2,
+    selected_weights: Sequence[float] | None = None,
+    routed_scaling_factor: float = 1.0,
+    norm_eps: float = 1e-20,
+    tanh_approx_rel_bound: float = 2.0**-11,
+    bias_dtype: Literal["bf16", "fp32"] = "bf16",
+    weight_dtype: Literal["bf16", "fp32"] = "bf16",
+) -> FactoredMoeRouterReport:
+    """Verify a grouped Top-K MoE router via Lachesis's two-stage factored specification."""
+    num_experts = len(logits)
+    violations: list[str] = []
+    if num_experts == 0 or (num_experts % num_groups) != 0:
+        raise ValueError(
+            f"num_experts ({num_experts}) must be positive and divisible by num_groups ({num_groups})"
+        )
+    if len(computed_sigmoids) != num_experts or len(computed_biased_scores) != num_experts:
+        raise ValueError("computed_sigmoids and computed_biased_scores must match len(logits)")
+    if biases is not None and len(biases) != num_experts:
+        raise ValueError("biases must match len(logits)")
+    if not (1 <= topk_groups <= num_groups):
+        raise ValueError(f"topk_groups ({topk_groups}) must lie in [1, {num_groups}]")
+    experts_per_group = num_experts // num_groups
+    if not (1 <= group_top_m <= experts_per_group):
+        raise ValueError(f"group_top_m ({group_top_m}) must lie in [1, {experts_per_group}]")
+    if not (1 <= topk_experts <= topk_groups * experts_per_group):
+        raise ValueError("topk_experts exceeds eligible experts in topk_groups")
+
+    # Stage 1: Verify `v = fma(tanh.approx(0.5 * x), 0.5, 0.5)` and `s = v + bias` envelope:
+    u_f32 = _UNIT_ROUNDOFF["fp32"]
+    u_bias = _UNIT_ROUNDOFF[bias_dtype]
+    scores_ok = True
+    max_sig_excess = 0.0
+    for idx in range(num_experts):
+        x = float(logits[idx])
+        v = float(computed_sigmoids[idx])
+        s = float(computed_biased_scores[idx])
+        b = float(biases[idx]) if biases is not None else 0.0
+        if not (math.isfinite(x) and math.isfinite(v) and math.isfinite(s) and math.isfinite(b)):
+            scores_ok = False
+            violations.append(
+                f"[Evolith-TL-05] Expert {idx} produced non-finite router intermediate "
+                f"(logit={x}, sigmoid={v}, score={s}) "
+                "| non-finite scores break grouped top-K ranking premises (`Result.ranking`) "
+                "| Fix: clamp/guard non-finite router logits before `tanh.approx` / `fma`."
+            )
+            break
+
+        t_exact = math.tanh(0.5 * x)
+        sig_exact = 0.5 * t_exact + 0.5
+        # `tanh.approx.f32` allows `2^-11` relative error on `tanh`, scaled by 0.5 in `fma(t, 0.5, 0.5)`,
+        # plus FTZ/FP32 FMA rounding floor:
+        sig_tol = 0.5 * tanh_approx_rel_bound * max(abs(t_exact), 1.0) + 8.0 * u_f32
+        sig_err = abs(v - sig_exact)
+        if sig_err > sig_tol:
+            scores_ok = False
+            max_sig_excess = max(max_sig_excess, sig_err - sig_tol)
+
+        bias_tol = u_bias * abs(b) + 2.0 * u_f32 * (abs(v) + abs(b) + 1.0) + 2.0**-125
+        if abs(s - (v + b)) > bias_tol:
+            scores_ok = False
+            max_sig_excess = max(max_sig_excess, abs(s - (v + b)) - bias_tol)
+
+    if not scores_ok and not violations:
+        violations.append(
+            f"[Evolith-TL-05] Router score computation exceeded PTX `tanh.approx`/`fma` envelope "
+            f"(max excess={max_sig_excess:.6g}) "
+            "| computed sigmoid or biased score drifted outside legal PTX ISA `2^-11` approximation bound "
+            "| Fix: compute `v = fma.rn.f32(tanh.approx.f32(0.5 * x), 0.5, 0.5)` and `s = add.rn.f32(v, bias)` in FP32."
+        )
+
+    # Stage 2: Exact combinatorial ranking conditioned on `computed_biased_scores`:
+    group_sums: list[float] = []
+    for g in range(num_groups):
+        g_start = g * experts_per_group
+        g_experts = list(range(g_start, g_start + experts_per_group))
+        g_experts.sort(
+            key=lambda e: _ieee_score_rank_key(float(computed_biased_scores[e]), e),
+            reverse=True,
+        )
+        top_m_sum = sum(float(computed_biased_scores[e]) for e in g_experts[:group_top_m])
+        group_sums.append(top_m_sum)
+
+    ranked_groups = sorted(
+        range(num_groups),
+        key=lambda g: _ieee_score_rank_key(group_sums[g], g),
+        reverse=True,
+    )
+    winning_groups = tuple(ranked_groups[:topk_groups])
+    winning_group_set = set(winning_groups)
+
+    eligible_experts = [
+        e for e in range(num_experts) if (e // experts_per_group) in winning_group_set
+    ]
+    eligible_experts.sort(
+        key=lambda e: _ieee_score_rank_key(float(computed_biased_scores[e]), e),
+        reverse=True,
+    )
+    expected_ids = tuple(eligible_experts[:topk_experts])
+    actual_ids = tuple(int(e) for e in selected_expert_ids)
+
+    ranking_ok = actual_ids == expected_ids
+    if not ranking_ok:
+        violations.append(
+            f"[Evolith-TL-05] Grouped Top-{topk_experts} expert ranking mismatch given kernel's own computed scores: "
+            f"expected {list(expected_ids)} (groups {list(winning_groups)}), got {list(actual_ids)} "
+            "| warp butterfly reduction violated distinctness, group-masking, descending order, or lower-index tie-break (`Lachesis.Router.Best`) "
+            "| Fix: pack `(score_bits, ~expert_idx)` keys with `+0.0 > -0.0` normalization so ties resolve deterministically to the lower index."
+        )
+
+    # Stage 3: Optional normalized weight verification within `div.approx` (2 ULP) + output cast:
+    weights_ok = True
+    max_w_err = 0.0
+    if selected_weights is not None:
+        if len(selected_weights) != len(actual_ids):
+            weights_ok = False
+            violations.append(
+                f"[Evolith-TL-05] `selected_weights` length ({len(selected_weights)}) != `selected_expert_ids` length ({len(actual_ids)}) "
+                "| mismatched router weight/id output arity "
+                "| Fix: emit one normalized weight per selected expert."
+            )
+        elif scores_ok and actual_ids:
+            denom = sum(float(computed_sigmoids[e]) for e in actual_ids) + float(norm_eps)
+            u_w = _UNIT_ROUNDOFF[weight_dtype]
+            for pos, exp_id in enumerate(actual_ids):
+                exact_w = float(computed_sigmoids[exp_id]) * float(routed_scaling_factor) / denom
+                act_w = float(selected_weights[pos])
+                w_tol = (u_w + 8.0 * u_f32) * max(abs(exact_w), 1.0) + 2.0**-125
+                w_err = abs(act_w - exact_w)
+                max_w_err = max(max_w_err, w_err)
+                if not math.isfinite(act_w) or w_err > w_tol:
+                    weights_ok = False
+            if not weights_ok:
+                violations.append(
+                    f"[Evolith-TL-05] Router weight normalization error {max_w_err:.6g} exceeded "
+                    f"`div.approx` + `{weight_dtype}` rounding envelope "
+                    "| warp sigmoid sum or reciprocal scale lost precision "
+                    "| Fix: sum chosen FP32 sigmoids via 5-stage butterfly before `div.approx.f32` and final BF16 round-to-nearest cast."
+                )
+
+    return FactoredMoeRouterReport(
+        passed=(scores_ok and ranking_ok and weights_ok and not violations),
+        scores_within_approx_envelope=scores_ok,
+        ranking_exact_given_scores=ranking_ok,
+        weights_within_div_approx_envelope=weights_ok,
+        expected_winning_groups=winning_groups,
+        expected_expert_ids=expected_ids,
+        actual_expert_ids=actual_ids,
+        max_sigmoid_envelope_excess=max_sig_excess,
+        max_weight_error=max_w_err,
+        violations=tuple(violations),
     )

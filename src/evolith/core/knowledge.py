@@ -54,6 +54,16 @@ class FactFreshness(str, Enum):
     ARCH_MISMATCH = "arch_mismatch"
 
 
+class HardwareEvidenceAttribution(str, Enum):
+    """Lachesis-style hardware vs compiler-SASS positive-control taxonomy (`hardware/INDEX.md`)."""
+
+    UNSPECIFIED = "unspecified"
+    HW_OBSERVED = "hw_observed"
+    HW0_CALIBRATED_TWIN = "hw0_calibrated_twin"
+    HW0_UNCALIBRATED = "hw0_uncalibrated"
+    COMPILER_ORDERED_SASS = "compiler_ordered_sass"
+
+
 def _canonical_arch_family(raw_arch: str) -> str:
     low = raw_arch.strip().lower().replace("-", "_")
     if "bw1000" in low or "hygon" in low or "gfx936" in low or low == "dcu":
@@ -160,6 +170,8 @@ class InvalidationFingerprint(BaseModel):
     gpu_arch: str
     interconnect: str = ""
     topology_key: str = ""
+    compiler_toolchain: str = ""
+    evidence_attribution: HardwareEvidenceAttribution = HardwareEvidenceAttribution.UNSPECIFIED
     system_identity_digest: str = ""
     watched_file_hashes: dict[str, str] = Field(default_factory=dict)
     runtime_tags: dict[str, str] = Field(default_factory=dict)
@@ -265,6 +277,7 @@ class DistilledFact(BaseModel):
             ("DistilledFact.summary", self.summary),
             ("DistilledFact.actionable_rule", self.actionable_rule),
             ("InvalidationFingerprint.interconnect", self.fingerprint.interconnect),
+            ("InvalidationFingerprint.compiler_toolchain", self.fingerprint.compiler_toolchain),
         ]
         for k, v in sorted(self.fingerprint.runtime_tags.items()):
             priv_checks.append((f"InvalidationFingerprint.runtime_tags[{k}]", f"{k}={v}"))
@@ -279,6 +292,26 @@ class DistilledFact(BaseModel):
             leaks = scan_privacy_leaks(txt, ctx)
             if leaks:
                 raise ValueError(leaks[0])
+
+        attr = self.fingerprint.evidence_attribution
+        if attr == HardwareEvidenceAttribution.HW0_UNCALIBRATED and self.kind in {
+            FactKind.CONSTRUCTIVE_RECIPE,
+            FactKind.FALSIFIED_MECHANISM,
+        }:
+            raise ValueError(
+                f"[Evolith-KDG-16] `{self.kind.value}` cannot be admitted with `evidence_attribution=hw0_uncalibrated` | "
+                "zero observed failures without a firing weakened-edge positive-control twin may reflect timing delay rather than hardware law (Lachesis HW0 uncal.) | "
+                "Fix: calibrate with a positive-control twin (`hw0_calibrated_twin`) or record concrete silicon failure (`hw_observed`)."
+            )
+        if (
+            attr == HardwareEvidenceAttribution.COMPILER_ORDERED_SASS
+            and not self.fingerprint.compiler_toolchain.strip()
+        ):
+            raise ValueError(
+                "[Evolith-KDG-16] `evidence_attribution=compiler_ordered_sass` requires non-empty `compiler_toolchain` | "
+                "SASS-lowered compiler ordering (`CO`) can vanish across ptxas or driver-JIT versions | "
+                "Fix: populate `InvalidationFingerprint.compiler_toolchain` (e.g. `ptxas_13.3`)."
+            )
 
         distinct_cands = {c.strip() for c in self.source_candidate_ids if c.strip()}
         if self.kind == FactKind.FALSIFIED_MECHANISM:
@@ -352,6 +385,20 @@ def evaluate_fact_freshness(
         return (
             FactFreshness.STALE_NEEDS_REPROBE,
             f"system identity changed ({f_sys[:8]} -> {a_sys[:8]})",
+        )
+
+    f_tc = fact.fingerprint.compiler_toolchain.strip().lower()
+    a_tc = active_fingerprint.compiler_toolchain.strip().lower()
+    if f_tc and a_tc and f_tc != a_tc:
+        co_note = (
+            " [compiler_ordered_sass CO]"
+            if fact.fingerprint.evidence_attribution
+            == HardwareEvidenceAttribution.COMPILER_ORDERED_SASS
+            else ""
+        )
+        return (
+            FactFreshness.STALE_NEEDS_REPROBE,
+            f"compiler toolchain changed ({f_tc} -> {a_tc}){co_note}",
         )
 
     for tag_key in sorted(

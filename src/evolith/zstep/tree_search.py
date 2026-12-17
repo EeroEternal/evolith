@@ -57,10 +57,11 @@ _RECOMPILATION_OR_SPILL_TOKENS: tuple[str, ...] = (
 )
 
 _PTX_OR_BOUNDARY_WITNESS_TOKENS: tuple[str, ...] = (
-    "[evolith-ptx-01]",
-    "[evolith-ptx-02]",
+    "[evolith-ptx-",
     "[evolith-canary-01]",
     "[evolith-canary-02]",
+    "[evolith-tl-04]",
+    "[evolith-tl-05]",
     "ptx_64bit_global_offset_safety",
     "ptx_mbarrier_elect_sync_discipline",
 )
@@ -491,10 +492,13 @@ _CATEGORY_PLAYBOOK_ADVICE: dict[SurgicalRepairCategory, str] = {
         "`num_stages` / `num_warps` / live accumulator registers so ptxas local-memory spills drop to zero."
     ),
     SurgicalRepairCategory.PTX_OR_BOUNDARY_WITNESS: (
-        "Fix the exact PTX/canary boundary counterexample cited above in place: widen 32-bit row/stride "
-        "multiplications to 64-bit (`int64_t` / `tl.int64`) before global pointer addition, add exact "
-        "tail/head bounds predicates (`row < M_valid && col < D_valid`), guard `-inf` online max updates, "
-        "or restore missing `bar.warp.sync` / `mbarrier` / `tcgen05.wait` synchronization."
+        "Fix the exact PTX/canary/numerical witness cited above in place using minimal-cycle hardware idioms: "
+        "widen 32-bit row/stride multiplications to 64-bit (`int64_t` / `tl.int64`) before global pointer addition; "
+        "add exact tail/head bounds predicates (`row < M_valid && col < D_valid`); guard `-inf` online max updates; "
+        "and repair synchronization using Lachesis's zero/minimal-cost hierarchy — `tcgen05.fence::{before,after}_thread_sync` "
+        "(0-cycle NOP), `fence.acquire.cta` (+1 cycle, avoiding `.cluster`/`.gpu` `CCTL.IVALL` L1 flushes that slow L1 tables 2.6x-4.0x) "
+        "or `fence.sc.cta` (+6-8 cycles when bulk store reads are pending), `fence.proxy.async.shared::cta` after `wait_group.read`, "
+        "`elect.sync` (never `%laneid == 0`) for single-lane TMA tensor stores, and mbarrier re-acquire hoisted outside `elect.sync`."
     ),
     SurgicalRepairCategory.REGIME_OR_TIER_REGRESSION: (
         "Guard the new kernel/scheduler path behind an explicit batch-size or token-count dispatch threshold "

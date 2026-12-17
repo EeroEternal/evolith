@@ -66,9 +66,10 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         ),
         known_pitfalls=(
             "Multi-stream high-CTA aux kernels contending with 56-CTA `shm_v5_allreduce` regress M=32 by +0.24ms/step.",
-            "Missing `gdc_wait` under PDL causes silent stale global-memory reads.",
+            "Missing `gdc_wait` under PDL causes silent stale global-memory reads; never read `.global` buffers in a PDL prerequisite after `launch_dependents` (reads dependent's pre-wait writes 100% of the time, Lachesis T888/L042), and never rely on completion-started PDL dependents for in-flight `red.add` visibility before `griddepcontrol.wait` (T893).",
             "Oversized 4-slot IPC rings breach the 100-150 MiB Engram warmup HBM ceiling.",
             "SM120 SASS predicate-guard latency floor is S13 (S12 faults or corrupts silently); atomics return via write barrier; never blindly strip/re-schedule `ptxas` control codes on complex production cubins without full silicon parity verification.",
+            "Fence price law (Lachesis costs.md): `.cluster`/`.gpu` acquire fences emit `CCTL.IVALL` (L1 flush, 2.6x-4.0x slowdown on L1-resident tables); prefer `fence.acquire.cta` (scoreboard NOP) or `fence.sc.cta` (+6-8 cycles when bulk store reads are pending, T618), and elect single-lane TMA stores via `elect.sync` rather than `%laneid == 0` (T1385).",
         ),
         extra_guard_rules=(
             "pdl_gdc_wait",
@@ -103,6 +104,8 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         ),
         known_pitfalls=(
             "Avoid synthesizing full-model multi-GPU TP4/TP8 megakernels from scratch (cross-GPU sync deadlocks consume >75% budget).",
+            "Blackwell `tcgen05` / TMA ordering law (Lachesis): emit zero-cost `tcgen05.fence::after_thread_sync` after waits before `tcgen05.{mma,ld}` and `tcgen05.fence::before_thread_sync` (NOP, <=0.29%) after `tcgen05.{wait::ld,wait::st,alloc}` before `mbarrier.arrive`/`bar.*`; guard TMA tensor stores with `elect.sync` (never `%laneid == 0`, T1385), insert `fence.proxy.async.shared::cta` after `cp.async.bulk.wait_group.read` (E-px-read), hoist mbarrier re-acquire waits outside `elect.sync` (0.07% vs 5.38% cost), and keep single total-byte `expect_tx` per mbarrier phase (piecewise `complete-tx` T1318).",
+            "Under CUDA PDL, never execute `.global` loads after `griddepcontrol.launch_dependents` in prerequisite kernels (T888/L042), and avoid `.cluster`/`.gpu` acquire fences (`CCTL.IVALL` L1 flush) when `.cta` scope suffices.",
         ),
         extra_guard_rules=(
             "pdl_gdc_wait",
