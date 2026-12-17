@@ -20,6 +20,8 @@ def register_workbench(app: typer.Typer, console: Console) -> None:
 
     @app.command("workbench-dry-run")
     def workbench_dry_run_cmd(
+        baseline_root: Path = typer.Option(..., "--baseline-root", exists=True),
+        source_root: Path = typer.Option(..., "--source-root", exists=True),
         patch_file: Path = typer.Option(..., "--patch", exists=True, readable=True),
     ) -> None:
         """Compute declarative TargetSurface ActionRung & blast radius for a unified diff."""
@@ -31,16 +33,18 @@ def register_workbench(app: typer.Typer, console: Console) -> None:
                 {
                     line[6:].strip()
                     for line in patch_text.splitlines()
-                    if line.startswith("+++ b/") and line[6:].strip()
+                    if line.startswith(("+++ b/", "--- a/")) and line[6:].strip()
                 }
             )
         )
         plan = analyze_changeset_blast_radius(
             default_zstep_surface(),
             changed_files=files,
+            baseline_root=baseline_root,
+            source_root=source_root,
             patch_text=patch_text,
         )
-        console.print(plan.model_dump_json(indent=2))
+        typer.echo(plan.model_dump_json(indent=2))
 
 
     @app.command("workbench-daemon")

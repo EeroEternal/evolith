@@ -43,6 +43,11 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         for key, val in extra_fields.items():
             if val is not None:
                 values[key] = val
+        if values.get("agent_replay_contract") is not None:
+            from evolith.zstep.replay_contract import ReplayContract
+
+            path = Path(str(values["agent_replay_contract"]))
+            values["agent_replay_contract"] = ReplayContract.model_validate_json(path.read_bytes())
         task = ZStepRSITask.model_validate(values)
         if not propose_only and not task.remote_host.strip():
             raise typer.BadParameter(
@@ -187,6 +192,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             envvar="EVOLITH_ZSTEP_HOT_RELOAD_PUBLIC_URL",
             help="Optional resident `zstep serve` public URL paired with --hot-reload-admin-url.",
         ),
+        replay_contract: Path | None = typer.Option(None, "--replay-contract", exists=True),
     ) -> None:
         """Run isolated zstep source evolution; no deployment or upstream commit occurs."""
         from evolith.zstep.archive import ZStepArchive
@@ -201,6 +207,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             baseline_sha=baseline_sha,
             propose_only=propose_only,
             extra_fields={
+                "agent_replay_contract": replay_contract,
                 "max_generations": generations,
                 "local_timeout_sec": local_timeout,
                 "campaign": campaign,
@@ -305,6 +312,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             envvar="EVOLITH_GDRIVE_FOLDER_ID",
             help="Optional Google Drive folder ID to automatically archive statistical benchmark artifacts.",
         ),
+        replay_contract: Path | None = typer.Option(None, "--replay-contract", exists=True),
     ) -> None:
         """Submit a unified diff directly through Evolith's full Coordinator gates, screen, and 3-round verify."""
         from evolith.zstep.archive import ZStepArchive
@@ -320,6 +328,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             baseline_sha=baseline_sha,
             propose_only=propose_only,
             extra_fields={
+                "agent_replay_contract": replay_contract,
                 "max_generations": 1,
                 "local_timeout_sec": local_timeout,
                 "campaign": campaign,
@@ -485,6 +494,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "--gpu-smoke",
             help="Run fast container GPU smoke tests when resuming pre-screen candidates.",
         ),
+        replay_contract: Path | None = typer.Option(None, "--replay-contract", exists=True),
     ) -> None:
         """Resume an interrupted zstep candidate from frozen source archives and round checkpoints."""
         from evolith.zstep.archive import ZStepArchive
@@ -498,7 +508,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             rustup_root=rustup_root,
             baseline_sha=baseline_sha,
             propose_only=False,
-            extra_fields={"enable_gpu_smoke": gpu_smoke},
+            extra_fields={"agent_replay_contract": replay_contract, "enable_gpu_smoke": gpu_smoke},
         )
         with ZStepArchive(task.state_dir / "archive.sqlite3") as archive:
             try:
@@ -1542,6 +1552,35 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 min_injections_for_dead=min_injections_for_dead
             )
         console.print_json(json.dumps(roi))
+
+    @app.command("zstep-rank-kernels")
+    def rank_kernels_cmd(
+        events: Path = typer.Option(..., exists=True, dir_okay=False),
+        steps: int = typer.Option(..., min=1),
+        rank: int = typer.Option(..., min=0),
+        regime: str = typer.Option(...),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Rank [symbol, duration_us] device events for one sampled workload."""
+        import json
+
+        from evolith.zstep.kernel_observation import rank_kernel_events
+
+        report = rank_kernel_events(events, steps=steps, rank=rank, regime=regime)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
+    @app.command("zstep-shadow-policy")
+    def shadow_policy_cmd(
+        portfolio: Path = typer.Option(..., exists=True),
+        windows: Path = typer.Option(..., exists=True),
+        output: Path = typer.Option(...),
+        holdout: Path | None = typer.Option(None, exists=True),
+    ) -> None:
+        """Score paired forecasts offline and optionally audit independent switch outcomes."""
+        from evolith.zstep.shadow_policy import shadow_report, write_shadow_report
+
+        write_shadow_report(output, shadow_report(portfolio, windows, holdout))
 
     @app.command("zstep-calibrate-shadow")
     def zstep_calibrate_shadow_cmd(

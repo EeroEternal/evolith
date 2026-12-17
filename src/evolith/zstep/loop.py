@@ -722,6 +722,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             parity_json,
             eff_task,
             changed_lines=changed_lines,
+            source_hash=source_hash,
         )
         if parity_json.is_file():
             raw_parity = parity_json.read_text(encoding="utf-8", errors="replace")
@@ -1482,7 +1483,17 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         active_task.hot_screen_agreement_path
                     )
                     ag_status = agreement_ledger.status()
-                    elig = evaluate_tier0_eligibility(patch_stats)
+                    elig = evaluate_tier0_eligibility(
+                        patch_stats, baseline_root=baseline_archive, source_root=candidate_archive
+                    )
+                    if elig.eligible and not ag_status.circuit_broken:
+                        capabilities = tier0_client.call("ping")
+                        if capabilities.get("verified_patch_rollback") is not True or not capabilities.get("ok"):
+                            elig = elig.model_copy(update={
+                                "eligible": False,
+                                "mode": "cold_container_required",
+                                "reason": "Daemon lacks verified patch execution and rollback",
+                            })
                     (evidence_dir / "tier0-eligibility.json").write_text(
                         json.dumps(
                             {

@@ -16,6 +16,7 @@ from evolith.core.patch_safety import (
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.zstep.forced_replay import ForcedReplayGateSpec
+from evolith.zstep.replay_contract import ReplayContract
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _FORBIDDEN_ENV_KEYS = frozenset(
@@ -190,6 +191,7 @@ class ZStepRSITask(BaseModel):
     require_policy_execution_evidence: bool = False
     policy_target_ops: tuple[str, ...] = ()
     shadow_traffic_jsonl: Path | None = None
+    agent_replay_contract: ReplayContract | None = None
     agent_replay_receipt_path: Path | None = None
     forced_replay_audit_path: Path | None = None
     forced_replay_spec: ForcedReplayGateSpec | None = None

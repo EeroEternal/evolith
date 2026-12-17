@@ -12,12 +12,14 @@ to Evolith's outer loop and inner `workbench` engine:
 
 from __future__ import annotations
 
-import ast
+import tarfile
 from enum import IntEnum
 from pathlib import Path, PurePosixPath
 import re
 
 from pydantic import BaseModel
+
+from evolith.core.source_graph import build_python_import_reverse_graph, reachable, revision_graph
 
 
 class ConfigBindingMode(str):
@@ -80,6 +82,7 @@ class BlastRadiusPlan(BaseModel):
 
     rung: ActionRung
     rung_name: str
+    affected_files: tuple[str, ...] = ()
     directly_touched_units: tuple[str, ...] = ()
     reload_closure_units: tuple[str, ...] = ()
     recapture_cuda_graphs: bool = False
@@ -115,47 +118,6 @@ def _match_most_specific_unit(rel_path: str, units: tuple[UnitDecl, ...]) -> Uni
     return best
 
 
-def build_python_import_reverse_graph(
-    source_root: Path | None,
-    python_pkg_root: str = "worker",
-) -> dict[str, set[str]]:
-    """Build `imported_module -> set(importer_rel_paths)` across a Python package root."""
-    rev: dict[str, set[str]] = {}
-    if source_root is None:
-        return rev
-    pkg_dir = source_root / python_pkg_root
-    if not pkg_dir.is_dir():
-        return rev
-
-    mod_to_rel: dict[str, str] = {}
-    for py_file in sorted(pkg_dir.rglob("*.py")):
-        rel_to_pkg = py_file.relative_to(pkg_dir)
-        parts = list(rel_to_pkg.with_suffix("").parts)
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        if parts:
-            mod_to_rel[".".join(parts)] = py_file.relative_to(source_root).as_posix()
-
-    for py_file in sorted(pkg_dir.rglob("*.py")):
-        importer_rel = py_file.relative_to(source_root).as_posix()
-        try:
-            tree = ast.parse(py_file.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError):
-            continue
-        for node in ast.walk(tree):
-            targets: list[str] = []
-            if isinstance(node, ast.Import):
-                targets.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                targets.append(node.module)
-                for alias in node.names:
-                    targets.append(f"{node.module}.{alias.name}")
-            for mod in targets:
-                if mod in mod_to_rel and mod_to_rel[mod] != importer_rel:
-                    rev.setdefault(mod_to_rel[mod], set()).add(importer_rel)
-    return rev
-
-
 def _extract_patch_touched_resources(
     patch_text: str,
     surface: TargetSurface | None = None,
@@ -179,6 +141,7 @@ def analyze_changeset_blast_radius(
     changed_config_keys: tuple[str, ...] = (),
     patch_text: str = "",
     source_root: Path | None = None,
+    baseline_root: Path | None = None,
 ) -> BlastRadiusPlan:
     """Derive minimal safe `ActionRung` and transitive reload closure for a ChangeSet."""
     notes: list[str] = []
@@ -207,16 +170,22 @@ def analyze_changeset_blast_radius(
         for dep in u.depends_on:
             rev_deps.setdefault(dep, set()).add(u.unit_id)
 
-    # Augment unit dependency closure with static Python import graph when source_root is provided
-    py_rev = build_python_import_reverse_graph(source_root)
-    expanded_files = set(changed_files)
-    frontier = list(changed_files)
-    while frontier:
-        cur = frontier.pop()
-        for importer in py_rev.get(cur, ()):
-            if importer not in expanded_files:
-                expanded_files.add(importer)
-                frontier.append(importer)
+    graph: dict[str, set[str]] = {}
+    try:
+        if baseline_root is not None:
+            if source_root is None:
+                raise ValueError("candidate source missing")
+            graph = revision_graph(baseline_root, source_root, changed_files)
+        elif source_root is not None:
+            graph = build_python_import_reverse_graph(source_root)
+    except (OSError, SyntaxError, ValueError, tarfile.TarError, EOFError) as exc:
+        return BlastRadiusPlan(
+            rung=ActionRung.RUNG_5_RESTART_SCHEDULER,
+            rung_name=ActionRung.RUNG_5_RESTART_SCHEDULER.name,
+            requires_drain=True,
+            notes=(f"Unresolved Python dependencies: {exc}",),
+        )
+    expanded_files = reachable(graph, changed_files)
 
     direct_units: set[str] = set()
     closure_units: set[str] = set()
@@ -306,6 +275,7 @@ def analyze_changeset_blast_radius(
     return BlastRadiusPlan(
         rung=rung,
         rung_name=rung.name,
+        affected_files=tuple(sorted(expanded_files)),
         directly_touched_units=tuple(sorted(direct_units)),
         reload_closure_units=tuple(sorted(closure_units)),
         recapture_cuda_graphs=recapture_graphs,

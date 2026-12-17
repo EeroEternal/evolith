@@ -16,13 +16,20 @@ from evolith.zstep.tier0_prescreen import (
 )
 
 
-def test_tkcc2_tier0_eligibility_and_fail_closed_prescreen() -> None:
+def test_tkcc2_tier0_eligibility_and_fail_closed_prescreen(tmp_path: Path) -> None:
     py_only = PatchStats(
         patch=b"diff --git a/worker/zstep_worker/models/deepseek_v41.py b/worker/zstep_worker/models/deepseek_v41.py\n",
         changed_lines=12,
         changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
     )
-    elig_py = evaluate_tier0_eligibility(py_only)
+    assert not evaluate_tier0_eligibility(py_only).eligible
+    for root in ("base", "candidate"):
+        path = tmp_path / root / py_only.changed_files[0]
+        path.parent.mkdir(parents=True)
+        path.write_text(f"revision = {root!r}")
+    elig_py = evaluate_tier0_eligibility(
+        py_only, baseline_root=tmp_path / "base", source_root=tmp_path / "candidate"
+    )
     assert elig_py.eligible is True
     assert elig_py.mode == "persistent_worker_python_only"
 

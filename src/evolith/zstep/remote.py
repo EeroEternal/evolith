@@ -422,9 +422,35 @@ fi"""
                     "Grant the user Docker access; Evolith will not use sudo."
                 )
 
+    def _check_container_allocations(self) -> None:
+        if self._is_ppu() or self._is_ascend():
+            return
+        docker = self._sudo_shell_prefix() + "docker"
+        template = "requests={{json .HostConfig.DeviceRequests}}{{println}}{{range .Config.Env}}{{println .}}{{end}}"
+        script = (
+            f"set -eo pipefail; ids=$({docker} ps -q); for id in $ids; do "
+            f'{docker} inspect -f {shlex.quote(template)} "$id" | '
+            "sed -n -E '/^(requests|NVIDIA_VISIBLE_DEVICES|CUDA_VISIBLE_DEVICES)=/p'; done"
+        )
+        inventory = self._ssh(["bash", "-lc", script])
+        if inventory.returncode:
+            raise RemotePreflightError("Cannot establish container GPU allocations")
+        wanted = set(self._expected_gpu_ids())
+        for line in inventory.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key == "requests":
+                for request in json.loads(value) or []:
+                    ids = request.get("DeviceIDs")
+                    if not ids or any(not i.isdecimal() or i in wanted for i in ids):
+                        raise RemotePreflightError("Requested GPUs reserved by Docker")
+            elif value.lower() not in ("", "none", "void"):
+                if any(not i.isdecimal() or i in wanted for i in value.split(",")):
+                    raise RemotePreflightError("Requested GPUs visible to an existing container")
+
     def preflight(self) -> None:
         self._check_gpus()
         self._check_docker()
+        self._check_container_allocations()
         docker_bin = ["sudo", "-n", "docker"] if (self._use_sudo_docker and not os.environ.get("SSHPASS")) else ["docker"]
         py_expr = (
             "import json, pathlib, sys; d = pathlib.Path(sys.argv[1]); "
@@ -438,7 +464,7 @@ fi"""
                 [
                     "bash",
                     "-lc",
-                    f"printf '%s\\n' {shlex.quote(pw)} | sudo -S -p '' docker run --rm --entrypoint python3 "
+                    f"printf '%s\\n' {shlex.quote(pw)} | sudo -S -p '' docker run --rm --network=none --pull=never --entrypoint python3 "
                     f"-v {shlex.quote(f'{self.task.model_dir}:{self.task.model_dir}:ro')} "
                     f"{shlex.quote(self.task.image)} -c {shlex.quote(py_expr)} {shlex.quote(self.task.model_dir)}",
                 ]
@@ -449,6 +475,8 @@ fi"""
                     *docker_bin,
                     "run",
                     "--rm",
+                    "--network=none",
+                    "--pull=never",
                     "--entrypoint",
                     "python3",
                     "-v",
@@ -765,7 +793,7 @@ cd {shlex.quote(source_dir)}
   fi
 fi
 {overlay_snip}
-{cuda_slot_snip}{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size={shm_sz} --network=none {entrypoint_flag}\\
+{cuda_slot_snip}{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size={shm_sz} --network=none --pull=never {entrypoint_flag}\\
   -v "$PWD:/workspace" -v "$HOME/evolith-rsi/container-cache:/root/.cache" -v {quoted_model_mount} -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
@@ -836,7 +864,7 @@ fi
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 cd {shlex.quote(source_dir)}
 {overlay_snip}
-{cuda_slot_snip}{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none {entrypoint_flag}\\
+{cuda_slot_snip}{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none --pull=never {entrypoint_flag}\\
   -v "$PWD:/workspace" -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
@@ -915,7 +943,7 @@ if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
   fi
 fi
 {overlay_snip}
-{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none {entrypoint_flag}\\
+{sudo_pfx}docker run --rm --name {container_name} {device_args} --shm-size=32g --network=none --pull=never {entrypoint_flag}\\
   -v "$PWD:/workspace" -w /workspace \\
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\

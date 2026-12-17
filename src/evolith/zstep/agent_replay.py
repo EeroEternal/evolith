@@ -416,6 +416,8 @@ def validate_agent_replay_run(
 ) -> ReplayConformanceResult:
     """Enforce Evolving Infra's 4 run-validity gates + speculative context-mode check."""
     reasons: list[str] = []
+    if not pre_run_queue_depths or not pre_run_counter_deltas or not worker_request_counters:
+        reasons.append("Missing replay telemetry")
     if workload_sha256 != expected_workload_sha256:
         reasons.append(
             f"Workload SHA-256 mismatch ({workload_sha256[:12]} != {expected_workload_sha256[:12]})"
