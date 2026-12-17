@@ -1581,6 +1581,20 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         with output.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)
 
+    @app.command("zstep-screen-bursts")
+    def screen_bursts_cmd(
+        observations: Path = typer.Option(..., exists=True, dir_okay=False),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Screen idle-gap trials from request arrival offsets and prefill counts."""
+        import json
+
+        from evolith.zstep.burst_screen import screen_bursts
+
+        report = screen_bursts(observations)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
     @app.command("zstep-rank-kernels")
     def rank_kernels_cmd(
         events: Path = typer.Option(..., exists=True, dir_okay=False),
