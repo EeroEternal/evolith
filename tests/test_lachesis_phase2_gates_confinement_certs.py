@@ -2069,3 +2069,121 @@ def test_adversarial_pr156_round3_p0_3_comment_or_header_only_ptx_cannot_bypass_
         ver_dec = evaluate_candidate(base_metrics, cand_metrics, parity_p, task)
         assert not ver_dec.accepted, (case_name, ver_dec)
         assert any(expected_tag in r for r in ver_dec.reasons), (case_name, ver_dec.reasons)
+
+
+def test_adversarial_pr156_round4_p1_exact_struct_field_output_whitelist(
+    tmp_path: Path,
+) -> None:
+    """PR #156 Round-4 P1: exact struct-field whitelists (`params+8`, `params+0`) work without widening scope."""
+
+    def _struct_store_ptx(field_expr: str) -> str:
+        return f"""
+        .version 8.8
+        .target sm_120a
+        .address_size 64
+        .visible .entry struct_field_kernel(.param .align 8 .b8 params[32])
+        {{
+            .reg .b64 %rd<4>;
+            .reg .f32 %f<3>;
+            ld.param.u64 %rd1, [params];
+            ld.param.u64 %rd2, [{field_expr}];
+            cvta.to.global.u64 %rd1, %rd1;
+            cvta.to.global.u64 %rd3, %rd2;
+            ld.global.f32 %f1, [%rd1];
+            add.rn.f32 %f2, %f1, 0f3F800000;
+            st.global.f32 [%rd3], %f2;
+            ret;
+        }}
+        """
+
+    # Exact 4-row matrix from Round-4 review + `params+0` vs `params+8` + hex offset `params+0x8` + decoy base:
+    cases: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+        ("params+8", ("params+8",), True),
+        ("params+8", ("params + 0x8",), True),
+        ("params+16", ("params+8",), False),
+        ("params", ("params+8",), False),
+        ("params", ("params+0",), True),
+        ("params+8", ("params+0",), False),
+        ("params+8", ("params",), True),
+        ("params+16", ("params",), True),
+        ("params+8", ("other_params+8",), False),
+    )
+
+    for idx, (store_field, whitelist, should_pass) in enumerate(cases):
+        ptx = _struct_store_ptx(store_field)
+        rep = audit_ptx_safety(ptx, allowed_output_params=whitelist)
+        assert rep.passed is should_pass, (idx, store_field, whitelist, rep.findings)
+        if not should_pass:
+            assert any(f.rule_id == "Evolith-PTX-13" for f in rep.findings)
+
+        probe_p = tmp_path / f"r4_struct_{idx}_probe.json"
+        probe_p.write_text(
+            json.dumps(
+                {
+                    "passed": True,
+                    "geomean_speedup": 1.07,
+                    "ptx_source": ptx,
+                }
+            ),
+            encoding="utf-8",
+        )
+        hot_dec = evaluate_hot_prescreen(probe_p, allowed_output_params=whitelist)
+        assert hot_dec.passed is should_pass, (idx, store_field, whitelist, hot_dec.reasons)
+        if not should_pass:
+            assert any("[Evolith-PTX-13]" in r for r in hot_dec.reasons)
+
+        parity_p = tmp_path / f"r4_struct_{idx}_parity.json"
+        parity_p.write_text(
+            json.dumps(
+                {
+                    "triton_recompilations": 0,
+                    "cases": [
+                        {
+                            "name": "prime_squares_table",
+                            "single_match": {"exact_token_match_rate": 1.0},
+                            "batched_match": {"exact_token_match_rate": 1.0},
+                            "chunked_match": {"exact_token_match_rate": 1.0},
+                        }
+                    ],
+                    "ptx_source": ptx,
+                }
+            ),
+            encoding="utf-8",
+        )
+        diag = diagnose_parity_report(parity_p, allowed_output_params=whitelist)
+        assert diag["passed"] is should_pass, (idx, store_field, whitelist, diag["reasons"])
+        if not should_pass:
+            diag_reasons = diag["reasons"]
+            assert isinstance(diag_reasons, list)
+            assert any("[Evolith-PTX-13]" in str(r) for r in diag_reasons)
+
+    # Gate-contract subsumption monotonicity:
+    # - `params` -> `params+8` (tightening whole struct to single field): ALLOWED
+    # - `params+8` -> `params` (widening single field to whole struct): REJECTED
+    # - `params+0` -> `params` (widening field 0 to whole struct): REJECTED
+    # - `params+0x8` == `params+8` (canonical SHA-256 equality): EQUAL
+    t_whole = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "src",
+        remote_host="gpu-test",
+        screen_tiers="s1:1:8:512:64",
+        verify_tiers="v1:1:8:512:64",
+        allowed_output_params=("params",),
+    )
+    t_field8 = t_whole.model_copy(update={"allowed_output_params": ("params+8",)})
+    t_field8_hex = t_whole.model_copy(update={"allowed_output_params": ("params + 0x8",)})
+    t_field0 = t_whole.model_copy(update={"allowed_output_params": ("params+0",)})
+
+    c_whole, sha_whole = build_gate_contract(t_whole)
+    c_field8, sha_field8 = build_gate_contract(t_field8)
+    _, sha_field8_hex = build_gate_contract(t_field8_hex)
+    c_field0, sha_field0 = build_gate_contract(t_field0)
+
+    assert sha_field8 == sha_field8_hex
+    assert sha_whole != sha_field8
+    assert sha_whole != sha_field0
+    assert validate_monotonic_gate_contract(c_whole, c_field8) == (True, [])
+    assert validate_monotonic_gate_contract(c_whole, c_field0) == (True, [])
+    assert not validate_monotonic_gate_contract(c_field8, c_whole)[0]
+    assert not validate_monotonic_gate_contract(c_field0, c_whole)[0]
+    assert not validate_monotonic_gate_contract(c_field8, c_field0)[0]

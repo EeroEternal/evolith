@@ -2582,6 +2582,53 @@ def _resolve_param_base_from_expr(
     return next(iter(found)) if len(found) == 1 else None
 
 
+def canonicalize_output_param_grant(raw_spec: str) -> tuple[str, int | None]:
+    """Parse an output-parameter whitelist grant into `(param_base, exact_byte_offset | None)`.
+
+    - `"params"` -> `("params", None)` (grants the entire parameter / descriptor struct `params`).
+    - `"params+8"` / `"params + 0x8"` -> `("params", 8)` (grants ONLY byte offset `+8` of `params`).
+    - `"params+0"` -> `("params", 0)` (grants ONLY byte offset `+0` of `params`, NOT `params+8`).
+    """
+    compact = re.sub(r"\s+", "", str(raw_spec).strip())
+    m = _MBAR_BASE_OFFSET_RE.match(compact)
+    if m is None:
+        return (compact, None)
+    base = m.group(1)
+    if m.group(2) is None or m.group(3) is None:
+        return (base, None)
+    lit = int(m.group(3), 0)
+    signed_off = lit if m.group(2) == "+" else -lit
+    return (base, signed_off)
+
+
+def format_canonical_output_param_grant(raw_spec: str) -> str:
+    """Format an output-parameter grant into canonical string form (`params`, `params+0`, `params+8`)."""
+    base, off = canonicalize_output_param_grant(raw_spec)
+    if off is None:
+        return base
+    if off >= 0:
+        return f"{base}+{off}"
+    return f"{base}{off}"
+
+
+def is_output_param_grant_subsumed(
+    child_grant: str,
+    parent_grants: Sequence[str] | frozenset[str] | set[str],
+) -> bool:
+    """Return True iff `child_grant` is equal to or strictly narrower than `parent_grants`.
+
+    Whole-parameter `"params"` subsumes `"params+8"`, whereas `"params+8"` does NOT subsume
+    `"params"` or `"params+16"`.
+    """
+    c_base, c_off = canonicalize_output_param_grant(child_grant)
+    if not c_base:
+        return False
+    parent_parsed = {canonicalize_output_param_grant(p) for p in parent_grants}
+    if c_off is None:
+        return (c_base, None) in parent_parsed
+    return (c_base, c_off) in parent_parsed or (c_base, None) in parent_parsed
+
+
 def _format_param_qword_root(param_base: str, byte_offset: int) -> str:
     qword_off = (byte_offset // 8) * 8
     if qword_off == 0:
@@ -3130,12 +3177,19 @@ def _audit_kernel_write_confinement_and_non_vacuity(
 
         all_kernel_roots.update(stmt_roots)
         if allowed_output_params is not None:
+            parsed_allowed = {
+                canonicalize_output_param_grant(p) for p in allowed_output_params
+            }
             illegal_roots: list[str] = []
             for r_tag in sorted(stmt_roots):
                 if r_tag.startswith("param:"):
                     p_expr = r_tag.split(":", 1)[1]
-                    p_base = re.split(r"[+\-,]", p_expr, maxsplit=1)[0].strip()
-                    if p_expr not in allowed_output_params and p_base not in allowed_output_params:
+                    r_base, r_off = canonicalize_output_param_grant(p_expr)
+                    actual_off = 0 if r_off is None else r_off
+                    if (
+                        (r_base, None) not in parsed_allowed
+                        and (r_base, actual_off) not in parsed_allowed
+                    ):
                         illegal_roots.append(r_tag)
                 else:
                     illegal_roots.append(r_tag)
@@ -3547,10 +3601,12 @@ def audit_ptx_safety(
       - Default unbounded host launch (`max_row_bound=4_194_304`, `max_stride_bound=1_048_576`,
         up to `2^42` elements): flags 32-bit `mul.lo.{s32,u32}` global-offset calculations that can
         wrap past `2^31` / `2^32` elements unless bounded by host launch preconditions (`9/13`
-        proved Lachesis kernels pass without host bounds; `4/13` require `Pre` bounds).
+        proved Lachesis kernels pass without host bounds, including `sealkv-reduce`; `4/13` —
+        `fa4-1cta`, `fa4-clc-causal`, `fi-routing-dsv3`, `te-fused-adam` — require `Pre` bounds).
       - Host `Pre`-bounded launch (e.g. Lachesis `Pre` `max_row_bound=4096`, `max_stride_bound=4096`):
-        certifies `13/13` proved Lachesis kernels overflow-free while enforcing all CFG sync,
-        TMA `E-reacquire` / `D-TXP` (`152/152` incremental twin detections), and write-confinement rules.
+        certifies `13/13` proved Lachesis kernels overflow-free (under both base-param and exact
+        struct-field `allowed_output_params`) while enforcing all CFG sync, TMA `E-reacquire` /
+        `D-TXP` (`152/152` incremental twin detections), and write-confinement rules.
     """
     clean = strip_cpp_comments(ptx_source)
     tm = _TARGET_RE.search(clean)
@@ -3566,9 +3622,22 @@ def audit_ptx_safety(
         z3_bin = find_z3_binary(which_fn=which_fn) if which_fn is not None else find_z3_binary()
 
     allowed_out_set: frozenset[str] | None = (
-        frozenset(str(p).strip() for p in allowed_output_params if str(p).strip())
+        frozenset(
+            format_canonical_output_param_grant(str(p))
+            for p in allowed_output_params
+            if str(p).strip()
+        )
         if allowed_output_params is not None
         else None
+    )
+    allowed_out_base_set: frozenset[str] = (
+        frozenset(
+            base
+            for p in allowed_out_set
+            if (base := canonicalize_output_param_grant(p)[0])
+        )
+        if allowed_out_set
+        else frozenset()
     )
 
     all_findings: list[PtxSafetyFinding] = []
@@ -3616,7 +3685,7 @@ def audit_ptx_safety(
                     ),
                 )
             )
-    elif allowed_out_set and not any(bool(allowed_out_set & set(k.params)) for k in kernels):
+    elif allowed_out_set and not any(bool(allowed_out_base_set & set(k.params)) for k in kernels):
         all_findings.append(
             PtxSafetyFinding(
                 rule_id="Evolith-PTX-13",

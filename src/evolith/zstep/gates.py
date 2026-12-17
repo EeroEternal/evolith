@@ -27,7 +27,11 @@ from evolith.core.register_wall import (
     parse_ptxas_verbose_log,
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
-from evolith.formal.ptx_safety import audit_ptx_safety
+from evolith.formal.ptx_safety import (
+    audit_ptx_safety,
+    format_canonical_output_param_grant,
+    is_output_param_grant_subsumed,
+)
 from evolith.formal.tensorlean import (
     TensorLeanToleranceSpec,
     classify_precision_track_from_spec_tol,
@@ -844,7 +848,11 @@ def _check_lachesis_contracts_in_payload(
         )
 
     trusted_out_list: list[str] | None = (
-        [p.strip() for p in allowed_output_params if isinstance(p, str) and p.strip()]
+        [
+            format_canonical_output_param_grant(p)
+            for p in allowed_output_params
+            if isinstance(p, str) and p.strip()
+        ]
         if allowed_output_params is not None
         else None
     )
@@ -865,7 +873,7 @@ def _check_lachesis_contracts_in_payload(
                 "| malformed write-confinement contract | Fix: pass `[\"param_out\", ...]`."
             )
         else:
-            cand_out_list = [p.strip() for p in raw_allowed_out]
+            cand_out_list = [format_canonical_output_param_grant(p) for p in raw_allowed_out]
             if trusted_out_set is None:
                 reasons.append(
                     f"[Evolith-PTX-13] Candidate payload declared self-authored `allowed_output_params={cand_out_list}` "
@@ -875,7 +883,13 @@ def _check_lachesis_contracts_in_payload(
                 )
                 eff_allowed_out = cand_out_list
             else:
-                unauthorized = sorted(set(cand_out_list) - trusted_out_set)
+                unauthorized = sorted(
+                    {
+                        p
+                        for p in cand_out_list
+                        if not is_output_param_grant_subsumed(p, trusted_out_set)
+                    }
+                )
                 if unauthorized:
                     reasons.append(
                         f"[Evolith-PTX-13] Candidate payload attempted to widen trusted `allowed_output_params` "
@@ -883,7 +897,9 @@ def _check_lachesis_contracts_in_payload(
                         "| candidates may only tighten write-set confinement, never widen it (`AGENTS.md`) "
                         "| Fix: restrict `allowed_output_params` to a subset of trusted output parameters."
                     )
-                eff_allowed_out = [p for p in cand_out_list if p in trusted_out_set]
+                eff_allowed_out = [
+                    p for p in cand_out_list if is_output_param_grant_subsumed(p, trusted_out_set)
+                ]
 
     raw_ptx_source = payload.get("ptx_source")
     if "ptx_source" in payload and raw_ptx_source is not None and (
@@ -1819,7 +1835,7 @@ def build_gate_contract(task: ZStepRSITask) -> tuple[dict[str, object], str]:
         "precision_track": task.precision_track.value,
         "max_cross_mode_logit_drift": task.max_cross_mode_logit_drift,
         "allowed_output_params": (
-            sorted(set(task.allowed_output_params))
+            sorted({format_canonical_output_param_grant(p) for p in task.allowed_output_params})
             if task.allowed_output_params is not None
             else None
         ),
@@ -1951,7 +1967,7 @@ def validate_monotonic_gate_contract(
             raise TypeError(
                 f"Gate contract field `allowed_output_params` must be list/tuple, got {type(prev_out_params).__name__}"
             )
-        prev_out_set = {str(p).strip() for p in prev_out_params}
+        prev_out_set = {format_canonical_output_param_grant(str(p)) for p in prev_out_params}
         if next_out_params is None:
             violations.append(
                 f"gate removed `allowed_output_params` write-confinement whitelist (was {sorted(prev_out_set)})"
@@ -1961,8 +1977,10 @@ def validate_monotonic_gate_contract(
                 f"Gate contract field `allowed_output_params` must be list/tuple, got {type(next_out_params).__name__}"
             )
         else:
-            next_out_set = {str(p).strip() for p in next_out_params}
-            widened_out = sorted(next_out_set - prev_out_set)
+            next_out_set = {format_canonical_output_param_grant(str(p)) for p in next_out_params}
+            widened_out = sorted(
+                p for p in next_out_set if not is_output_param_grant_subsumed(p, prev_out_set)
+            )
             if widened_out:
                 violations.append(
                     f"gate widened `allowed_output_params` with {widened_out} (was {sorted(prev_out_set)})"
