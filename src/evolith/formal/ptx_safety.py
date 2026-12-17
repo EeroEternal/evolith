@@ -1184,7 +1184,115 @@ def _reg_depends_on_lane_divergence(
 # ---------------------------------------------------------------------------
 
 
-def _build_kernel_cfg(kernel: _PtxKernel) -> tuple[tuple[int, ...], ...]:
+_SETP_CMP_OPS: frozenset[str] = frozenset(
+    {"eq", "ne", "lt", "le", "gt", "ge", "lo", "ls", "hi", "hs"}
+)
+
+
+def _const_int_value_of_operand(
+    opnd: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> int | None:
+    """Return exact compile-time integer constant if every def of `opnd` is an identical constant `mov`."""
+    s = opnd.strip()
+    lit = _parse_int_lit(s)
+    if lit is not None:
+        return lit
+    if not _is_register_ident(s) or s in visited:
+        return None
+    defs = defs_all.get(s)
+    if not defs:
+        return None
+    next_vis = visited | {s}
+    agreed: int | None = None
+    for st in defs:
+        if st.predicate is not None or not st.opcode.startswith("mov.") or len(st.operands) != 2:
+            return None
+        if "{" in st.operands[1]:
+            return None
+        val = _const_int_value_of_operand(st.operands[1], defs_all, next_vis)
+        if val is None:
+            return None
+        if agreed is None:
+            agreed = val
+        elif agreed != val:
+            return None
+    return agreed
+
+
+def _eval_setp_int_cmp(cmp_op: str, type_tok: str, lhs: int, rhs: int) -> bool | None:
+    width_map = {"8": 8, "16": 16, "32": 32, "64": 64}
+    bits = next((w for suffix, w in width_map.items() if type_tok.endswith(suffix)), None)
+    if bits is None:
+        return None
+    mask = (1 << bits) - 1
+    is_signed = type_tok.startswith("s") and cmp_op not in {"lo", "ls", "hi", "hs"}
+    a = lhs & mask
+    b = rhs & mask
+    if is_signed:
+        sign_bit = 1 << (bits - 1)
+        if a & sign_bit:
+            a -= 1 << bits
+        if b & sign_bit:
+            b -= 1 << bits
+    if cmp_op == "eq":
+        return a == b
+    if cmp_op == "ne":
+        return a != b
+    if cmp_op in {"lt", "lo"}:
+        return a < b
+    if cmp_op in {"le", "ls"}:
+        return a <= b
+    if cmp_op in {"gt", "hi"}:
+        return a > b
+    if cmp_op in {"ge", "hs"}:
+        return a >= b
+    return None
+
+
+def _const_pred_truth_of_token(
+    pred_token: str | None,
+    defs_all: dict[str, list[_PtxStmt]] | None,
+) -> bool | None:
+    """Return `True`/`False` when `@[!]p` is provably constant across all defs in `defs_all`."""
+    if pred_token is None or defs_all is None:
+        return None
+    negated, p_reg = _parse_predicate_token(pred_token)
+    if p_reg is None:
+        return None
+    defs = defs_all.get(p_reg)
+    if not defs:
+        return None
+    agreed: bool | None = None
+    for st in defs:
+        if st.predicate is not None or not st.opcode.startswith("setp.") or len(st.operands) != 3:
+            return None
+        parts = st.opcode.split(".")
+        cmp_op = next((p for p in parts[1:] if p in _SETP_CMP_OPS), None)
+        type_tok = parts[-1] if len(parts) >= 3 else ""
+        if cmp_op is None or not type_tok.startswith(("u", "s", "b")):
+            return None
+        lhs = _const_int_value_of_operand(st.operands[1], defs_all, set())
+        rhs = _const_int_value_of_operand(st.operands[2], defs_all, set())
+        if lhs is None or rhs is None:
+            return None
+        res = _eval_setp_int_cmp(cmp_op, type_tok, lhs, rhs)
+        if res is None:
+            return None
+        if agreed is None:
+            agreed = res
+        elif agreed != res:
+            return None
+    if agreed is None:
+        return None
+    return (not agreed) if negated else agreed
+
+
+def _build_kernel_cfg(
+    kernel: _PtxKernel,
+    defs_all: dict[str, list[_PtxStmt]] | None = None,
+) -> tuple[tuple[int, ...], ...]:
     """Build exact per-statement CFG successor lists across `bra`, `@p bra`, `brx.idx`, `ret`/`exit`."""
     stmts = kernel.stmts
     n = len(stmts)
@@ -1202,8 +1310,14 @@ def _build_kernel_cfg(kernel: _PtxKernel) -> tuple[tuple[int, ...], ...]:
             if st.predicate is None:
                 succs.append(jmp)
             else:
-                ordered = tuple(dict.fromkeys((*fallthrough, *jmp)))
-                succs.append(ordered)
+                const_truth = _const_pred_truth_of_token(st.predicate, defs_all)
+                if const_truth is True:
+                    succs.append(jmp)
+                elif const_truth is False:
+                    succs.append(fallthrough)
+                else:
+                    ordered = tuple(dict.fromkeys((*fallthrough, *jmp)))
+                    succs.append(ordered)
             continue
         if op.startswith("brx.idx") and len(st.operands) >= 2:
             tbl_lbl = st.operands[-1].strip()
@@ -1415,6 +1529,7 @@ def _audit_cfg_may_reach_sync_and_pdl(
     *,
     check_before_thread_sync_fence: bool,
     confirmed_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
+    succs: tuple[tuple[int, ...], ...] | None = None,
 ) -> list[PtxSafetyFinding]:
     """Propagate pending async/TMEM/PDL hazards across all CFG paths (catching branch/loop fence bypasses)."""
     stmts = kernel.stmts
@@ -1422,7 +1537,8 @@ def _audit_cfg_may_reach_sync_and_pdl(
     if n == 0:
         return []
 
-    succs = _build_kernel_cfg(kernel)
+    if succs is None:
+        succs = _build_kernel_cfg(kernel)
     nodes_with_future_before_fence = _compute_nodes_reaching_before_thread_sync_fence(stmts, succs)
     tcgen_ld_dsts: dict[int, frozenset[str]] = {
         i: frozenset(_stmt_defined_regs(st))
@@ -2033,6 +2149,7 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
     init_addrs: dict[int, tuple[str, int]] = {}
     all_lane_init_addrs: dict[int, tuple[str, int]] = {}
     complete_tx_copies: list[tuple[int, tuple[str, int]]] = []
+    reacquire_async_arrives: list[tuple[int, tuple[str, int]]] = []
     expect_tx_sites: dict[int, tuple[str, int]] = {}
 
     for i, st in enumerate(stmts):
@@ -2052,15 +2169,21 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
             norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
             if norm is not None:
                 complete_tx_copies.append((i, norm))
+                reacquire_async_arrives.append((i, norm))
+        elif op.startswith("cp.async.mbarrier.arrive"):
+            mbar_op = _extract_first_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
+            if norm is not None:
+                reacquire_async_arrives.append((i, norm))
         if op.startswith(("mbarrier.expect_tx", "mbarrier.arrive.expect_tx")):
             br_op = _extract_first_bracket_operand(st.operands)
             norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
             if norm is not None:
                 expect_tx_sites[i] = norm
 
-    # 11a. `E-reacquire`: a cyclic `cp.async.bulk...mbarrier::complete_tx` reaching itself across loop
-    # iterations without traversing a confirmed-True all-lane acquiring wait edge on that SAME `FULL` barrier:
-    for c_idx, full_addr in complete_tx_copies:
+    # 11a. `E-reacquire`: a cyclic `cp.async.bulk...mbarrier::complete_tx` (or `cp.async.mbarrier.arrive`)
+    # reaching itself across loop iterations without traversing a confirmed-True all-lane acquiring wait edge:
+    for c_idx, full_addr in reacquire_async_arrives:
         c_stmt = stmts[c_idx]
         seen: set[int] = set()
         q: deque[int] = deque()
@@ -2310,27 +2433,143 @@ _PURE_VALUE_ARITH_PREFIXES: tuple[str, ...] = (
 )
 
 
+def _ld_param_layout(opcode: str) -> tuple[int, int]:
+    """Return `(vec_lanes, elem_bits)` for an `ld.param.*` opcode (fail-closed `64` on unknown width)."""
+    vec_n = 1
+    if ".v8." in opcode:
+        vec_n = 8
+    elif ".v4." in opcode:
+        vec_n = 4
+    elif ".v2." in opcode:
+        vec_n = 2
+
+    parts = opcode.split(".")
+    tail = parts[-1] if parts else ""
+    if tail.endswith("128"):
+        elem_bits = 128
+    elif tail.endswith("64"):
+        elem_bits = 64
+    elif tail.endswith("32"):
+        elem_bits = 32
+    elif tail.endswith("16"):
+        elem_bits = 16
+    elif tail.endswith("8"):
+        elem_bits = 8
+    else:
+        elem_bits = 64
+    return vec_n, elem_bits
+
+
 def _is_narrow_scalar_param_load(opcode: str) -> bool:
-    """Return True iff `opcode` is `ld.param.*` loading `< 64-bit` scalar/vector elements (e.g. `.u32`, `.v2.b8`)."""
+    """Return True iff `opcode` is `ld.param.*` whose total loaded width `vec * elem_bits` is `< 64` bits."""
     if not opcode.startswith("ld.param."):
         return False
-    return "64" not in opcode and "128" not in opcode
+    vec_n, elem_bits = _ld_param_layout(opcode)
+    return (vec_n * elem_bits) < 64
+
+
+def _resolve_param_bracket_slice(
+    br_op: str | None,
+    defs_all: dict[str, list[_PtxStmt]],
+    kernel_params: frozenset[str],
+) -> tuple[str, int] | None:
+    """Resolve `ld.param.* [param + const]` (including via `mov`/`cvta.param`/`add` ptr) to `(param_base, byte_offset)`."""
+    if br_op is None:
+        return None
+    m_br = _BRACKET_EXPR_RE.search(br_op)
+    if m_br is None:
+        return None
+    inner = m_br.group(1).strip()
+    m_bo = _MBAR_BASE_OFFSET_RE.match(inner)
+    if m_bo is None:
+        return None
+    base = m_bo.group(1)
+    offset = 0
+    if m_bo.group(2) is not None and m_bo.group(3) is not None:
+        lit = int(m_bo.group(3), 0)
+        offset = lit if m_bo.group(2) == "+" else -lit
+
+    visited: set[str] = set()
+    for _ in range(8):
+        if base in kernel_params or base not in defs_all:
+            return (base, offset)
+        if base in visited:
+            return None
+        visited.add(base)
+        defs = defs_all.get(base)
+        if not defs or len(defs) != 1:
+            return None
+        st = defs[0]
+        if st.predicate is not None:
+            return None
+        op = st.opcode
+        if op.startswith(("mov.", "cvta.param.")) and len(st.operands) >= 2:
+            src = st.operands[1].strip().strip("[]").strip()
+            m_src = _MBAR_BASE_OFFSET_RE.match(src)
+            if m_src is None:
+                return None
+            base = m_src.group(1)
+            if m_src.group(2) is not None and m_src.group(3) is not None:
+                lit = int(m_src.group(3), 0)
+                offset += lit if m_src.group(2) == "+" else -lit
+            continue
+        if op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            la, lb = _parse_int_lit(a), _parse_int_lit(b)
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset += lb
+                continue
+            if la is not None and _is_register_ident(b):
+                base = b
+                offset += la
+                continue
+            return None
+        if op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            lb = _parse_int_lit(b)
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset -= lb
+                continue
+            return None
+        return None
+    return (base, offset) if (base in kernel_params or base not in defs_all) else None
+
+
+def _format_param_qword_root(param_base: str, byte_offset: int) -> str:
+    qword_off = (byte_offset // 8) * 8
+    if qword_off == 0:
+        return f"param:{param_base}"
+    if qword_off > 0:
+        return f"param:{param_base}+{qword_off}"
+    return f"param:{param_base}{qword_off}"
 
 
 def _compute_pointer_tainted_regs(
     stmts: tuple[_PtxStmt, ...],
     defs_all: dict[str, list[_PtxStmt]],
     kernel_params: frozenset[str],
-) -> frozenset[str]:
-    """Compute the forward least-fixpoint set of registers that may carry 64-bit pointer/address provenance.
+) -> tuple[
+    frozenset[str],
+    dict[str, frozenset[str]],
+    dict[str, frozenset[tuple[str, int]]],
+]:
+    """Compute forward least-fixpoint pointer taint, tracking narrow `ld.param` slices & 64-bit reassembly.
 
-    Registers outside this set depend strictly on `< 64-bit` scalar `.param` values, special thread/CTA
-    indices (`%tid`, `%ctaid`, ...), and compile-time literals — handling cyclic loop induction variables
-    (`add.s32 %r_i, %r_i, %r_step`) without false positives while conservatively tainting EVERY register
-    (including 32-bit unpack halves, predicates, shifts, products, and `mad.lo.u64` multipliers) that has
-    any data or predicate dependence on a 64-bit `.param`, memory load, symbol, or address conversion.
+    In addition to direct `>= 64-bit` `.param` loads (`ld.param.u64`, `ld.param.v2.u32`, `ld.param.v4.u16`),
+    every `< 64-bit` `ld.param` slice `(param_base, byte_offset)` is tracked across register operations.
+    Whenever narrow parameter slices are reassembled into the upper bits of a 64-bit value — via vector
+    pack (`mov.b64 %rd, {%r_lo, %r_hi}`), `bfi.b64`, `brev.b64`, cumulative 64-bit left-shift / scaling
+    reaching `>= 16` bits (`shl.b64`, `mul`, repeated self-`add.u64`), or shifting an upper sub-quadword
+    slice (`byte_offset % 8 != 0`, e.g. `[p_in+4]`) in 64-bit arithmetic — pointer taint is restored and
+    anchored back to `param:<param_base>` (`PR #156` P0-1).
     """
     tainted: set[str] = set()
+    narrow_slices: dict[str, set[tuple[str, int]]] = {}
+    shift64_bound: dict[str, int] = {}
+    restored_roots: dict[str, set[str]] = {}
+
     stmt_defined: list[tuple[str, ...]] = [_stmt_defined_regs(st) for st in stmts]
     stmt_sources: list[tuple[bool, tuple[str, ...]]] = []
     for st, dsts in zip(stmts, stmt_defined, strict=True):
@@ -2338,11 +2577,26 @@ def _compute_pointer_tainted_regs(
             stmt_sources.append((False, ()))
             continue
         op = st.opcode
-        if _is_narrow_scalar_param_load(op) or op.startswith(
-            "clusterlaunchcontrol.query_cancel."
-        ):
+        if op.startswith("clusterlaunchcontrol.query_cancel."):
             pred_toks = _extract_ident_tokens(st.predicate) if st.predicate is not None else ()
             stmt_sources.append((False, pred_toks))
+            continue
+        if _is_narrow_scalar_param_load(op):
+            pred_toks = _extract_ident_tokens(st.predicate) if st.predicate is not None else ()
+            resolved_slice = _resolve_param_bracket_slice(
+                _extract_first_bracket_operand(st.operands),
+                defs_all,
+                kernel_params,
+            )
+            if resolved_slice is None:
+                stmt_sources.append((True, pred_toks))
+            else:
+                p_base, base_off = resolved_slice
+                _, elem_bits = _ld_param_layout(op)
+                elem_bytes = max(1, elem_bits // 8)
+                for j, d in enumerate(dsts):
+                    narrow_slices.setdefault(d, set()).add((p_base, base_off + j * elem_bytes))
+                stmt_sources.append((False, pred_toks))
             continue
         if not op.startswith(_PURE_VALUE_ARITH_PREFIXES):
             stmt_sources.append((True, ()))
@@ -2375,17 +2629,103 @@ def _compute_pointer_tainted_regs(
     changed = True
     while changed:
         changed = False
-        for dsts, (seed_taint, dep_toks) in zip(stmt_defined, stmt_sources, strict=True):
+        for st, dsts, (seed_taint, dep_toks) in zip(
+            stmts, stmt_defined, stmt_sources, strict=True
+        ):
             if not dsts:
                 continue
-            if all(d in tainted for d in dsts):
-                continue
-            if seed_taint or any(t in tainted for t in dep_toks):
+            op = st.opcode
+
+            in_slices: set[tuple[str, int]] = set()
+            for t in dep_toks:
+                t_sl = narrow_slices.get(t)
+                if t_sl:
+                    in_slices.update(t_sl)
+            if in_slices:
+                for d in dsts:
+                    cur_sl = narrow_slices.setdefault(d, set())
+                    before_n = len(cur_sl)
+                    cur_sl.update(in_slices)
+                    if len(cur_sl) != before_n:
+                        changed = True
+
+            reassembled_from_narrow = False
+            if in_slices:
+                is_64_or_wide = (
+                    "64" in op or ".wide." in op or ".hi." in op
+                )
+                if op.startswith("mov.") and "64" in op and len(st.operands) >= 2 and "{" in st.operands[1]:
+                    reassembled_from_narrow = True
+                elif op.startswith(("bfi.", "brev.")) and "64" in op:
+                    reassembled_from_narrow = True
+                elif is_64_or_wide:
+                    in_shift = max(
+                        (shift64_bound.get(t, 0) for t in dep_toks if narrow_slices.get(t)),
+                        default=0,
+                    )
+                    next_shift = in_shift
+                    has_upper_subqword = any((off % 8) != 0 for _, off in in_slices)
+                    if op.startswith(("shl.", "shf.l")) and len(st.operands) >= 3:
+                        sh_c = _const_int_value_of_operand(st.operands[2], defs_all, set())
+                        if sh_c is None or sh_c < 0:
+                            next_shift = 64
+                        else:
+                            next_shift = min(64, in_shift + sh_c)
+                            if has_upper_subqword and sh_c >= 8:
+                                reassembled_from_narrow = True
+                    elif op.startswith(("mul.", "mad.")) and len(st.operands) >= 3:
+                        m1, m2 = st.operands[1], st.operands[2]
+                        m1_toks = _extract_ident_tokens(m1)
+                        m2_toks = _extract_ident_tokens(m2)
+                        m1_tainted = any(t in tainted for t in m1_toks)
+                        m2_tainted = any(t in tainted for t in m2_toks)
+                        if not (m1_tainted or m2_tainted):
+                            m1_narrow = any(narrow_slices.get(t) for t in m1_toks)
+                            m2_narrow = any(narrow_slices.get(t) for t in m2_toks)
+                            c1 = _const_int_value_of_operand(m1, defs_all, set())
+                            c2 = _const_int_value_of_operand(m2, defs_all, set())
+                            for is_n, other_c in ((m1_narrow, c2), (m2_narrow, c1)):
+                                if is_n and other_c is not None and abs(other_c) > 0:
+                                    gain_bits = abs(other_c).bit_length() - 1
+                                    next_shift = min(64, max(next_shift, in_shift + gain_bits))
+                                    if has_upper_subqword and gain_bits >= 8:
+                                        reassembled_from_narrow = True
+                        if op.startswith("mad.") and len(st.operands) >= 4:
+                            add_toks = _extract_ident_tokens(st.operands[3])
+                            if any(narrow_slices.get(t) for t in add_toks):
+                                next_shift = min(64, next_shift + 1)
+                    elif op.startswith(("add.", "sub.")) and len(st.operands) >= 3:
+                        a_has = any(narrow_slices.get(t) for t in _extract_ident_tokens(st.operands[1]))
+                        b_has = any(narrow_slices.get(t) for t in _extract_ident_tokens(st.operands[2]))
+                        if a_has and b_has:
+                            next_shift = min(64, in_shift + 1)
+
+                    for d in dsts:
+                        if next_shift > shift64_bound.get(d, 0):
+                            shift64_bound[d] = next_shift
+                            changed = True
+                    if next_shift >= 16:
+                        reassembled_from_narrow = True
+
+            if reassembled_from_narrow:
+                rec_roots = {_format_param_qword_root(p, off) for p, off in in_slices}
+                for d in dsts:
+                    cur_rr = restored_roots.setdefault(d, set())
+                    if not rec_roots.issubset(cur_rr):
+                        cur_rr.update(rec_roots)
+                        changed = True
+
+            if seed_taint or reassembled_from_narrow or any(t in tainted for t in dep_toks):
                 for d in dsts:
                     if d not in tainted:
                         tainted.add(d)
                         changed = True
-    return frozenset(tainted)
+
+    return (
+        frozenset(tainted),
+        {k: frozenset(v) for k, v in restored_roots.items()},
+        {k: frozenset(v) for k, v in narrow_slices.items()},
+    )
 
 
 def _trace_global_pointer_roots(
@@ -2394,6 +2734,8 @@ def _trace_global_pointer_roots(
     kernel_params: frozenset[str],
     defs_all: dict[str, list[_PtxStmt]],
     tainted_regs: frozenset[str],
+    restored_roots: dict[str, frozenset[str]],
+    narrow_slices: dict[str, frozenset[tuple[str, int]]],
     visited: set[str],
 ) -> set[str]:
     """Trace all possible `.param`, module-symbol, or unanchored base-pointer roots of `reg`."""
@@ -2406,17 +2748,28 @@ def _trace_global_pointer_roots(
     if not defs:
         return {f"unanchored:{reg}"}
 
-    roots: set[str] = set()
+    roots: set[str] = set(restored_roots.get(reg, ()))
     for st in defs:
         op = st.opcode
         if op.startswith("ld.param."):
             br = _extract_first_bracket_operand(st.operands)
+            resolved = _resolve_param_bracket_slice(br, defs_all, kernel_params)
+            if resolved is not None:
+                p_base, byte_off = resolved
+                if byte_off == 0:
+                    roots.add(f"param:{p_base}")
+                elif byte_off > 0:
+                    roots.add(f"param:{p_base}+{byte_off}")
+                else:
+                    roots.add(f"param:{p_base}{byte_off}")
+                continue
             if br is not None:
                 m_br = _BRACKET_EXPR_RE.search(br)
                 if m_br is not None:
                     raw_param_expr = re.sub(r"\s+", "", m_br.group(1).strip())
-                    roots.add(f"param:{raw_param_expr}")
-                    continue
+                    if raw_param_expr in kernel_params or not _is_register_ident(raw_param_expr):
+                        roots.add(f"param:{raw_param_expr}")
+                        continue
             roots.add(f"unanchored:{reg}")
             continue
 
@@ -2432,6 +2785,8 @@ def _trace_global_pointer_roots(
                         kernel_params=kernel_params,
                         defs_all=defs_all,
                         tainted_regs=tainted_regs,
+                        restored_roots=restored_roots,
+                        narrow_slices=narrow_slices,
                         visited=visited,
                     )
                 )
@@ -2443,6 +2798,43 @@ def _trace_global_pointer_roots(
 
         if op.startswith("ld."):
             roots.add(f"indirect_load:{op}")
+            continue
+
+        # Value-selection / mux instructions (`selp`, `slct`, `min`, `max`): EVERY candidate value arm
+        # can become the output pointer at runtime (not an additive integer offset!) and must be audited:
+        if op.startswith(("selp.", "slct.", "min.", "max.")) and len(st.operands) >= 3:
+            for opnd in (st.operands[1], st.operands[2]):
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s):
+                    roots.add(f"const_addr:{s}")
+                    continue
+                sub_toks = _extract_ident_tokens(s)
+                if not sub_toks:
+                    roots.add(f"unanchored:{s}")
+                    continue
+                for tok in sub_toks:
+                    if tok in kernel_params:
+                        roots.add(f"param:{tok}")
+                    elif tok in tainted_regs and tok in defs_all:
+                        roots.update(
+                            _trace_global_pointer_roots(
+                                tok,
+                                kernel_params=kernel_params,
+                                defs_all=defs_all,
+                                tainted_regs=tainted_regs,
+                                restored_roots=restored_roots,
+                                narrow_slices=narrow_slices,
+                                visited=visited,
+                            )
+                        )
+                    elif tok in narrow_slices and narrow_slices[tok]:
+                        for p_base, b_off in narrow_slices[tok]:
+                            roots.add(_format_param_qword_root(p_base, b_off))
+                        roots.add(f"unanchored_narrow_mux:{tok}")
+                    elif tok not in defs_all and not tok.startswith(_SPECIAL_INDEX_REG_PREFIXES):
+                        roots.add(f"symbol:{tok}")
+                    else:
+                        roots.add(f"unanchored:{tok}")
             continue
 
         if (
@@ -2464,18 +2856,18 @@ def _trace_global_pointer_roots(
                     "xor.",
                     "not.",
                     "neg.",
-                    "min.",
-                    "max.",
-                    "selp.",
-                    "slct.",
                     "bfi.",
                     "bfe.",
+                    "brev.",
                     "prmt.",
                 )
             )
             and len(st.operands) >= 2
         ):
-            src_operands = st.operands[1:3] if op.startswith("selp.") else st.operands[1:]
+            if op.startswith("mov.") and "64" in op and "{" in st.operands[1] and reg in restored_roots:
+                roots.update(restored_roots[reg])
+                continue
+            src_operands = st.operands[1:]
             if op.startswith("sub.") and len(st.operands) >= 3:
                 rhs_s = st.operands[2].strip()
                 if not _INT_LIT_RE.match(rhs_s):
@@ -2491,7 +2883,7 @@ def _trace_global_pointer_roots(
                 if any(_parse_int_lit(o) == 0 for o in st.operands[1:3]):
                     roots.add("const_addr:0")
 
-            traced_any = False
+            traced_any = bool(restored_roots.get(reg))
             saw_const_lit = False
             for opnd in src_operands:
                 s = opnd.strip()
@@ -2517,15 +2909,15 @@ def _trace_global_pointer_roots(
                                 kernel_params=kernel_params,
                                 defs_all=defs_all,
                                 tainted_regs=tainted_regs,
+                                restored_roots=restored_roots,
+                                narrow_slices=narrow_slices,
                                 visited=visited,
                             )
                         )
                     else:
                         roots.add(f"symbol:{tok}")
             if not traced_any:
-                if saw_const_lit and op.startswith(
-                    ("mov.", "cvta.to.global.", "cvta.global.", "selp.")
-                ):
+                if saw_const_lit and op.startswith(("mov.", "cvta.to.global.", "cvta.global.")):
                     roots.add(f"const_addr:{src_operands[0].strip()}")
                 else:
                     roots.add(f"unanchored:{reg}")
@@ -2596,7 +2988,9 @@ def _audit_kernel_write_confinement_and_non_vacuity(
 
     # 2. `[Evolith-PTX-13]` Static global write-set confinement (`confined`):
     kernel_param_set = frozenset(kernel.params)
-    tainted_regs = _compute_pointer_tainted_regs(stmts, defs_all, kernel_param_set)
+    tainted_regs, restored_roots, narrow_slices = _compute_pointer_tainted_regs(
+        stmts, defs_all, kernel_param_set
+    )
     all_kernel_roots: set[str] = set()
     for st in stmts:
         op = st.opcode
@@ -2641,6 +3035,8 @@ def _audit_kernel_write_confinement_and_non_vacuity(
                         kernel_params=kernel_param_set,
                         defs_all=defs_all,
                         tainted_regs=tainted_regs,
+                        restored_roots=restored_roots,
+                        narrow_slices=narrow_slices,
                         visited=set(),
                     )
                     stmt_roots.update(traced or {f"unanchored:{tok}"})
@@ -2706,7 +3102,7 @@ def _audit_kernel_sync_discipline(
     if not stmts:
         return findings, unmodeled, 0, 0, 0, ()
 
-    succs = _build_kernel_cfg(kernel)
+    succs = _build_kernel_cfg(kernel, defs_all)
     branch_leader_guards = _compute_branch_leader_guards(kernel, defs_all)
     all_lane_wait_edges, any_lane_wait_edges = _compute_confirmed_mbar_wait_edges(
         kernel,
@@ -2792,6 +3188,7 @@ def _audit_kernel_sync_discipline(
             kernel,
             check_before_thread_sync_fence=check_before_thread_sync_fence,
             confirmed_wait_edges=any_lane_wait_edges,
+            succs=succs,
         )
     )
 

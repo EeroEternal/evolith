@@ -180,6 +180,8 @@ class ZStepRSITask(BaseModel):
     screen_cv_threshold: float | None = Field(default=None, ge=0.0)
     hot_prescreen_script: Path | None = None
     min_hot_prescreen_speedup: float = Field(default=1.01, ge=0.0)
+    allowed_output_params: tuple[str, ...] | None = None
+    max_reduction_depth: int = Field(default=8192, ge=1, le=65536)
     enable_tier0_prescreen: bool = False
     workbench_rpc_endpoint: str = ""
     tier0_min_speedup: float = Field(default=1.005, gt=0.0)
@@ -412,6 +414,16 @@ class ZStepRSITask(BaseModel):
                 )
             dyn_tiers, _ = synthesize_agent_verify_tiers(samples)
             self.verify_tiers = dyn_tiers
+
+        if self.allowed_output_params is not None:
+            cleaned_out: list[str] = []
+            for p_name in self.allowed_output_params:
+                if not isinstance(p_name, str) or not p_name.strip():
+                    raise ValueError(
+                        "`allowed_output_params` entries must be non-empty parameter names"
+                    )
+                cleaned_out.append(p_name.strip())
+            self.allowed_output_params = tuple(cleaned_out)
 
         public = {item.split(":", 1)[0] for item in self.screen_tiers.split(";") if item}
         hidden = {item.split(":", 1)[0] for item in self.verify_tiers.split(";") if item}

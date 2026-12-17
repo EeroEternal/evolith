@@ -449,11 +449,15 @@ def _strict_int_seq(val: object, field_name: str) -> list[int]:
     return [_strict_int(item, f"{field_name}[]") for item in val]
 
 
+DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH = 8192
+
+
 def audit_triton_reduction_layout_drift(
     raw_audit: object,
     *,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
     require_batch_invariance: bool | None = None,
+    max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> ReductionLayoutDriftReport:
     """Audit compiler/Triton reduction-tree layout changes (`BLOCK_K`, `num_warps`, `split_k`) against IEEE bounds."""
     if not isinstance(raw_audit, dict):
@@ -471,6 +475,30 @@ def audit_triton_reduction_layout_drift(
         )
 
     reasons: list[str] = []
+    if (
+        isinstance(max_reduction_depth, bool)
+        or not isinstance(max_reduction_depth, int)
+        or max_reduction_depth < 1
+    ):
+        return ReductionLayoutDriftReport(
+            passed=False,
+            layout_changed=False,
+            incumbent_accumulate_dtype="",
+            candidate_accumulate_dtype="",
+            max_bound_utilization=math.inf,
+            reasons=(
+                "[Evolith-Drift-03] Trusted `max_reduction_depth` must be an integer >= 1 "
+                "| invalid reduction-depth ceiling | Fix: configure positive `max_reduction_depth`.",
+            ),
+        )
+
+    if any(k in raw_audit for k in ("values", "candidate_value", "weights")):
+        reasons.append(
+            "[Evolith-Drift-03] `reduction_layout_audit` contains top-level sample keys (`values`/`candidate_value`) "
+            "| flat sample keys outside `samples: [...]` cannot bypass sample verification "
+            "| Fix: place reduction sample objects inside `reduction_layout_audit.samples`."
+        )
+
     if (
         precision_track == PrecisionTrack.LOSSLESS
         and raw_audit.get("precision_track") is not None
@@ -563,7 +591,7 @@ def audit_triton_reduction_layout_drift(
                 "| Fix: replace `tl.atomic_add` split-K with fixed workspace partial sums + deterministic two-stage tree merge."
             )
 
-    raw_depth = raw_audit.get("reduction_depth", 128)
+    raw_depth = raw_audit.get("reduction_depth", min(128, max_reduction_depth))
     try:
         red_depth = _strict_int(raw_depth, "reduction_depth")
         if red_depth < 1:
@@ -583,13 +611,22 @@ def audit_triton_reduction_layout_drift(
             ),
         )
 
+    if red_depth > max_reduction_depth:
+        reasons.append(
+            f"[Evolith-Drift-01] Candidate `reduction_layout_audit.reduction_depth={red_depth}` exceeds "
+            f"trusted `max_reduction_depth={max_reduction_depth}` "
+            "| candidates cannot inflate reduction depth to widen Higham `gamma_k` rounding tolerances (`AGENTS.md`) "
+            f"| Fix: keep `reduction_depth <= {max_reduction_depth}` or configure trusted `ZStepRSITask.max_reduction_depth`."
+        )
+    bounded_red_depth = min(red_depth, max_reduction_depth)
+
     eff_accum_for_tol = "fp32" if cand_acc == "fp64" else cand_acc
     try:
         tol_spec = TensorLeanToleranceSpec.model_validate(
             {
                 "dtype": out_dtype,
                 "accumulate_dtype": eff_accum_for_tol,
-                "reduction_depth": red_depth,
+                "reduction_depth": bounded_red_depth,
             }
         )
     except ValueError as exc:
@@ -648,11 +685,26 @@ def audit_triton_reduction_layout_drift(
                         if raw_w is not None
                         else [1.0] * len(vals)
                     )
+                    if sample.get("reduction_depth") is not None:
+                        s_depth = _strict_int(sample["reduction_depth"], "samples.reduction_depth")
+                        if s_depth < 1:
+                            raise ValueError("`samples.reduction_depth` must be >= 1")
+                        if s_depth > max(1, len(vals)) or s_depth > max_reduction_depth:
+                            reasons.append(
+                                f"[Evolith-Drift-01] `reduction_layout_audit.samples[{idx}].reduction_depth={s_depth}` "
+                                f"exceeds concrete sample vector length `{len(vals)}` / trusted ceiling `{max_reduction_depth}` "
+                                "| candidates cannot claim phantom summands to widen sample error bounds (`AGENTS.md`) "
+                                "| Fix: match sample `reduction_depth` to the concrete `values` vector."
+                            )
+                            continue
+                    sample_tol_spec = tol_spec.model_copy(
+                        update={"reduction_depth": max(1, len(vals))}
+                    )
                     rep = evaluate_condition_scaled_error_bound(
                         cand_v,
                         weights,
                         vals,
-                        spec_tol=tol_spec,
+                        spec_tol=sample_tol_spec,
                         context_label=f"triton_reduction_sample[{idx}]",
                     )
                 except ValueError as exc:
@@ -704,14 +756,14 @@ def audit_triton_reduction_layout_drift(
                     )
                     if not math.isfinite(max_op_abs) or max_op_abs < 0.0:
                         raise ValueError("`max_operand_abs` must be finite and >= 0.0")
-                    if mag_sum > red_depth * max_op_abs * (1.0 + 1e-6) + 1e-12:
+                    if mag_sum > bounded_red_depth * max_op_abs * (1.0 + 1e-6) + 1e-12:
                         reasons.append(
                             f"[Evolith-Drift-03] Summary `magnitude_sum={mag_sum:.6g}` exceeds "
-                            f"`reduction_depth * max_operand_abs` (`{red_depth * max_op_abs:.6g}`) "
+                            f"`reduction_depth * max_operand_abs` (`{bounded_red_depth * max_op_abs:.6g}`) "
                             "| inflated `magnitude_sum` would artificially loosen the condition-scaled drift envelope "
                             "| Fix: record the exact un-cancelled magnitude sum `sum(|w_j * v_j|)` of the drift witness row."
                         )
-                if cand_acc != "fp64" and mag_sum > red_depth * 3.4028235e38:
+                if cand_acc != "fp64" and mag_sum > bounded_red_depth * 3.4028235e38:
                     reasons.append(
                         f"[Evolith-Drift-03] Summary `magnitude_sum={mag_sum:.6g}` exceeds IEEE FP32 finite summand envelope "
                         f"(`reduction_depth * FLT_MAX`) for `{cand_acc}` accumulator "
@@ -761,6 +813,7 @@ def _check_lachesis_contracts_in_payload(
     *,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
     allowed_output_params: Sequence[str] | None = None,
+    max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> None:
     """Enforce Lachesis PTX safety + write confinement, condition-scaled bounds, MoE router, reduction-drift, and certificates."""
     if (
@@ -798,7 +851,15 @@ def _check_lachesis_contracts_in_payload(
             )
         else:
             cand_out_list = [p.strip() for p in raw_allowed_out]
-            if trusted_out_set is not None:
+            if trusted_out_set is None:
+                reasons.append(
+                    f"[Evolith-PTX-13] Candidate payload declared self-authored `allowed_output_params={cand_out_list}` "
+                    "without an external trusted task/caller `allowed_output_params` contract "
+                    "| candidates cannot self-authorize writable tensor parameters (`AGENTS.md`) "
+                    "| Fix: bind trusted `allowed_output_params` on `ZStepRSITask` / gate caller."
+                )
+                eff_allowed_out = cand_out_list
+            else:
                 unauthorized = sorted(set(cand_out_list) - trusted_out_set)
                 if unauthorized:
                     reasons.append(
@@ -808,8 +869,6 @@ def _check_lachesis_contracts_in_payload(
                         "| Fix: restrict `allowed_output_params` to a subset of trusted output parameters."
                     )
                 eff_allowed_out = [p for p in cand_out_list if p in trusted_out_set]
-            else:
-                eff_allowed_out = cand_out_list
 
     raw_ptx_source = payload.get("ptx_source")
     if "ptx_source" in payload and raw_ptx_source is not None and (
@@ -836,6 +895,19 @@ def _check_lachesis_contracts_in_payload(
             )
             if not ptx_rep.passed:
                 reasons.extend(f.message for f in ptx_rep.findings)
+            has_global_writes = any(
+                bool(roots) for roots in ptx_rep.global_write_roots.values()
+            )
+            if trusted_out_set is None and has_global_writes:
+                observed_roots = sorted(
+                    {r for roots in ptx_rep.global_write_roots.values() for r in roots}
+                )
+                reasons.append(
+                    f"[Evolith-PTX-13] PTX payload performs `.global` writes ({observed_roots}) "
+                    "without an external trusted task/caller `allowed_output_params` whitelist "
+                    "| omitting the trusted output parameter contract leaves read-only input tensors unprotected (`AGENTS.md`) "
+                    "| Fix: configure `ZStepRSITask.allowed_output_params` (or pass trusted `allowed_output_params` to the gate)."
+                )
     elif eff_allowed_out is not None and not allowed_out_malformed:
         reasons.append(
             f"[Evolith-PTX-13] Write-confinement contract `allowed_output_params={eff_allowed_out}` "
@@ -889,6 +961,38 @@ def _check_lachesis_contracts_in_payload(
                             raise ValueError("`spec_tol` must be an object")
                         spec_tol = TensorLeanToleranceSpec.model_validate(item["spec_tol"])
                     label = str(item.get("label") or f"condition_scaled[{idx}]")
+                    sample_vec_depth = max(1, len(vals))
+                    declared_item_depths: list[int] = []
+                    if item.get("reduction_depth") is not None:
+                        d_top = _strict_int(item["reduction_depth"], "reduction_depth")
+                        if d_top < 1:
+                            raise ValueError("`reduction_depth` must be >= 1")
+                        declared_item_depths.append(d_top)
+                    if (
+                        isinstance(item.get("spec_tol"), dict)
+                        and item["spec_tol"].get("reduction_depth") is not None
+                    ):
+                        d_spec = _strict_int(
+                            item["spec_tol"]["reduction_depth"], "spec_tol.reduction_depth"
+                        )
+                        if d_spec < 1:
+                            raise ValueError("`spec_tol.reduction_depth` must be >= 1")
+                        declared_item_depths.append(d_spec)
+                    if any(
+                        d > sample_vec_depth or d > max_reduction_depth
+                        for d in declared_item_depths
+                    ):
+                        reasons.append(
+                            f"[Evolith-TL-04] `{label}` declared `reduction_depth={max(declared_item_depths)}` "
+                            f"exceeding concrete `values` length `{sample_vec_depth}` / trusted ceiling `{max_reduction_depth}` "
+                            "| candidates cannot inflate `reduction_depth` to widen Higham `gamma_k` error bounds (`AGENTS.md`) "
+                            "| Fix: omit `reduction_depth` or match it to the concrete `values` vector."
+                        )
+                        continue
+                    if spec_tol is not None and spec_tol.reduction_depth != sample_vec_depth:
+                        spec_tol = spec_tol.model_copy(
+                            update={"reduction_depth": sample_vec_depth}
+                        )
                     if precision_track == PrecisionTrack.LOSSLESS:
                         if spec_tol is not None:
                             eff_out_dt = spec_tol.output_dtype or spec_tol.dtype
@@ -908,7 +1012,8 @@ def _check_lachesis_contracts_in_payload(
                                 is_sub_bf16
                                 or spec_tol.accumulate_dtype != "fp32"
                                 or (
-                                    "max_rel_err" in item["spec_tol"]
+                                    isinstance(item.get("spec_tol"), dict)
+                                    and "max_rel_err" in item["spec_tol"]
                                     and spec_track != PrecisionTrack.LOSSLESS
                                 )
                             ):
@@ -920,7 +1025,7 @@ def _check_lachesis_contracts_in_payload(
                                 )
                                 continue
                         eps_ceiling = 3.0 * (2.0**-8) + higham_gamma(
-                            max(len(vals), spec_tol.reduction_depth if spec_tol is not None else 128),
+                            sample_vec_depth,
                             2.0**-24,
                         )
                         if (
@@ -1042,6 +1147,7 @@ def _check_lachesis_contracts_in_payload(
         drift_rep = audit_triton_reduction_layout_drift(
             payload["reduction_layout_audit"],
             precision_track=precision_track,
+            max_reduction_depth=max_reduction_depth,
         )
         if not drift_rep.passed:
             reasons.extend(drift_rep.reasons)
@@ -1075,6 +1181,7 @@ def _check_parity_guards(
     require_lossless_reference: bool = True,
     require_mixed_canary: bool = False,
     allowed_output_params: Sequence[str] | None = None,
+    max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> None:
     if not parity_path.is_file():
         reasons.append(f"parity report missing at {parity_path.name}")
@@ -1160,6 +1267,7 @@ def _check_parity_guards(
             else PrecisionTrack.CALIBRATED_LOSSY
         ),
         allowed_output_params=allowed_output_params,
+        max_reduction_depth=max_reduction_depth,
     )
 
 
@@ -1170,6 +1278,7 @@ def diagnose_parity_report(
     require_lossless_reference: bool = True,
     require_mixed_canary: bool = False,
     allowed_output_params: Sequence[str] | None = None,
+    max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> dict[str, object]:
     """Structured parity & batch-composition invariance debugger (`zstep-debug-parity`, INF-2)."""
     reasons: list[str] = []
@@ -1180,6 +1289,7 @@ def diagnose_parity_report(
         require_lossless_reference=require_lossless_reference,
         require_mixed_canary=require_mixed_canary,
         allowed_output_params=allowed_output_params,
+        max_reduction_depth=max_reduction_depth,
     )
     if not parity_path.is_file():
         return {
@@ -1257,9 +1367,19 @@ def evaluate_screen(
             reasons,
             max_cross_mode_logit_drift=task.max_cross_mode_logit_drift,
             require_lossless_reference=(task.precision_track == PrecisionTrack.LOSSLESS),
+            allowed_output_params=task.allowed_output_params,
+            max_reduction_depth=task.max_reduction_depth,
         )
-    elif require_parity:
-        reasons.append("screen parity report missing")
+    elif require_parity or task.allowed_output_params is not None:
+        if task.allowed_output_params is not None:
+            reasons.append(
+                f"[Evolith-PTX-13] screen parity/PTX report missing while trusted "
+                f"`task.allowed_output_params={list(task.allowed_output_params)}` is active "
+                "| cannot verify PTX write-set confinement without parity/PTX artifact "
+                "| Fix: emit screen parity report with `ptx_source`."
+            )
+        else:
+            reasons.append("screen parity report missing")
 
     if not candidate_metrics_path.is_file():
         reasons.append("screen benchmark metrics missing")
@@ -1417,6 +1537,7 @@ def evaluate_hot_prescreen(
     min_speedup: float = 1.01,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
     allowed_output_params: Sequence[str] | None = None,
+    max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> ScreenDecision:
     """Validate fast isolated GPU operator/collective hot pre-screen before 475 GiB cold loads."""
     if not probe_json_path.is_file():
@@ -1483,6 +1604,7 @@ def evaluate_hot_prescreen(
         reasons,
         precision_track=precision_track,
         allowed_output_params=allowed_output_params,
+        max_reduction_depth=max_reduction_depth,
     )
 
     raw_speedup = payload.get("geomean_speedup")
@@ -1566,6 +1688,15 @@ def evaluate_secondary_guard(
             reasons,
             max_cross_mode_logit_drift=guard_task.max_cross_mode_logit_drift,
             require_lossless_reference=(guard_task.precision_track == PrecisionTrack.LOSSLESS),
+            allowed_output_params=guard_task.allowed_output_params,
+            max_reduction_depth=guard_task.max_reduction_depth,
+        )
+    elif guard_task.allowed_output_params is not None:
+        reasons.append(
+            f"[Evolith-PTX-13] {profile_id}: parity/PTX report missing while trusted "
+            f"`task.allowed_output_params={list(guard_task.allowed_output_params)}` is active "
+            "| cannot verify PTX write-set confinement on secondary guard without parity/PTX artifact "
+            "| Fix: emit secondary parity report with `ptx_source`."
         )
     geomean_gain = _safe_geomean_gain(gains, empty_default=0.0)
     return VerificationDecision(
@@ -2096,6 +2227,8 @@ def evaluate_candidate(
         reasons,
         max_cross_mode_logit_drift=task.max_cross_mode_logit_drift,
         require_lossless_reference=(task.precision_track == PrecisionTrack.LOSSLESS),
+        allowed_output_params=task.allowed_output_params,
+        max_reduction_depth=task.max_reduction_depth,
     )
     _check_precision_track_gates(
         task,

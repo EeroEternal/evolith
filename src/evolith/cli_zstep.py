@@ -687,6 +687,18 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "--require-mixed-canary",
             help="Fail if `heterogeneous_mixed_batch` canary section is missing.",
         ),
+        allowed_output_param: list[str] | None = typer.Option(
+            None,
+            "--allowed-output-param",
+            help="Trusted writable `.param` name(s) for PTX write-set confinement (`[Evolith-PTX-13]`).",
+        ),
+        max_reduction_depth: int = typer.Option(
+            8192,
+            "--max-reduction-depth",
+            min=1,
+            max=65536,
+            help="Trusted upper bound on reduction depth for Higham error envelopes.",
+        ),
         as_json: bool = typer.Option(
             False,
             "--json",
@@ -702,6 +714,8 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             Path(parity_json).expanduser().resolve(),
             max_cross_mode_logit_drift=max_logit_drift,
             require_mixed_canary=require_mixed_canary,
+            allowed_output_params=allowed_output_param,
+            max_reduction_depth=max_reduction_depth,
         )
         if as_json:
             typer.echo(json.dumps(report, indent=2, sort_keys=True))

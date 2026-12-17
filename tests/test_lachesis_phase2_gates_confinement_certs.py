@@ -22,12 +22,17 @@ from evolith.formal import (
     audit_formal_surface_completeness,
     audit_ptx_safety,
 )
+from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.gates import (
     audit_triton_reduction_layout_drift,
     diagnose_parity_report,
+    evaluate_candidate,
     evaluate_hot_prescreen,
+    evaluate_screen,
+    evaluate_secondary_guard,
 )
-from evolith.zstep.task import CandidateStatus
+from evolith.zstep.loop import ScreenRejectedError, ZStepRSILoop
+from evolith.zstep.task import CandidateStatus, TierMetric, ZStepRSITask
 from evolith.zstep.tree_search import (
     SurgicalRepairCategory,
     build_surgical_repair_prompt_section,
@@ -586,7 +591,12 @@ def test_zstep_gates_triton_reduction_layout_drift_and_lachesis_contracts(
         ),
         encoding="utf-8",
     )
-    dec_ok = evaluate_hot_prescreen(good_probe)
+    # Without an external trusted `allowed_output_params` contract, candidate JSON cannot self-authorize writes:
+    dec_untrusted = evaluate_hot_prescreen(good_probe)
+    assert not dec_untrusted.passed
+    assert any("[Evolith-PTX-13]" in r for r in dec_untrusted.reasons)
+
+    dec_ok = evaluate_hot_prescreen(good_probe, allowed_output_params=("p_out",))
     assert dec_ok.passed, dec_ok.reasons
 
     # Probe attempting unauthorized write to `p_in` + out-of-bounds MoE expert ID fails closed:
@@ -1250,3 +1260,498 @@ def test_adversarial_pr156_summary_reduction_drift_cannot_be_masked_by_passing_s
     diag_parity_reasons = diag_parity["reasons"]
     assert isinstance(diag_parity_reasons, list)
     assert any("[Evolith-Drift-03]" in str(r) for r in diag_parity_reasons)
+
+
+def test_adversarial_pr156_round2_p0_1_split_32bit_param_load_reassembly_and_selp_mux(
+    tmp_path: Path,
+) -> None:
+    """PR #156 Round-2 P0-1: 32-bit split `ld.param.u32` + `mov.b64`/`shl`/`bfi` + `selp.b64` cannot bypass confinement."""
+    split_mux_variants = (
+        # Exact ptxas-12.9 counterexample: two `ld.param.u32` + `mov.b64` pack + `selp.b64`:
+        """
+        ld.param.u32 %r1, [p_in];
+        ld.param.u32 %r2, [p_in+4];
+        mov.b64 %rd3, {%r1, %r2};
+        selp.b64 %rd5, %rd3, %rd4, %p1;
+        """,
+        # Direct packed `mov.b64` without `selp`:
+        """
+        ld.param.u32 %r1, [p_in];
+        ld.param.u32 %r2, [p_in+4];
+        mov.b64 %rd5, {%r1, %r2};
+        """,
+        # `cvt.u64.u32` + `shl.b64 32` + `or.b64` + `selp.b64`:
+        """
+        ld.param.u32 %r1, [p_in];
+        ld.param.u32 %r2, [p_in+4];
+        cvt.u64.u32 %rd1, %r1;
+        cvt.u64.u32 %rd2, %r2;
+        shl.b64 %rd2, %rd2, 32;
+        or.b64 %rd3, %rd1, %rd2;
+        selp.b64 %rd5, %rd3, %rd4, %p1;
+        """,
+        # Chained small shifts (`4 x shl.b64 8`) + `add.u64`:
+        """
+        ld.param.u32 %r1, [p_in];
+        ld.param.u32 %r2, [p_in+4];
+        cvt.u64.u32 %rd1, %r1;
+        cvt.u64.u32 %rd2, %r2;
+        shl.b64 %rd2, %rd2, 8;
+        shl.b64 %rd2, %rd2, 8;
+        shl.b64 %rd2, %rd2, 8;
+        shl.b64 %rd2, %rd2, 8;
+        add.u64 %rd5, %rd1, %rd2;
+        """,
+        # `bfi.b64` high-half insertion:
+        """
+        ld.param.u32 %r1, [p_in];
+        ld.param.u32 %r2, [p_in+4];
+        cvt.u64.u32 %rd1, %r1;
+        cvt.u64.u32 %rd2, %r2;
+        bfi.b64 %rd3, %rd2, %rd1, 32, 32;
+        selp.b64 %rd5, %rd3, %rd4, %p1;
+        """,
+        # `brev.b64` bit-reversal into upper half:
+        """
+        ld.param.u32 %r1, [p_in];
+        ld.param.u32 %r2, [p_in+4];
+        brev.b32 %r3, %r2;
+        cvt.u64.u32 %rd1, %r1;
+        cvt.u64.u32 %rd2, %r3;
+        brev.b64 %rd2, %rd2;
+        or.b64 %rd5, %rd1, %rd2;
+        """,
+        # Vectorized `ld.param.v2.u32` + `mov.b64`:
+        """
+        ld.param.v2.u32 {%r1, %r2}, [p_in];
+        mov.b64 %rd3, {%r1, %r2};
+        selp.b64 %rd5, %rd3, %rd4, %p1;
+        """,
+        # Dual 32-bit split delta `(p_in_32 - p_out_32) + p_out_64`:
+        """
+        ld.param.u32 %r1, [p_in];
+        ld.param.u32 %r2, [p_in+4];
+        mov.b64 %rd3, {%r1, %r2};
+        ld.param.u32 %r3, [p_out];
+        ld.param.u32 %r4, [p_out+4];
+        mov.b64 %rd6, {%r3, %r4};
+        sub.s64 %rd7, %rd3, %rd6;
+        add.s64 %rd5, %rd4, %rd7;
+        """,
+        # `min.u64` / `selp.b64` muxing an untainted widened 32-bit value against `p_out`:
+        """
+        ld.param.u32 %r1, [p_in];
+        cvt.u64.u32 %rd3, %r1;
+        min.u64 %rd5, %rd3, %rd4;
+        """,
+    )
+
+    first_ptx = ""
+    for idx, body in enumerate(split_mux_variants):
+        ptx = f"""
+        .version 8.8
+        .target sm_120a
+        .address_size 64
+        .visible .entry split_load_bypass(.param .u64 p_in, .param .u64 p_out, .param .u32 p_flag)
+        {{
+            .reg .pred %p<3>;
+            .reg .b32 %r<8>;
+            .reg .b64 %rd<10>;
+            .reg .f32 %f<2>;
+            ld.param.u64 %rd2, [p_out];
+            cvta.to.global.u64 %rd4, %rd2;
+            ld.param.u32 %r5, [p_flag];
+            setp.ne.u32 %p1, %r5, 0;
+            {body}
+            mov.f32 %f1, 0f3F800000;
+            st.global.f32 [%rd5], %f1;
+            ret;
+        }}
+        """
+        if idx == 0:
+            first_ptx = ptx
+        rep = audit_ptx_safety(ptx, allowed_output_params=("p_out",))
+        assert not rep.passed, (idx, body)
+        assert any(
+            f.rule_id == "Evolith-PTX-13"
+            and f.hazard_kind == PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS
+            for f in rep.findings
+        ), (idx, rep.findings)
+
+    # Verify both `evaluate_hot_prescreen` and `diagnose_parity_report` reject the exact P0-1 PTX
+    # even when trusted `allowed_output_params=("p_out",)` is passed:
+    probe_p = tmp_path / "split32_probe.json"
+    probe_p.write_text(
+        json.dumps({"passed": True, "geomean_speedup": 1.15, "ptx_source": first_ptx}),
+        encoding="utf-8",
+    )
+    hot_res = evaluate_hot_prescreen(probe_p, allowed_output_params=("p_out",))
+    assert not hot_res.passed
+    assert any("[Evolith-PTX-13]" in r for r in hot_res.reasons), hot_res.reasons
+
+    parity_p = tmp_path / "split32_parity.json"
+    parity_p.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+                "ptx_source": first_ptx,
+            }
+        ),
+        encoding="utf-8",
+    )
+    par_res = diagnose_parity_report(parity_p, allowed_output_params=("p_out",))
+    assert par_res["passed"] is False
+    par_reasons = par_res["reasons"]
+    assert isinstance(par_reasons, list)
+    assert any("[Evolith-PTX-13]" in str(r) for r in par_reasons)
+
+
+def test_adversarial_pr156_round2_p0_2_inflated_reduction_depth_cannot_widen_error_budget(
+    tmp_path: Path,
+) -> None:
+    """PR #156 Round-2 P0-2: `values=[1,1], candidate_value=3, reduction_depth=8388608` fails at every depth."""
+    for depth in (2, 128, 8192, 8_388_608):
+        # 1. `reduction_layout_audit` (both wrapped `samples` and flat top-level keys):
+        rep_samples_top = audit_triton_reduction_layout_drift(
+            {
+                "reduction_depth": depth,
+                "samples": [{"values": [1.0, 1.0], "candidate_value": 3.0}],
+            }
+        )
+        assert not rep_samples_top.passed, depth
+
+        rep_samples_inner = audit_triton_reduction_layout_drift(
+            {
+                "samples": [
+                    {
+                        "values": [1.0, 1.0],
+                        "candidate_value": 3.0,
+                        "reduction_depth": depth,
+                    }
+                ]
+            }
+        )
+        assert not rep_samples_inner.passed, depth
+
+        rep_flat = audit_triton_reduction_layout_drift(
+            {
+                "values": [1.0, 1.0],
+                "candidate_value": 3.0,
+                "reduction_depth": depth,
+            }
+        )
+        assert not rep_flat.passed, depth
+
+        rep_summary = audit_triton_reduction_layout_drift(
+            {
+                "observed_max_abs_drift": 1.0,
+                "magnitude_sum": 2.0,
+                "reduction_depth": depth,
+            }
+        )
+        assert not rep_summary.passed, depth
+
+        # 2. End-to-end `evaluate_hot_prescreen` and `diagnose_parity_report` on `condition_scaled_checks`
+        #    (both direct `reduction_depth` and `spec_tol.reduction_depth`):
+        for cs_item in (
+            {"values": [1.0, 1.0], "candidate_value": 3.0, "reduction_depth": depth},
+            {
+                "values": [1.0, 1.0],
+                "candidate_value": 3.0,
+                "spec_tol": {"dtype": "bf16", "accumulate_dtype": "fp32", "reduction_depth": depth},
+            },
+        ):
+            probe_f = tmp_path / f"probe_depth_{depth}.json"
+            probe_f.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "geomean_speedup": 1.10,
+                        "condition_scaled_checks": [cs_item],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dec_hot = evaluate_hot_prescreen(probe_f)
+            assert not dec_hot.passed, (depth, cs_item)
+            assert any("[Evolith-TL-04]" in r for r in dec_hot.reasons), dec_hot.reasons
+
+            parity_f = tmp_path / f"parity_depth_{depth}.json"
+            parity_f.write_text(
+                json.dumps(
+                    {
+                        "triton_recompilations": 0,
+                        "cases": [
+                            {
+                                "name": "prime_squares_table",
+                                "single_match": {"exact_token_match_rate": 1.0},
+                                "batched_match": {"exact_token_match_rate": 1.0},
+                                "chunked_match": {"exact_token_match_rate": 1.0},
+                            }
+                        ],
+                        "condition_scaled_checks": [cs_item],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            diag_p = diagnose_parity_report(parity_f)
+            assert diag_p["passed"] is False, (depth, cs_item)
+            p_reasons = diag_p["reasons"]
+            assert isinstance(p_reasons, list)
+            assert any("[Evolith-TL-04]" in str(r) for r in p_reasons)
+
+
+def test_adversarial_pr156_round2_p0_3_trusted_output_whitelist_wired_across_production_pipeline(
+    tmp_path: Path,
+) -> None:
+    """PR #156 Round-2 P0-3: trusted `allowed_output_params` binds across loop hot-prescreen, screen, verify, secondary guard, and CLI."""
+    overwrite_in_ptx = """
+    .version 8.8
+    .target sm_120a
+    .address_size 64
+    .visible .entry bad_in_store(.param .u64 p_in, .param .u64 p_out)
+    {
+        .reg .b64 %rd<5>;
+        .reg .f32 %f<2>;
+        ld.param.u64 %rd1, [p_in];
+        ld.param.u64 %rd2, [p_out];
+        cvta.to.global.u64 %rd3, %rd1;
+        cvta.to.global.u64 %rd4, %rd2;
+        mov.f32 %f1, 0f3F800000;
+        st.global.f32 [%rd3], %f1;
+        st.global.f32 [%rd4], %f1;
+        ret;
+    }
+    """
+    clean_out_ptx = """
+    .version 8.8
+    .target sm_120a
+    .address_size 64
+    .visible .entry good_out_store(.param .u64 p_in, .param .u64 p_out)
+    {
+        .reg .b64 %rd<5>;
+        .reg .f32 %f<3>;
+        ld.param.u64 %rd1, [p_in];
+        ld.param.u64 %rd2, [p_out];
+        cvta.to.global.u64 %rd3, %rd1;
+        cvta.to.global.u64 %rd4, %rd2;
+        ld.global.f32 %f1, [%rd3];
+        add.rn.f32 %f2, %f1, 0f3F800000;
+        st.global.f32 [%rd4], %f2;
+        ret;
+    }
+    """
+
+    probe_script = tmp_path / "run_probe.py"
+    probe_script.write_text("print('probe')\n", encoding="utf-8")
+    cand_tar = tmp_path / "cand.tar.gz"
+    cand_tar.write_bytes(b"tar")
+
+    task_trusted = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "src",
+        remote_host="gpu-test",
+        screen_tiers="s1:1:8:512:64",
+        verify_tiers="v1:1:8:512:64",
+        repeats=2,
+        min_paired_se_z=0.0,
+        hot_prescreen_script=probe_script,
+        allowed_output_params=("p_out",),
+        max_reduction_depth=4096,
+    )
+    task_no_whitelist = task_trusted.model_copy(update={"allowed_output_params": None})
+
+    class _StubRemote:
+        def __init__(self, payload: dict[str, object]) -> None:
+            self.payload = payload
+
+        def run_probe(self, _label: str, _archive: Path, _script: Path, out_path: Path) -> None:
+            out_path.write_text(json.dumps(self.payload), encoding="utf-8")
+
+    # Matrix across all 3 review cases on `overwrite_in_ptx`:
+    # (a) trusted whitelist=("p_out",), candidate omits whitelist
+    # (b) trusted whitelist=("p_out",), candidate self-declares ["p_in", "p_out"]
+    # (c) trusted whitelist=None (omitted), candidate self-declares ["p_in", "p_out"]
+    # (d) trusted whitelist=None (omitted), candidate omits whitelist
+    base_metrics = {
+        "v1": [
+            TierMetric(
+                label="v1",
+                repeat=r,
+                output_throughput_tok_s=100.0,
+                median_ttft_ms=20.0,
+                mean_tpot_ms=5.0,
+                p99_itl_ms=6.0,
+            )
+            for r in range(2)
+        ]
+    }
+    cand_metrics = {
+        "v1": [
+            TierMetric(
+                label="v1",
+                repeat=r,
+                output_throughput_tok_s=115.0,
+                median_ttft_ms=18.0,
+                mean_tpot_ms=4.5,
+                p99_itl_ms=5.5,
+            )
+            for r in range(2)
+        ]
+    }
+    screen_metrics_path = tmp_path / "screen_metrics.json"
+    screen_metrics_path.write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "s1",
+                        "repeat": 0,
+                        "output_throughput_tok_s": 115.0,
+                        "median_ttft_ms": 18.0,
+                        "mean_tpot_ms": 4.5,
+                        "p99_itl_ms": 5.5,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for case_idx, (active_task, cand_allowed_field) in enumerate(
+        (
+            (task_trusted, None),
+            (task_trusted, ["p_in", "p_out"]),
+            (task_no_whitelist, ["p_in", "p_out"]),
+            (task_no_whitelist, None),
+        )
+    ):
+        probe_obj: dict[str, object] = {
+            "passed": True,
+            "geomean_speedup": 1.12,
+            "ptx_source": overwrite_in_ptx,
+        }
+        parity_obj: dict[str, object] = {
+            "triton_recompilations": 0,
+            "cases": [
+                {
+                    "name": "prime_squares_table",
+                    "single_match": {"exact_token_match_rate": 1.0},
+                    "batched_match": {"exact_token_match_rate": 1.0},
+                    "chunked_match": {"exact_token_match_rate": 1.0},
+                }
+            ],
+            "ptx_source": overwrite_in_ptx,
+        }
+        if cand_allowed_field is not None:
+            probe_obj["allowed_output_params"] = cand_allowed_field
+            parity_obj["allowed_output_params"] = cand_allowed_field
+
+        # 1) `ZStepRSILoop._run_hot_prescreen_and_gate` (`loop.py` L580):
+        ev_dir = tmp_path / f"ev_{case_idx}"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        loop = ZStepRSILoop(
+            active_task,
+            workspace=object(),
+            archive=ZStepArchive(ev_dir / "archive.sqlite3"),
+            proposer=object(),
+            remote=_StubRemote(probe_obj),
+        )
+        rejected_msg = ""
+        try:
+            loop._run_hot_prescreen_and_gate(f"c{case_idx}", cand_tar, ev_dir, active_task)
+        except ScreenRejectedError as exc:
+            rejected_msg = str(exc)
+        assert "[Evolith-PTX-13]" in rejected_msg, (case_idx, rejected_msg)
+
+        # 2) `evaluate_screen`, `evaluate_candidate` (`gates.py` L2094), and `evaluate_secondary_guard`:
+        parity_file = ev_dir / "parity.json"
+        parity_file.write_text(json.dumps(parity_obj), encoding="utf-8")
+
+        scr_dec = evaluate_screen(screen_metrics_path, parity_file, active_task)
+        assert not scr_dec.passed, (case_idx, scr_dec)
+        assert any("[Evolith-PTX-13]" in r for r in scr_dec.reasons), scr_dec.reasons
+
+        ver_dec = evaluate_candidate(base_metrics, cand_metrics, parity_file, active_task)
+        assert not ver_dec.accepted, (case_idx, ver_dec)
+        assert any("[Evolith-PTX-13]" in r for r in ver_dec.reasons), ver_dec.reasons
+
+        sec_dec = evaluate_secondary_guard(base_metrics, cand_metrics, parity_file, active_task)
+        assert not sec_dec.accepted, (case_idx, sec_dec)
+        assert any("[Evolith-PTX-13]" in r for r in sec_dec.reasons), sec_dec.reasons
+
+    # Positive control: clean `p_out`-only PTX with trusted `task_trusted.allowed_output_params = ("p_out",)`
+    # passes across `_run_hot_prescreen_and_gate`, `evaluate_screen`, `evaluate_candidate`, `evaluate_secondary_guard`, and CLI:
+    ev_clean = tmp_path / "ev_clean"
+    ev_clean.mkdir(parents=True, exist_ok=True)
+    clean_probe_obj: dict[str, object] = {
+        "passed": True,
+        "geomean_speedup": 1.12,
+        "ptx_source": clean_out_ptx,
+    }
+    loop_ok = ZStepRSILoop(
+        task_trusted,
+        workspace=object(),
+        archive=ZStepArchive(ev_clean / "archive.sqlite3"),
+        proposer=object(),
+        remote=_StubRemote(clean_probe_obj),
+    )
+    loop_ok._run_hot_prescreen_and_gate("c_clean", cand_tar, ev_clean, task_trusted)
+
+    clean_parity_file = ev_clean / "parity.json"
+    clean_parity_file.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+                "ptx_source": clean_out_ptx,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert evaluate_screen(screen_metrics_path, clean_parity_file, task_trusted).passed
+    assert evaluate_candidate(base_metrics, cand_metrics, clean_parity_file, task_trusted).accepted
+    assert evaluate_secondary_guard(base_metrics, cand_metrics, clean_parity_file, task_trusted).accepted
+
+    # Missing parity artifact when `task.allowed_output_params` is active fails closed:
+    assert not evaluate_screen(screen_metrics_path, None, task_trusted).passed
+    assert not evaluate_secondary_guard(base_metrics, cand_metrics, None, task_trusted).accepted
+
+    runner = CliRunner()
+    cli_par_ok = runner.invoke(
+        app,
+        [
+            "zstep-debug-parity",
+            str(clean_parity_file),
+            "--allowed-output-param",
+            "p_out",
+            "--max-reduction-depth",
+            "4096",
+            "--json",
+        ],
+    )
+    assert cli_par_ok.exit_code == 0, cli_par_ok.stdout
+    cli_par_bad = runner.invoke(
+        app,
+        [
+            "zstep-debug-parity",
+            str(clean_parity_file),
+            "--json",
+        ],
+    )
+    assert cli_par_bad.exit_code == 1

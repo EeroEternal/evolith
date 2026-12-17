@@ -580,6 +580,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         decision = evaluate_hot_prescreen(
             probe_out,
             min_speedup=active_task.min_hot_prescreen_speedup,
+            precision_track=active_task.precision_track,
+            allowed_output_params=active_task.allowed_output_params,
+            max_reduction_depth=active_task.max_reduction_depth,
         )
         (evidence_dir / "hot-prescreen-decision.json").write_text(
             decision.model_dump_json(indent=2),
