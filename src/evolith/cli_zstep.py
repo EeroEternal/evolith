@@ -1553,6 +1553,20 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             )
         console.print_json(json.dumps(roi))
 
+    @app.command("zstep-decode-partitions")
+    def decode_partitions_cmd(
+        measurements: Path = typer.Option(..., exists=True, dir_okay=False),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Propose decode row partitions for observed sizes without promoting a policy."""
+        import json
+
+        from evolith.zstep.decode_partitions import propose_partitions
+
+        report = propose_partitions(measurements)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
     @app.command("zstep-rank-kernels")
     def rank_kernels_cmd(
         events: Path = typer.Option(..., exists=True, dir_okay=False),
