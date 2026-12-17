@@ -1791,6 +1791,16 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         no_z3: bool = typer.Option(
             False, "--no-z3", help="Disable Z3 QF_BV counterexample synthesis and use analytical fallback."
         ),
+        fail_closed_unmodeled: bool = typer.Option(
+            False,
+            "--fail-closed-unmodeled",
+            help="Refuse unmodeled PTX opcodes/directives by name ([Evolith-PTX-09], Lachesis SURFACE.md).",
+        ),
+        require_explicit_fp_rounding: bool = typer.Option(
+            False,
+            "--require-explicit-fp-rounding",
+            help="Require explicit .rn/.rz/.rm/.rp modifiers on FP add/sub/mul for batch invariance ([Evolith-PTX-10]).",
+        ),
     ) -> None:
         """Audit compiled NVIDIA PTX for 32-bit global offset overflows, sync hazards & TensorLean proofs."""
         import hashlib
@@ -1813,6 +1823,8 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             use_z3=(not no_z3),
             max_row_bound=max_row_bound,
             max_stride_bound=max_stride_bound,
+            fail_closed_unmodeled=fail_closed_unmodeled,
+            require_explicit_fp_rounding=require_explicit_fp_rounding,
         )
         payload: dict[str, object] = {
             "ptx_path": str(ptx_path),

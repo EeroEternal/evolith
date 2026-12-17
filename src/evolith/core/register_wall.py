@@ -228,6 +228,92 @@ def evaluate_register_spill_gate(
     return (len(reasons) == 0), tuple(reasons)
 
 
+class DynamicSetmaxnregPoolAudit(BaseModel):
+    """Lachesis-derived (`SURFACE.md` `registerPool`, `T169`/`T1353`) warpgroup register-pool audit."""
+
+    kernel_name: str
+    threads_per_cta: int = Field(ge=1)
+    entry_maxnreg: int | None = None
+    inc_targets: tuple[int, ...] = ()
+    dec_targets: tuple[int, ...] = ()
+    passed: bool
+    violations: tuple[str, ...] = ()
+
+
+def evaluate_setmaxnreg_pool_conservation(
+    kernel_name: str,
+    *,
+    threads_per_cta: int,
+    entry_maxnreg: int | None,
+    inc_targets: Sequence[int],
+    dec_targets: Sequence[int],
+) -> DynamicSetmaxnregPoolAudit:
+    """Check dynamic `setmaxnreg.{inc,dec}` directives & CTA register-pool deadlock freedom.
+
+    Implements three Lachesis silicon-calibrated invariants (PTX ISA 9.4 S:46443-46475):
+    1. Explicit `.maxnreg r` directive is mandatory whenever `setmaxnreg` appears (`T1353`:
+       omitting `.maxnreg` lets `ptxas` silently drop `setmaxnreg` when occupancy hints change).
+    2. Every target register count must lie in `[24, 256]` and be a multiple of `8` (S:46459-46460).
+    3. For block size `b = threads_per_cta`, warpgroup width `w = min(b, 128)`, and minimum reachable
+       register floor `m = min({r} union dec_targets union inc_targets)`, every `n` in `inc_targets`
+       must satisfy `w * n + (b - w) * m <= b * r`; otherwise no combination of peer warpgroup `.dec`
+       releases can satisfy `.inc n` and the SM hangs (`T169`).
+    """
+    inc_tup = tuple(int(x) for x in inc_targets)
+    dec_tup = tuple(int(x) for x in dec_targets)
+    all_counts = inc_tup + dec_tup
+    if not all_counts:
+        return DynamicSetmaxnregPoolAudit(
+            kernel_name=kernel_name,
+            threads_per_cta=threads_per_cta,
+            entry_maxnreg=entry_maxnreg,
+            inc_targets=inc_tup,
+            dec_targets=dec_tup,
+            passed=True,
+        )
+
+    violations: list[str] = []
+    for n in all_counts:
+        if n < 24 or n > 256 or (n % 8) != 0:
+            violations.append(
+                f"[Evolith-PTX-08] `{kernel_name}` executes `setmaxnreg` with illegal count `{n}` "
+                "| PTX ISA S:46459-46460 requires `setmaxnreg` counts in `[24, 256]` aligned to 8 registers "
+                "| Fix: round `setmaxnreg` target to an 8-register multiple within `[24, 256]`."
+            )
+
+    if entry_maxnreg is None:
+        violations.append(
+            f"[Evolith-PTX-08] `{kernel_name}` executes `setmaxnreg` without an explicit `.maxnreg <r>` entry directive "
+            "| `ptxas` silently ignores `setmaxnreg` when `.maxnreg` is omitted and `.minnctapersm` changes (Lachesis T1353) "
+            "| Fix: declare `.maxnreg <initial_regs>` in the PTX `.entry` header (or `--maxrregcount` / `__launch_bounds__`)."
+        )
+    else:
+        b = int(threads_per_cta)
+        r = int(entry_maxnreg)
+        w = min(b, 128)
+        m = min((r, *all_counts))
+        pool_budget = b * r
+        for n in inc_tup:
+            required = w * n + (b - w) * m
+            if required > pool_budget:
+                violations.append(
+                    f"[Evolith-PTX-08] `{kernel_name}` `setmaxnreg.inc {n}` exceeds CTA dynamic register pool "
+                    f"(`{w}*{n} + ({b}-{w})*{m} = {required} > {b}*{r} = {pool_budget}`) "
+                    "| no combination of peer warpgroup `setmaxnreg.dec` releases can satisfy `.inc` -> SM hardware hang (Lachesis T169) "
+                    f"| Fix: lower `setmaxnreg.inc` target, deepen peer `setmaxnreg.dec` below `{m}`, or raise `.maxnreg` above `{r}`."
+                )
+
+    return DynamicSetmaxnregPoolAudit(
+        kernel_name=kernel_name,
+        threads_per_cta=threads_per_cta,
+        entry_maxnreg=entry_maxnreg,
+        inc_targets=inc_tup,
+        dec_targets=dec_tup,
+        passed=(len(violations) == 0),
+        violations=tuple(violations),
+    )
+
+
 def recommend_attention_register_strategy(
     hardware: AcceleratorSpec | str,
     model_family: ModelFamilySpec,
