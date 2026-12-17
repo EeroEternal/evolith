@@ -2098,6 +2098,13 @@ def test_adversarial_pr156_round4_p1_exact_struct_field_output_whitelist(
 
     # Exact 4-row matrix from Round-4 review + `params+0` vs `params+8` + hex offset `params+0x8` + decoy base:
     cases: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+        ("constant_register", ("params+0",), False),
+        ("constant_register", ("params+8",), True),
+        ("dynamic", ("params+0",), False),
+        ("dynamic", ("params+8",), False),
+        ("dynamic", ("params",), True),
+        ("vector", ("params+0",), False),
+        ("vector", ("params+8",), True),
         ("params+8", ("params+8",), True),
         ("params+8", ("params + 0x8",), True),
         ("params+16", ("params+8",), False),
@@ -2111,6 +2118,20 @@ def test_adversarial_pr156_round4_p1_exact_struct_field_output_whitelist(
 
     for idx, (store_field, whitelist, should_pass) in enumerate(cases):
         ptx = _struct_store_ptx(store_field)
+        if store_field in {"dynamic", "constant_register"}:
+            ptx = ptx.replace(".reg .b64 %rd<4>;", ".reg .b64 %rd<7>;").replace(
+                f"ld.param.u64 %rd2, [{store_field}];",
+                """mov.u64 %rd4, params;
+                mov.u64 %rd5, 8;
+                add.u64 %rd6, %rd4, %rd5;
+                ld.param.u64 %rd2, [%rd6];""",
+            )
+            if store_field == "dynamic":
+                ptx = ptx.replace("mov.u64 %rd5, 8;", "ld.param.u64 %rd5, [params+24];")
+        elif store_field == "vector":
+            ptx = ptx.replace(".align 8", ".align 16").replace(
+                "ld.param.u64 %rd2, [vector];", "ld.param.v2.u64 {%rd1, %rd2}, [params];"
+            )
         rep = audit_ptx_safety(ptx, allowed_output_params=whitelist)
         assert rep.passed is should_pass, (idx, store_field, whitelist, rep.findings)
         if not should_pass:

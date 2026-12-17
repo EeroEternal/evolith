@@ -2515,7 +2515,8 @@ def _resolve_param_bracket_slice(
             continue
         if op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
             a, b = st.operands[1].strip(), st.operands[2].strip()
-            la, lb = _parse_int_lit(a), _parse_int_lit(b)
+            la = _const_int_value_of_operand(a, defs_all, set())
+            lb = _const_int_value_of_operand(b, defs_all, set())
             if lb is not None and _is_register_ident(a):
                 base = a
                 offset += lb
@@ -2527,7 +2528,7 @@ def _resolve_param_bracket_slice(
             return None
         if op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
             a, b = st.operands[1].strip(), st.operands[2].strip()
-            lb = _parse_int_lit(b)
+            lb = _const_int_value_of_operand(b, defs_all, set())
             if lb is not None and _is_register_ident(a):
                 base = a
                 offset -= lb
@@ -2629,7 +2630,9 @@ def is_output_param_grant_subsumed(
     return (c_base, c_off) in parent_parsed or (c_base, None) in parent_parsed
 
 
-def _format_param_qword_root(param_base: str, byte_offset: int) -> str:
+def _format_param_qword_root(param_base: str, byte_offset: int | None) -> str:
+    if byte_offset is None:
+        return f"param_dynamic:{param_base}"
     qword_off = (byte_offset // 8) * 8
     if qword_off == 0:
         return f"param:{param_base}"
@@ -2645,7 +2648,7 @@ def _compute_pointer_tainted_regs(
 ) -> tuple[
     frozenset[str],
     dict[str, frozenset[str]],
-    dict[str, frozenset[tuple[str, int]]],
+    dict[str, frozenset[tuple[str, int | None]]],
 ]:
     """Compute forward least-fixpoint pointer taint, tracking narrow `ld.param` slices & 64-bit reassembly.
 
@@ -2658,7 +2661,7 @@ def _compute_pointer_tainted_regs(
     anchored back to `param:<param_base>` (`PR #156` P0-1).
     """
     tainted: set[str] = set()
-    narrow_slices: dict[str, set[tuple[str, int]]] = {}
+    narrow_slices: dict[str, set[tuple[str, int | None]]] = {}
     shift64_bound: dict[str, int] = {}
     restored_roots: dict[str, set[str]] = {}
 
@@ -2691,8 +2694,8 @@ def _compute_pointer_tainted_regs(
             else:
                 dyn_p_base = _resolve_param_base_from_expr(br_first, defs_all, kernel_params)
                 if dyn_p_base is not None:
-                    for j, d in enumerate(dsts):
-                        narrow_slices.setdefault(d, set()).add((dyn_p_base, 4 + j))
+                    for d in dsts:
+                        narrow_slices.setdefault(d, set()).add((dyn_p_base, None))
                     stmt_sources.append((False, pred_toks))
                 else:
                     stmt_sources.append((True, pred_toks))
@@ -2735,7 +2738,7 @@ def _compute_pointer_tainted_regs(
                 continue
             op = st.opcode
 
-            in_slices: set[tuple[str, int]] = set()
+            in_slices: set[tuple[str, int | None]] = set()
             for t in dep_toks:
                 t_sl = narrow_slices.get(t)
                 if t_sl:
@@ -2763,7 +2766,7 @@ def _compute_pointer_tainted_regs(
                         default=0,
                     )
                     next_shift = in_shift
-                    has_upper_subqword = any((off % 8) != 0 for _, off in in_slices)
+                    has_upper_subqword = any(off is None or (off % 8) != 0 for _, off in in_slices)
                     if op.startswith(("shl.", "shf.l")) and len(st.operands) >= 3:
                         sh_c = _const_int_value_of_operand(st.operands[2], defs_all, set())
                         if sh_c is None or sh_c < 0:
@@ -2834,7 +2837,7 @@ def _trace_global_pointer_roots(
     defs_all: dict[str, list[_PtxStmt]],
     tainted_regs: frozenset[str],
     restored_roots: dict[str, frozenset[str]],
-    narrow_slices: dict[str, frozenset[tuple[str, int]]],
+    narrow_slices: dict[str, frozenset[tuple[str, int | None]]],
     visited: set[str],
 ) -> set[str]:
     """Trace all possible `.param`, module-symbol, or unanchored base-pointer roots of `reg`."""
@@ -2855,6 +2858,13 @@ def _trace_global_pointer_roots(
             resolved = _resolve_param_bracket_slice(br, defs_all, kernel_params)
             if resolved is not None:
                 p_base, byte_off = resolved
+                lanes, bits = _ld_param_layout(op)
+                if lanes > 1:
+                    dsts = _stmt_defined_regs(st)
+                    if len(dsts) != lanes or dsts.count(reg) != 1:
+                        roots.add(f"param_dynamic:{p_base}")
+                        continue
+                    byte_off += dsts.index(reg) * (bits // 8)
                 if byte_off == 0:
                     roots.add(f"param:{p_base}")
                 elif byte_off > 0:
@@ -2864,7 +2874,7 @@ def _trace_global_pointer_roots(
                 continue
             dyn_base = _resolve_param_base_from_expr(br, defs_all, kernel_params)
             if dyn_base is not None:
-                roots.add(f"param:{dyn_base}")
+                roots.add(f"param_dynamic:{dyn_base}")
                 continue
             if br is not None:
                 m_br = _BRACKET_EXPR_RE.search(br)
@@ -3182,7 +3192,10 @@ def _audit_kernel_write_confinement_and_non_vacuity(
             }
             illegal_roots: list[str] = []
             for r_tag in sorted(stmt_roots):
-                if r_tag.startswith("param:"):
+                if r_tag.startswith("param_dynamic:"):
+                    if (r_tag.split(":", 1)[1], None) not in parsed_allowed:
+                        illegal_roots.append(r_tag)
+                elif r_tag.startswith("param:"):
                     p_expr = r_tag.split(":", 1)[1]
                     r_base, r_off = canonicalize_output_param_grant(p_expr)
                     actual_off = 0 if r_off is None else r_off
@@ -3604,8 +3617,8 @@ def audit_ptx_safety(
         proved Lachesis kernels pass without host bounds, including `sealkv-reduce`; `4/13` —
         `fa4-1cta`, `fa4-clc-causal`, `fi-routing-dsv3`, `te-fused-adam` — require `Pre` bounds).
       - Host `Pre`-bounded launch (e.g. Lachesis `Pre` `max_row_bound=4096`, `max_stride_bound=4096`):
-        certifies `13/13` proved Lachesis kernels overflow-free (under both base-param and exact
-        struct-field `allowed_output_params`) while enforcing all CFG sync, TMA `E-reacquire` /
+        certifies `13/13` proved Lachesis kernels overflow-free with base-parameter grants. Dynamic
+        descriptor indexing in `te-fused-adam` requires a whole-parameter grant. Enforces CFG sync, TMA `E-reacquire` /
         `D-TXP` (`152/152` incremental twin detections), and write-confinement rules.
     """
     clean = strip_cpp_comments(ptx_source)
