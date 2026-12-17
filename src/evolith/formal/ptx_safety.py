@@ -1,4 +1,4 @@
-"""PTX-Level Symbolic 64-Bit Offset Overflow (`QF_BV`) & Lachesis-Calibrated Sync Verifier.
+"""PTX-Level Symbolic 64-Bit Offset Overflow (`QF_BV`) & Lachesis CFG Sync Verifier.
 
 Combines *TensorLean* (arXiv:2612.05654) and *Lachesis* (PTX ISA 9.4 mechanized model +
 1,600+ A100/H200/B300 hardware litmus tests) into a `<1s` deterministic pre-court gate over
@@ -10,39 +10,32 @@ compiled NVIDIA `.ptx` assembly (`sm_80`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_12
    - Distinguishes safe 64-bit widening *before* multiplication (`mul.wide`, `mad.wide`, or
      `cvt.{s64,u64}.{s32,u32}` before `mul.lo.s64`) from buggy 32-bit wrapping (`mul.lo.s32`)
      widened *after* overflow, synthesizing a concrete Z3 `QF_BV` witness within 48 GiB HBM.
-2. **`[Evolith-PTX-02..08]` `PTX_MBARRIER_ELECT_SYNC_DISCIPLINE` (Per-Epoch & Loop-Carry Audit)**:
-   - `[Evolith-PTX-02]`: Unpredicated `mbarrier.init`, `elect.sync` + `mbarrier` loop missing
-     `bar.warp.sync`, per-epoch `st.bulk` / `cp.async` -> `ld.shared` / `tcgen05.mma` missing
-     intervening proxy/CTA synchronization (including across loop back-edges), and per-epoch
-     `tcgen05.ld` / `tcgen05.st` missing `tcgen05.wait::{ld,st}` before sync handoff or WAR
-     destination-register overwrite (Lachesis `E1-wld`, `E-tcld-wld`).
-   - `[Evolith-PTX-03]`: `tcgen05.wait::{ld,st}` or `tcgen05.alloc` followed by cross-thread
-     synchronization (`mbarrier.arrive`, `bar.sync`, `bar.arrive`, `bar.warp.sync`) without
-     `tcgen05.fence::before_thread_sync` (Lachesis `E-tc-before`, `T359`).
-   - `[Evolith-PTX-04]`: Unpredicated 32-lane `cp.async.bulk.tensor` TMA global store race
-     (or `%laneid` predicate peel trap vs `elect.sync`, Lachesis `E3-lane0st`, `T846`, `T1385`).
-   - `[Evolith-PTX-05]`: `cp.async.bulk.wait_group.read` followed by `st.shared` or barrier
-     handback without `fence.proxy.async.shared::cta` (Lachesis `E-px-read`).
-   - `[Evolith-PTX-06]`: `bra.uni` / `ret.uni` guarded by a lane-divergent predicate (`T1286`)
-     or unpredicated `clusterlaunchcontrol.query_cancel.get_first_ctaid` (Lachesis `E4-clcpred`).
-   - `[Evolith-PTX-07]`: `ld.global` after `griddepcontrol.launch_dependents` in a CUDA PDL
-     prerequisite kernel (reads dependent's pre-`griddepcontrol.wait` writes, Lachesis `T888`/`L042`).
-   - `[Evolith-PTX-08]`: `setmaxnreg` missing explicit `.maxnreg` entry directive (`T1353`),
-     misaligned count, or CTA register-pool deadlock `w*n + (b-w)*m > b*r` (`T169`).
+2. **`[Evolith-PTX-02..08]` `PTX_MBARRIER_ELECT_SYNC_DISCIPLINE` (Polarity + CFG May-Reach)**:
+   - Exact single-lane leader predicate polarity lattice (`at_most_one_true` vs
+     `at_most_one_false` vs `unknown`) over `elect.sync`, `not.pred`, `and.pred`, `or.pred`,
+     and `setp`, rejecting inverted `@%p_elect bra L_SKIP` / `@!%p_elect` guards where 31
+     non-leader lanes execute leader-only instructions.
+   - Whole-kernel CFG forward `may-reach` fixpoint analysis catching any branch, diamond,
+     loop back-edge, dead-code fence, or predicated fence bypassing `fence.proxy.async`,
+     `bar.sync`, `tcgen05.wait::{ld,st}`, or `tcgen05.fence::before_thread_sync`, as well
+     as WAR overwrites of pending `tcgen05.ld` registers (`E1-wld`, `E-tcld-wld`, `E-tc-before`),
+     32-lane TMA bulk tensor store races (`E3-lane0st`, `T1385`), `wait_group.read` missing
+     proxy fences (`E-px-read`), divergent `bra.uni` / unpredicated CLC `get_first_ctaid`
+     (`T1286`, `E4-clcpred`), PDL post-`launch_dependents` global loads (`T888`/`L042`), and
+     `setmaxnreg` directive/pool deadlocks (`T1353`, `T169`).
 3. **`[Evolith-PTX-09..10]` Explicit Capability Refusal & Bitwise Batch-Invariance Auditing**:
-   - Always inventories unmodeled PTX constructs (`tensormap.replace`, `st.async`,
-     `.sync_restrict`, `fence.proxy.alias`, `.address_size 32`, indirect register `call`) and
-     unmarked floating-point operations (`add`/`sub`/`mul` without `.rn`/`.rz`/`.rm`/`.rp`
-     contraction guard, Lachesis `E-mark-rn`), failing closed when `fail_closed_unmodeled=True`
-     or `require_explicit_fp_rounding=True`.
+   - Inventories unmodeled PTX constructs and unmarked floating-point operations (`add`/`sub`/`mul`
+     without explicit rounding modifiers, Lachesis `E-mark-rn`), failing closed when
+     `fail_closed_unmodeled=True` or `require_explicit_fp_rounding=True`.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from enum import StrEnum
 import re
-from typing import Callable
+from typing import Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -137,6 +130,7 @@ class _PtxStmt:
     opcode: str
     operands: tuple[str, ...]
     raw: str
+    scope_chain: tuple[int, ...] = (0,)
 
 
 @dataclass(frozen=True)
@@ -146,6 +140,8 @@ class _PtxKernel:
     req_threads_per_cta: int | None
     entry_maxnreg: int | None
     labels: dict[str, int]
+    scoped_labels: dict[tuple[int, str], int]
+    branch_targets: dict[str, tuple[str, ...]]
     stmts: tuple[_PtxStmt, ...]
 
 
@@ -156,10 +152,13 @@ _ENTRY_RE = re.compile(r"(?:\.visible\s+|\.weak\s+)?\.entry\s+([A-Za-z0-9_$.]+)\
 _MAXNREG_DIR_RE = re.compile(r"\.maxnreg\s+(\d+)")
 _REQNTID_DIR_RE = re.compile(r"\.(?:reqntid|maxntid)\s+(\d+)(?:\s*,\s*(\d+)(?:\s*,\s*(\d+))?)?")
 _LABEL_RE = re.compile(r"^([A-Za-z0-9_$]+):\s*(.*)$")
-_PRED_RE = re.compile(r"^(@!?%[A-Za-z0-9_]+)\s+(.*)$")
+_BRANCHTARGETS_RE = re.compile(r"^\.branchtargets\s+(.+)$")
+_PRED_RE = re.compile(r"^(@!?[%A-Za-z_$][A-Za-z0-9_$.]*)\s+(.*)$")
 _REG_TOKEN_RE = re.compile(r"%[A-Za-z0-9_.]+")
+_IDENT_TOKEN_RE = re.compile(r"[%A-Za-z_$][A-Za-z0-9_$.]*")
 _ADDR_BRACKET_RE = re.compile(r"\[\s*(%[A-Za-z0-9_.]+)")
 _INT_LIT_RE = re.compile(r"^-?(?:0x[0-9a-fA-F]+|\d+)$")
+_FLOAT_HEX_LIT_RE = re.compile(r"^0[fFdDehH][0-9a-fA-F]+$")
 
 _NON_WRITING_OPCODE_PREFIXES: tuple[str, ...] = (
     "st.",
@@ -214,6 +213,18 @@ def _parse_int_lit(tok: str) -> int | None:
     return None
 
 
+def _is_register_ident(tok: str) -> bool:
+    if not tok or tok == "_":
+        return False
+    if _INT_LIT_RE.match(tok) or _FLOAT_HEX_LIT_RE.match(tok):
+        return False
+    return _IDENT_TOKEN_RE.fullmatch(tok) is not None
+
+
+def _extract_ident_tokens(expr: str) -> tuple[str, ...]:
+    return tuple(t for t in _IDENT_TOKEN_RE.findall(expr) if _is_register_ident(t))
+
+
 def _split_operands(rest: str) -> tuple[str, ...]:
     parts: list[str] = []
     cur: list[str] = []
@@ -239,7 +250,7 @@ def _split_operands(rest: str) -> tuple[str, ...]:
 
 
 def _stmt_defined_regs(st: _PtxStmt) -> tuple[str, ...]:
-    """Return destination registers written by `st` (supporting `{...}` tuples and `r|p` pairs)."""
+    """Return destination registers written by `st` (including named inline-asm regs, `{...}`, and `r|p`)."""
     if not st.operands:
         return ()
     if st.opcode.startswith(_NON_WRITING_OPCODE_PREFIXES):
@@ -247,7 +258,7 @@ def _stmt_defined_regs(st: _PtxStmt) -> tuple[str, ...]:
     first = st.operands[0]
     if "[" in first:
         return ()
-    return tuple(_REG_TOKEN_RE.findall(first))
+    return _extract_ident_tokens(first)
 
 
 def _build_defs_map(stmts: tuple[_PtxStmt, ...]) -> dict[str, list[_PtxStmt]]:
@@ -269,6 +280,140 @@ def _parse_header_directives(header_text: str) -> tuple[int | None, int | None]:
         tz = int(m_tid.group(3)) if m_tid.group(3) is not None else 1
         threads_per_cta = tx * ty * tz
     return threads_per_cta, maxnreg
+
+
+_REG_DECL_PARAM_RE = re.compile(r"^([%A-Za-z_$][A-Za-z0-9_$.]*)<(\d+)>$")
+
+
+def _resolve_label_for_stmt(kernel: _PtxKernel, st: _PtxStmt, label_name: str) -> int | None:
+    """Resolve `label_name` from innermost `{ ... }` lexical block scope outward to kernel scope."""
+    for sid in st.scope_chain:
+        hit = kernel.scoped_labels.get((sid, label_name))
+        if hit is not None:
+            return hit
+    return kernel.labels.get(label_name)
+
+
+def _qualify_scoped_expr(
+    expr: str,
+    scope_chain: tuple[int, ...],
+    scope_local_regs: dict[int, set[str]],
+) -> str:
+    """Alpha-rename block-local `.reg` identifiers (`ki_p` -> `ki_p.__s3`) to prevent cross-block collisions."""
+    if len(scope_chain) <= 1:
+        return expr
+
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        for sid in scope_chain:
+            if sid != 0 and tok in scope_local_regs.get(sid, ()):
+                return f"{tok}.__s{sid}"
+        return tok
+
+    return _IDENT_TOKEN_RE.sub(_repl, expr)
+
+
+def _tokenize_scoped_clauses(
+    body_lines: list[tuple[int, str]],
+) -> list[tuple[int, tuple[int, ...], str]]:
+    """Split an `.entry` body into `(lineno, scope_chain_inner_to_outer, clause)` while tracking `{ ... }` blocks.
+
+    Distinguishes statement-block `{ ... }` scopes (which occur before any opcode token in a clause)
+    from operand vector tuples like `mov.b64 {%r1, %r2}, %rd0` or `[%rd1, {%r1, %r2}]`.
+    """
+    clauses: list[tuple[int, tuple[int, ...], str]] = []
+    scope_stack: list[int] = []
+    next_scope_id = 0
+    cur_chars: list[str] = []
+    cur_lineno = body_lines[0][0] if body_lines else 1
+    operand_brace_depth = 0
+    bracket_depth = 0
+
+    def _flush_clause(line_no: int) -> None:
+        nonlocal cur_chars
+        text = "".join(cur_chars).strip()
+        cur_chars = []
+        if text and scope_stack:
+            clauses.append((line_no, tuple(reversed(scope_stack)), text))
+
+    def _is_at_statement_boundary() -> bool:
+        if operand_brace_depth > 0 or bracket_depth > 0:
+            return False
+        rem = "".join(cur_chars).strip()
+        while rem:
+            m_lbl = _LABEL_RE.match(rem)
+            if m_lbl is None:
+                return False
+            rem = m_lbl.group(2).strip()
+        return True
+
+    for lineno, ln in body_lines:
+        for ch in ln + "\n":
+            if not cur_chars and ch.isspace():
+                continue
+            if not cur_chars:
+                cur_lineno = lineno
+            if ch == "[":
+                bracket_depth += 1
+                cur_chars.append(ch)
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+                cur_chars.append(ch)
+            elif ch == "{":
+                if _is_at_statement_boundary():
+                    if "".join(cur_chars).strip():
+                        _flush_clause(cur_lineno)
+                    scope_stack.append(next_scope_id)
+                    next_scope_id += 1
+                else:
+                    operand_brace_depth += 1
+                    cur_chars.append(ch)
+            elif ch == "}":
+                if operand_brace_depth > 0:
+                    operand_brace_depth -= 1
+                    cur_chars.append(ch)
+                else:
+                    if "".join(cur_chars).strip():
+                        _flush_clause(cur_lineno)
+                    if scope_stack:
+                        scope_stack.pop()
+            elif ch == ";" and operand_brace_depth == 0 and bracket_depth == 0:
+                _flush_clause(cur_lineno)
+            else:
+                cur_chars.append(ch)
+    if "".join(cur_chars).strip():
+        _flush_clause(cur_lineno)
+    return clauses
+
+
+def _register_inner_scope_reg_decl(
+    directive_clause: str,
+    scope_id: int,
+    scope_local_regs: dict[int, set[str]],
+) -> None:
+    """Record block-local `.reg` declarations inside an inner `{ ... }` compound block (`scope_id != 0`)."""
+    if scope_id == 0:
+        return
+    # Format: `.reg [.type]+ name1[, name2, name<N>]`
+    parts = directive_clause.split(None)
+    idx = 1
+    while idx < len(parts) and parts[idx].startswith("."):
+        idx += 1
+    if idx >= len(parts):
+        return
+    decl_tail = " ".join(parts[idx:])
+    bucket = scope_local_regs.setdefault(scope_id, set())
+    for raw_item in decl_tail.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        m_param = _REG_DECL_PARAM_RE.match(item)
+        if m_param is not None:
+            prefix, cnt_s = m_param.group(1), int(m_param.group(2))
+            for k in range(min(cnt_s, 4096)):
+                bucket.add(f"{prefix}{k}")
+        elif _is_register_ident(item):
+            bucket.add(item)
 
 
 def _extract_ptx_kernels(clean_ptx: str) -> list[_PtxKernel]:
@@ -316,61 +461,87 @@ def _extract_ptx_kernels(clean_ptx: str) -> list[_PtxKernel]:
         end_scan = body_open_line
         while end_scan < n:
             ln = lines[end_scan]
-            for ch in ln:
+            if end_scan == body_open_line:
+                open_pos = ln.find("{")
+                ln_slice = ln[open_pos:] if open_pos >= 0 else ln
+            else:
+                ln_slice = ln
+            for ch in ln_slice:
                 if ch == "{":
                     brace_depth += 1
                 elif ch == "}":
                     brace_depth -= 1
-            body_lines.append((end_scan + 1, ln))
+            body_lines.append((end_scan + 1, ln_slice))
             if brace_depth == 0:
                 break
             end_scan += 1
 
         labels: dict[str, int] = {}
+        scoped_labels: dict[tuple[int, str], int] = {}
+        scope_local_regs: dict[int, set[str]] = {}
+        branch_targets: dict[str, tuple[str, ...]] = {}
         stmts: list[_PtxStmt] = []
-        for lineno, raw_ln in body_lines:
-            s = raw_ln.strip().strip("{}").strip()
-            if not s:
+        for lineno, scope_chain, raw_clause in _tokenize_scoped_clauses(body_lines):
+            c = raw_clause.strip()
+            if not c:
                 continue
+            cur_scope = scope_chain[0] if scope_chain else 0
+            last_label: str | None = None
             while True:
-                lm = _LABEL_RE.match(s)
-                if lm is None:
+                lm_inline = _LABEL_RE.match(c)
+                if lm_inline is None:
                     break
-                labels[lm.group(1)] = len(stmts)
-                s = lm.group(2).strip()
-            if not s or s.startswith("."):
+                last_label = lm_inline.group(1)
+                scoped_labels[(cur_scope, last_label)] = len(stmts)
+                if cur_scope == 0 or last_label not in labels:
+                    labels[last_label] = len(stmts)
+                c = lm_inline.group(2).strip()
+            if not c:
                 continue
-            for clause in s.split(";"):
-                c = clause.strip()
-                if not c:
-                    continue
-                while True:
-                    lm_inline = _LABEL_RE.match(c)
-                    if lm_inline is None:
-                        break
-                    labels[lm_inline.group(1)] = len(stmts)
-                    c = lm_inline.group(2).strip()
-                if not c or c.startswith("."):
-                    continue
-                pred: str | None = None
-                pm = _PRED_RE.match(c)
-                if pm is not None:
-                    pred = pm.group(1)
-                    c = pm.group(2).strip()
-                toks = c.split(None, 1)
-                if not toks:
-                    continue
-                opcode = toks[0]
-                operands = _split_operands(toks[1]) if len(toks) > 1 else ()
-                stmts.append(
-                    _PtxStmt(
-                        lineno=lineno,
-                        predicate=pred,
-                        opcode=opcode,
-                        operands=operands,
-                        raw=c if pred is None else f"{pred} {c}",
+            m_bt = _BRANCHTARGETS_RE.match(c)
+            if m_bt is not None:
+                if last_label is not None:
+                    targets = tuple(
+                        t.strip() for t in m_bt.group(1).split(",") if t.strip()
                     )
+                    branch_targets[last_label] = targets
+                continue
+            if c.startswith(".reg"):
+                _register_inner_scope_reg_decl(c, cur_scope, scope_local_regs)
+                continue
+            if c.startswith("."):
+                continue
+            pred_raw: str | None = None
+            pm = _PRED_RE.match(c)
+            if pm is not None:
+                pred_raw = pm.group(1)
+                c = pm.group(2).strip()
+            toks = c.split(None, 1)
+            if not toks:
+                continue
+            opcode = toks[0]
+            raw_rest = toks[1] if len(toks) > 1 else ""
+            qual_pred = (
+                _qualify_scoped_expr(pred_raw, scope_chain, scope_local_regs)
+                if pred_raw is not None
+                else None
+            )
+            qual_rest = (
+                _qualify_scoped_expr(raw_rest, scope_chain, scope_local_regs)
+                if raw_rest
+                else ""
+            )
+            operands = _split_operands(qual_rest) if qual_rest else ()
+            stmts.append(
+                _PtxStmt(
+                    lineno=lineno,
+                    predicate=qual_pred,
+                    opcode=opcode,
+                    operands=operands,
+                    raw=c if pred_raw is None else f"{pred_raw} {c}",
+                    scope_chain=scope_chain,
                 )
+            )
         kernels.append(
             _PtxKernel(
                 name=kname,
@@ -378,6 +549,8 @@ def _extract_ptx_kernels(clean_ptx: str) -> list[_PtxKernel]:
                 req_threads_per_cta=req_threads,
                 entry_maxnreg=entry_maxnreg,
                 labels=labels,
+                scoped_labels=scoped_labels,
+                branch_targets=branch_targets,
                 stmts=tuple(stmts),
             )
         )
@@ -666,6 +839,349 @@ def _audit_kernel_64bit_offsets(
     return findings, z3_used
 
 
+# ---------------------------------------------------------------------------
+# Exact Single-Lane Leader Predicate Polarity Lattice (`[Evolith-PTX-02/04]`)
+# ---------------------------------------------------------------------------
+
+_PredCardinality = Literal["at_most_one_true", "at_most_one_false", "unknown"]
+_PredOrigin = Literal["elect", "laneid", "tid", "unknown"]
+
+
+def _parse_predicate_token(pred_token: str | None) -> tuple[bool, str | None]:
+    """Return `(is_negated, reg_name)` for `@%p1` / `@!%p1` / `@ki_p` / `@!P1`."""
+    if pred_token is None:
+        return False, None
+    s = pred_token.strip()
+    if not s.startswith("@"):
+        return False, None
+    s = s[1:]
+    negated = False
+    if s.startswith("!"):
+        negated = True
+        s = s[1:]
+    return negated, (s if _is_register_ident(s) else None)
+
+
+def _classify_scalar_thread_id_reg(
+    reg: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> Literal["laneid", "tid"] | None:
+    """Return `'laneid'` or `'tid'` if `reg` is an unmodified copy of `%laneid` or `%tid.x`."""
+    if reg in visited:
+        return None
+    visited.add(reg)
+    if reg == "%laneid":
+        return "laneid"
+    if reg == "%tid.x":
+        return "tid"
+    defs = defs_all.get(reg)
+    if not defs:
+        return None
+    kinds: set[Literal["laneid", "tid"]] = set()
+    for st in defs:
+        if st.opcode.startswith(("mov.u32", "mov.b32", "mov.s32", "cvt.u32.", "cvt.s32.")) and len(st.operands) >= 2:
+            src_toks = _extract_ident_tokens(st.operands[1])
+            if len(src_toks) != 1:
+                return None
+            sub = _classify_scalar_thread_id_reg(src_toks[0], defs_all, visited)
+            if sub is None:
+                return None
+            kinds.add(sub)
+        else:
+            return None
+    return next(iter(kinds)) if len(kinds) == 1 else None
+
+
+def _eval_predicate_polarity(
+    pred_reg: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> tuple[_PredCardinality, _PredOrigin]:
+    """Evaluate exact lane-set cardinality of predicate `pred_reg` across all definitions.
+
+    - `at_most_one_true`: True on `<= 1` lane (e.g. `p` in `elect.sync d|p, -1`, or `tid.x == c`).
+    - `at_most_one_false`: False on `<= 1` lane, True on `>= 31` non-leader lanes (e.g. `not.pred`
+      of `at_most_one_true`, or `tid.x != c`).
+    - `unknown`: arbitrary/warp-uniform/ambiguous predicate; NEVER trusted as a leader guard.
+    """
+    if pred_reg in visited:
+        return "unknown", "unknown"
+    defs = defs_all.get(pred_reg)
+    if not defs:
+        return "unknown", "unknown"
+
+    next_vis = visited | {pred_reg}
+    per_def_results: list[tuple[_PredCardinality, _PredOrigin]] = []
+
+    for st in defs:
+        if st.predicate is not None:
+            return "unknown", "unknown"
+        op = st.opcode
+        if op.startswith("elect.sync") and st.operands:
+            # In `elect.sync d|p, membermask`, ONLY `p` (after `|`) is the 1-lane leader predicate;
+            # `d` (before `|`) receives the elected lane index uniformly across all lanes!
+            first = st.operands[0]
+            if "|" in first:
+                _lhs, rhs = first.split("|", 1)
+                rhs_clean = rhs.strip()
+                if rhs_clean == pred_reg:
+                    per_def_results.append(("at_most_one_true", "elect"))
+                    continue
+            return "unknown", "unknown"
+
+        if op.startswith("mov.pred") and len(st.operands) >= 2:
+            srcs = _extract_ident_tokens(st.operands[1])
+            if len(srcs) == 1:
+                per_def_results.append(_eval_predicate_polarity(srcs[0], defs_all, next_vis))
+                continue
+            return "unknown", "unknown"
+
+        if op.startswith("not.pred") and len(st.operands) >= 2:
+            srcs = _extract_ident_tokens(st.operands[1])
+            if len(srcs) == 1:
+                c_sub, o_sub = _eval_predicate_polarity(srcs[0], defs_all, next_vis)
+                if c_sub == "at_most_one_true":
+                    per_def_results.append(("at_most_one_false", o_sub))
+                    continue
+                if c_sub == "at_most_one_false":
+                    per_def_results.append(("at_most_one_true", o_sub))
+                    continue
+            return "unknown", "unknown"
+
+        if op.startswith("and.pred") and len(st.operands) >= 3:
+            srcs_a = _extract_ident_tokens(st.operands[1])
+            srcs_b = _extract_ident_tokens(st.operands[2])
+            if len(srcs_a) == 1 and len(srcs_b) == 1:
+                ca, oa = _eval_predicate_polarity(srcs_a[0], defs_all, next_vis)
+                cb, ob = _eval_predicate_polarity(srcs_b[0], defs_all, next_vis)
+                if ca == "at_most_one_true" and cb == "at_most_one_true":
+                    orig: _PredOrigin = "elect" if ("elect" in (oa, ob)) else oa
+                    per_def_results.append(("at_most_one_true", orig))
+                    continue
+                if ca == "at_most_one_true":
+                    per_def_results.append(("at_most_one_true", oa))
+                    continue
+                if cb == "at_most_one_true":
+                    per_def_results.append(("at_most_one_true", ob))
+                    continue
+            return "unknown", "unknown"
+
+        if op.startswith("or.pred") and len(st.operands) >= 3:
+            srcs_a = _extract_ident_tokens(st.operands[1])
+            srcs_b = _extract_ident_tokens(st.operands[2])
+            if len(srcs_a) == 1 and len(srcs_b) == 1:
+                ca, oa = _eval_predicate_polarity(srcs_a[0], defs_all, next_vis)
+                cb, ob = _eval_predicate_polarity(srcs_b[0], defs_all, next_vis)
+                if ca == "at_most_one_false":
+                    per_def_results.append(("at_most_one_false", oa))
+                    continue
+                if cb == "at_most_one_false":
+                    per_def_results.append(("at_most_one_false", ob))
+                    continue
+            return "unknown", "unknown"
+
+        if op.startswith("setp.") and len(st.operands) == 3 and "|" not in st.operands[0]:
+            lhs_op, rhs_op = st.operands[1].strip(), st.operands[2].strip()
+            lhs_lit = _parse_int_lit(lhs_op)
+            rhs_lit = _parse_int_lit(rhs_op)
+            id_kind: Literal["laneid", "tid"] | None = None
+            const_val: int | None = None
+            const_on_rhs = False
+            if rhs_lit is not None and _is_register_ident(lhs_op):
+                id_kind = _classify_scalar_thread_id_reg(lhs_op, defs_all, set())
+                const_val = rhs_lit
+                const_on_rhs = True
+            elif lhs_lit is not None and _is_register_ident(rhs_op):
+                id_kind = _classify_scalar_thread_id_reg(rhs_op, defs_all, set())
+                const_val = lhs_lit
+                const_on_rhs = False
+
+            if id_kind is not None and const_val is not None:
+                parts = op.split(".")
+                cmp_op = parts[1] if len(parts) >= 3 else ""
+                is_unsigned = any(p.startswith(("u", "b")) for p in parts[2:])
+                if cmp_op == "eq":
+                    per_def_results.append(("at_most_one_true", id_kind))
+                    continue
+                if cmp_op == "ne":
+                    per_def_results.append(("at_most_one_false", id_kind))
+                    continue
+                if const_on_rhs and is_unsigned and const_val == 0 and cmp_op in {"gt", "hi"}:
+                    per_def_results.append(("at_most_one_false", id_kind))
+                    continue
+                if const_on_rhs and is_unsigned and const_val == 0 and cmp_op in {"le", "ls"}:
+                    per_def_results.append(("at_most_one_true", id_kind))
+                    continue
+                if const_on_rhs and is_unsigned and const_val == 1 and cmp_op in {"lt", "lo"}:
+                    per_def_results.append(("at_most_one_true", id_kind))
+                    continue
+                if const_on_rhs and is_unsigned and const_val == 1 and cmp_op in {"ge", "hs"}:
+                    per_def_results.append(("at_most_one_false", id_kind))
+                    continue
+
+        return "unknown", "unknown"
+
+    cards = {c for c, _ in per_def_results}
+    if len(cards) != 1:
+        return "unknown", "unknown"
+    only_card = next(iter(cards))
+    if only_card == "unknown":
+        return "unknown", "unknown"
+    origins = {o for _, o in per_def_results}
+    if "elect" in origins and len(origins) == 1:
+        return only_card, "elect"
+    if len(origins) == 1:
+        return only_card, next(iter(origins))
+    return only_card, "tid"
+
+
+def _inline_leader_guard_origin(
+    pred_token: str | None,
+    defs_all: dict[str, list[_PtxStmt]],
+) -> _PredOrigin | None:
+    """Return leader origin if inline `@pred` / `@!pred` restricts execution to `<= 1` lane."""
+    negated, reg = _parse_predicate_token(pred_token)
+    if reg is None:
+        return None
+    card, orig = _eval_predicate_polarity(reg, defs_all, set())
+    if not negated and card == "at_most_one_true":
+        return orig
+    if negated and card == "at_most_one_false":
+        return orig
+    return None
+
+
+def _compute_branch_leader_guards(
+    kernel: _PtxKernel,
+    defs_all: dict[str, list[_PtxStmt]],
+) -> dict[int, _PredOrigin]:
+    """Identify statements protected by a polarity-verified forward skip-branch leader block.
+
+    A forward branch `@pred bra L_JOIN` (or `@!pred bra L_JOIN`) protects `<leader_body>` iff:
+    1. Non-leaders take the jump to `L_JOIN` and `<= 1` leader lane falls through:
+       - `@pred bra L_JOIN` with `pred` having cardinality `at_most_one_false` (`not leader`), OR
+       - `@!pred bra L_JOIN` with `pred` having cardinality `at_most_one_true` (`leader`).
+       (An inverted `@%p_elect bra L_JOIN` sends the 1 leader to `L_JOIN` while 31 non-leaders
+       fall through — rejected here!)
+    2. No label or control-transfer (`bra`, `brx`, `ret`, `exit`) appears inside `<leader_body>`
+       before `L_JOIN`, preventing incoming jump bypasses into the middle of the block.
+    """
+    guarded: dict[int, _PredOrigin] = {}
+    label_positions = set(kernel.labels.values()) | set(kernel.scoped_labels.values())
+    stmts = kernel.stmts
+    for idx, st in enumerate(stmts):
+        if not (st.opcode.startswith("bra") and st.predicate is not None and st.operands):
+            continue
+        target_lbl = st.operands[-1].strip()
+        target_idx = _resolve_label_for_stmt(kernel, st, target_lbl)
+        if target_idx is None or target_idx <= idx or (target_idx - idx) > 512:
+            continue
+        negated, pred_reg = _parse_predicate_token(st.predicate)
+        if pred_reg is None:
+            continue
+        card, orig = _eval_predicate_polarity(pred_reg, defs_all, set())
+        fallthrough_is_single_leader = (
+            (not negated and card == "at_most_one_false")
+            or (negated and card == "at_most_one_true")
+        )
+        if not fallthrough_is_single_leader:
+            continue
+        for k in range(idx + 1, target_idx):
+            if k in label_positions:
+                break
+            if stmts[k].opcode.startswith(("bra", "brx.", "ret", "exit", "trap", "bar.", "barrier.")):
+                break
+            guarded.setdefault(k, orig)
+    return guarded
+
+
+def _reg_depends_on_lane_divergence(
+    reg: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> bool:
+    """Return True if `reg` (or predicate) depends on `%tid.*`, `%laneid`, or `elect.sync`."""
+    if reg in visited:
+        return False
+    visited.add(reg)
+    if reg.startswith(("%tid.", "%laneid")):
+        return True
+    for st in defs_all.get(reg, ()):
+        if st.opcode.startswith("elect.sync"):
+            return True
+        for opnd in st.operands[1:]:
+            for sub_reg in _extract_ident_tokens(opnd):
+                if _reg_depends_on_lane_divergence(sub_reg, defs_all, visited):
+                    return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Whole-Kernel CFG May-Reach Synchronization & Fence-Bypass Fixpoint Engine
+# ---------------------------------------------------------------------------
+
+
+def _build_kernel_cfg(kernel: _PtxKernel) -> tuple[tuple[int, ...], ...]:
+    """Build exact per-statement CFG successor lists across `bra`, `@p bra`, `brx.idx`, `ret`/`exit`."""
+    stmts = kernel.stmts
+    n = len(stmts)
+    succs: list[tuple[int, ...]] = []
+    for i, st in enumerate(stmts):
+        op = st.opcode
+        fallthrough = (i + 1,) if (i + 1) < n else ()
+        if op.startswith(("ret", "exit", "trap")):
+            succs.append(fallthrough if st.predicate is not None else ())
+            continue
+        if op.startswith("bra") and st.operands:
+            target_lbl = st.operands[-1].strip()
+            t_idx = _resolve_label_for_stmt(kernel, st, target_lbl)
+            jmp = (t_idx,) if (t_idx is not None and 0 <= t_idx < n) else ()
+            if st.predicate is None:
+                succs.append(jmp)
+            else:
+                ordered = tuple(dict.fromkeys((*fallthrough, *jmp)))
+                succs.append(ordered)
+            continue
+        if op.startswith("brx.idx") and len(st.operands) >= 2:
+            tbl_lbl = st.operands[-1].strip()
+            targets = [
+                resolved
+                for lbl in kernel.branch_targets.get(tbl_lbl, ())
+                if (resolved := _resolve_label_for_stmt(kernel, st, lbl)) is not None
+                and 0 <= resolved < n
+            ]
+            base = (*fallthrough, *targets) if st.predicate is not None else tuple(targets) or fallthrough
+            succs.append(tuple(dict.fromkeys(base)))
+            continue
+        succs.append(fallthrough)
+    return tuple(succs)
+
+
+def _compute_nodes_reaching_before_thread_sync_fence(
+    stmts: tuple[_PtxStmt, ...],
+    succs: tuple[tuple[int, ...], ...],
+) -> set[int]:
+    """Backward reachability: nodes that can reach a `tcgen05.fence::before_thread_sync`."""
+    n = len(stmts)
+    preds: list[list[int]] = [[] for _ in range(n)]
+    seed: list[int] = []
+    for i, st in enumerate(stmts):
+        if "tcgen05.fence::before_thread_sync" in st.opcode and st.predicate is None:
+            seed.append(i)
+        for nxt in succs[i]:
+            preds[nxt].append(i)
+    seen = set(seed)
+    q = deque(seed)
+    while q:
+        cur = q.popleft()
+        for prv in preds[cur]:
+            if prv not in seen:
+                seen.add(prv)
+                q.append(prv)
+    return seen
+
+
 def _is_barrier_or_sync_opcode(opcode: str) -> bool:
     return opcode.startswith(
         (
@@ -694,255 +1210,353 @@ def _is_thread_handoff_sync_opcode(opcode: str) -> bool:
     )
 
 
-def _predicate_reg_name(pred_token: str | None) -> str | None:
-    if pred_token is None:
-        return None
-    m = _REG_TOKEN_RE.search(pred_token)
-    return m.group(0) if m is not None else None
+_GuardFact = tuple[str, bool] | None
+_PendingOrigin = tuple[int, _GuardFact]
+
+_PENDING_ATTRS: tuple[str, ...] = (
+    "st_bulk",
+    "st_shared",
+    "cp_async",
+    "wait_group_read",
+    "tcgen_ld",
+    "tcgen_st",
+    "awaited_tcgen",
+    "pdl_trigger",
+)
 
 
-def _reg_depends_on_lane_divergence(
-    reg: str,
-    defs_all: dict[str, list[_PtxStmt]],
-    visited: set[str],
-) -> bool:
-    """Return True if `reg` (or predicate) depends on `%tid.*`, `%laneid`, or `elect.sync`."""
-    if reg in visited:
-        return False
-    visited.add(reg)
-    if reg.startswith(("%tid.", "%laneid")):
-        return True
-    for st in defs_all.get(reg, ()):
-        if st.opcode.startswith("elect.sync"):
-            return True
-        for opnd in st.operands[1:]:
-            for sub_reg in _REG_TOKEN_RE.findall(opnd):
-                if _reg_depends_on_lane_divergence(sub_reg, defs_all, visited):
-                    return True
-    return False
+@dataclass
+class _MayReachSyncState:
+    """Per-node path-correlated union state of unfenced pending operations along incoming CFG paths.
 
-
-def _predicate_depends_purely_on_laneid(
-    pred_reg: str,
-    defs_all: dict[str, list[_PtxStmt]],
-    visited: set[str],
-) -> bool:
-    """Detect `%laneid == 0` predicate anti-pattern vs `elect.sync` (`T1385`)."""
-    if pred_reg in visited:
-        return False
-    visited.add(pred_reg)
-    if pred_reg == "%laneid":
-        return True
-    for st in defs_all.get(pred_reg, ()):
-        if st.opcode.startswith("elect.sync"):
-            return False
-        for opnd in st.operands[1:]:
-            for sub_reg in _REG_TOKEN_RE.findall(opnd):
-                if _predicate_depends_purely_on_laneid(sub_reg, defs_all, visited):
-                    return True
-    return False
-
-
-def _reg_depends_on_elect_sync(
-    reg: str,
-    defs_all: dict[str, list[_PtxStmt]],
-    visited: set[str],
-) -> bool:
-    if reg in visited:
-        return False
-    visited.add(reg)
-    for st in defs_all.get(reg, ()):
-        if st.opcode.startswith("elect.sync"):
-            return True
-        for opnd in st.operands[1:]:
-            for sub_reg in _REG_TOKEN_RE.findall(opnd):
-                if _reg_depends_on_elect_sync(sub_reg, defs_all, visited):
-                    return True
-    return False
-
-
-def _compute_branch_leader_guards(
-    kernel: _PtxKernel,
-    defs_all: dict[str, list[_PtxStmt]],
-) -> dict[int, str]:
-    """Identify statements inside short forward branch-around leader blocks (`if (elect_one_sync())`).
-
-    LLVM NVPTX and CuTe DSL lower `if (elect_one_sync()) { ... }` as:
-      `elect.sync %r|%p, -1; not.pred %p_skip, %p; @%p_skip bra $L_JOIN; <leader_body>; $L_JOIN:`
-    Returns `{stmt_idx: "elect" | "laneid" | "tid"}` for statements strictly inside `<leader_body>`.
+    Each pending origin `(stmt_idx, guard_fact)` records an optional unmodified branch predicate
+    fact `(pred_reg, truth_val)` known when `stmt_idx` executed, pruning infeasible zig-zag paths
+    across repeated `@%p bra` causal-mask chunks while remaining 100% sound on all feasible traces.
     """
-    guarded: dict[int, str] = {}
-    label_positions = set(kernel.labels.values())
-    stmts = kernel.stmts
-    for idx, st in enumerate(stmts):
-        if not (st.opcode.startswith("bra") and st.predicate is not None and st.operands):
-            continue
-        target_lbl = st.operands[-1].strip()
-        target_idx = kernel.labels.get(target_lbl)
-        if target_idx is None or target_idx <= idx or (target_idx - idx) > 32:
-            continue
-        pred_reg = _predicate_reg_name(st.predicate)
-        if pred_reg is None:
-            continue
-        kind: str | None = None
-        if _reg_depends_on_elect_sync(pred_reg, defs_all, set()):
-            kind = "elect"
-        elif _predicate_depends_purely_on_laneid(pred_reg, defs_all, set()):
-            kind = "laneid"
-        elif _reg_depends_on_lane_divergence(pred_reg, defs_all, set()):
-            kind = "tid"
-        if kind is None:
-            continue
-        for k in range(idx + 1, target_idx):
-            if k in label_positions:
-                break
-            guarded.setdefault(k, kind)
-    return guarded
 
+    active_fact: _GuardFact = None
+    fact_initialized: bool = False
+    st_bulk: set[_PendingOrigin] = field(default_factory=set)
+    st_shared: set[_PendingOrigin] = field(default_factory=set)
+    cp_async: set[_PendingOrigin] = field(default_factory=set)
+    wait_group_read: set[_PendingOrigin] = field(default_factory=set)
+    tcgen_ld: set[_PendingOrigin] = field(default_factory=set)
+    tcgen_st: set[_PendingOrigin] = field(default_factory=set)
+    awaited_tcgen: set[_PendingOrigin] = field(default_factory=set)
+    pdl_trigger: set[_PendingOrigin] = field(default_factory=set)
 
-def _audit_sequence_async_and_tcgen05(
-    kernel_name: str,
-    seq: tuple[_PtxStmt, ...],
-    label_indices: set[int],
-    *,
-    reset_on_labels: bool,
-    check_before_thread_sync_fence: bool,
-    reported_keys: set[tuple[PtxHazardKind, int]],
-) -> list[PtxSafetyFinding]:
-    """Per-epoch audit for `st.bulk`, `cp.async`, `wait_group.read`, and `tcgen05` waits/fences."""
-    findings: list[PtxSafetyFinding] = []
-    pending_bulk_stmt: _PtxStmt | None = None
-    pending_cp_async_stmt: _PtxStmt | None = None
-    pending_wait_group_read_stmt: _PtxStmt | None = None
-    pending_tcgen_ld: list[tuple[_PtxStmt, frozenset[str]]] = []
-    pending_tcgen_st: list[_PtxStmt] = []
-    awaited_tcgen_needs_before_fence: _PtxStmt | None = None
+    def copy(self) -> _MayReachSyncState:
+        return _MayReachSyncState(
+            active_fact=self.active_fact,
+            fact_initialized=self.fact_initialized,
+            st_bulk=set(self.st_bulk),
+            st_shared=set(self.st_shared),
+            cp_async=set(self.cp_async),
+            wait_group_read=set(self.wait_group_read),
+            tcgen_ld=set(self.tcgen_ld),
+            tcgen_st=set(self.tcgen_st),
+            awaited_tcgen=set(self.awaited_tcgen),
+            pdl_trigger=set(self.pdl_trigger),
+        )
 
-    for idx, st in enumerate(seq):
-        op = st.opcode
-        if reset_on_labels and idx in label_indices:
-            pending_bulk_stmt = None
-
-        # Check WAR anti-dependency overwrite on pending `tcgen05.ld` destination registers (`E-tcld-wld`):
-        if pending_tcgen_ld and not op.startswith("tcgen05.ld"):
-            written = set(_stmt_defined_regs(st))
-            if written:
-                still_pending: list[tuple[_PtxStmt, frozenset[str]]] = []
-                for ld_stmt, dst_regs in pending_tcgen_ld:
-                    clobbered = sorted(written & dst_regs)
-                    if clobbered:
-                        key = (PtxHazardKind.TCGEN05_MISSING_WAIT, ld_stmt.lineno)
-                        if key not in reported_keys:
-                            reported_keys.add(key)
-                            findings.append(
-                                PtxSafetyFinding(
-                                    rule_id="Evolith-PTX-02",
-                                    hazard_kind=PtxHazardKind.TCGEN05_MISSING_WAIT,
-                                    kernel_name=kernel_name,
-                                    lineno=ld_stmt.lineno,
-                                    instruction=ld_stmt.raw,
-                                    witness=(
-                                        f"`{ld_stmt.raw}` (line {ld_stmt.lineno}) destination register(s) "
-                                        f"{clobbered} overwritten at line {st.lineno} (`{st.raw}`) before `tcgen05.wait::ld`"
-                                    ),
-                                    message=(
-                                        f"[Evolith-PTX-02] `{kernel_name}`:{ld_stmt.lineno}: pending `{ld_stmt.opcode}` "
-                                        f"destination {clobbered} overwritten at line {st.lineno} without `tcgen05.wait::ld` "
-                                        "| PTX S:41399-41404 orders WAR anti-dependencies on `tcgen05.ld` destinations ONLY via `tcgen05.wait::ld` (Lachesis E-tcld-wld) "
-                                        "| Fix: emit `tcgen05.wait::ld.sync.aligned;` before reusing or overwriting `tcgen05.ld` registers."
-                                    ),
-                                )
-                            )
-                    else:
-                        still_pending.append((ld_stmt, dst_regs))
-                pending_tcgen_ld = still_pending
-
-        if op.startswith("st.bulk"):
-            pending_bulk_stmt = st
-            continue
-
-        if op.startswith("cp.async") and not op.startswith("cp.async.bulk.wait_group") and not op.startswith(
-            ("cp.async.commit_group", "cp.async.wait_group", "cp.async.wait_all", "cp.async.mbarrier.arrive")
-        ):
-            if ".shared" in op:
-                pending_cp_async_stmt = st
-            continue
-
-        if op.startswith("cp.async.bulk.wait_group"):
-            if ".read" in op:
-                pending_wait_group_read_stmt = st
-            else:
-                # Full `wait_group` carries an implicit generic-async proxy fence (PTX S:20841-20843).
-                pending_wait_group_read_stmt = None
-                pending_cp_async_stmt = None
-            continue
-
-        if "fence.proxy.async" in op:
-            pending_cp_async_stmt = None
-            pending_wait_group_read_stmt = None
-            pending_bulk_stmt = None
-            continue
-
-        if "tcgen05.fence::before_thread_sync" in op:
-            awaited_tcgen_needs_before_fence = None
-            continue
-
-        if "tcgen05.wait::ld" in op:
-            awaited_tcgen_needs_before_fence = pending_tcgen_ld[-1][0] if pending_tcgen_ld else st
-            pending_tcgen_ld.clear()
-            continue
-
-        if "tcgen05.wait::st" in op:
-            awaited_tcgen_needs_before_fence = pending_tcgen_st[-1] if pending_tcgen_st else st
-            pending_tcgen_st.clear()
-            continue
-
-        if op.startswith("tcgen05.alloc"):
-            awaited_tcgen_needs_before_fence = st
-            continue
-
-        if op.startswith("tcgen05.ld"):
-            dst_set = frozenset(_stmt_defined_regs(st))
-            pending_tcgen_ld.append((st, dst_set))
-            continue
-
-        if op.startswith("tcgen05.st"):
-            pending_tcgen_st.append(st)
-            continue
-
-        # `wait_group.read` lacks implicit proxy fence before `st.shared` or barrier handback (`E-px-read`):
-        if pending_wait_group_read_stmt is not None and (
-            op.startswith("st.shared") or _is_thread_handoff_sync_opcode(op)
-        ):
-            w_stmt = pending_wait_group_read_stmt
-            key = (PtxHazardKind.WAIT_GROUP_READ_MISSING_PROXY_FENCE, w_stmt.lineno)
-            if key not in reported_keys:
-                reported_keys.add(key)
-                findings.append(
-                    PtxSafetyFinding(
-                        rule_id="Evolith-PTX-05",
-                        hazard_kind=PtxHazardKind.WAIT_GROUP_READ_MISSING_PROXY_FENCE,
-                        kernel_name=kernel_name,
-                        lineno=w_stmt.lineno,
-                        instruction=w_stmt.raw,
-                        witness=(
-                            f"`{w_stmt.raw}` (line {w_stmt.lineno}) followed by `{st.raw}` (line {st.lineno}) "
-                            "with no `fence.proxy.async.shared::cta`"
-                        ),
-                        message=(
-                            f"[Evolith-PTX-05] `{kernel_name}`:{w_stmt.lineno}: `{w_stmt.opcode}` followed by "
-                            f"`{st.opcode}` at line {st.lineno} without `fence.proxy.async.shared::cta` "
-                            "| `.read` waits only for TMA source reads and carries NO implicit generic-async proxy fence (Lachesis E-px-read) "
-                            "| Fix: insert `fence.proxy.async.shared::cta;` after `cp.async.bulk.wait_group.read` before generic overwrites or barrier handback."
-                        ),
-                    )
+    def invalidate_written_regs(self, written: frozenset[str]) -> None:
+        if not written:
+            return
+        if self.active_fact is not None and self.active_fact[0] in written:
+            self.active_fact = None
+        for attr in _PENDING_ATTRS:
+            cur_set: set[_PendingOrigin] = getattr(self, attr)
+            if cur_set:
+                setattr(
+                    self,
+                    attr,
+                    {
+                        (idx, None if (gf is not None and gf[0] in written) else gf)
+                        for idx, gf in cur_set
+                    },
                 )
-            pending_wait_group_read_stmt = None
 
-        # Cross-thread sync handoff or TMEM deallocation checks on pending/awaited `tcgen05` ops:
+    def project_for_edge(self, edge_fact: _GuardFact) -> _MayReachSyncState:
+        """Filter out origins whose unmodified creation predicate contradicts `edge_fact`."""
+        projected = self.copy()
+        if edge_fact is not None:
+            e_reg, e_val = edge_fact
+            projected.active_fact = edge_fact
+            projected.fact_initialized = True
+            for attr in _PENDING_ATTRS:
+                cur_set: set[_PendingOrigin] = getattr(projected, attr)
+                if cur_set:
+                    setattr(
+                        projected,
+                        attr,
+                        {
+                            (idx, gf)
+                            for idx, gf in cur_set
+                            if not (gf is not None and gf[0] == e_reg and gf[1] != e_val)
+                        },
+                    )
+        return projected
+
+    def merge_from(self, other: _MayReachSyncState) -> bool:
+        changed = False
+        if not self.fact_initialized:
+            self.active_fact = other.active_fact
+            self.fact_initialized = True
+            changed = True
+        elif self.active_fact != other.active_fact and self.active_fact is not None:
+            self.active_fact = None
+            changed = True
+        for attr in _PENDING_ATTRS:
+            cur_set: set[_PendingOrigin] = getattr(self, attr)
+            oth_set: set[_PendingOrigin] = getattr(other, attr)
+            for idx, gf in oth_set:
+                if (idx, None) in cur_set:
+                    continue
+                if gf is None:
+                    cur_set.difference_update({item for item in cur_set if item[0] == idx})
+                    cur_set.add((idx, None))
+                    changed = True
+                elif (idx, gf) not in cur_set:
+                    cur_set.add((idx, gf))
+                    changed = True
+        return changed
+
+
+def _filter_killed_by_fence(
+    origins: set[_PendingOrigin],
+    fence_stmt: _PtxStmt,
+    stmts: tuple[_PtxStmt, ...],
+) -> set[_PendingOrigin]:
+    """An unpredicated fence kills all pending origins; `@p fence` kills only identically-predicated origins."""
+    if not origins:
+        return set()
+    if fence_stmt.predicate is None:
+        return set()
+    return {(idx, gf) for idx, gf in origins if stmts[idx].predicate != fence_stmt.predicate}
+
+
+def _origin_indices(origins: set[_PendingOrigin]) -> list[int]:
+    return sorted({idx for idx, _ in origins})
+
+
+def _branch_edge_fact(st: _PtxStmt, *, is_taken: bool) -> _GuardFact:
+    """Return `(pred_reg, truth_val)` required to traverse `is_taken` vs fallthrough of `@[!]p bra`."""
+    if st.predicate is None or not st.opcode.startswith("bra"):
+        return None
+    negated, pred_reg = _parse_predicate_token(st.predicate)
+    if pred_reg is None:
+        return None
+    truth_when_taken = not negated
+    return (pred_reg, truth_when_taken if is_taken else (not truth_when_taken))
+
+
+def _audit_cfg_may_reach_sync_and_pdl(
+    kernel: _PtxKernel,
+    *,
+    check_before_thread_sync_fence: bool,
+) -> list[PtxSafetyFinding]:
+    """Propagate pending async/TMEM/PDL hazards across all CFG paths (catching branch/loop fence bypasses)."""
+    stmts = kernel.stmts
+    n = len(stmts)
+    if n == 0:
+        return []
+
+    succs = _build_kernel_cfg(kernel)
+    nodes_with_future_before_fence = _compute_nodes_reaching_before_thread_sync_fence(stmts, succs)
+    tcgen_ld_dsts: dict[int, frozenset[str]] = {
+        i: frozenset(_stmt_defined_regs(st))
+        for i, st in enumerate(stmts)
+        if st.opcode.startswith("tcgen05.ld")
+    }
+    stmt_writes: tuple[frozenset[str], ...] = tuple(
+        frozenset() if st.opcode.startswith("tcgen05.ld") else frozenset(_stmt_defined_regs(st))
+        for st in stmts
+    )
+
+    in_states: list[_MayReachSyncState | None] = [None] * n
+    in_states[0] = _MayReachSyncState(fact_initialized=True)
+    worklist: deque[int] = deque([0])
+    in_queue: set[int] = {0}
+
+    while worklist:
+        i = worklist.popleft()
+        in_queue.discard(i)
+        cur_in = in_states[i]
+        if cur_in is None:
+            continue
+        out = cur_in.copy()
+        st = stmts[i]
+        op = st.opcode
+
+        # Any register write invalidates correlated predicate facts on overwritten predicates
+        # and consumes WAR-clobbered pending `tcgen05.ld` along that trace (flagged below):
+        if stmt_writes[i]:
+            written = stmt_writes[i]
+            out.invalidate_written_regs(written)
+            if out.tcgen_ld:
+                out.tcgen_ld = {
+                    (ld_idx, gf)
+                    for ld_idx, gf in out.tcgen_ld
+                    if not (tcgen_ld_dsts.get(ld_idx, frozenset()) & written)
+                }
+
+        cur_fact = out.active_fact
+        if op.startswith("st.bulk"):
+            out.st_bulk.add((i, cur_fact))
+        elif op.startswith("st.shared"):
+            out.st_shared.add((i, cur_fact))
+        elif op.startswith("cp.async") and not op.startswith(
+            (
+                "cp.async.bulk.wait_group",
+                "cp.async.bulk.commit_group",
+                "cp.async.commit_group",
+                "cp.async.wait_group",
+                "cp.async.wait_all",
+                "cp.async.mbarrier.arrive",
+            )
+        ):
+            if ".shared" in op and ".global.shared" not in op:
+                out.cp_async.add((i, cur_fact))
+        elif op.startswith("cp.async.bulk.wait_group"):
+            if ".read" in op:
+                out.wait_group_read.add((i, cur_fact))
+            else:
+                out.wait_group_read = _filter_killed_by_fence(out.wait_group_read, st, stmts)
+                out.cp_async = _filter_killed_by_fence(out.cp_async, st, stmts)
+        elif "fence.proxy.async" in op:
+            out.cp_async = _filter_killed_by_fence(out.cp_async, st, stmts)
+            out.st_shared = _filter_killed_by_fence(out.st_shared, st, stmts)
+            out.wait_group_read = _filter_killed_by_fence(out.wait_group_read, st, stmts)
+            out.st_bulk = _filter_killed_by_fence(out.st_bulk, st, stmts)
+        elif "tcgen05.fence::before_thread_sync" in op:
+            out.awaited_tcgen = _filter_killed_by_fence(out.awaited_tcgen, st, stmts)
+        elif "tcgen05.wait::ld" in op:
+            rem_lds = _filter_killed_by_fence(out.tcgen_ld, st, stmts)
+            killed_lds = out.tcgen_ld - rem_lds
+            out.tcgen_ld = rem_lds
+            if killed_lds:
+                out.awaited_tcgen.update(killed_lds)
+            else:
+                out.awaited_tcgen.add((i, cur_fact))
+        elif "tcgen05.wait::st" in op:
+            rem_sts = _filter_killed_by_fence(out.tcgen_st, st, stmts)
+            killed_sts = out.tcgen_st - rem_sts
+            out.tcgen_st = rem_sts
+            if killed_sts:
+                out.awaited_tcgen.update(killed_sts)
+            else:
+                out.awaited_tcgen.add((i, cur_fact))
+        elif op.startswith("tcgen05.alloc"):
+            out.awaited_tcgen.add((i, cur_fact))
+        elif op.startswith("tcgen05.ld"):
+            out.tcgen_ld.add((i, cur_fact))
+        elif op.startswith("tcgen05.st"):
+            out.tcgen_st.add((i, cur_fact))
+        elif op.startswith("griddepcontrol.launch_dependents"):
+            out.pdl_trigger.add((i, cur_fact))
+
+        if _is_barrier_or_sync_opcode(op):
+            out.st_bulk = _filter_killed_by_fence(out.st_bulk, st, stmts)
+            if op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
+                out.cp_async = {
+                    (c_idx, gf)
+                    for c_idx, gf in out.cp_async
+                    if not (
+                        stmts[c_idx].opcode.startswith("cp.async.bulk")
+                        and (st.predicate is None or st.predicate == stmts[c_idx].predicate)
+                    )
+                }
+
+        is_cond_bra = op.startswith("bra") and st.predicate is not None and bool(st.operands)
+        bra_target = (
+            _resolve_label_for_stmt(kernel, st, st.operands[-1].strip())
+            if is_cond_bra
+            else None
+        )
+        for nxt in succs[i]:
+            edge_fact: _GuardFact = None
+            if is_cond_bra and bra_target != (i + 1):
+                edge_fact = _branch_edge_fact(st, is_taken=(nxt == bra_target))
+            edge_out = out.project_for_edge(edge_fact) if edge_fact is not None else out
+            nxt_state = in_states[nxt]
+            if nxt_state is None:
+                in_states[nxt] = edge_out.copy()
+                worklist.append(nxt)
+                in_queue.add(nxt)
+            elif nxt_state.merge_from(edge_out) and nxt not in in_queue:
+                worklist.append(nxt)
+                in_queue.add(nxt)
+
+    # Emit deterministic findings from converged `in_states`:
+    findings: list[PtxSafetyFinding] = []
+    reported_keys: set[tuple[PtxHazardKind, int]] = set()
+
+    for i, st in enumerate(stmts):
+        cur_in = in_states[i]
+        if cur_in is None:
+            continue
+        op = st.opcode
+
+        # 1. WAR clobber of pending `tcgen05.ld` destination registers (`E-tcld-wld`):
+        if cur_in.tcgen_ld and stmt_writes[i]:
+            for ld_idx in _origin_indices(cur_in.tcgen_ld):
+                clobbered = sorted(tcgen_ld_dsts.get(ld_idx, frozenset()) & stmt_writes[i])
+                if clobbered:
+                    ld_stmt = stmts[ld_idx]
+                    key = (PtxHazardKind.TCGEN05_MISSING_WAIT, ld_stmt.lineno)
+                    if key not in reported_keys:
+                        reported_keys.add(key)
+                        findings.append(
+                            PtxSafetyFinding(
+                                rule_id="Evolith-PTX-02",
+                                hazard_kind=PtxHazardKind.TCGEN05_MISSING_WAIT,
+                                kernel_name=kernel.name,
+                                lineno=ld_stmt.lineno,
+                                instruction=ld_stmt.raw,
+                                witness=(
+                                    f"`{ld_stmt.raw}` (line {ld_stmt.lineno}) destination register(s) "
+                                    f"{clobbered} overwritten at line {st.lineno} (`{st.raw}`) before `tcgen05.wait::ld`"
+                                ),
+                                message=(
+                                    f"[Evolith-PTX-02] `{kernel.name}`:{ld_stmt.lineno}: pending `{ld_stmt.opcode}` "
+                                    f"destination {clobbered} overwritten at line {st.lineno} without `tcgen05.wait::ld` "
+                                    "| PTX S:41399-41404 orders WAR anti-dependencies on `tcgen05.ld` destinations ONLY via `tcgen05.wait::ld` (Lachesis E-tcld-wld) "
+                                    "| Fix: emit `tcgen05.wait::ld.sync.aligned;` before reusing or overwriting `tcgen05.ld` registers."
+                                ),
+                            )
+                        )
+
+        # 2. `wait_group.read` reaching `st.shared` or barrier handback without `fence.proxy.async` (`E-px-read`):
+        if cur_in.wait_group_read and (op.startswith("st.shared") or _is_thread_handoff_sync_opcode(op)):
+            for w_idx in _origin_indices(cur_in.wait_group_read):
+                w_stmt = stmts[w_idx]
+                key = (PtxHazardKind.WAIT_GROUP_READ_MISSING_PROXY_FENCE, w_stmt.lineno)
+                if key not in reported_keys:
+                    reported_keys.add(key)
+                    findings.append(
+                        PtxSafetyFinding(
+                            rule_id="Evolith-PTX-05",
+                            hazard_kind=PtxHazardKind.WAIT_GROUP_READ_MISSING_PROXY_FENCE,
+                            kernel_name=kernel.name,
+                            lineno=w_stmt.lineno,
+                            instruction=w_stmt.raw,
+                            witness=(
+                                f"`{w_stmt.raw}` (line {w_stmt.lineno}) reaches `{st.raw}` (line {st.lineno}) "
+                                "along a CFG path without `fence.proxy.async.shared::cta`"
+                            ),
+                            message=(
+                                f"[Evolith-PTX-05] `{kernel.name}`:{w_stmt.lineno}: `{w_stmt.opcode}` reaches "
+                                f"`{st.opcode}` at line {st.lineno} without `fence.proxy.async.shared::cta` "
+                                "| `.read` waits only for TMA source reads and carries NO implicit generic-async proxy fence (Lachesis E-px-read) "
+                                "| Fix: insert unpredicated `fence.proxy.async.shared::cta;` on every path after `cp.async.bulk.wait_group.read` before generic overwrites or barrier handback."
+                            ),
+                        )
+                    )
+
+        # 3. Unawaited or unfenced `tcgen05` reaching thread synchronization or `dealloc`:
         if _is_thread_handoff_sync_opcode(op) or op.startswith("tcgen05.dealloc"):
-            if pending_tcgen_ld:
-                ld_stmt = pending_tcgen_ld[0][0]
+            for ld_idx in _origin_indices(cur_in.tcgen_ld):
+                ld_stmt = stmts[ld_idx]
                 key = (PtxHazardKind.TCGEN05_MISSING_WAIT, ld_stmt.lineno)
                 if key not in reported_keys:
                     reported_keys.add(key)
@@ -950,25 +1564,24 @@ def _audit_sequence_async_and_tcgen05(
                         PtxSafetyFinding(
                             rule_id="Evolith-PTX-02",
                             hazard_kind=PtxHazardKind.TCGEN05_MISSING_WAIT,
-                            kernel_name=kernel_name,
+                            kernel_name=kernel.name,
                             lineno=ld_stmt.lineno,
                             instruction=ld_stmt.raw,
                             witness=(
                                 f"`{ld_stmt.opcode}` (line {ld_stmt.lineno}) reaches `{st.opcode}` "
-                                f"(line {st.lineno}) without intervening `tcgen05.wait::ld`"
+                                f"(line {st.lineno}) along a CFG path without `tcgen05.wait::ld`"
                             ),
                             message=(
-                                f"[Evolith-PTX-02] `{kernel_name}`:{ld_stmt.lineno}: TMEM load `{ld_stmt.opcode}` "
+                                f"[Evolith-PTX-02] `{kernel.name}`:{ld_stmt.lineno}: TMEM load `{ld_stmt.opcode}` "
                                 f"reaches `{st.opcode}` (line {st.lineno}) without `tcgen05.wait::ld` "
                                 "| MMA producer or deallocator can clobber TMEM while load is still in flight (FA-4 #3208/#3261, Lachesis E1-wld) "
-                                "| Fix: execute `tcgen05.wait::ld.sync.aligned;` (plus `tcgen05.fence::before_thread_sync;`) prior to barrier handoff."
+                                "| Fix: execute `tcgen05.wait::ld.sync.aligned;` (plus `tcgen05.fence::before_thread_sync;`) on every path prior to barrier handoff."
                             ),
                         )
                     )
-                pending_tcgen_ld.clear()
 
-            if pending_tcgen_st:
-                st_stmt = pending_tcgen_st[0]
+            for st_idx in _origin_indices(cur_in.tcgen_st):
+                st_stmt = stmts[st_idx]
                 key = (PtxHazardKind.TCGEN05_MISSING_WAIT, st_stmt.lineno)
                 if key not in reported_keys:
                     reported_keys.add(key)
@@ -976,99 +1589,88 @@ def _audit_sequence_async_and_tcgen05(
                         PtxSafetyFinding(
                             rule_id="Evolith-PTX-02",
                             hazard_kind=PtxHazardKind.TCGEN05_MISSING_WAIT,
-                            kernel_name=kernel_name,
+                            kernel_name=kernel.name,
                             lineno=st_stmt.lineno,
                             instruction=st_stmt.raw,
                             witness=(
                                 f"`{st_stmt.opcode}` (line {st_stmt.lineno}) reaches `{st.opcode}` "
-                                f"(line {st.lineno}) without intervening `tcgen05.wait::st`"
+                                f"(line {st.lineno}) along a CFG path without `tcgen05.wait::st`"
                             ),
                             message=(
-                                f"[Evolith-PTX-02] `{kernel_name}`:{st_stmt.lineno}: TMEM store `{st_stmt.opcode}` "
+                                f"[Evolith-PTX-02] `{kernel.name}`:{st_stmt.lineno}: TMEM store `{st_stmt.opcode}` "
                                 f"reaches `{st.opcode}` (line {st.lineno}) without `tcgen05.wait::st` "
                                 "| consumer reads stale TMEM before `tcgen05.st` commits (FA-4 #3262) "
-                                "| Fix: execute `tcgen05.wait::st.sync.aligned;` (plus `tcgen05.fence::before_thread_sync;`) prior to barrier handoff."
+                                "| Fix: execute `tcgen05.wait::st.sync.aligned;` (plus `tcgen05.fence::before_thread_sync;`) on every path prior to barrier handoff."
                             ),
                         )
                     )
-                pending_tcgen_st.clear()
 
             if (
                 check_before_thread_sync_fence
-                and awaited_tcgen_needs_before_fence is not None
+                and cur_in.awaited_tcgen
                 and _is_thread_handoff_sync_opcode(op)
             ):
-                # A mid-pipeline `bar.arrive` (non-blocking named-barrier signal while the thread
-                # continues executing a later `tcgen05.fence::before_thread_sync` before its actual
-                # TMEM release / exit) is not yet the TMEM handoff boundary (e.g. FA4 WG0/WG1 softmax
-                # ping-pong `bar.arrive %r, 64` before `tcgen05.st` + `before_thread_sync` + `mbarrier.arrive`).
-                has_later_before_fence = op.startswith("bar.arrive") and any(
-                    "tcgen05.fence::before_thread_sync" in later.opcode for later in seq[idx + 1 :]
+                is_mid_pipeline_bar_arrive = op.startswith("bar.arrive") and any(
+                    nxt in nodes_with_future_before_fence for nxt in succs[i]
                 )
-                if not has_later_before_fence:
-                    src_tc = awaited_tcgen_needs_before_fence
-                    key = (PtxHazardKind.TCGEN05_MISSING_THREAD_SYNC_FENCE, src_tc.lineno)
-                    if key not in reported_keys:
-                        reported_keys.add(key)
-                        findings.append(
-                            PtxSafetyFinding(
-                                rule_id="Evolith-PTX-03",
-                                hazard_kind=PtxHazardKind.TCGEN05_MISSING_THREAD_SYNC_FENCE,
-                                kernel_name=kernel_name,
-                                lineno=src_tc.lineno,
-                                instruction=src_tc.raw,
-                                witness=(
-                                    f"`{src_tc.raw}` (line {src_tc.lineno}) signals `{st.raw}` (line {st.lineno}) "
-                                    "without `tcgen05.fence::before_thread_sync`"
-                                ),
-                                message=(
-                                    f"[Evolith-PTX-03] `{kernel_name}`:{src_tc.lineno}: `{src_tc.opcode}` crosses into "
-                                    f"thread synchronization `{st.opcode}` at line {st.lineno} without `tcgen05.fence::before_thread_sync` "
-                                    "| `ptxas` emits no SASS instruction for `tcgen05.wait::ld` and `tcgen05.alloc` uses a weak shared store (Lachesis E-tc-before / T359) "
-                                    "| Fix: insert zero-cost `tcgen05.fence::before_thread_sync;` (compiles to NOP) before `mbarrier.arrive` / `bar.*`."
-                                ),
+                if not is_mid_pipeline_bar_arrive:
+                    for tc_idx in _origin_indices(cur_in.awaited_tcgen):
+                        src_tc = stmts[tc_idx]
+                        key = (PtxHazardKind.TCGEN05_MISSING_THREAD_SYNC_FENCE, src_tc.lineno)
+                        if key not in reported_keys:
+                            reported_keys.add(key)
+                            findings.append(
+                                PtxSafetyFinding(
+                                    rule_id="Evolith-PTX-03",
+                                    hazard_kind=PtxHazardKind.TCGEN05_MISSING_THREAD_SYNC_FENCE,
+                                    kernel_name=kernel.name,
+                                    lineno=src_tc.lineno,
+                                    instruction=src_tc.raw,
+                                    witness=(
+                                        f"`{src_tc.raw}` (line {src_tc.lineno}) reaches `{st.raw}` (line {st.lineno}) "
+                                        "along a CFG path without `tcgen05.fence::before_thread_sync`"
+                                    ),
+                                    message=(
+                                        f"[Evolith-PTX-03] `{kernel.name}`:{src_tc.lineno}: `{src_tc.opcode}` crosses into "
+                                        f"thread synchronization `{st.opcode}` at line {st.lineno} without `tcgen05.fence::before_thread_sync` "
+                                        "| `ptxas` emits no SASS instruction for `tcgen05.wait::ld` and `tcgen05.alloc` uses a weak shared store (Lachesis E-tc-before / T359) "
+                                        "| Fix: insert zero-cost `tcgen05.fence::before_thread_sync;` (compiles to NOP) on every path before `mbarrier.arrive` / `bar.*`."
+                                    ),
+                                )
                             )
+
+        # 4. `st.bulk` reaching shared consumer along a CFG path without barrier/proxy fence:
+        if cur_in.st_bulk and op.startswith(("ld.shared", "mma.sync", "wgmma.", "tcgen05.mma")):
+            for b_idx in _origin_indices(cur_in.st_bulk):
+                b_stmt = stmts[b_idx]
+                key = (PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE, b_stmt.lineno)
+                if key not in reported_keys:
+                    reported_keys.add(key)
+                    findings.append(
+                        PtxSafetyFinding(
+                            rule_id="Evolith-PTX-02",
+                            hazard_kind=PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE,
+                            kernel_name=kernel.name,
+                            lineno=b_stmt.lineno,
+                            instruction=b_stmt.raw,
+                            witness=(
+                                f"`{b_stmt.raw}` (line {b_stmt.lineno}) reaches `{st.raw}` (line {st.lineno}) "
+                                "along a CFG path without intervening barrier or proxy fence"
+                            ),
+                            message=(
+                                f"[Evolith-PTX-02] `{kernel.name}`:{b_stmt.lineno}: `{b_stmt.raw}` "
+                                f"consumed by `{st.opcode}` at line {st.lineno} without synchronization "
+                                "| `st.bulk` is asynchronous/weakly ordered across threads on `sm_120` (TileLang #2699/#2703) "
+                                "| Fix: emit unpredicated `bar.sync` / `fence.proxy.async.shared::cta` on every path between `st.bulk` and shared consumers."
+                            ),
                         )
-                    awaited_tcgen_needs_before_fence = None
-
-        if _is_barrier_or_sync_opcode(op):
-            pending_bulk_stmt = None
-            if op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
-                # Acquiring mbarrier wait completes bulk TMA async-proxy copies (not generic `cp.async`).
-                if pending_cp_async_stmt is not None and pending_cp_async_stmt.opcode.startswith("cp.async.bulk"):
-                    pending_cp_async_stmt = None
-            continue
-
-        if op.startswith(("bra", "ret", "exit")):
-            pending_bulk_stmt = None
-            continue
-
-        if pending_bulk_stmt is not None and op.startswith(("ld.shared", "mma.sync", "wgmma.", "tcgen05.mma")):
-            key = (PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE, pending_bulk_stmt.lineno)
-            if key not in reported_keys:
-                reported_keys.add(key)
-                findings.append(
-                    PtxSafetyFinding(
-                        rule_id="Evolith-PTX-02",
-                        hazard_kind=PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE,
-                        kernel_name=kernel_name,
-                        lineno=pending_bulk_stmt.lineno,
-                        instruction=pending_bulk_stmt.raw,
-                        witness=(
-                            f"`{pending_bulk_stmt.raw}` (line {pending_bulk_stmt.lineno}) read by "
-                            f"`{st.raw}` (line {st.lineno}) with no intervening barrier"
-                        ),
-                        message=(
-                            f"[Evolith-PTX-02] `{kernel_name}`:{pending_bulk_stmt.lineno}: `{pending_bulk_stmt.raw}` "
-                            f"consumed by `{st.opcode}` at line {st.lineno} without synchronization "
-                            "| `st.bulk` is asynchronous/weakly ordered across threads on `sm_120` (TileLang #2699/#2703) "
-                            "| Fix: emit `bar.sync` / `fence.proxy.async.shared::cta` between `st.bulk` and shared consumers."
-                        ),
                     )
-                )
-            pending_bulk_stmt = None
 
-        if pending_cp_async_stmt is not None and op.startswith("tcgen05.mma"):
+        # 5. `cp.async` (to shared) or `st.shared` (generic proxy) reaching async-proxy shared consumers
+        # (`tcgen05.mma`, `tcgen05.cp`, `wgmma.`, `cp.async.bulk*.global.shared`) without `fence.proxy.async`:
+        if cur_in.cp_async and op.startswith(("tcgen05.mma", "tcgen05.cp", "wgmma.")):
+            cp_idx = _origin_indices(cur_in.cp_async)[0]
+            cp_stmt = stmts[cp_idx]
             key = (PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE, st.lineno)
             if key not in reported_keys:
                 reported_keys.add(key)
@@ -1076,22 +1678,78 @@ def _audit_sequence_async_and_tcgen05(
                     PtxSafetyFinding(
                         rule_id="Evolith-PTX-02",
                         hazard_kind=PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE,
-                        kernel_name=kernel_name,
+                        kernel_name=kernel.name,
                         lineno=st.lineno,
                         instruction=st.raw,
                         witness=(
-                            f"`{pending_cp_async_stmt.raw}` (line {pending_cp_async_stmt.lineno}) -> "
-                            f"`{st.raw}` (line {st.lineno}) with no intervening `fence.proxy.async.shared::cta`"
+                            f"`{cp_stmt.raw}` (line {cp_stmt.lineno}) reaches `{st.raw}` (line {st.lineno}) "
+                            "along a CFG path without `fence.proxy.async.shared::cta`"
                         ),
                         message=(
-                            f"[Evolith-PTX-02] `{kernel_name}`:{st.lineno}: `tcgen05.mma` consumes `cp.async` "
-                            f"(line {pending_cp_async_stmt.lineno}) shared tiles without intervening `fence.proxy.async.shared::cta` "
-                            "| generic-to-async shared proxy visibility race before TensorCore MMA (FA-4 #3260) "
-                            "| Fix: emit `fence.proxy.async.shared::cta;` between `cp.async` completion and `tcgen05.mma`."
+                            f"[Evolith-PTX-02] `{kernel.name}`:{st.lineno}: `{op}` consumes `cp.async` "
+                            f"(line {cp_stmt.lineno}) shared tiles along an unfenced CFG path "
+                            "| generic/async shared proxy visibility race or branch-bypassed `fence.proxy.async.shared::cta` before TensorCore MMA (FA-4 #3260) "
+                            "| Fix: ensure unpredicated `fence.proxy.async.shared::cta;` dominates every CFG path from `cp.async` to async TensorCore consumers."
                         ),
                     )
                 )
-            pending_cp_async_stmt = None
+
+        is_async_shared_reader = (
+            (op.startswith("cp.async.bulk") and ".global.shared" in op)
+            or op.startswith(("wgmma.", "tcgen05.cp"))
+        )
+        if cur_in.st_shared and is_async_shared_reader:
+            sh_idx = _origin_indices(cur_in.st_shared)[0]
+            sh_stmt = stmts[sh_idx]
+            key = (PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE, st.lineno)
+            if key not in reported_keys:
+                reported_keys.add(key)
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-02",
+                        hazard_kind=PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"generic-proxy `{sh_stmt.raw}` (line {sh_stmt.lineno}) reaches async-proxy "
+                            f"`{st.raw}` (line {st.lineno}) along a CFG path without `fence.proxy.async.shared::cta`"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-02] `{kernel.name}`:{st.lineno}: async-proxy `{op}` reads shared memory "
+                            f"after generic-proxy `{sh_stmt.opcode}` (line {sh_stmt.lineno}) along a CFG path lacking `fence.proxy.async.shared::cta` "
+                            "| generic-proxy `st.shared` writes are invisible to async-proxy TMA/WGMMA/TCGEN05 engines if `fence.proxy.async` is omitted or bypassed "
+                            "| Fix: ensure unpredicated `fence.proxy.async.shared::cta;` executes on every CFG path between `st.shared` and async-proxy consumers."
+                        ),
+                    )
+                )
+
+        # 6. `[Evolith-PTX-07]` CUDA PDL `.global` load reachable after `griddepcontrol.launch_dependents`:
+        if cur_in.pdl_trigger and op.startswith("ld.") and ".global" in op and ".nc" not in op:
+            trig_idx = _origin_indices(cur_in.pdl_trigger)[0]
+            trig_stmt = stmts[trig_idx]
+            key = (PtxHazardKind.PDL_POST_TRIGGER_GLOBAL_READ, st.lineno)
+            if key not in reported_keys:
+                reported_keys.add(key)
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-07",
+                        hazard_kind=PtxHazardKind.PDL_POST_TRIGGER_GLOBAL_READ,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"`{st.raw}` (line {st.lineno}) reachable on CFG after "
+                            f"`{trig_stmt.raw}` (line {trig_stmt.lineno})"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-07] `{kernel.name}`:{st.lineno}: global load `{st.raw}` executes after "
+                            f"`griddepcontrol.launch_dependents` (line {trig_stmt.lineno}) "
+                            "| dependent PDL grid starts immediately and overwrites global buffers before `griddepcontrol.wait` (57,456/57,456 B300/H200 race, Lachesis T888/L042) "
+                            "| Fix: hoist all prerequisite global reads strictly BEFORE `griddepcontrol.launch_dependents`."
+                        ),
+                    )
+                )
 
     return findings
 
@@ -1111,34 +1769,38 @@ def _audit_kernel_sync_discipline(
     if not stmts:
         return findings, unmodeled, 0
 
-    reported_keys: set[tuple[PtxHazardKind, int]] = set()
     branch_leader_guards = _compute_branch_leader_guards(kernel, defs_all)
 
-    # 1. Unpredicated `mbarrier.init` across all lanes (FlashAttention-4 #3197):
+    # 1. Single-lane leader guard verification for `mbarrier.init` (FA-4 #3197):
     for idx, st in enumerate(stmts):
-        if st.opcode.startswith("mbarrier.init") and st.predicate is None and idx not in branch_leader_guards:
-            findings.append(
-                PtxSafetyFinding(
-                    rule_id="Evolith-PTX-02",
-                    hazard_kind=PtxHazardKind.UNPREDICATED_MBARRIER_INIT,
-                    kernel_name=kernel.name,
-                    lineno=st.lineno,
-                    instruction=st.raw,
-                    witness=f"unpredicated `{st.opcode}` in `{kernel.name}` line {st.lineno}",
-                    message=(
-                        f"[Evolith-PTX-02] `{kernel.name}`:{st.lineno}: unpredicated `{st.raw}` "
-                        "| initializing a shared `mbarrier` from every lane without leader election causes hardware UB (FA-4 #3197) "
-                        "| Fix: guard `mbarrier.init` with `@%p_elect` (`elect.sync` or `tid == 0` predicate)."
-                    ),
+        if st.opcode.startswith("mbarrier.init"):
+            inline_orig = _inline_leader_guard_origin(st.predicate, defs_all)
+            branch_orig = branch_leader_guards.get(idx)
+            if inline_orig is None and branch_orig is None:
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-02",
+                        hazard_kind=PtxHazardKind.UNPREDICATED_MBARRIER_INIT,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"non-leader-guarded `{st.raw}` in `{kernel.name}` line {st.lineno}"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-02] `{kernel.name}`:{st.lineno}: `{st.raw}` is not guarded by a single-lane leader predicate "
+                            "| initializing a shared `mbarrier` across multiple lanes (including inverted `elect.sync` branches or non-leader predicates) causes hardware UB (FA-4 #3197) "
+                            "| Fix: guard `mbarrier.init` with positive `@%p_elect` (`elect.sync %r|%p_elect, -1`) or `@!%p_elect bra L_SKIP`."
+                        ),
+                    )
                 )
-            )
 
-    # 2. Backward loops: `elect.sync` + `mbarrier` missing warp/wait sync, PLUS 2-iteration loop-carry sync audit:
-    label_indices = set(kernel.labels.values())
+    # 2. Backward loops: `elect.sync` + `mbarrier` missing warp/wait convergence (FA-3 deadlock):
+    reported_elect_lines: set[int] = set()
     for idx, st in enumerate(stmts):
         if st.opcode.startswith("bra") and st.operands:
             target_lbl = st.operands[-1].strip()
-            target_idx = kernel.labels.get(target_lbl)
+            target_idx = _resolve_label_for_stmt(kernel, st, target_lbl)
             if target_idx is not None and target_idx <= idx:
                 loop_slice = stmts[target_idx : idx + 1]
                 elect_stmt = next((s for s in loop_slice if s.opcode.startswith("elect.sync")), None)
@@ -1156,61 +1818,48 @@ def _audit_kernel_sync_discipline(
                     )
                     for s in loop_slice
                 )
-                if elect_stmt is not None and has_mbar_op and not has_warp_or_cta_sync:
-                    key = (PtxHazardKind.ELECT_SYNC_MISSING_WARP_BARRIER, elect_stmt.lineno)
-                    if key not in reported_keys:
-                        reported_keys.add(key)
-                        findings.append(
-                            PtxSafetyFinding(
-                                rule_id="Evolith-PTX-02",
-                                hazard_kind=PtxHazardKind.ELECT_SYNC_MISSING_WARP_BARRIER,
-                                kernel_name=kernel.name,
-                                lineno=elect_stmt.lineno,
-                                instruction=elect_stmt.raw,
-                                witness=(
-                                    f"loop `{target_lbl}` (lines {loop_slice[0].lineno}..{st.lineno}) executes "
-                                    f"`elect.sync` + `mbarrier` with zero `bar.warp.sync`/`bar.sync`"
-                                ),
-                                message=(
-                                    f"[Evolith-PTX-02] `{kernel.name}`:{elect_stmt.lineno}: `elect.sync` leader loop "
-                                    f"`{target_lbl}` mutates `mbarrier` without `bar.warp.sync` before loop back-edge "
-                                    "| elected lane 0 can advance into the next iteration while peer lanes stall (FA-3 deadlock) "
-                                    "| Fix: insert `__syncwarp()` / `bar.warp.sync 0xffffffff;` before loop latch."
-                                ),
-                            )
+                if (
+                    elect_stmt is not None
+                    and has_mbar_op
+                    and not has_warp_or_cta_sync
+                    and elect_stmt.lineno not in reported_elect_lines
+                ):
+                    reported_elect_lines.add(elect_stmt.lineno)
+                    findings.append(
+                        PtxSafetyFinding(
+                            rule_id="Evolith-PTX-02",
+                            hazard_kind=PtxHazardKind.ELECT_SYNC_MISSING_WARP_BARRIER,
+                            kernel_name=kernel.name,
+                            lineno=elect_stmt.lineno,
+                            instruction=elect_stmt.raw,
+                            witness=(
+                                f"loop `{target_lbl}` (lines {loop_slice[0].lineno}..{st.lineno}) executes "
+                                f"`elect.sync` + `mbarrier` with zero `bar.warp.sync`/`bar.sync`"
+                            ),
+                            message=(
+                                f"[Evolith-PTX-02] `{kernel.name}`:{elect_stmt.lineno}: `elect.sync` leader loop "
+                                f"`{target_lbl}` mutates `mbarrier` without `bar.warp.sync` before loop back-edge "
+                                "| elected lane 0 can advance into the next iteration while peer lanes stall (FA-3 deadlock) "
+                                "| Fix: insert `__syncwarp()` / `bar.warp.sync 0xffffffff;` before loop latch."
+                            ),
                         )
-                # Unroll loop body twice (`loop_body + loop_body`) without the final back-edge branch on pass 1
-                # so tail-issued `cp.async` / `tcgen05.ld` carrying into next iteration's head are audited:
-                loop_without_latch = loop_slice[:-1]
-                findings.extend(
-                    _audit_sequence_async_and_tcgen05(
-                        kernel.name,
-                        loop_without_latch + loop_slice,
-                        set(),
-                        reset_on_labels=False,
-                        check_before_thread_sync_fence=check_before_thread_sync_fence,
-                        reported_keys=reported_keys,
                     )
-                )
 
-    # 3. Linear/per-epoch pass across full kernel body:
+    # 3. Whole-kernel CFG `may-reach` fixpoint audit (`st.bulk`, `cp.async`, `wait_group.read`, `tcgen05`, `PDL`):
     findings.extend(
-        _audit_sequence_async_and_tcgen05(
-            kernel.name,
-            stmts,
-            label_indices,
-            reset_on_labels=True,
+        _audit_cfg_may_reach_sync_and_pdl(
+            kernel,
             check_before_thread_sync_fence=check_before_thread_sync_fence,
-            reported_keys=reported_keys,
         )
     )
 
-    # 4. `[Evolith-PTX-04]` Unpredicated (or `%laneid`-peeled) 32-lane TMA bulk tensor store (`E3-lane0st`, `T846`, `T1385`):
+    # 4. `[Evolith-PTX-04]` Single-lane `elect.sync` leader verification for TMA bulk tensor stores (`E3-lane0st`, `T846`, `T1385`):
     for idx, st in enumerate(stmts):
         if st.opcode.startswith("cp.async.bulk.tensor.") and ".global.shared" in st.opcode:
-            pred_reg = _predicate_reg_name(st.predicate)
-            branch_guard_kind = branch_leader_guards.get(idx)
-            if pred_reg is None and branch_guard_kind is None:
+            inline_orig = _inline_leader_guard_origin(st.predicate, defs_all)
+            branch_orig = branch_leader_guards.get(idx)
+            eff_orig = inline_orig if inline_orig is not None else branch_orig
+            if eff_orig is None:
                 findings.append(
                     PtxSafetyFinding(
                         rule_id="Evolith-PTX-04",
@@ -1218,17 +1867,17 @@ def _audit_kernel_sync_discipline(
                         kernel_name=kernel.name,
                         lineno=st.lineno,
                         instruction=st.raw,
-                        witness=f"unpredicated 32-lane TMA tensor store `{st.opcode}` at line {st.lineno}",
+                        witness=(
+                            f"non-leader-guarded 32-lane TMA tensor store `{st.raw}` at line {st.lineno}"
+                        ),
                         message=(
-                            f"[Evolith-PTX-04] `{kernel.name}`:{st.lineno}: unpredicated `{st.raw}` "
-                            "| issuing a uniform 4D/ND TMA tensor store across all 32 warp lanes causes an unordered 32-way weak write-write race (Lachesis E3-lane0st / T846) "
+                            f"[Evolith-PTX-04] `{kernel.name}`:{st.lineno}: `{st.raw}` is not guarded by a single-lane leader predicate "
+                            "| issuing a uniform 4D/ND TMA tensor store across multiple warp lanes (including inverted `elect.sync` branches) causes an unordered weak write-write race (Lachesis E3-lane0st / T846) "
                             "| Fix: elect a single leader via `elect.sync _|%p, -1; @%p cp.async.bulk.tensor...` (avoid `%laneid == 0`, which triggers `ptxas` vote/elect peel loops, T1385)."
                         ),
                     )
                 )
-            elif branch_guard_kind == "laneid" or (
-                pred_reg is not None and _predicate_depends_purely_on_laneid(pred_reg, defs_all, set())
-            ):
+            elif eff_orig == "laneid":
                 findings.append(
                     PtxSafetyFinding(
                         rule_id="Evolith-PTX-04",
@@ -1236,9 +1885,9 @@ def _audit_kernel_sync_discipline(
                         kernel_name=kernel.name,
                         lineno=st.lineno,
                         instruction=st.raw,
-                        witness=f"`{st.opcode}` guarded by `%laneid`-derived predicate `{pred_reg or 'branch'}` at line {st.lineno}",
+                        witness=f"`{st.opcode}` guarded by `%laneid`-derived predicate at line {st.lineno}",
                         message=(
-                            f"[Evolith-PTX-04] `{kernel.name}`:{st.lineno}: TMA store `{st.opcode}` predicated on `%laneid` (`{pred_reg or 'branch'}`) "
+                            f"[Evolith-PTX-04] `{kernel.name}`:{st.lineno}: TMA store `{st.opcode}` predicated on `%laneid` "
                             "| `%laneid` predicates make `ptxas` wrap uniform-datapath TMA issues in a peeled vote/elect loop (Lachesis T1385) "
                             "| Fix: replace `%laneid == 0` guard with `elect.sync _|%p, -1; @%p cp.async.bulk.tensor...`."
                         ),
@@ -1248,7 +1897,7 @@ def _audit_kernel_sync_discipline(
     # 5. `[Evolith-PTX-06]` Divergent `bra.uni`/`ret.uni` (`T1286`) & unpredicated CLC `get_first_ctaid` (`E4-clcpred`):
     for st in stmts:
         if st.opcode in {"bra.uni", "brx.idx.uni", "ret.uni"} and st.predicate is not None:
-            pred_reg = _predicate_reg_name(st.predicate)
+            _neg, pred_reg = _parse_predicate_token(st.predicate)
             if pred_reg is not None and _reg_depends_on_lane_divergence(pred_reg, defs_all, set()):
                 findings.append(
                     PtxSafetyFinding(
@@ -1285,38 +1934,7 @@ def _audit_kernel_sync_discipline(
                 )
             )
 
-    # 6. `[Evolith-PTX-07]` CUDA PDL post-`launch_dependents` global read (`T888` / `L042`):
-    pdl_trigger_stmt: _PtxStmt | None = None
-    for idx, st in enumerate(stmts):
-        if st.opcode.startswith("griddepcontrol.launch_dependents"):
-            pdl_trigger_stmt = st
-            continue
-        if pdl_trigger_stmt is not None:
-            if st.opcode.startswith(("ret", "exit")) and (idx + 1) in label_indices:
-                pdl_trigger_stmt = None
-                continue
-            if st.opcode.startswith("ld.") and ".global" in st.opcode and ".nc" not in st.opcode:
-                findings.append(
-                    PtxSafetyFinding(
-                        rule_id="Evolith-PTX-07",
-                        hazard_kind=PtxHazardKind.PDL_POST_TRIGGER_GLOBAL_READ,
-                        kernel_name=kernel.name,
-                        lineno=st.lineno,
-                        instruction=st.raw,
-                        witness=(
-                            f"`{st.raw}` (line {st.lineno}) reads `.global` memory after "
-                            f"`{pdl_trigger_stmt.raw}` (line {pdl_trigger_stmt.lineno})"
-                        ),
-                        message=(
-                            f"[Evolith-PTX-07] `{kernel.name}`:{st.lineno}: global load `{st.raw}` executes after "
-                            f"`griddepcontrol.launch_dependents` (line {pdl_trigger_stmt.lineno}) "
-                            "| dependent PDL grid starts immediately and overwrites global buffers before `griddepcontrol.wait` (57,456/57,456 B300/H200 race, Lachesis T888/L042) "
-                            "| Fix: hoist all prerequisite global reads strictly BEFORE `griddepcontrol.launch_dependents`."
-                        ),
-                    )
-                )
-
-    # 7. `[Evolith-PTX-08]` Dynamic warpgroup `setmaxnreg` directive & CTA register-pool deadlock (`T1353`, `T169`):
+    # 6. `[Evolith-PTX-08]` Dynamic warpgroup `setmaxnreg` directive & CTA register-pool deadlock (`T1353`, `T169`):
     inc_targets: list[int] = []
     dec_targets: list[int] = []
     first_smr_stmt: _PtxStmt | None = None
@@ -1351,7 +1969,7 @@ def _audit_kernel_sync_discipline(
                 )
             )
 
-    # 8. `[Evolith-PTX-09..10]` Unmodeled construct refusal & batch-invariance unmarked float contraction:
+    # 7. `[Evolith-PTX-09..10]` Unmodeled construct refusal & batch-invariance unmarked float contraction:
     for st in stmts:
         op = st.opcode
         is_unmodeled = (
@@ -1412,7 +2030,7 @@ def audit_ptx_safety(
     require_explicit_fp_rounding: bool = False,
     which_fn: Callable[[str], str | None] | None = None,
 ) -> PtxSafetyReport:
-    """Audit compiled NVIDIA PTX assembly for 64-bit offset overflows & Lachesis sync/ABI hazards."""
+    """Audit compiled NVIDIA PTX assembly for 64-bit offset overflows & Lachesis CFG sync hazards."""
     clean = strip_cpp_comments(ptx_source)
     tm = _TARGET_RE.search(clean)
     vm = _VERSION_RE.search(clean)

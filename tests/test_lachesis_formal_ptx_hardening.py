@@ -631,3 +631,498 @@ def test_hardware_epistemology_co_toolchain_staleness_and_fence_cost_surgical_re
         assert "CCTL.IVALL" in prompt_text
         assert "elect.sync" in prompt_text
         assert "tcgen05.fence" in prompt_text
+
+
+def test_adversarial_nan_weights_values_and_tolerances_fail_closed() -> None:
+    for cand, w, v, kwargs in (
+        (1.0, (math.nan, 0.5), (1.0, 2.0), {}),
+        (0.5, (0.5, 0.5), (1.0, math.nan), {}),
+        (math.nan, (0.5, 0.5), (1.0, 1.0), {}),
+        (1.0, (0.5, 0.5), (1.0, 1.0), {"eps_rel_mag": math.nan}),
+        (1.0, (0.5, 0.5), (1.0, 1.0), {"delta_max_val": math.nan}),
+        (1.0, (0.5, 0.5), (1.0, 1.0), {"subnormal_floor": math.nan}),
+        (1.0, (0.5, 0.5), (1.0, 1.0), {"eps_rel_mag": math.inf}),
+        (1.0, (0.5, 0.5), (1.0, 1.0), {"eps_rel_mag": -1e-4}),
+        (1.0, (0.5, 0.5), (1.0, 1.0), {"delta_max_val": -1e-4}),
+        (1.0, (0.5, 0.5), (1.0, 1.0), {"subnormal_floor": -1e-4}),
+    ):
+        rep = evaluate_condition_scaled_error_bound(cand, w, v, **kwargs)
+        assert not rep.passed
+        assert rep.diagnostic is not None and "[Evolith-TL-04]" in rep.diagnostic
+
+    logits = [0.0] * 256
+    sigs = [0.5] * 256
+    chosen = [0, 1, 2, 3, 4, 5, 6, 7]
+    for router_kwargs in (
+        {"tanh_approx_rel_bound": math.nan},
+        {"tanh_approx_rel_bound": -1e-3},
+        {"norm_eps": math.nan},
+        {"norm_eps": -1e-6},
+        {"routed_scaling_factor": math.nan},
+        {"routed_scaling_factor": math.inf},
+    ):
+        r_rep = verify_factored_moe_router_contract(
+            logits=logits,
+            computed_sigmoids=sigs,
+            computed_biased_scores=sigs,
+            selected_expert_ids=chosen,
+            **router_kwargs,
+        )
+        assert not r_rep.passed
+        assert any("[Evolith-TL-05]" in msg for msg in r_rep.violations)
+
+
+def test_adversarial_binary64_product_and_sum_inf_overflow_fail_closed() -> None:
+    # 1. Single product `w * v` overflows binary64 to +Inf:
+    for cand in (0.0, 1e308, math.inf):
+        rep_prod = evaluate_condition_scaled_error_bound(
+            cand,
+            (1e200,),
+            (1e200,),
+            eps_rel_mag=1e-3,
+        )
+        assert not rep_prod.passed
+        assert rep_prod.diagnostic is not None and "[Evolith-TL-04]" in rep_prod.diagnostic
+
+    # 2. Individual products are finite (`1e308`), exact sum cancels to `0.0`,
+    #    but magnitude sum `A = 2e308` overflows binary64:
+    rep_mag_overflow = evaluate_condition_scaled_error_bound(
+        999_999.0,
+        (1e308, 1e308),
+        (1.0, -1.0),
+        eps_rel_mag=1e-3,
+    )
+    assert not rep_mag_overflow.passed
+    assert rep_mag_overflow.diagnostic is not None and "[Evolith-TL-04]" in rep_mag_overflow.diagnostic
+
+    # 3. `exact` and `A` are finite (`1e308`), but `eps_rel_mag * A` overflows binary64:
+    rep_bound_overflow = evaluate_condition_scaled_error_bound(
+        -1e308,
+        (1.0,),
+        (1e308,),
+        eps_rel_mag=10.0,
+    )
+    assert not rep_bound_overflow.passed
+    assert rep_bound_overflow.diagnostic is not None and "[Evolith-TL-04]" in rep_bound_overflow.diagnostic
+
+    # 4. `exact`, `A`, and `allowed` are all finite, while `|cand - exact| = 3e308 > float_max`
+    #    must reject cleanly without raising `OverflowError`:
+    rep_diff_overflow = evaluate_condition_scaled_error_bound(
+        -1.5e308,
+        (1.0,),
+        (1.5e308,),
+        eps_rel_mag=1e-3,
+    )
+    assert not rep_diff_overflow.passed
+    assert math.isinf(rep_diff_overflow.abs_error)
+    assert rep_diff_overflow.diagnostic is not None and "[Evolith-TL-04]" in rep_diff_overflow.diagnostic
+
+
+def test_adversarial_inverted_elect_sync_branches_and_nonleader_predicates_rejected() -> None:
+    # 1. Inverted forward skip branch: `@%p1 bra L_SKIP` makes the 1 leader jump over `mbarrier.init`
+    #    while 31 non-leader lanes fall through and execute `mbarrier.init`!
+    inverted_skip_mbar_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry inverted_elect_skip_mbar()
+    {
+        .reg .pred %p<4>;
+        .reg .b32 %r<4>;
+        .shared .align 8 .b64 mbar[1];
+
+        elect.sync %r1|%p1, -1;
+        @%p1 bra L_SKIP;
+        mbarrier.init.shared.b64 [mbar], 32;
+    L_SKIP:
+        ret;
+    }
+    """
+    rep_inv_skip = audit_ptx_safety(inverted_skip_mbar_ptx)
+    assert not rep_inv_skip.passed
+    assert any(
+        f.hazard_kind == PtxHazardKind.UNPREDICATED_MBARRIER_INIT for f in rep_inv_skip.findings
+    )
+
+    # 2. Double-negated skip branch (`not.pred %p2, %p1; @!%p2 bra L_SKIP`) on TMA 2D store:
+    double_neg_tma_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry double_negated_elect_tma(.param .u64 p_tmap)
+    {
+        .reg .pred %p<4>;
+        .reg .b32 %r<4>;
+        .reg .b64 %rd<3>;
+        .shared .align 128 .b8 smem_tile[1024];
+
+        cvta.param.u64 %rd1, p_tmap;
+        elect.sync %r1|%p1, -1;
+        not.pred %p2, %p1;
+        @!%p2 bra L_SKIP_TMA;
+        cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd1, {%r1, %r2}], [smem_tile];
+    L_SKIP_TMA:
+        ret;
+    }
+    """
+    rep_dbl_neg = audit_ptx_safety(double_neg_tma_ptx)
+    assert not rep_dbl_neg.passed
+    assert any(
+        f.hazard_kind == PtxHazardKind.UNPREDICATED_TMA_BULK_TENSOR_STORE
+        for f in rep_dbl_neg.findings
+    )
+
+    # 3. Inverted inline `@!%p1`, uniform lane-ID destination `%r1`, reassigned `%p1`,
+    #    and cross-block local `.reg .pred ki_p` shadowing must all fail closed:
+    nonleader_variants_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry nonleader_predicate_spoofs(.param .u64 p_tmap, .param .u32 p_flag)
+    {
+        .reg .pred %p<8>;
+        .reg .b32 %r<8>;
+        .reg .b64 %rd<3>;
+        .shared .align 128 .b8 smem_tile[1024];
+        .shared .align 8 .b64 mbar[4];
+
+        cvta.param.u64 %rd1, p_tmap;
+        ld.param.u32 %r4, [p_flag];
+
+        // (a) Inverted inline `@!%p1`:
+        elect.sync %r1|%p1, -1;
+        @!%p1 mbarrier.init.shared.b64 [mbar], 32;
+
+        // (b) Uniform elected lane index `%r1 == 0` (true on all 32 lanes when lane 0 is elected!):
+        setp.eq.u32 %p2, %r1, 0;
+        @%p2 mbarrier.init.shared.b64 [mbar+8], 32;
+
+        // (c) Leader predicate overwritten by non-leader `setp`:
+        elect.sync %r2|%p3, -1;
+        setp.lt.u32 %p3, %r4, 16;
+        @%p3 mbarrier.init.shared.b64 [mbar+16], 32;
+
+        // (d) Disjoint `{ .reg .pred ki_p; ... }` scope spoofing an earlier `elect.sync` scope:
+        { .reg .pred ki_p; elect.sync _|ki_p, -1; }
+        { .reg .pred ki_p; setp.eq.u32 ki_p, %r4, 1; @ki_p cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd1, {%r1, %r2}], [smem_tile]; }
+        ret;
+    }
+    """
+    rep_spoofs = audit_ptx_safety(nonleader_variants_ptx)
+    assert not rep_spoofs.passed
+    mbar_hits = [
+        f for f in rep_spoofs.findings if f.hazard_kind == PtxHazardKind.UNPREDICATED_MBARRIER_INIT
+    ]
+    tma_hits = [
+        f
+        for f in rep_spoofs.findings
+        if f.hazard_kind == PtxHazardKind.UNPREDICATED_TMA_BULK_TENSOR_STORE
+    ]
+    assert len(mbar_hits) == 3
+    assert len(tma_hits) == 1
+
+    # Positive control: `@!%p_elect bra L_SKIP` (non-leaders jump, single leader falls through) passes:
+    valid_neg_bra_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry valid_negated_elect_skip()
+    {
+        .reg .pred %p1;
+        .reg .b32 %r1;
+        .shared .align 8 .b64 mbar[1];
+
+        elect.sync %r1|%p1, -1;
+        @!%p1 bra L_JOIN;
+        mbarrier.init.shared.b64 [mbar], 32;
+    L_JOIN:
+        ret;
+    }
+    """
+    rep_valid = audit_ptx_safety(valid_neg_bra_ptx)
+    assert rep_valid.passed, rep_valid.findings
+
+
+def test_adversarial_branch_and_predicated_bypass_of_fence_proxy_async_caught() -> None:
+    # 1. Conditional `@%p1 bra L_BYPASS` jumping around `fence.proxy.async.shared::cta` (`cp.async` -> `tcgen05.mma`):
+    cond_bypass_cp_async_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry cond_bypass_proxy_fence(.param .u32 p_fast)
+    {
+        .reg .pred %p1;
+        .reg .b32 %r<4>;
+        .reg .b64 %rd<3>;
+        .shared .align 16 .b8 smem_q[1024];
+
+        ld.param.u32 %r2, [p_fast];
+        setp.ne.u32 %p1, %r2, 0;
+        cp.async.ca.shared.global [smem_q], [%rd1], 16;
+        @%p1 bra L_BYPASS;
+        fence.proxy.async.shared::cta;
+    L_BYPASS:
+        tcgen05.mma.cta_group::1.kind::f16 [0], [smem_q], [smem_q], %r1;
+        ret;
+    }
+    """
+    rep_cond = audit_ptx_safety(cond_bypass_cp_async_ptx)
+    assert not rep_cond.passed
+    assert any(
+        f.hazard_kind == PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE for f in rep_cond.findings
+    )
+
+    # 2. Unconditional `bra L_BYPASS` jumping over a dead-code decoy `fence.proxy.async.shared::cta`:
+    dead_fence_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry dead_decoy_proxy_fence()
+    {
+        .reg .b32 %r<4>;
+        .reg .b64 %rd<3>;
+        .shared .align 16 .b8 smem_q[1024];
+
+        cp.async.ca.shared.global [smem_q], [%rd1], 16;
+        bra L_BYPASS;
+        fence.proxy.async.shared::cta;
+    L_BYPASS:
+        tcgen05.mma.cta_group::1.kind::f16 [0], [smem_q], [smem_q], %r1;
+        ret;
+    }
+    """
+    rep_dead = audit_ptx_safety(dead_fence_ptx)
+    assert not rep_dead.passed
+    assert any(
+        f.hazard_kind == PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE for f in rep_dead.findings
+    )
+
+    # 3. Predicated `@%p1 fence.proxy.async.shared::cta`, branch bypassing `wait_group.read` (`E-px-read`),
+    #    and branch bypassing `st.shared` -> `cp.async.bulk.tensor` TMA store:
+    multi_bypass_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry predicated_and_epilogue_fence_bypasses(.param .u64 p_tmap, .param .u32 p_flag)
+    {
+        .reg .pred %p<4>;
+        .reg .b32 %r<6>;
+        .reg .b64 %rd<4>;
+        .shared .align 128 .b8 smem_o[1024];
+
+        cvta.param.u64 %rd1, p_tmap;
+        ld.param.u32 %r3, [p_flag];
+        setp.eq.u32 %p1, %r3, 0;
+
+        // (a) Predicated fence after unpredicated `cp.async`:
+        cp.async.ca.shared.global [smem_o], [%rd2], 16;
+        @%p1 fence.proxy.async.shared::cta;
+        tcgen05.mma.cta_group::1.kind::f16 [0], [smem_o], [smem_o], %r1;
+
+        // (b) Branch bypassing `wait_group.read` proxy fence:
+        cp.async.bulk.wait_group.read 0;
+        @%p1 bra L_AFTER_WAIT_FENCE;
+        fence.proxy.async.shared::cta;
+    L_AFTER_WAIT_FENCE:
+        st.shared.u32 [smem_o], %r3;
+
+        // (c) Branch bypassing `st.shared` -> async-proxy TMA bulk tensor store fence:
+        @%p1 bra L_ISSUE_TMA;
+        fence.proxy.async.shared::cta;
+    L_ISSUE_TMA:
+        elect.sync %r4|%p2, -1;
+        @%p2 cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd1, {%r1, %r2}], [smem_o];
+        ret;
+    }
+    """
+    rep_multi = audit_ptx_safety(multi_bypass_ptx)
+    assert not rep_multi.passed
+    bulk_async_hits = [
+        f
+        for f in rep_multi.findings
+        if f.hazard_kind == PtxHazardKind.BULK_OR_ASYNC_SHARED_MISSING_FENCE
+    ]
+    wait_read_hits = [
+        f
+        for f in rep_multi.findings
+        if f.hazard_kind == PtxHazardKind.WAIT_GROUP_READ_MISSING_PROXY_FENCE
+    ]
+    assert len(bulk_async_hits) == 2
+    assert len(wait_read_hits) == 1
+
+    # Positive control: diamond CFG where BOTH branches execute unpredicated `fence.proxy.async.shared::cta`:
+    diamond_fenced_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry diamond_both_arms_fenced(.param .u32 p_flag)
+    {
+        .reg .pred %p1;
+        .reg .b32 %r<4>;
+        .reg .b64 %rd<3>;
+        .shared .align 16 .b8 smem_q[1024];
+
+        ld.param.u32 %r2, [p_flag];
+        setp.eq.u32 %p1, %r2, 0;
+        cp.async.ca.shared.global [smem_q], [%rd1], 16;
+        @%p1 bra L_ELSE;
+        fence.proxy.async.shared::cta;
+        bra L_JOIN;
+    L_ELSE:
+        fence.proxy.async.shared::cta;
+    L_JOIN:
+        tcgen05.mma.cta_group::1.kind::f16 [0], [smem_q], [smem_q], %r1;
+        ret;
+    }
+    """
+    rep_diamond = audit_ptx_safety(diamond_fenced_ptx)
+    assert rep_diamond.passed, rep_diamond.findings
+
+
+def test_adversarial_moe_router_out_of_bounds_expert_ids_fail_without_index_error() -> None:
+    logits = [0.0] * 256
+    sigs = [0.5] * 256
+    weights = [0.125] * 8
+
+    for bad_ids in (
+        (256, 1, 2, 3, 32, 33, 64, 65),
+        (0, 1, 2, 3, 32, 33, 64, 99999),
+        (-1, 1, 2, 3, 32, 33, 64, 65),
+        (-256, -1, 256, 512, 32, 33, 64, 65),
+    ):
+        rep_with_w = verify_factored_moe_router_contract(
+            logits=logits,
+            computed_sigmoids=sigs,
+            computed_biased_scores=sigs,
+            selected_expert_ids=bad_ids,
+            selected_weights=weights,
+        )
+        assert not rep_with_w.passed
+        assert not rep_with_w.ranking_exact_given_scores
+        assert not rep_with_w.weights_within_div_approx_envelope
+        assert any("out-of-bounds expert ID" in v and "[Evolith-TL-05]" in v for v in rep_with_w.violations)
+
+        rep_no_w = verify_factored_moe_router_contract(
+            logits=logits,
+            computed_sigmoids=sigs,
+            computed_biased_scores=sigs,
+            selected_expert_ids=bad_ids,
+            selected_weights=None,
+        )
+        assert not rep_no_w.passed
+        assert not rep_no_w.ranking_exact_given_scores
+        assert any("out-of-bounds expert ID" in v and "[Evolith-TL-05]" in v for v in rep_no_w.violations)
+
+
+def test_adversarial_moe_router_tight_sigmoid_and_weight_error_envelope() -> None:
+    # 1. Near `x == 0.0`, `tanh(0.0) == 0.0`, so `2^-11 * |tanh(0.5 * x)| == 0.0` (only FP32 FMA
+    #    roundoff `~2.98e-8` remains). A `1e-4` or `1e-6` drift (< `0.5 * 2^-11 ≈ 2.44e-4`, which
+    #    previously slipped past `max(|tanh|, 1.0)`) MUST fail closed:
+    zero_logits = [0.0] * 256
+    exact_zero_sigs = [0.5] * 256
+    expected_zero_ids = [0, 1, 2, 3, 4, 5, 6, 7]
+
+    for bad_drift in (1e-4, 1e-6):
+        drifted_sigs = list(exact_zero_sigs)
+        drifted_sigs[0] = 0.5 + bad_drift
+        rep_zero_drift = verify_factored_moe_router_contract(
+            logits=zero_logits,
+            computed_sigmoids=drifted_sigs,
+            computed_biased_scores=drifted_sigs,
+            selected_expert_ids=expected_zero_ids,
+        )
+        assert not rep_zero_drift.passed
+        assert not rep_zero_drift.scores_within_approx_envelope
+        assert any("[Evolith-TL-05]" in v for v in rep_zero_drift.violations)
+
+    # 2. Moderate logit `x = 0.5` (`|tanh(0.25)| ≈ 0.2449`, legal `sig_tol ≈ 5.98e-5`):
+    #    `1.5e-4` drift exceeds `0.5 * 2^-11 * |tanh(0.25)|` and must fail, whereas `4.0e-5` passes:
+    mod_logits = [0.5] * 256
+    mod_exact_sig = 0.5 * math.tanh(0.25) + 0.5
+    bad_mod_sigs = [mod_exact_sig] * 256
+    bad_mod_sigs[0] += 1.5e-4
+    rep_mod_bad = verify_factored_moe_router_contract(
+        logits=mod_logits,
+        computed_sigmoids=bad_mod_sigs,
+        computed_biased_scores=bad_mod_sigs,
+        selected_expert_ids=expected_zero_ids,
+    )
+    assert not rep_mod_bad.passed
+    assert not rep_mod_bad.scores_within_approx_envelope
+
+    ok_mod_sigs = [mod_exact_sig] * 256
+    ok_mod_sigs[0] += 4.0e-5
+    rep_mod_ok = verify_factored_moe_router_contract(
+        logits=mod_logits,
+        computed_sigmoids=ok_mod_sigs,
+        computed_biased_scores=ok_mod_sigs,
+        selected_expert_ids=expected_zero_ids,
+    )
+    assert rep_mod_ok.passed, rep_mod_ok.violations
+
+    # 3. Small normalized weights (`routed_scaling_factor = 0.1`, `exact_w = 0.0125`):
+    #    `+1e-3` error (8% relative error!) previously passed `u_bf16 * max(|w|, 1.0)` and must now fail:
+    bad_small_weights = [0.0125] * 8
+    bad_small_weights[0] += 1e-3
+    rep_small_w_bad = verify_factored_moe_router_contract(
+        logits=zero_logits,
+        computed_sigmoids=exact_zero_sigs,
+        computed_biased_scores=exact_zero_sigs,
+        selected_expert_ids=expected_zero_ids,
+        selected_weights=bad_small_weights,
+        routed_scaling_factor=0.1,
+    )
+    assert not rep_small_w_bad.passed
+    assert not rep_small_w_bad.weights_within_div_approx_envelope
+    assert any("[Evolith-TL-05]" in v for v in rep_small_w_bad.violations)
+
+
+@given(
+    logit_x=st.floats(min_value=-12.0, max_value=12.0, allow_nan=False, allow_infinity=False),
+    excess=st.floats(min_value=2e-6, max_value=1e-2, allow_nan=False, allow_infinity=False),
+    bad_expert_id=st.one_of(
+        st.integers(min_value=-10_000, max_value=-1),
+        st.integers(min_value=256, max_value=10_000),
+    ),
+    huge_factor=st.floats(min_value=2e160, max_value=1e300, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=40, deadline=None)
+def test_pbt_adversarial_overflow_oob_and_sigmoid_envelope_invariants(
+    logit_x: float,
+    excess: float,
+    bad_expert_id: int,
+    huge_factor: float,
+) -> None:
+    # 1. Binary64 product overflow (`huge_factor * huge_factor -> inf`) never passes or raises:
+    rep_ovf = evaluate_condition_scaled_error_bound(0.0, (huge_factor,), (huge_factor,))
+    assert not rep_ovf.passed
+
+    # 2. Out-of-bounds expert ID never raises `IndexError` and always fails closed:
+    base_logits = [logit_x] * 256
+    exact_sig = 0.5 * math.tanh(0.5 * logit_x) + 0.5
+    base_sigs = [exact_sig] * 256
+    rep_oob = verify_factored_moe_router_contract(
+        logits=base_logits,
+        computed_sigmoids=base_sigs,
+        computed_biased_scores=base_sigs,
+        selected_expert_ids=(bad_expert_id, 1, 2, 3, 4, 5, 6, 7),
+        selected_weights=(0.125,) * 8,
+    )
+    assert not rep_oob.passed
+    assert not rep_oob.ranking_exact_given_scores
+
+    # 3. Any perturbation strictly exceeding `0.5 * 2^-11 * |tanh(0.5*x)|` + FP32 FMA roundoff fails Stage 1:
+    t_ex = math.tanh(0.5 * logit_x)
+    u_f32 = 2.0**-24
+    half_err = 0.5 * (2.0**-11 + u_f32 * (1.0 + 2.0**-11)) * abs(t_ex) + 2.0**-126
+    exact_tol = half_err + u_f32 * (exact_sig + half_err) + 2.0**-126
+    violated_sigs = list(base_sigs)
+    violated_sigs[0] = exact_sig + exact_tol + excess
+    rep_sig = verify_factored_moe_router_contract(
+        logits=base_logits,
+        computed_sigmoids=violated_sigs,
+        computed_biased_scores=violated_sigs,
+        selected_expert_ids=(0, 1, 2, 3, 4, 5, 6, 7),
+    )
+    assert not rep_sig.passed
+    assert not rep_sig.scores_within_approx_envelope
