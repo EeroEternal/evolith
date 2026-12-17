@@ -57,10 +57,14 @@ from evolith.core.knowledge import (
 from evolith.core.formal_replay import (
     DoubleBufferSlotTracker,
     KvPrefixSpecLedger,
+    ProtocolCertificateCheckResult,
     ProtocolSuiteReport,
     ProtocolTrace,
+    ProtocolWitnessCertificate,
     WorkbenchTxParticipant,
+    build_protocol_witness_certificate,
     run_protocol_verification_suite,
+    verify_protocol_witness_certificate,
 )
 from evolith.core.graph_coverage import (
     GraphBreakCause,
@@ -194,8 +198,10 @@ __all__ = [
     "PiecewisePolicySynthesizer",
     "PiecewiseRule",
     "PrecisionTrack",
+    "ProtocolCertificateCheckResult",
     "ProtocolSuiteReport",
     "ProtocolTrace",
+    "ProtocolWitnessCertificate",
     "REGISTER_RECYCLING_PRIORS_CATALOG",
     "RedTeamFinding",
     "RedTeamReport",
@@ -213,6 +219,7 @@ __all__ = [
     "analyze_kineto_graph_coverage",
     "are_patches_closure_orthogonal",
     "audit_operator_dispatch",
+    "build_protocol_witness_certificate",
     "canonical_guard_registry_sha256",
     "compute_fact_id",
     "compute_system_identity",
@@ -244,4 +251,5 @@ __all__ = [
     "synthesize_mixed_precision_plan",
     "validate_candidate_against_dsl_template",
     "verify_guard_self_test",
+    "verify_protocol_witness_certificate",
 ]

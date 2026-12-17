@@ -32,6 +32,7 @@ compiled NVIDIA `.ptx` assembly (`sm_80`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_12
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 import re
@@ -58,6 +59,10 @@ class PtxHazardKind(StrEnum):
     SETMAXNREG_POOL_OR_DIRECTIVE_HAZARD = "setmaxnreg_pool_or_directive_hazard"
     REFUSED_UNMODELED_PTX_CONSTRUCT = "refused_unmodeled_ptx_construct"
     UNMARKED_FLOAT_ROUNDING_CONTRACTION = "unmarked_float_rounding_contraction"
+    TMA_RING_REACQUIRE_OR_PIECEWISE_TX_HAZARD = "tma_ring_reacquire_or_piecewise_tx_hazard"
+    BATCH_INVARIANCE_APPROX_FOLD_OR_FP_ATOMIC = "batch_invariance_approx_fold_or_fp_atomic"
+    GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS = "global_write_outside_declared_outputs"
+    VACUOUS_NO_REACHABLE_KERNEL_EXIT = "vacuous_no_reachable_kernel_exit"
 
 
 class PtxSafetyFinding(BaseModel):
@@ -87,6 +92,9 @@ class PtxSafetyReport(BaseModel):
     z3_used: bool = False
     unmodeled_constructs: tuple[str, ...] = ()
     unmarked_fp_rounding_sites: int = 0
+    constant_folded_approx_sites: int = 0
+    nondeterministic_fp_atomic_sites: int = 0
+    global_write_roots: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     findings: tuple[PtxSafetyFinding, ...] = ()
 
     def to_clause_results(self) -> tuple[ClauseResult, ClauseResult]:
@@ -137,6 +145,7 @@ class _PtxStmt:
 class _PtxKernel:
     name: str
     start_line: int
+    params: tuple[str, ...]
     req_threads_per_cta: int | None
     entry_maxnreg: int | None
     labels: dict[str, int]
@@ -159,6 +168,9 @@ _IDENT_TOKEN_RE = re.compile(r"[%A-Za-z_$][A-Za-z0-9_$.]*")
 _ADDR_BRACKET_RE = re.compile(r"\[\s*(%[A-Za-z0-9_.]+)")
 _INT_LIT_RE = re.compile(r"^-?(?:0x[0-9a-fA-F]+|\d+)$")
 _FLOAT_HEX_LIT_RE = re.compile(r"^0[fFdDehH][0-9a-fA-F]+$")
+_FLOAT_DEC_LIT_RE = re.compile(r"^-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_BRACKET_EXPR_RE = re.compile(r"\[\s*([^\]]+?)\s*\]")
+_MBAR_BASE_OFFSET_RE = re.compile(r"^([%A-Za-z_$][A-Za-z0-9_$.]*)(?:\s*([+-])\s*(0x[0-9a-fA-F]+|\d+))?$")
 
 _NON_WRITING_OPCODE_PREFIXES: tuple[str, ...] = (
     "st.",
@@ -269,6 +281,37 @@ def _build_defs_map(stmts: tuple[_PtxStmt, ...]) -> dict[str, list[_PtxStmt]]:
     return defs_all
 
 
+def _parse_entry_params(header_text: str) -> tuple[str, ...]:
+    """Extract ordered `.param` identifier names from a `.entry name(...)` signature."""
+    open_p = header_text.find("(")
+    if open_p < 0:
+        return ()
+    depth = 0
+    close_p = -1
+    for pos in range(open_p, len(header_text)):
+        ch = header_text[pos]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_p = pos
+                break
+    if close_p <= open_p:
+        return ()
+    sig_inner = header_text[open_p + 1 : close_p]
+    params: list[str] = []
+    for raw_item in sig_inner.split(","):
+        item = raw_item.strip()
+        if ".param" not in item:
+            continue
+        item_no_arr = re.sub(r"\[[^\]]*\]\s*$", "", item).strip()
+        toks = item_no_arr.split()
+        if toks and not toks[-1].startswith(".") and _is_register_ident(toks[-1]):
+            params.append(toks[-1])
+    return tuple(params)
+
+
 def _parse_header_directives(header_text: str) -> tuple[int | None, int | None]:
     maxnreg: int | None = None
     for m_nr in _MAXNREG_DIR_RE.finditer(header_text):
@@ -313,13 +356,27 @@ def _qualify_scoped_expr(
     return _IDENT_TOKEN_RE.sub(_repl, expr)
 
 
+_LINE_ONLY_DIRECTIVE_PREFIXES: tuple[str, ...] = (
+    ".loc ",
+    ".loc\t",
+    ".file ",
+    ".file\t",
+    ".pragma ",
+    ".pragma\t",
+    ".dwarf ",
+    ".dwarf\t",
+)
+
+
 def _tokenize_scoped_clauses(
     body_lines: list[tuple[int, str]],
 ) -> list[tuple[int, tuple[int, ...], str]]:
     """Split an `.entry` body into `(lineno, scope_chain_inner_to_outer, clause)` while tracking `{ ... }` blocks.
 
     Distinguishes statement-block `{ ... }` scopes (which occur before any opcode token in a clause)
-    from operand vector tuples like `mov.b64 {%r1, %r2}, %rd0` or `[%rd1, {%r1, %r2}]`.
+    from operand vector tuples like `mov.b64 {%r1, %r2}, %rd0` or `[%rd1, {%r1, %r2}]`, and strips
+    semicolon-less debug/line-table directives (`.loc`, `.file`, `.pragma`) so they never swallow
+    the next line's instruction.
     """
     clauses: list[tuple[int, tuple[int, ...], str]] = []
     scope_stack: list[int] = []
@@ -348,6 +405,9 @@ def _tokenize_scoped_clauses(
         return True
 
     for lineno, ln in body_lines:
+        stripped_ln = ln.lstrip()
+        if stripped_ln.startswith(_LINE_ONLY_DIRECTIVE_PREFIXES) or stripped_ln in {".loc", ".file", ".pragma"}:
+            continue
         for ch in ln + "\n":
             if not cur_chars and ch.isspace():
                 continue
@@ -454,6 +514,7 @@ def _extract_ptx_kernels(clean_ptx: str) -> list[_PtxKernel]:
             continue
 
         header_text = "\n".join(lines[idx : body_open_line + 1])
+        entry_params = _parse_entry_params(header_text)
         req_threads, entry_maxnreg = _parse_header_directives(header_text)
 
         brace_depth = 0
@@ -546,6 +607,7 @@ def _extract_ptx_kernels(clean_ptx: str) -> list[_PtxKernel]:
             _PtxKernel(
                 name=kname,
                 start_line=entry_line,
+                params=entry_params,
                 req_threads_per_cta=req_threads,
                 entry_maxnreg=entry_maxnreg,
                 labels=labels,
@@ -1754,6 +1816,622 @@ def _audit_cfg_may_reach_sync_and_pdl(
     return findings
 
 
+def _normalize_mbar_addr(
+    opnd: str,
+    defs_all: dict[str, list[_PtxStmt]],
+) -> tuple[str, int] | None:
+    """Canonicalize a shared `mbarrier` operand `[base + const]` across single-def constant `add`/`sub`/`mov`."""
+    m_br = _BRACKET_EXPR_RE.search(opnd)
+    if m_br is None:
+        return None
+    inner = m_br.group(1).strip()
+    m_bo = _MBAR_BASE_OFFSET_RE.match(inner)
+    if m_bo is None:
+        return (inner, 0)
+    base = m_bo.group(1)
+    offset = 0
+    if m_bo.group(2) is not None and m_bo.group(3) is not None:
+        lit = int(m_bo.group(3), 0)
+        offset = lit if m_bo.group(2) == "+" else -lit
+
+    visited: set[str] = set()
+    for _ in range(8):
+        if base in visited:
+            break
+        visited.add(base)
+        defs = defs_all.get(base)
+        if not defs or len(defs) != 1:
+            break
+        st = defs[0]
+        if st.predicate is not None:
+            break
+        op = st.opcode
+        if op.startswith(("mov.", "cvta.shared.", "cvta.to.shared.")) and len(st.operands) >= 2:
+            src = st.operands[1].strip()
+            if _is_register_ident(src):
+                base = src
+                continue
+            break
+        if op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            la, lb = _parse_int_lit(a), _parse_int_lit(b)
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset += lb
+                continue
+            if la is not None and _is_register_ident(b):
+                base = b
+                offset += la
+                continue
+            break
+        if op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            lb = _parse_int_lit(b)
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset -= lb
+                continue
+            break
+        break
+    return (base, offset)
+
+
+def _extract_last_bracket_operand(operands: tuple[str, ...]) -> str | None:
+    for opnd in reversed(operands):
+        if "[" in opnd and "]" in opnd:
+            return opnd
+    return None
+
+
+def _extract_first_bracket_operand(operands: tuple[str, ...]) -> str | None:
+    for opnd in operands:
+        if "[" in opnd and "]" in opnd:
+            return opnd
+    return None
+
+
+def _audit_tma_ring_reacquire_and_piecewise_tx(
+    kernel: _PtxKernel,
+    *,
+    defs_all: dict[str, list[_PtxStmt]],
+    succs: tuple[tuple[int, ...], ...],
+    branch_leader_guards: dict[int, _PredOrigin],
+) -> list[PtxSafetyFinding]:
+    """Audit `[Evolith-PTX-11]` cyclic TMA ring `FULL` re-acquire (`E-reacquire`) & piecewise `expect_tx` (`D-TXP`)."""
+    stmts = kernel.stmts
+    n = len(stmts)
+    if n == 0:
+        return []
+    findings: list[PtxSafetyFinding] = []
+    reported_keys: set[tuple[str, int]] = set()
+
+    # Precompute normalized mbarrier addresses for wait/init/expect_tx/complete_tx sites:
+    wait_or_init_addrs: dict[int, tuple[str, int]] = {}
+    all_lane_wait_or_init_addrs: dict[int, tuple[str, int]] = {}
+    whole_cta_barriers: set[int] = set()
+    complete_tx_copies: list[tuple[int, tuple[str, int]]] = []
+    expect_tx_sites: dict[int, tuple[str, int]] = {}
+
+    for i, st in enumerate(stmts):
+        op = st.opcode
+        if op.startswith(("bar.sync", "barrier.sync", "barrier.cta.sync")) and st.predicate is None:
+            if len(st.operands) <= 1:
+                whole_cta_barriers.add(i)
+        if op.startswith(("mbarrier.try_wait", "mbarrier.test_wait", "mbarrier.init")):
+            br_op = _extract_first_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+            if norm is not None:
+                if st.predicate is None:
+                    wait_or_init_addrs[i] = norm
+                    if (
+                        _inline_leader_guard_origin(st.predicate, defs_all) is None
+                        and i not in branch_leader_guards
+                    ):
+                        all_lane_wait_or_init_addrs[i] = norm
+        if op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in op:
+            mbar_op = _extract_last_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
+            if norm is not None:
+                complete_tx_copies.append((i, norm))
+        if op.startswith(("mbarrier.expect_tx", "mbarrier.arrive.expect_tx")):
+            br_op = _extract_first_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+            if norm is not None:
+                expect_tx_sites[i] = norm
+
+    # 11a. `E-reacquire`: a cyclic `cp.async.bulk...mbarrier::complete_tx` reaching itself across loop
+    # iterations without an intervening all-lane `mbarrier.{try_wait,test_wait}` on that SAME `FULL` barrier:
+    for c_idx, full_addr in complete_tx_copies:
+        c_stmt = stmts[c_idx]
+        seen: set[int] = set()
+        q: deque[int] = deque()
+        for nxt in succs[c_idx]:
+            seen.add(nxt)
+            q.append(nxt)
+        reaches_self_unreacquired = False
+        while q:
+            cur = q.popleft()
+            if cur == c_idx:
+                reaches_self_unreacquired = True
+                break
+            if cur in whole_cta_barriers or all_lane_wait_or_init_addrs.get(cur) == full_addr:
+                continue
+            for nxt in succs[cur]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        if reaches_self_unreacquired:
+            key = ("reacquire", c_stmt.lineno)
+            if key not in reported_keys:
+                reported_keys.add(key)
+                addr_disp = (
+                    f"{full_addr[0]}{full_addr[1]:+d}" if full_addr[1] else full_addr[0]
+                )
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-11",
+                        hazard_kind=PtxHazardKind.TMA_RING_REACQUIRE_OR_PIECEWISE_TX_HAZARD,
+                        kernel_name=kernel.name,
+                        lineno=c_stmt.lineno,
+                        instruction=c_stmt.raw,
+                        witness=(
+                            f"cyclic TMA refill `{c_stmt.raw}` (line {c_stmt.lineno}) re-enters along a loop "
+                            f"path without an all-lane acquiring `mbarrier.try_wait` on FULL barrier `[{addr_disp}]`"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-11] `{kernel.name}`:{c_stmt.lineno}: cyclic TMA bulk copy "
+                            f"`{c_stmt.opcode}` refills stage without re-acquiring FULL mbarrier `[{addr_disp}]` across all warp lanes "
+                            "| `tcgen05.commit` on EMPTY orders only the MMA's operand read, NOT the previous TMA fill's write completion — causing an unordered weak write-write race on refill (Lachesis E-reacquire) "
+                            "| Fix: insert an all-lane acquiring parity wait loop on `[FULL]` OUTSIDE `elect.sync` before the EMPTY wait (+0.07% cost vs +5.38% inside `elect.sync`)."
+                        ),
+                    )
+                )
+
+    # 11b. `D-TXP` / `T1318`: splitting a single mbarrier phase across multiple `expect_tx` + `cp.async.bulk`
+    # waves (`cp.async.bulk [M]` -> `mbarrier.[arrive.]expect_tx [M]` -> `cp.async.bulk [M]` without waiting on `[M]`):
+    if complete_tx_copies and expect_tx_sites:
+        # Per-node pair `(inflight_copy_addrs, split_expect_addrs)` where:
+        # - `inflight_copy_addrs`: `(mbar_addr, first_copy_idx)` with an unawaited `cp.async.bulk...complete_tx`;
+        # - `split_expect_addrs`: `(mbar_addr, split_exp_idx, first_copy_idx)` where `expect_tx` ran on `mbar_addr`
+        #   while `first_copy_idx` was still unawaited on `mbar_addr` (immune to decoy waits on unrelated barriers!).
+        in_tx: list[
+            tuple[
+                set[tuple[tuple[str, int], int]],
+                set[tuple[tuple[str, int], int, int]],
+            ]
+            | None
+        ] = [None] * n
+        in_tx[0] = (set(), set())
+        wl: deque[int] = deque([0])
+        in_q: set[int] = {0}
+        copy_map = dict(complete_tx_copies)
+        while wl:
+            i = wl.popleft()
+            in_q.discard(i)
+            cur_pair = in_tx[i]
+            if cur_pair is None:
+                continue
+            out_cp = set(cur_pair[0])
+            out_sp = set(cur_pair[1])
+            if i in whole_cta_barriers:
+                out_cp.clear()
+                out_sp.clear()
+            elif i in wait_or_init_addrs:
+                w_addr = wait_or_init_addrs[i]
+                out_cp = {item for item in out_cp if item[0] != w_addr}
+                out_sp = {item for item in out_sp if item[0] != w_addr}
+            if i in expect_tx_sites:
+                e_addr = expect_tx_sites[i]
+                for addr, first_cp_i in sorted(out_cp):
+                    if addr == e_addr:
+                        out_sp.add((e_addr, i, first_cp_i))
+            if i in copy_map:
+                out_cp.add((copy_map[i], i))
+            for nxt in succs[i]:
+                nxt_pair = in_tx[nxt]
+                if nxt_pair is None:
+                    in_tx[nxt] = (set(out_cp), set(out_sp))
+                    wl.append(nxt)
+                    in_q.add(nxt)
+                else:
+                    b0, b1 = len(nxt_pair[0]), len(nxt_pair[1])
+                    nxt_pair[0].update(out_cp)
+                    nxt_pair[1].update(out_sp)
+                    if (len(nxt_pair[0]) != b0 or len(nxt_pair[1]) != b1) and nxt not in in_q:
+                        wl.append(nxt)
+                        in_q.add(nxt)
+
+        for cp2_idx, cp2_addr in complete_tx_copies:
+            cur_pair = in_tx[cp2_idx]
+            if cur_pair is None:
+                continue
+            matching_splits = sorted(
+                (exp_i, cp1_i)
+                for addr, exp_i, cp1_i in cur_pair[1]
+                if addr == cp2_addr
+            )
+            if matching_splits:
+                exp_idx, cp1_idx = matching_splits[0]
+                exp_stmt = stmts[exp_idx]
+                first_cp = stmts[cp1_idx]
+                second_cp = stmts[cp2_idx]
+                key = ("piecewise_tx", exp_stmt.lineno)
+                if key not in reported_keys:
+                    reported_keys.add(key)
+                    findings.append(
+                        PtxSafetyFinding(
+                            rule_id="Evolith-PTX-11",
+                            hazard_kind=PtxHazardKind.TMA_RING_REACQUIRE_OR_PIECEWISE_TX_HAZARD,
+                            kernel_name=kernel.name,
+                            lineno=exp_stmt.lineno,
+                            instruction=exp_stmt.raw,
+                            witness=(
+                                f"`{exp_stmt.raw}` (line {exp_stmt.lineno}) splits `tx-count` between "
+                                f"`{first_cp.opcode}` (line {first_cp.lineno}) and `{second_cp.opcode}` "
+                                f"(line {second_cp.lineno}) on the same unawaited mbarrier phase"
+                            ),
+                            message=(
+                                f"[Evolith-PTX-11] `{kernel.name}`:{exp_stmt.lineno}: `{exp_stmt.opcode}` "
+                                f"adds `expect_tx` bytes between `{first_cp.opcode}` (line {first_cp.lineno}) and "
+                                f"`{second_cp.opcode}` (line {second_cp.lineno}) on the same mbarrier phase "
+                                "| B300 silicon applies `complete-tx` piecewise as TMA bytes land; splitting `expect_tx` across copies in one phase lets `tx-count` hit zero mid-transfer and fire the phase early (Lachesis D-TXP / T1318) "
+                                "| Fix: issue a SINGLE total-byte `mbarrier.arrive.expect_tx` per phase strictly BEFORE launching all `cp.async.bulk` copies for that phase."
+                            ),
+                        )
+                    )
+
+    return findings
+
+
+def _is_compile_time_const_operand(
+    opnd: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> bool:
+    """Return True if `opnd` is a literal constant or a register defined solely by constant `mov`/`cvt`."""
+    s = opnd.strip()
+    if not s:
+        return False
+    if _INT_LIT_RE.match(s) or _FLOAT_HEX_LIT_RE.match(s) or _FLOAT_DEC_LIT_RE.match(s):
+        return True
+    if not _is_register_ident(s) or s in visited:
+        return False
+    defs = defs_all.get(s)
+    if not defs:
+        return False
+    next_vis = visited | {s}
+    for st in defs:
+        if st.predicate is not None:
+            return False
+        if not st.opcode.startswith(("mov.", "cvt.")) or len(st.operands) < 2:
+            return False
+        if not all(_is_compile_time_const_operand(src, defs_all, next_vis) for src in st.operands[1:]):
+            return False
+    return True
+
+
+def _is_pure_integer_offset_reg(
+    reg: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    kernel_params: frozenset[str] = frozenset(),
+    visited: set[str] | None = None,
+) -> bool:
+    """Return True when `reg` is produced solely by integer index/stride arithmetic (not a 64-bit pointer)."""
+    if reg in kernel_params:
+        return False
+    vis = set() if visited is None else visited
+    if reg in vis:
+        return False
+    defs = defs_all.get(reg)
+    if not defs:
+        return reg.startswith(("%tid.", "%ntid.", "%ctaid.", "%nctaid.", "%laneid", "%warpid"))
+    next_vis = vis | {reg}
+    for st in defs:
+        op = st.opcode
+        if op.startswith(
+            (
+                "mul.",
+                "shl.",
+                "shr.",
+                "and.",
+                "or.",
+                "xor.",
+                "rem.",
+                "div.",
+                "cvt.s64.s32",
+                "cvt.u64.u32",
+                "cvt.s64.u32",
+                "cvt.u64.s32",
+                "cvt.s64.s16",
+                "cvt.u64.u16",
+                "ld.param.u32",
+                "ld.param.s32",
+                "ld.param.b32",
+                "ld.param.u16",
+                "ld.param.s16",
+                "ld.param.u8",
+                "ld.param.s8",
+            )
+        ):
+            continue
+        if op.startswith(("add.", "sub.", "mad.", "mov.", "neg.", "abs.", "min.", "max.", "selp.")) and len(
+            st.operands
+        ) >= 2:
+            src_ops = st.operands[1:3] if op.startswith("selp.") else st.operands[1:]
+            all_int = True
+            for opnd in src_ops:
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s):
+                    continue
+                sub_toks = _extract_ident_tokens(s)
+                if not sub_toks or not all(
+                    _is_pure_integer_offset_reg(t, defs_all, kernel_params, next_vis) for t in sub_toks
+                ):
+                    all_int = False
+                    break
+            if all_int:
+                continue
+        return False
+    return True
+
+
+def _trace_global_pointer_roots(
+    reg: str,
+    *,
+    kernel_params: frozenset[str],
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> set[str]:
+    """Trace all possible `.param`, module-symbol, or unanchored base-pointer roots of 64-bit `reg`."""
+    if reg in visited:
+        return set()
+    visited.add(reg)
+    if reg in kernel_params:
+        return {f"param:{reg}"}
+    defs = defs_all.get(reg)
+    if not defs:
+        return {f"unanchored:{reg}"}
+
+    roots: set[str] = set()
+    for st in defs:
+        op = st.opcode
+        if op.startswith("ld.param."):
+            br = _extract_first_bracket_operand(st.operands)
+            if br is not None:
+                m_br = _BRACKET_EXPR_RE.search(br)
+                if m_br is not None:
+                    raw_param_expr = re.sub(r"\s+", "", m_br.group(1).strip())
+                    roots.add(f"param:{raw_param_expr}")
+                    continue
+            roots.add(f"unanchored:{reg}")
+            continue
+
+        if op.startswith("cvta.param.") and len(st.operands) >= 2:
+            src_raw = st.operands[1].strip().strip("[]").strip()
+            p_base = re.split(r"[+\-,]", src_raw, maxsplit=1)[0].strip()
+            if p_base in kernel_params or p_base not in defs_all:
+                roots.add(f"param:{p_base}")
+            else:
+                roots.update(
+                    _trace_global_pointer_roots(
+                        p_base, kernel_params=kernel_params, defs_all=defs_all, visited=visited
+                    )
+                )
+            continue
+
+        if op.startswith(("mov.", "cvta.to.global.", "cvta.global.", "cvt.u64.u64", "cvt.b64.")) and len(st.operands) >= 2:
+            src = st.operands[1].strip()
+            if _INT_LIT_RE.match(src):
+                roots.add(f"const_addr:{src}")
+            else:
+                sub_toks = _extract_ident_tokens(src)
+                if not sub_toks:
+                    roots.add(f"unanchored:{src}")
+                for tok in sub_toks:
+                    if tok in kernel_params:
+                        roots.add(f"param:{tok}")
+                    elif tok in defs_all:
+                        roots.update(
+                            _trace_global_pointer_roots(
+                                tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
+                            )
+                        )
+                    else:
+                        roots.add(f"symbol:{tok}")
+            continue
+
+        if op.startswith(("add.s64", "add.u64", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
+            cand_ops = (st.operands[1],) if op.startswith("sub.") else (st.operands[1], st.operands[2])
+            traced_any = False
+            for opnd in cand_ops:
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s):
+                    continue
+                for tok in _extract_ident_tokens(s):
+                    if _is_pure_integer_offset_reg(tok, defs_all, kernel_params):
+                        continue
+                    traced_any = True
+                    roots.update(
+                        _trace_global_pointer_roots(
+                            tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
+                        )
+                    )
+            if not traced_any:
+                roots.add(f"unanchored:{reg}")
+            continue
+
+        if op.startswith(("mad.lo.s64", "mad.lo.u64", "mad.wide.")) and len(st.operands) >= 4:
+            addend = st.operands[3].strip()
+            if _INT_LIT_RE.match(addend):
+                roots.add(f"const_addr:{addend}")
+            else:
+                for tok in _extract_ident_tokens(addend):
+                    roots.update(
+                        _trace_global_pointer_roots(
+                            tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
+                        )
+                    )
+            continue
+
+        if op.startswith("selp.") and len(st.operands) >= 4:
+            for opnd in (st.operands[1], st.operands[2]):
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s):
+                    roots.add(f"const_addr:{s}")
+                else:
+                    for tok in _extract_ident_tokens(s):
+                        roots.update(
+                            _trace_global_pointer_roots(
+                                tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
+                            )
+                        )
+            continue
+
+        if op.startswith(("cvta.shared.", "cvta.local.")):
+            roots.add("non_global_space")
+            continue
+
+        if op.startswith("ld."):
+            roots.add(f"indirect_load:{op}")
+            continue
+
+        roots.add(f"unanchored_op:{op}")
+    return roots
+
+
+def _audit_kernel_write_confinement_and_non_vacuity(
+    kernel: _PtxKernel,
+    *,
+    defs_all: dict[str, list[_PtxStmt]],
+    succs: tuple[tuple[int, ...], ...],
+    allowed_output_params: frozenset[str] | None,
+) -> tuple[list[PtxSafetyFinding], tuple[str, ...]]:
+    """Audit `[Evolith-PTX-13]` global write-set confinement (`confined`) & `[Evolith-PTX-14]` non-vacuity."""
+    findings: list[PtxSafetyFinding] = []
+    stmts = kernel.stmts
+    n = len(stmts)
+    if n == 0:
+        return findings, ()
+
+    # 1. `[Evolith-PTX-14]` Non-vacuity (`Realizable`): at least one normal kernel exit reachable from stmt 0:
+    normal_exits: set[int] = set()
+    for i, st in enumerate(stmts):
+        op = st.opcode
+        if op.startswith(("ret", "exit")):
+            normal_exits.add(i)
+        elif op.startswith("bra") and st.operands:
+            t_idx = _resolve_label_for_stmt(kernel, st, st.operands[-1].strip())
+            if t_idx is not None and t_idx >= n:
+                normal_exits.add(i)
+            elif i == n - 1 and st.predicate is not None:
+                normal_exits.add(i)
+        elif i == n - 1 and not op.startswith("trap"):
+            normal_exits.add(i)
+
+    visited_cfg: set[int] = {0}
+    q: deque[int] = deque([0])
+    reached_normal_exit = False
+    while q:
+        cur = q.popleft()
+        if cur in normal_exits:
+            reached_normal_exit = True
+            break
+        for nxt in succs[cur]:
+            if nxt not in visited_cfg:
+                visited_cfg.add(nxt)
+                q.append(nxt)
+
+    if not reached_normal_exit:
+        findings.append(
+            PtxSafetyFinding(
+                rule_id="Evolith-PTX-14",
+                hazard_kind=PtxHazardKind.VACUOUS_NO_REACHABLE_KERNEL_EXIT,
+                kernel_name=kernel.name,
+                lineno=stmts[0].lineno,
+                instruction=stmts[0].raw,
+                witness=f"entry `{kernel.name}` has 0 reachable `ret`/`exit` nodes across {len(visited_cfg)} reachable statements",
+                message=(
+                    f"[Evolith-PTX-14] `{kernel.name}`:{stmts[0].lineno}: kernel has no reachable normal `ret`/`exit` path from entry "
+                    "| unconditional infinite loops or `trap`-only paths satisfy universal output claims vacuously while hanging or faulting on GPU (Lachesis Realizable) "
+                    "| Fix: ensure every valid launch has a terminating CFG path reaching `ret;` or `exit;`."
+                ),
+            )
+        )
+
+    # 2. `[Evolith-PTX-13]` Static global write-set confinement (`confined`):
+    kernel_param_set = frozenset(kernel.params)
+    all_kernel_roots: set[str] = set()
+    for st in stmts:
+        op = st.opcode
+        is_explicit_non_global = any(
+            sp in op for sp in (".shared", ".local", ".param", "st.bulk", "st.async")
+        )
+        is_global_or_generic_store = (
+            (op.startswith(("st.", "red.", "atom.")) and not is_explicit_non_global)
+            or (op.startswith("cp.async.bulk") and ".global.shared" in op)
+        )
+        if not is_global_or_generic_store:
+            continue
+        dst_br = _extract_first_bracket_operand(st.operands)
+        if dst_br is None:
+            continue
+        m_br = _BRACKET_EXPR_RE.search(dst_br)
+        if m_br is None:
+            continue
+        addr_head = re.split(r"[+\-,{]", m_br.group(1).strip(), maxsplit=1)[0].strip()
+        if addr_head in kernel_param_set:
+            stmt_roots = {f"param:{addr_head}"}
+        elif addr_head in defs_all:
+            stmt_roots = _trace_global_pointer_roots(
+                addr_head,
+                kernel_params=kernel_param_set,
+                defs_all=defs_all,
+                visited=set(),
+            )
+            if not stmt_roots:
+                stmt_roots = {f"unanchored:{addr_head}"}
+        else:
+            stmt_roots = {f"symbol:{addr_head}"}
+
+        stmt_roots.discard("non_global_space")
+        if not stmt_roots:
+            continue
+
+        all_kernel_roots.update(stmt_roots)
+        if allowed_output_params is not None:
+            illegal_roots: list[str] = []
+            for r_tag in sorted(stmt_roots):
+                if r_tag.startswith("param:"):
+                    p_expr = r_tag.split(":", 1)[1]
+                    p_base = re.split(r"[+\-,]", p_expr, maxsplit=1)[0].strip()
+                    if p_expr not in allowed_output_params and p_base not in allowed_output_params:
+                        illegal_roots.append(r_tag)
+                else:
+                    illegal_roots.append(r_tag)
+            if illegal_roots:
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-13",
+                        hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"`.global` write `{st.raw}` targets root(s) {illegal_roots} "
+                            f"outside declared output params {sorted(allowed_output_params)}"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-13] `{kernel.name}`:{st.lineno}: global write `{st.raw}` "
+                            f"may target {illegal_roots}, outside declared output parameters {sorted(allowed_output_params)} "
+                            "| mutating read-only input tensors, module globals, or unanchored pointers violates write-set confinement (Lachesis `confined` / AGENTS.md) "
+                            "| Fix: confine all `.global` stores, reductions, atomics, and TMA bulk stores strictly to declared output buffers."
+                        ),
+                    )
+                )
+
+    return findings, tuple(sorted(all_kernel_roots))
+
+
 def _audit_kernel_sync_discipline(
     kernel: _PtxKernel,
     *,
@@ -1761,14 +2439,18 @@ def _audit_kernel_sync_discipline(
     check_before_thread_sync_fence: bool,
     fail_closed_unmodeled: bool,
     require_explicit_fp_rounding: bool,
-) -> tuple[list[PtxSafetyFinding], list[str], int]:
+    allowed_output_params: frozenset[str] | None = None,
+) -> tuple[list[PtxSafetyFinding], list[str], int, int, int, tuple[str, ...]]:
     findings: list[PtxSafetyFinding] = []
     unmodeled: list[str] = []
     unmarked_fp_count = 0
+    const_folded_approx_count = 0
+    nondet_fp_atomic_count = 0
     stmts = kernel.stmts
     if not stmts:
-        return findings, unmodeled, 0
+        return findings, unmodeled, 0, 0, 0, ()
 
+    succs = _build_kernel_cfg(kernel)
     branch_leader_guards = _compute_branch_leader_guards(kernel, defs_all)
 
     # 1. Single-lane leader guard verification for `mbarrier.init` (FA-4 #3197):
@@ -1969,7 +2651,8 @@ def _audit_kernel_sync_discipline(
                 )
             )
 
-    # 7. `[Evolith-PTX-09..10]` Unmodeled construct refusal & batch-invariance unmarked float contraction:
+    # 7. `[Evolith-PTX-09..10..12]` Unmodeled construct refusal & bitwise batch-invariance auditing:
+    _fp_atomic_types = (".f16", ".f16x2", ".bf16", ".bf16x2", ".f32", ".f32x2", ".f64")
     for st in stmts:
         op = st.opcode
         is_unmodeled = (
@@ -2016,7 +2699,81 @@ def _audit_kernel_sync_discipline(
                     )
                 )
 
-    return findings, unmodeled, unmarked_fp_count
+        if ".approx" in op and len(st.operands) >= 2 and all(
+            _is_compile_time_const_operand(src, defs_all, set()) for src in st.operands[1:]
+        ):
+            const_folded_approx_count += 1
+            if require_explicit_fp_rounding:
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-12",
+                        hazard_kind=PtxHazardKind.BATCH_INVARIANCE_APPROX_FOLD_OR_FP_ATOMIC,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"compile-time constant operand(s) `{st.operands[1:]}` fed to `{op}` at line {st.lineno}"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-12] `{kernel.name}`:{st.lineno}: approximate transcendental `{st.raw}` "
+                            "consumes compile-time constant operand(s) "
+                            "| `ptxas` constant-folds `ex2.approx`/`rcp.approx`/`lg2.approx` to IEEE nearest-even while runtime `MUFU` returns 1 ULP lower on 72-75/128 inputs, breaking batch invariance across peeled vs dynamic paths (Lachesis T909 / T1363) "
+                            "| Fix: precompute the constant on host/exact arithmetic or keep operand binding uniform across dynamic and peeled tiles."
+                        ),
+                    )
+                )
+
+        if (
+            op.startswith(("atom.", "red."))
+            and ".global" in op
+            and any(ft in op for ft in _fp_atomic_types)
+        ):
+            nondet_fp_atomic_count += 1
+            if require_explicit_fp_rounding:
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-12",
+                        hazard_kind=PtxHazardKind.BATCH_INVARIANCE_APPROX_FOLD_OR_FP_ATOMIC,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=f"non-deterministic cross-CTA global FP atomic `{st.raw}` at line {st.lineno}",
+                        message=(
+                            f"[Evolith-PTX-12] `{kernel.name}`:{st.lineno}: global floating-point atomic `{st.raw}` "
+                            "accumulates across CTAs in schedule-dependent order "
+                            "| split-K / `tl.atomic_add` global FP reductions reorder non-associative floating-point additions across batch sizes and SM waves, causing floating-point drift "
+                            "| Fix: use deterministic two-stage workspace reduction (fixed CTA partial-sum buffer + deterministic tree merge, e.g. SealKV) when batch invariance is required."
+                        ),
+                    )
+                )
+
+    # 8. `[Evolith-PTX-11]` Cyclic TMA ring `FULL` re-acquire (`E-reacquire`) & piecewise `expect_tx` (`D-TXP`):
+    findings.extend(
+        _audit_tma_ring_reacquire_and_piecewise_tx(
+            kernel,
+            defs_all=defs_all,
+            succs=succs,
+            branch_leader_guards=branch_leader_guards,
+        )
+    )
+
+    # 9. `[Evolith-PTX-13..14]` Static global write-set confinement (`confined`) & non-vacuity (`Realizable`):
+    conf_findings, write_roots = _audit_kernel_write_confinement_and_non_vacuity(
+        kernel,
+        defs_all=defs_all,
+        succs=succs,
+        allowed_output_params=allowed_output_params,
+    )
+    findings.extend(conf_findings)
+
+    return (
+        findings,
+        unmodeled,
+        unmarked_fp_count,
+        const_folded_approx_count,
+        nondet_fp_atomic_count,
+        write_roots,
+    )
 
 
 def audit_ptx_safety(
@@ -2028,6 +2785,7 @@ def audit_ptx_safety(
     check_before_thread_sync_fence: bool = True,
     fail_closed_unmodeled: bool = False,
     require_explicit_fp_rounding: bool = False,
+    allowed_output_params: Sequence[str] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
 ) -> PtxSafetyReport:
     """Audit compiled NVIDIA PTX assembly for 64-bit offset overflows & Lachesis CFG sync hazards."""
@@ -2044,10 +2802,37 @@ def audit_ptx_safety(
     if use_z3:
         z3_bin = find_z3_binary(which_fn=which_fn) if which_fn is not None else find_z3_binary()
 
+    allowed_out_set: frozenset[str] | None = (
+        frozenset(str(p).strip() for p in allowed_output_params if str(p).strip())
+        if allowed_output_params is not None
+        else None
+    )
+
     all_findings: list[PtxSafetyFinding] = []
     all_unmodeled: list[str] = []
     total_unmarked_fp = 0
+    total_const_approx = 0
+    total_nondet_fp_atomic = 0
+    write_roots_by_kernel: dict[str, tuple[str, ...]] = {}
     any_z3_used = False
+
+    if fail_closed_unmodeled and not kernels:
+        all_unmodeled.append("module:zero_entry_kernels")
+        all_findings.append(
+            PtxSafetyFinding(
+                rule_id="Evolith-PTX-09",
+                hazard_kind=PtxHazardKind.REFUSED_UNMODELED_PTX_CONSTRUCT,
+                kernel_name="<module>",
+                lineno=1,
+                instruction="<no .entry kernel>",
+                witness="PTX module decoded 0 `.entry` kernels under `fail_closed_unmodeled=True`",
+                message=(
+                    "[Evolith-PTX-09] `<module>`:1: PTX text contains zero `.entry` kernels "
+                    "| empty, device-function-only, or truncated PTX cannot be certified SAFE under `fail_closed_unmodeled` "
+                    "| Fix: pass complete compiled `.ptx` containing at least one `.entry` kernel."
+                ),
+            )
+        )
 
     if addr_size != 64:
         all_unmodeled.append(f"module:.address_size={addr_size}")
@@ -2079,16 +2864,27 @@ def audit_ptx_safety(
         )
         any_z3_used = any_z3_used or k_z3
         all_findings.extend(off_findings)
-        sync_findings, k_unmodeled, k_unmarked_fp = _audit_kernel_sync_discipline(
+        (
+            sync_findings,
+            k_unmodeled,
+            k_unmarked_fp,
+            k_const_approx,
+            k_nondet_atomic,
+            k_write_roots,
+        ) = _audit_kernel_sync_discipline(
             k,
             defs_all=defs_all,
             check_before_thread_sync_fence=check_before_thread_sync_fence,
             fail_closed_unmodeled=fail_closed_unmodeled,
             require_explicit_fp_rounding=require_explicit_fp_rounding,
+            allowed_output_params=allowed_out_set,
         )
         all_findings.extend(sync_findings)
         all_unmodeled.extend(k_unmodeled)
         total_unmarked_fp += k_unmarked_fp
+        total_const_approx += k_const_approx
+        total_nondet_fp_atomic += k_nondet_atomic
+        write_roots_by_kernel[k.name] = k_write_roots
 
     return PtxSafetyReport(
         passed=(len(all_findings) == 0),
@@ -2099,5 +2895,8 @@ def audit_ptx_safety(
         z3_used=any_z3_used,
         unmodeled_constructs=tuple(all_unmodeled),
         unmarked_fp_rounding_sites=total_unmarked_fp,
+        constant_folded_approx_sites=total_const_approx,
+        nondeterministic_fp_atomic_sites=total_nondet_fp_atomic,
+        global_write_roots=write_roots_by_kernel,
         findings=tuple(all_findings),
     )

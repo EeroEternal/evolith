@@ -15,6 +15,10 @@ import subprocess
 import sys
 
 from evolith.core.adversarial_parity import CanaryAuditReport
+from evolith.core.formal_replay import (
+    ProtocolWitnessCertificate,
+    verify_protocol_witness_certificate,
+)
 from evolith.core.occam import occams_razor_gate
 from evolith.core.register_wall import (
     KernelRegisterAudit,
@@ -23,6 +27,11 @@ from evolith.core.register_wall import (
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.formal.ptx_safety import audit_ptx_safety
+from evolith.formal.tensorlean import (
+    TensorLeanToleranceSpec,
+    evaluate_condition_scaled_error_bound,
+    verify_factored_moe_router_contract,
+)
 from evolith.zstep.replay_contract import ReplayReceipt
 from evolith.zstep.execution_evidence import evaluate_policy_execution_evidence
 from evolith.zstep.forced_replay import (
@@ -398,6 +407,441 @@ def evaluate_heterogeneous_batch_invariance(
     )
 
 
+@dataclass(frozen=True)
+class ReductionLayoutDriftReport:
+    """Audit receipt for Triton/CUDA compiler reduction-layout changes & floating-point drift (`[Evolith-Drift-01..03]`)."""
+
+    passed: bool
+    layout_changed: bool
+    incumbent_accumulate_dtype: str
+    candidate_accumulate_dtype: str
+    max_bound_utilization: float
+    reasons: tuple[str, ...]
+
+
+_ACCUM_RANK: dict[str, int] = {"fp16": 1, "bf16": 1, "fp32": 2, "fp64": 3}
+
+
+def _strict_float(val: object, field_name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"`{field_name}` must be a number (got {type(val).__name__})")
+    return float(val)
+
+
+def _strict_int(val: object, field_name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"`{field_name}` must be an integer (got {type(val).__name__})")
+    return int(val)
+
+
+def _strict_float_seq(val: object, field_name: str) -> list[float]:
+    if not isinstance(val, list):
+        raise ValueError(f"`{field_name}` must be a list of numbers")
+    return [_strict_float(item, f"{field_name}[]") for item in val]
+
+
+def _strict_int_seq(val: object, field_name: str) -> list[int]:
+    if not isinstance(val, list):
+        raise ValueError(f"`{field_name}` must be a list of integers")
+    return [_strict_int(item, f"{field_name}[]") for item in val]
+
+
+def audit_triton_reduction_layout_drift(
+    raw_audit: object,
+    *,
+    precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
+) -> ReductionLayoutDriftReport:
+    """Audit compiler/Triton reduction-tree layout changes (`BLOCK_K`, `num_warps`, `split_k`) against IEEE bounds."""
+    if not isinstance(raw_audit, dict):
+        return ReductionLayoutDriftReport(
+            passed=False,
+            layout_changed=False,
+            incumbent_accumulate_dtype="",
+            candidate_accumulate_dtype="",
+            max_bound_utilization=math.inf,
+            reasons=(
+                "[Evolith-Drift-03] `reduction_layout_audit` must be a JSON object "
+                "| malformed compiler reduction-layout audit payload "
+                "| Fix: emit a structured `reduction_layout_audit` dictionary.",
+            ),
+        )
+
+    reasons: list[str] = []
+    inc_acc = str(raw_audit.get("incumbent_accumulate_dtype", "fp32")).strip().lower()
+    cand_acc = str(raw_audit.get("candidate_accumulate_dtype", "fp32")).strip().lower()
+    out_dtype = str(raw_audit.get("output_dtype", "bf16")).strip().lower()
+    if inc_acc not in _ACCUM_RANK or cand_acc not in _ACCUM_RANK:
+        return ReductionLayoutDriftReport(
+            passed=False,
+            layout_changed=False,
+            incumbent_accumulate_dtype=inc_acc,
+            candidate_accumulate_dtype=cand_acc,
+            max_bound_utilization=math.inf,
+            reasons=(
+                f"[Evolith-Drift-01] Unsupported accumulate dtype (`incumbent={inc_acc}`, `candidate={cand_acc}`) "
+                "| reduction accumulator dtype must be one of `fp16`, `bf16`, `fp32`, `fp64` "
+                "| Fix: declare explicit IEEE accumulator dtypes.",
+            ),
+        )
+
+    raw_lc = raw_audit.get("layout_changed", False)
+    if not isinstance(raw_lc, bool):
+        return ReductionLayoutDriftReport(
+            passed=False,
+            layout_changed=False,
+            incumbent_accumulate_dtype=inc_acc,
+            candidate_accumulate_dtype=cand_acc,
+            max_bound_utilization=math.inf,
+            reasons=(
+                "[Evolith-Drift-03] `layout_changed` must be a boolean "
+                "| non-boolean `layout_changed` flag | Fix: pass `true` or `false`.",
+            ),
+        )
+    inc_layout = raw_audit.get("incumbent_layout")
+    cand_layout = raw_audit.get("candidate_layout")
+    layout_changed = raw_lc or (
+        inc_layout is not None and cand_layout is not None and inc_layout != cand_layout
+    )
+
+    if precision_track == PrecisionTrack.LOSSLESS and _ACCUM_RANK[cand_acc] < _ACCUM_RANK[inc_acc]:
+        reasons.append(
+            f"[Evolith-Drift-01] Candidate downgraded reduction accumulator from `{inc_acc}` to `{cand_acc}` on `LOSSLESS` track "
+            "| narrowing reduction accumulation width amplifies rounding drift superlinearly with reduction depth "
+            f"| Fix: keep `tl.dot`/`tl.sum` accumulator in `{inc_acc.upper()}` (`acc_dtype=tl.float32`)."
+        )
+
+    split_k_atomic = raw_audit.get("split_k_atomic_add", False)
+    require_batch_inv = raw_audit.get("require_batch_invariance", precision_track == PrecisionTrack.LOSSLESS)
+    if not isinstance(split_k_atomic, bool) or not isinstance(require_batch_inv, bool):
+        reasons.append(
+            "[Evolith-Drift-03] `split_k_atomic_add` and `require_batch_invariance` must be booleans "
+            "| invalid reduction-layout audit flags | Fix: pass boolean flags."
+        )
+    elif split_k_atomic and require_batch_inv:
+        reasons.append(
+            "[Evolith-Drift-01] Candidate enabled non-deterministic cross-CTA `split_k` floating-point `atomic_add` reduction "
+            "| CTA scheduling order varies across batch compositions and waves, causing non-reproducible FP drift "
+            "| Fix: replace `tl.atomic_add` split-K with fixed workspace partial sums + deterministic two-stage tree merge."
+        )
+
+    raw_depth = raw_audit.get("reduction_depth", 128)
+    try:
+        red_depth = _strict_int(raw_depth, "reduction_depth")
+        if red_depth < 1:
+            raise ValueError("`reduction_depth` must be >= 1")
+    except ValueError as exc:
+        return ReductionLayoutDriftReport(
+            passed=False,
+            layout_changed=layout_changed,
+            incumbent_accumulate_dtype=inc_acc,
+            candidate_accumulate_dtype=cand_acc,
+            max_bound_utilization=math.inf,
+            reasons=(
+                *reasons,
+                f"[Evolith-Drift-03] Invalid `reduction_layout_audit.reduction_depth`: {exc} "
+                "| cannot compute Higham `gamma_k` reduction envelope "
+                "| Fix: record positive integer `reduction_depth`.",
+            ),
+        )
+
+    eff_accum_for_tol = "fp32" if cand_acc == "fp64" else cand_acc
+    try:
+        tol_spec = TensorLeanToleranceSpec.model_validate(
+            {
+                "dtype": out_dtype,
+                "accumulate_dtype": eff_accum_for_tol,
+                "reduction_depth": red_depth,
+            }
+        )
+    except ValueError as exc:
+        return ReductionLayoutDriftReport(
+            passed=False,
+            layout_changed=layout_changed,
+            incumbent_accumulate_dtype=inc_acc,
+            candidate_accumulate_dtype=cand_acc,
+            max_bound_utilization=math.inf,
+            reasons=(
+                *reasons,
+                f"[Evolith-Drift-03] Invalid `output_dtype={out_dtype}` in `reduction_layout_audit`: {exc} "
+                "| unsupported output storage format | Fix: use a valid `TensorLeanToleranceSpec` dtype.",
+            ),
+        )
+
+    max_util = 0.0
+    raw_samples = raw_audit.get("samples")
+    has_summary_drift = "observed_max_abs_drift" in raw_audit
+
+    if raw_samples is not None:
+        if not isinstance(raw_samples, list) or not raw_samples:
+            reasons.append(
+                "[Evolith-Drift-03] `reduction_layout_audit.samples` must be a non-empty list when provided "
+                "| empty sample array cannot attest reduction-layout drift safety "
+                "| Fix: record concrete reduction sample vectors (`candidate_value`, `values`, optional `weights`)."
+            )
+        else:
+            for idx, sample in enumerate(raw_samples):
+                if not isinstance(sample, dict):
+                    reasons.append(
+                        f"[Evolith-Drift-03] `reduction_layout_audit.samples[{idx}]` must be an object "
+                        "| malformed reduction sample | Fix: pass `{candidate_value, values, weights?}`."
+                    )
+                    continue
+                try:
+                    cand_v = _strict_float(sample.get("candidate_value"), "candidate_value")
+                    vals = _strict_float_seq(sample.get("values"), "values")
+                    raw_w = sample.get("weights")
+                    weights = (
+                        _strict_float_seq(raw_w, "weights")
+                        if raw_w is not None
+                        else [1.0] * len(vals)
+                    )
+                    rep = evaluate_condition_scaled_error_bound(
+                        cand_v,
+                        weights,
+                        vals,
+                        spec_tol=tol_spec,
+                        context_label=f"triton_reduction_sample[{idx}]",
+                    )
+                except ValueError as exc:
+                    reasons.append(
+                        f"[Evolith-Drift-03] Malformed `reduction_layout_audit.samples[{idx}]`: {exc} "
+                        "| invalid sample schema | Fix: match `weights` and `values` lengths with numeric floats."
+                    )
+                    continue
+                max_util = max(max_util, rep.bound_utilization)
+                if not rep.passed:
+                    reasons.append(
+                        f"[Evolith-Drift-02] Compiler reduction-layout drift exceeded condition-scaled bound on sample {idx}: "
+                        f"{rep.diagnostic}"
+                    )
+
+    if has_summary_drift:
+        try:
+            obs_drift = _strict_float(raw_audit.get("observed_max_abs_drift"), "observed_max_abs_drift")
+            if not math.isfinite(obs_drift) or obs_drift < 0.0:
+                raise ValueError("`observed_max_abs_drift` must be finite and >= 0.0")
+            if "magnitude_sum" not in raw_audit:
+                if obs_drift > 0.0 and raw_samples is None:
+                    reasons.append(
+                        f"[Evolith-Drift-03] Reduction layout drifted by `observed_max_abs_drift={obs_drift:.6g}` "
+                        "without `magnitude_sum` (`A`) or `samples` to bound condition-scaled error "
+                        "| uncalibrated floating-point drift cannot be assumed benign "
+                        "| Fix: record un-cancelled magnitude sum `magnitude_sum = sum(|w_j * v_j|)` or full `samples`."
+                    )
+            else:
+                mag_sum = _strict_float(raw_audit.get("magnitude_sum"), "magnitude_sum")
+                if not math.isfinite(mag_sum) or mag_sum < 0.0:
+                    raise ValueError("`magnitude_sum` must be finite and >= 0.0")
+                sum_rep = evaluate_condition_scaled_error_bound(
+                    obs_drift,
+                    (0.5, -0.5),
+                    (mag_sum, mag_sum),
+                    spec_tol=tol_spec,
+                    context_label="triton_reduction_summary",
+                )
+                max_util = max(max_util, sum_rep.bound_utilization)
+                if not sum_rep.passed:
+                    reasons.append(
+                        f"[Evolith-Drift-02] Compiler reduction-layout summary drift `observed_max_abs_drift={obs_drift:.6g}` "
+                        f"exceeded condition-scaled envelope: {sum_rep.diagnostic}"
+                    )
+        except ValueError as exc:
+            reasons.append(
+                f"[Evolith-Drift-03] Invalid summary drift field in `reduction_layout_audit`: {exc} "
+                "| non-numeric summary drift | Fix: supply finite numeric `observed_max_abs_drift` and `magnitude_sum`."
+            )
+
+    if layout_changed and raw_samples is None and not has_summary_drift:
+        reasons.append(
+            "[Evolith-Drift-03] Triton/compiler reduction layout changed (`incumbent_layout != candidate_layout`) "
+            "with zero `samples` or `observed_max_abs_drift` measurements attached "
+            "| layout reordering alters floating-point reduction associativity (Round-6 drift hazard) "
+            "| Fix: attach `samples` or `(observed_max_abs_drift, magnitude_sum)` to verify drift stays within Higham/Lachesis condition-scaled bounds."
+        )
+
+    return ReductionLayoutDriftReport(
+        passed=not reasons,
+        layout_changed=layout_changed,
+        incumbent_accumulate_dtype=inc_acc,
+        candidate_accumulate_dtype=cand_acc,
+        max_bound_utilization=max_util,
+        reasons=tuple(reasons),
+    )
+
+
+def _check_lachesis_contracts_in_payload(
+    payload: dict[str, object],
+    reasons: list[str],
+    *,
+    precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
+) -> None:
+    """Enforce optional Lachesis condition-scaled bounds, MoE router contracts, reduction-drift, and witness certificates."""
+    if "condition_scaled_checks" in payload and payload["condition_scaled_checks"] is not None:
+        raw_cs = payload["condition_scaled_checks"]
+        if not isinstance(raw_cs, list) or not raw_cs:
+            reasons.append(
+                "[Evolith-TL-04] `condition_scaled_checks` must be a non-empty list of check objects "
+                "| empty or malformed numerical verification array | Fix: emit >=1 condition-scaled check object."
+            )
+        else:
+            for idx, item in enumerate(raw_cs):
+                if not isinstance(item, dict):
+                    reasons.append(
+                        f"[Evolith-TL-04] `condition_scaled_checks[{idx}]` must be an object "
+                        "| malformed check entry | Fix: pass `{candidate_value, values, weights?}`."
+                    )
+                    continue
+                try:
+                    cand_val = _strict_float(item.get("candidate_value"), "candidate_value")
+                    vals = _strict_float_seq(item.get("values"), "values")
+                    raw_w = item.get("weights")
+                    weights = (
+                        _strict_float_seq(raw_w, "weights")
+                        if raw_w is not None
+                        else [1.0] * len(vals)
+                    )
+                    eps_opt = (
+                        _strict_float(item["eps_rel_mag"], "eps_rel_mag")
+                        if item.get("eps_rel_mag") is not None
+                        else None
+                    )
+                    delta_val = (
+                        _strict_float(item["delta_max_val"], "delta_max_val")
+                        if item.get("delta_max_val") is not None
+                        else 0.0
+                    )
+                    floor_val = (
+                        _strict_float(item["subnormal_floor"], "subnormal_floor")
+                        if item.get("subnormal_floor") is not None
+                        else 2.0**-25
+                    )
+                    spec_tol: TensorLeanToleranceSpec | None = None
+                    if item.get("spec_tol") is not None:
+                        if not isinstance(item["spec_tol"], dict):
+                            raise ValueError("`spec_tol` must be an object")
+                        spec_tol = TensorLeanToleranceSpec.model_validate(item["spec_tol"])
+                    label = str(item.get("label") or f"condition_scaled[{idx}]")
+                    cs_rep = evaluate_condition_scaled_error_bound(
+                        cand_val,
+                        weights,
+                        vals,
+                        eps_rel_mag=eps_opt,
+                        delta_max_val=delta_val,
+                        subnormal_floor=floor_val,
+                        spec_tol=spec_tol,
+                        context_label=label,
+                    )
+                    if not cs_rep.passed and cs_rep.diagnostic is not None:
+                        reasons.append(cs_rep.diagnostic)
+                except ValueError as exc:
+                    reasons.append(
+                        f"[Evolith-TL-04] Malformed `condition_scaled_checks[{idx}]`: {exc} "
+                        "| invalid condition-scaled check schema | Fix: provide valid numeric arrays and tolerances."
+                    )
+
+    if "moe_router_checks" in payload and payload["moe_router_checks"] is not None:
+        raw_mr = payload["moe_router_checks"]
+        if not isinstance(raw_mr, list) or not raw_mr:
+            reasons.append(
+                "[Evolith-TL-05] `moe_router_checks` must be a non-empty list of router check objects "
+                "| empty or malformed MoE router verification array | Fix: emit >=1 router check object."
+            )
+        else:
+            for idx, item in enumerate(raw_mr):
+                if not isinstance(item, dict):
+                    reasons.append(
+                        f"[Evolith-TL-05] `moe_router_checks[{idx}]` must be an object "
+                        "| malformed router check entry | Fix: pass router verification fields."
+                    )
+                    continue
+                try:
+                    logits = _strict_float_seq(item.get("logits"), "logits")
+                    sigs = _strict_float_seq(item.get("computed_sigmoids"), "computed_sigmoids")
+                    scores = _strict_float_seq(
+                        item.get("computed_biased_scores"), "computed_biased_scores"
+                    )
+                    sel_ids = _strict_int_seq(
+                        item.get("selected_expert_ids"), "selected_expert_ids"
+                    )
+                    biases = (
+                        _strict_float_seq(item["biases"], "biases")
+                        if item.get("biases") is not None
+                        else None
+                    )
+                    sel_weights = (
+                        _strict_float_seq(item["selected_weights"], "selected_weights")
+                        if item.get("selected_weights") is not None
+                        else None
+                    )
+                    num_groups = _strict_int(item.get("num_groups", 8), "num_groups")
+                    topk_groups = _strict_int(item.get("topk_groups", 4), "topk_groups")
+                    topk_experts = _strict_int(item.get("topk_experts", 8), "topk_experts")
+                    group_top_m = _strict_int(item.get("group_top_m", 2), "group_top_m")
+                    scale = _strict_float(
+                        item.get("routed_scaling_factor", 1.0), "routed_scaling_factor"
+                    )
+                    norm_eps = _strict_float(item.get("norm_eps", 1e-20), "norm_eps")
+                    tanh_bound = _strict_float(
+                        item.get("tanh_approx_rel_bound", 2.0**-11), "tanh_approx_rel_bound"
+                    )
+                    bias_dt = str(item.get("bias_dtype", "bf16"))
+                    weight_dt = str(item.get("weight_dtype", "bf16"))
+                    if bias_dt not in {"bf16", "fp32"} or weight_dt not in {"bf16", "fp32"}:
+                        raise ValueError("`bias_dtype` and `weight_dtype` must be `bf16` or `fp32`")
+                    r_rep = verify_factored_moe_router_contract(
+                        logits=logits,
+                        computed_sigmoids=sigs,
+                        computed_biased_scores=scores,
+                        selected_expert_ids=sel_ids,
+                        biases=biases,
+                        num_groups=num_groups,
+                        topk_groups=topk_groups,
+                        topk_experts=topk_experts,
+                        group_top_m=group_top_m,
+                        selected_weights=sel_weights,
+                        routed_scaling_factor=scale,
+                        norm_eps=norm_eps,
+                        tanh_approx_rel_bound=tanh_bound,
+                        bias_dtype="bf16" if bias_dt == "bf16" else "fp32",
+                        weight_dtype="bf16" if weight_dt == "bf16" else "fp32",
+                    )
+                    if not r_rep.passed:
+                        reasons.extend(r_rep.violations)
+                except ValueError as exc:
+                    reasons.append(
+                        f"[Evolith-TL-05] Malformed `moe_router_checks[{idx}]`: {exc} "
+                        "| invalid MoE router check schema | Fix: supply matching numeric arrays and group dimensions."
+                    )
+
+    if "reduction_layout_audit" in payload and payload["reduction_layout_audit"] is not None:
+        drift_rep = audit_triton_reduction_layout_drift(
+            payload["reduction_layout_audit"],
+            precision_track=precision_track,
+        )
+        if not drift_rep.passed:
+            reasons.extend(drift_rep.reasons)
+
+    if "protocol_witness_certificates" in payload and payload["protocol_witness_certificates"] is not None:
+        raw_certs = payload["protocol_witness_certificates"]
+        if not isinstance(raw_certs, list) or not raw_certs:
+            reasons.append(
+                "[Evolith-Cert-01] `protocol_witness_certificates` must be a non-empty list "
+                "| empty certificate list cannot attest protocol execution | Fix: attach >=1 `ProtocolWitnessCertificate`."
+            )
+        else:
+            for idx, item in enumerate(raw_certs):
+                try:
+                    cert = ProtocolWitnessCertificate.model_validate(item)
+                    chk = verify_protocol_witness_certificate(cert)
+                    if not chk.checked and chk.reason is not None:
+                        reasons.append(chk.reason)
+                except ValueError as exc:
+                    reasons.append(
+                        f"[Evolith-Cert-01] Malformed `protocol_witness_certificates[{idx}]`: {exc} "
+                        "| invalid witness certificate schema | Fix: seal certificate via `build_protocol_witness_certificate`."
+                    )
+
+
 def _check_parity_guards(
     parity_path: Path,
     reasons: list[str],
@@ -480,6 +924,16 @@ def _check_parity_guards(
     )
     if not mixed_report.passed:
         reasons.extend(mixed_report.reasons)
+
+    _check_lachesis_contracts_in_payload(
+        payload,
+        reasons,
+        precision_track=(
+            PrecisionTrack.LOSSLESS
+            if require_lossless_reference
+            else PrecisionTrack.CALIBRATED_LOSSY
+        ),
+    )
 
 
 def diagnose_parity_report(
@@ -794,10 +1248,44 @@ def evaluate_hot_prescreen(
             reasons.append(f"hot pre-screen malformed canary_audit: {exc}")
 
     raw_ptx_source = payload.get("ptx_source")
-    if isinstance(raw_ptx_source, str) and raw_ptx_source.strip():
-        ptx_rep = audit_ptx_safety(raw_ptx_source)
-        if not ptx_rep.passed:
-            reasons.extend(f.message for f in ptx_rep.findings)
+    if "ptx_source" in payload and raw_ptx_source is not None and (
+        not isinstance(raw_ptx_source, str) or not raw_ptx_source.strip()
+    ):
+        reasons.append(
+            "[Evolith-PTX-09] hot pre-screen `ptx_source` is empty or non-string "
+            "| blank PTX text cannot be certified SAFE | Fix: supply non-empty compiled `.ptx` text."
+        )
+    elif isinstance(raw_ptx_source, str) and raw_ptx_source.strip():
+        raw_allowed_out = payload.get("allowed_output_params")
+        allowed_out_seq: list[str] | None = None
+        if raw_allowed_out is not None:
+            if not isinstance(raw_allowed_out, list) or any(
+                not isinstance(p, str) or not p.strip() for p in raw_allowed_out
+            ):
+                reasons.append(
+                    "[Evolith-PTX-13] hot pre-screen `allowed_output_params` must be a list of non-empty parameter names "
+                    "| malformed write-confinement contract | Fix: pass `[\"param_out\", ...]`."
+                )
+            else:
+                allowed_out_seq = [p.strip() for p in raw_allowed_out]
+        fail_unmodeled = payload.get("fail_closed_unmodeled", False)
+        req_fp_round = payload.get("require_explicit_fp_rounding", False)
+        if not isinstance(fail_unmodeled, bool) or not isinstance(req_fp_round, bool):
+            reasons.append(
+                "[Evolith-PTX-09] `fail_closed_unmodeled` and `require_explicit_fp_rounding` must be booleans "
+                "| invalid PTX audit configuration | Fix: pass boolean flags."
+            )
+        else:
+            ptx_rep = audit_ptx_safety(
+                raw_ptx_source,
+                fail_closed_unmodeled=fail_unmodeled,
+                require_explicit_fp_rounding=req_fp_round,
+                allowed_output_params=allowed_out_seq,
+            )
+            if not ptx_rep.passed:
+                reasons.extend(f.message for f in ptx_rep.findings)
+
+    _check_lachesis_contracts_in_payload(payload, reasons)
 
     raw_speedup = payload.get("geomean_speedup")
     if not isinstance(raw_speedup, (int, float)) or not math.isfinite(float(raw_speedup)) or float(raw_speedup) <= 0.0:

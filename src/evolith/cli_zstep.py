@@ -1799,7 +1799,17 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         require_explicit_fp_rounding: bool = typer.Option(
             False,
             "--require-explicit-fp-rounding",
-            help="Require explicit .rn/.rz/.rm/.rp modifiers on FP add/sub/mul for batch invariance ([Evolith-PTX-10]).",
+            help="Require explicit .rn/.rz/.rm/.rp modifiers and reject constant-folded .approx / global FP atomics ([Evolith-PTX-10/12]).",
+        ),
+        allowed_output_param: list[str] | None = typer.Option(
+            None,
+            "--allowed-output-param",
+            help="Repeatable output `.param` (or `param+offset`) name enforcing static write-set confinement ([Evolith-PTX-13]).",
+        ),
+        audit_formal_surface: bool = typer.Option(
+            False,
+            "--audit-formal-surface",
+            help="Include machine-audited `FORMAL_SURFACE_LEDGER` completeness verdict ([Evolith-Surf-01]).",
         ),
     ) -> None:
         """Audit compiled NVIDIA PTX for 32-bit global offset overflows, sync hazards & TensorLean proofs."""
@@ -1808,6 +1818,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
 
         from evolith.core.dsl_templates import BUILTIN_KERNEL_DSL_TEMPLATES
         from evolith.formal.ptx_safety import audit_ptx_safety
+        from evolith.formal.surface import audit_formal_surface_completeness
         from evolith.formal.tensorlean import (
             TensorLeanFiveTupleSpec,
             emit_tensorlean_spec_module,
@@ -1825,6 +1836,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             max_stride_bound=max_stride_bound,
             fail_closed_unmodeled=fail_closed_unmodeled,
             require_explicit_fp_rounding=require_explicit_fp_rounding,
+            allowed_output_params=allowed_output_param,
         )
         payload: dict[str, object] = {
             "ptx_path": str(ptx_path),
@@ -1832,6 +1844,11 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "ptx_safety": ptx_report.model_dump(mode="json"),
         }
         overall_ok = ptx_report.passed
+
+        if audit_formal_surface:
+            surf_rep = audit_formal_surface_completeness()
+            payload["formal_surface"] = surf_rep.model_dump(mode="json")
+            overall_ok = overall_ok and surf_rep.passed
 
         if emit_spec_for_template:
             if emit_spec_for_template not in BUILTIN_KERNEL_DSL_TEMPLATES:

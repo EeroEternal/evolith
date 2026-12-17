@@ -33,6 +33,13 @@ from evolith.formal.ptx_safety import (
     PtxSafetyReport,
     audit_ptx_safety,
 )
+from evolith.formal.surface import (
+    FORMAL_SURFACE_LEDGER,
+    FormalDepartureDirection,
+    FormalSurfaceAuditReport,
+    FormalSurfaceEntry,
+    audit_formal_surface_completeness,
+)
 from evolith.formal.smt import (
     detect_z3_version,
     eval_python_int_ast,
@@ -76,8 +83,12 @@ __all__ = [
     "ClauseResult",
     "ConditionScaledErrorReport",
     "ExplicitStateBFSResult",
+    "FORMAL_SURFACE_LEDGER",
     "FactoredMoeRouterReport",
+    "FormalDepartureDirection",
     "FormalInconclusiveError",
+    "FormalSurfaceAuditReport",
+    "FormalSurfaceEntry",
     "FormalVerificationError",
     "FormalVerificationReport",
     "FormalViolationError",
@@ -98,6 +109,7 @@ __all__ = [
     "TensorLeanFiveTupleSpec",
     "TensorLeanProofVerificationReport",
     "TensorLeanToleranceSpec",
+    "audit_formal_surface_completeness",
     "audit_ptx_safety",
     "classify_precision_track_from_spec_tol",
     "compute_min_safe_swa_ring_pages",
