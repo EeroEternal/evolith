@@ -2537,6 +2537,51 @@ def _resolve_param_bracket_slice(
     return (base, offset) if (base in kernel_params or base not in defs_all) else None
 
 
+def _resolve_param_base_from_expr(
+    br_op: str | None,
+    defs_all: dict[str, list[_PtxStmt]],
+    kernel_params: frozenset[str],
+    visited: set[str] | None = None,
+) -> str | None:
+    """Resolve the underlying `.param` symbol of `[%rd_param_array + dyn_idx]` across `mov`/`cvta.param`/`add`."""
+    if br_op is None:
+        return None
+    m_br = _BRACKET_EXPR_RE.search(br_op)
+    inner = m_br.group(1).strip() if m_br is not None else br_op.strip()
+    head = re.split(r"[+\-,]", inner, maxsplit=1)[0].strip()
+    if not head:
+        return None
+    if head in kernel_params:
+        return head
+    vis = set() if visited is None else visited
+    if head in vis or head not in defs_all:
+        return None
+    next_vis = vis | {head}
+    found: set[str] = set()
+    for st in defs_all[head]:
+        op = st.opcode
+        if op.startswith(("mov.", "cvta.param.")) and len(st.operands) >= 2:
+            sub = _resolve_param_base_from_expr(
+                st.operands[1], defs_all, kernel_params, next_vis
+            )
+            if sub is None:
+                return None
+            found.add(sub)
+        elif op.startswith(("add.s64", "add.u64", "add.s32", "add.u32")) and len(st.operands) >= 3:
+            cands = [
+                sub
+                for opnd in (st.operands[1], st.operands[2])
+                if (sub := _resolve_param_base_from_expr(opnd, defs_all, kernel_params, next_vis))
+                is not None
+            ]
+            if len(cands) != 1:
+                return None
+            found.add(cands[0])
+        else:
+            return None
+    return next(iter(found)) if len(found) == 1 else None
+
+
 def _format_param_qword_root(param_base: str, byte_offset: int) -> str:
     qword_off = (byte_offset // 8) * 8
     if qword_off == 0:
@@ -2583,20 +2628,27 @@ def _compute_pointer_tainted_regs(
             continue
         if _is_narrow_scalar_param_load(op):
             pred_toks = _extract_ident_tokens(st.predicate) if st.predicate is not None else ()
+            br_first = _extract_first_bracket_operand(st.operands)
             resolved_slice = _resolve_param_bracket_slice(
-                _extract_first_bracket_operand(st.operands),
+                br_first,
                 defs_all,
                 kernel_params,
             )
-            if resolved_slice is None:
-                stmt_sources.append((True, pred_toks))
-            else:
+            if resolved_slice is not None:
                 p_base, base_off = resolved_slice
                 _, elem_bits = _ld_param_layout(op)
                 elem_bytes = max(1, elem_bits // 8)
                 for j, d in enumerate(dsts):
                     narrow_slices.setdefault(d, set()).add((p_base, base_off + j * elem_bytes))
                 stmt_sources.append((False, pred_toks))
+            else:
+                dyn_p_base = _resolve_param_base_from_expr(br_first, defs_all, kernel_params)
+                if dyn_p_base is not None:
+                    for j, d in enumerate(dsts):
+                        narrow_slices.setdefault(d, set()).add((dyn_p_base, 4 + j))
+                    stmt_sources.append((False, pred_toks))
+                else:
+                    stmt_sources.append((True, pred_toks))
             continue
         if not op.startswith(_PURE_VALUE_ARITH_PREFIXES):
             stmt_sources.append((True, ()))
@@ -2762,6 +2814,10 @@ def _trace_global_pointer_roots(
                     roots.add(f"param:{p_base}+{byte_off}")
                 else:
                     roots.add(f"param:{p_base}{byte_off}")
+                continue
+            dyn_base = _resolve_param_base_from_expr(br, defs_all, kernel_params)
+            if dyn_base is not None:
+                roots.add(f"param:{dyn_base}")
                 continue
             if br is not None:
                 m_br = _BRACKET_EXPR_RE.search(br)
@@ -2987,6 +3043,29 @@ def _audit_kernel_write_confinement_and_non_vacuity(
         )
 
     # 2. `[Evolith-PTX-13]` Static global write-set confinement (`confined`):
+    if allowed_output_params is not None:
+        for st in stmts:
+            if st.opcode.startswith("call"):
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-13",
+                        hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"un-inlined device call `{st.raw}` cannot be certified write-confined "
+                            f"to {sorted(allowed_output_params)}"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-13] `{kernel.name}`:{st.lineno}: un-inlined device function call `{st.raw}` "
+                            f"under active `allowed_output_params={sorted(allowed_output_params)}` "
+                            "| device callees may write arbitrary `.global` addresses outside the `.entry` write-set analysis "
+                            "| Fix: inline device helper functions (`__forceinline__`) before PTX write-set confinement audit."
+                        ),
+                    )
+                )
+
     kernel_param_set = frozenset(kernel.params)
     tainted_regs, restored_roots, narrow_slices = _compute_pointer_tainted_regs(
         stmts, defs_all, kernel_param_set
@@ -3100,6 +3179,21 @@ def _audit_kernel_sync_discipline(
     nondet_fp_atomic_count = 0
     stmts = kernel.stmts
     if not stmts:
+        findings.append(
+            PtxSafetyFinding(
+                rule_id="Evolith-PTX-14",
+                hazard_kind=PtxHazardKind.VACUOUS_NO_REACHABLE_KERNEL_EXIT,
+                kernel_name=kernel.name,
+                lineno=kernel.start_line,
+                instruction=f".entry {kernel.name}",
+                witness=f"entry `{kernel.name}` contains 0 executable statements (missing `ret;`/`exit;`)",
+                message=(
+                    f"[Evolith-PTX-14] `{kernel.name}`:{kernel.start_line}: empty `.entry` kernel body contains zero instructions "
+                    "| stub or empty `.entry` declarations have no terminating `ret`/`exit` instruction and satisfy safety claims vacuously "
+                    "| Fix: supply complete compiled kernel PTX ending with `ret;` or `exit;`."
+                ),
+            )
+        )
         return findings, unmodeled, 0, 0, 0, ()
 
     succs = _build_kernel_cfg(kernel, defs_all)
@@ -3447,7 +3541,17 @@ def audit_ptx_safety(
     allowed_output_params: Sequence[str] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
 ) -> PtxSafetyReport:
-    """Audit compiled NVIDIA PTX assembly for 64-bit offset overflows & Lachesis CFG sync hazards."""
+    """Audit compiled NVIDIA PTX assembly for 64-bit offset overflows & Lachesis CFG sync hazards.
+
+    Address-window calibration regimes (`[Evolith-PTX-01]`):
+      - Default unbounded host launch (`max_row_bound=4_194_304`, `max_stride_bound=1_048_576`,
+        up to `2^42` elements): flags 32-bit `mul.lo.{s32,u32}` global-offset calculations that can
+        wrap past `2^31` / `2^32` elements unless bounded by host launch preconditions (`9/13`
+        proved Lachesis kernels pass without host bounds; `4/13` require `Pre` bounds).
+      - Host `Pre`-bounded launch (e.g. Lachesis `Pre` `max_row_bound=4096`, `max_stride_bound=4096`):
+        certifies `13/13` proved Lachesis kernels overflow-free while enforcing all CFG sync,
+        TMA `E-reacquire` / `D-TXP` (`152/152` incremental twin detections), and write-confinement rules.
+    """
     clean = strip_cpp_comments(ptx_source)
     tm = _TARGET_RE.search(clean)
     vm = _VERSION_RE.search(clean)
@@ -3475,20 +3579,60 @@ def audit_ptx_safety(
     write_roots_by_kernel: dict[str, tuple[str, ...]] = {}
     any_z3_used = False
 
-    if fail_closed_unmodeled and not kernels:
-        all_unmodeled.append("module:zero_entry_kernels")
+    if not kernels:
+        if fail_closed_unmodeled:
+            all_unmodeled.append("module:zero_entry_kernels")
+            all_findings.append(
+                PtxSafetyFinding(
+                    rule_id="Evolith-PTX-09",
+                    hazard_kind=PtxHazardKind.REFUSED_UNMODELED_PTX_CONSTRUCT,
+                    kernel_name="<module>",
+                    lineno=1,
+                    instruction="<no .entry kernel>",
+                    witness="PTX module decoded 0 `.entry` kernels under `fail_closed_unmodeled=True`",
+                    message=(
+                        "[Evolith-PTX-09] `<module>`:1: PTX text contains zero `.entry` kernels "
+                        "| empty, device-function-only, or truncated PTX cannot be certified SAFE under `fail_closed_unmodeled` "
+                        "| Fix: pass complete compiled `.ptx` containing at least one `.entry` kernel."
+                    ),
+                )
+            )
+        if allowed_out_set is not None:
+            all_findings.append(
+                PtxSafetyFinding(
+                    rule_id="Evolith-PTX-13",
+                    hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                    kernel_name="<module>",
+                    lineno=1,
+                    instruction="<no .entry kernel>",
+                    witness=(
+                        f"PTX module contains 0 `.entry` kernels while `allowed_output_params={sorted(allowed_out_set)}` is active"
+                    ),
+                    message=(
+                        f"[Evolith-PTX-13] `<module>`:1: PTX text contains zero `.entry` kernel entrypoints "
+                        f"under active `allowed_output_params={sorted(allowed_out_set)}` write-confinement contract "
+                        "| comment-only (`// no kernel`), header-only, or `.func`-only PTX cannot attest write-set confinement (`AGENTS.md`) "
+                        "| Fix: supply compiled `.ptx` containing the target `.entry` kernel(s)."
+                    ),
+                )
+            )
+    elif allowed_out_set and not any(bool(allowed_out_set & set(k.params)) for k in kernels):
         all_findings.append(
             PtxSafetyFinding(
-                rule_id="Evolith-PTX-09",
-                hazard_kind=PtxHazardKind.REFUSED_UNMODELED_PTX_CONSTRUCT,
-                kernel_name="<module>",
-                lineno=1,
-                instruction="<no .entry kernel>",
-                witness="PTX module decoded 0 `.entry` kernels under `fail_closed_unmodeled=True`",
+                rule_id="Evolith-PTX-13",
+                hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                kernel_name=kernels[0].name,
+                lineno=kernels[0].start_line,
+                instruction=f".entry {kernels[0].name}",
+                witness=(
+                    f"audited `.entry` signature(s) {[list(k.params) for k in kernels]} declare none of "
+                    f"trusted `allowed_output_params={sorted(allowed_out_set)}`"
+                ),
                 message=(
-                    "[Evolith-PTX-09] `<module>`:1: PTX text contains zero `.entry` kernels "
-                    "| empty, device-function-only, or truncated PTX cannot be certified SAFE under `fail_closed_unmodeled` "
-                    "| Fix: pass complete compiled `.ptx` containing at least one `.entry` kernel."
+                    f"[Evolith-PTX-13] `{kernels[0].name}`:{kernels[0].start_line}: PTX `.entry` parameter list(s) "
+                    f"declare none of trusted `allowed_output_params={sorted(allowed_out_set)}` "
+                    "| decoy or unrelated no-op `.entry` stubs cannot satisfy the target kernel's write-confinement contract "
+                    "| Fix: attach compiled `.ptx` for the actual kernel declaring the trusted output parameter(s)."
                 ),
             )
         )

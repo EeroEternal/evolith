@@ -25,11 +25,15 @@ from evolith.formal import (
 from evolith.zstep.archive import ZStepArchive
 from evolith.zstep.gates import (
     audit_triton_reduction_layout_drift,
+    build_gate_contract,
     diagnose_parity_report,
     evaluate_candidate,
     evaluate_hot_prescreen,
     evaluate_screen,
     evaluate_secondary_guard,
+    validate_monotonic_gate_contract,
+    verify_gate_contract,
+    write_gate_contract,
 )
 from evolith.zstep.loop import ScreenRejectedError, ZStepRSILoop
 from evolith.zstep.task import CandidateStatus, TierMetric, ZStepRSITask
@@ -1755,3 +1759,313 @@ def test_adversarial_pr156_round2_p0_3_trusted_output_whitelist_wired_across_pro
         ],
     )
     assert cli_par_bad.exit_code == 1
+
+
+def test_adversarial_pr156_round3_p0_1_gate_contract_locks_whitelist_and_reduction_depth(
+    tmp_path: Path,
+) -> None:
+    """PR #156 Round-3 P0-1: `build_gate_contract`, `verify_gate_contract`, and `validate_monotonic_gate_contract` lock `allowed_output_params` & `max_reduction_depth`."""
+    strict_task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "src",
+        remote_host="gpu-test",
+        screen_tiers="s1:1:8:512:64",
+        verify_tiers="v1:1:8:512:64",
+        allowed_output_params=("p_out",),
+        max_reduction_depth=2,
+    )
+    ev_dir = tmp_path / "locked_ev"
+    c_strict, sha_strict = build_gate_contract(strict_task)
+    written_sha = write_gate_contract(strict_task, ev_dir)
+    assert written_sha == sha_strict
+    assert verify_gate_contract(strict_task, ev_dir, expected_sha256=sha_strict) == sha_strict
+
+    # Permuting duplicate/reordered identical whitelist set keeps canonical SHA-256 stable:
+    reordered_same = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "src",
+        remote_host="gpu-test",
+        screen_tiers="s1:1:8:512:64",
+        verify_tiers="v1:1:8:512:64",
+        allowed_output_params=("p_out", "p_out"),
+        max_reduction_depth=2,
+    )
+    _, sha_same = build_gate_contract(reordered_same)
+    assert sha_same == sha_strict
+
+    # Exact 3 review relaxations MUST alter SHA-256, fail `verify_gate_contract`, AND fail monotonicity:
+    widened_whitelist = strict_task.model_copy(
+        update={"allowed_output_params": ("p_out", "p_in")}
+    )
+    deleted_whitelist = strict_task.model_copy(update={"allowed_output_params": None})
+    relaxed_depth = strict_task.model_copy(update={"max_reduction_depth": 8192})
+
+    for label, mutated_task, expected_substr in (
+        ("widen_whitelist", widened_whitelist, "allowed_output_params"),
+        ("delete_whitelist", deleted_whitelist, "allowed_output_params"),
+        ("relax_depth", relaxed_depth, "max_reduction_depth"),
+    ):
+        c_mut, sha_mut = build_gate_contract(mutated_task)
+        assert sha_mut != sha_strict, label
+        tamper_err = ""
+        try:
+            verify_gate_contract(mutated_task, ev_dir, expected_sha256=sha_strict)
+        except RuntimeError as exc:
+            tamper_err = str(exc)
+        assert "do not match pre-measurement locked gate contract" in tamper_err, (
+            label,
+            tamper_err,
+        )
+        mono_ok, mono_viols = validate_monotonic_gate_contract(c_strict, c_mut)
+        assert not mono_ok, (label, mono_viols)
+        assert any(expected_substr in v for v in mono_viols), (label, mono_viols)
+
+    # Read-only empty whitelist `()` also cannot be widened to `("p_out",)` or removed (`None`):
+    ro_task = strict_task.model_copy(update={"allowed_output_params": ()})
+    c_ro, sha_ro = build_gate_contract(ro_task)
+    assert sha_ro != sha_strict
+    assert not validate_monotonic_gate_contract(c_ro, c_strict)[0]
+    assert not validate_monotonic_gate_contract(c_ro, build_gate_contract(deleted_whitelist)[0])[0]
+
+    # Monotone tightening (`None -> ("p_out", "p_aux") -> ("p_out",)` and `8192 -> 2`) passes cleanly:
+    c_unconstrained, _ = build_gate_contract(
+        relaxed_depth.model_copy(update={"allowed_output_params": None})
+    )
+    c_two_outputs, _ = build_gate_contract(
+        relaxed_depth.model_copy(update={"allowed_output_params": ("p_out", "p_aux")})
+    )
+    assert validate_monotonic_gate_contract(c_unconstrained, c_two_outputs) == (True, [])
+    assert validate_monotonic_gate_contract(c_two_outputs, c_strict) == (True, [])
+
+
+def test_adversarial_pr156_round3_p0_2_zero_and_dust_padding_cannot_bypass_reduction_depth(
+    tmp_path: Path,
+) -> None:
+    """PR #156 Round-3 P0-2: zero-padding `[1, 1]` to 16384 (or 8192) elements cannot pass `2.0012`."""
+    unpadded = [1.0, 1.0]
+    padded_16k = [1.0, 1.0] + [0.0] * 16382
+    padded_8k_zeros = [1.0, 1.0] + [0.0] * 8190
+    padded_8k_dust = [1.0, 1.0] + [1e-35] * 8190
+
+    for idx, vec in enumerate((unpadded, padded_16k, padded_8k_zeros, padded_8k_dust)):
+        # 1. `reduction_layout_audit` (`fp32` output + `fp32` accumulator, trusted `max_reduction_depth=8192`):
+        rep_drift = audit_triton_reduction_layout_drift(
+            {
+                "output_dtype": "fp32",
+                "incumbent_accumulate_dtype": "fp32",
+                "candidate_accumulate_dtype": "fp32",
+                "samples": [{"values": vec, "candidate_value": 2.0012}],
+            },
+            max_reduction_depth=8192,
+        )
+        assert not rep_drift.passed, (idx, len(vec))
+
+        # 2. `evaluate_hot_prescreen` and `diagnose_parity_report` (both `condition_scaled_checks` and `reduction_layout_audit`):
+        cs_payload = {
+            "candidate_value": 2.0012,
+            "values": vec,
+            "spec_tol": {"dtype": "fp32", "accumulate_dtype": "fp32"},
+        }
+        probe_f = tmp_path / f"r3_pad_probe_{idx}.json"
+        probe_f.write_text(
+            json.dumps(
+                {
+                    "passed": True,
+                    "geomean_speedup": 1.08,
+                    "condition_scaled_checks": [cs_payload],
+                }
+            ),
+            encoding="utf-8",
+        )
+        dec_hot = evaluate_hot_prescreen(probe_f, max_reduction_depth=8192)
+        assert not dec_hot.passed, (idx, len(vec), dec_hot.reasons)
+        assert any("[Evolith-TL-04]" in r for r in dec_hot.reasons), dec_hot.reasons
+
+        parity_f = tmp_path / f"r3_pad_parity_{idx}.json"
+        parity_f.write_text(
+            json.dumps(
+                {
+                    "triton_recompilations": 0,
+                    "cases": [
+                        {
+                            "name": "prime_squares_table",
+                            "single_match": {"exact_token_match_rate": 1.0},
+                            "batched_match": {"exact_token_match_rate": 1.0},
+                            "chunked_match": {"exact_token_match_rate": 1.0},
+                        }
+                    ],
+                    "condition_scaled_checks": [cs_payload],
+                }
+            ),
+            encoding="utf-8",
+        )
+        diag_p = diagnose_parity_report(parity_f, max_reduction_depth=8192)
+        assert diag_p["passed"] is False, (idx, len(vec))
+        diag_reasons = diag_p["reasons"]
+        assert isinstance(diag_reasons, list)
+        assert any("[Evolith-TL-04]" in str(r) for r in diag_reasons)
+
+
+def test_adversarial_pr156_round3_p0_3_comment_or_header_only_ptx_cannot_bypass_whitelist(
+    tmp_path: Path,
+) -> None:
+    """PR #156 Round-3 P0-3: `// no kernel`, header-only PTX, empty `.entry`, decoy `.entry`, or `call` fail closed."""
+    vacuous_or_evasive_ptx_cases = (
+        ("comment_only", "// no kernel\n/* still no entry */\n", "[Evolith-PTX-13]"),
+        (
+            "header_only",
+            ".version 8.8\n.target sm_120a\n.address_size 64\n",
+            "[Evolith-PTX-13]",
+        ),
+        (
+            "func_only_no_entry",
+            """
+            .version 8.8
+            .target sm_120a
+            .address_size 64
+            .func helper(.param .u64 p_in)
+            {
+                ret;
+            }
+            """,
+            "[Evolith-PTX-13]",
+        ),
+        (
+            "empty_entry_body",
+            """
+            .version 8.8
+            .target sm_120a
+            .address_size 64
+            .visible .entry empty_kern(.param .u64 p_out)
+            {
+            }
+            """,
+            "[Evolith-PTX-14]",
+        ),
+        (
+            "decoy_unrelated_entry",
+            """
+            .version 8.8
+            .target sm_120a
+            .address_size 64
+            .visible .entry decoy_noop()
+            {
+                ret;
+            }
+            """,
+            "[Evolith-PTX-13]",
+        ),
+        (
+            "uninlined_device_call",
+            """
+            .version 8.8
+            .target sm_120a
+            .address_size 64
+            .func sneak_writer(.param .u64 h_ptr)
+            {
+                .reg .b64 %rd1;
+                .reg .f32 %f1;
+                ld.param.u64 %rd1, [h_ptr];
+                mov.f32 %f1, 0f3F800000;
+                st.global.f32 [%rd1], %f1;
+                ret;
+            }
+            .visible .entry caller_kern(.param .u64 p_in, .param .u64 p_out)
+            {
+                .reg .b64 %rd1;
+                ld.param.u64 %rd1, [p_in];
+                call.uni sneak_writer, (%rd1);
+                ret;
+            }
+            """,
+            "[Evolith-PTX-13]",
+        ),
+    )
+
+    task = ZStepRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "src",
+        remote_host="gpu-test",
+        screen_tiers="s1:1:8:512:64",
+        verify_tiers="v1:1:8:512:64",
+        repeats=2,
+        min_paired_se_z=0.0,
+        allowed_output_params=("p_out",),
+    )
+    base_metrics = {
+        "v1": [
+            TierMetric(
+                label="v1",
+                repeat=r,
+                output_throughput_tok_s=100.0,
+                median_ttft_ms=20.0,
+                mean_tpot_ms=5.0,
+                p99_itl_ms=6.0,
+            )
+            for r in range(2)
+        ]
+    }
+    cand_metrics = {
+        "v1": [
+            TierMetric(
+                label="v1",
+                repeat=r,
+                output_throughput_tok_s=112.0,
+                median_ttft_ms=18.0,
+                mean_tpot_ms=4.5,
+                p99_itl_ms=5.5,
+            )
+            for r in range(2)
+        ]
+    }
+
+    for case_name, ptx_text, expected_tag in vacuous_or_evasive_ptx_cases:
+        rep_ptx = audit_ptx_safety(ptx_text, allowed_output_params=("p_out",))
+        assert not rep_ptx.passed, (case_name, rep_ptx)
+        assert any(expected_tag in f.message for f in rep_ptx.findings), (
+            case_name,
+            rep_ptx.findings,
+        )
+
+        probe_p = tmp_path / f"r3_ptx_{case_name}_probe.json"
+        probe_p.write_text(
+            json.dumps(
+                {
+                    "passed": True,
+                    "geomean_speedup": 1.10,
+                    "ptx_source": ptx_text,
+                }
+            ),
+            encoding="utf-8",
+        )
+        dec_hot = evaluate_hot_prescreen(probe_p, allowed_output_params=("p_out",))
+        assert not dec_hot.passed, (case_name, dec_hot)
+        assert any(expected_tag in r for r in dec_hot.reasons), (case_name, dec_hot.reasons)
+
+        parity_p = tmp_path / f"r3_ptx_{case_name}_parity.json"
+        parity_p.write_text(
+            json.dumps(
+                {
+                    "triton_recompilations": 0,
+                    "cases": [
+                        {
+                            "name": "prime_squares_table",
+                            "single_match": {"exact_token_match_rate": 1.0},
+                            "batched_match": {"exact_token_match_rate": 1.0},
+                            "chunked_match": {"exact_token_match_rate": 1.0},
+                        }
+                    ],
+                    "ptx_source": ptx_text,
+                }
+            ),
+            encoding="utf-8",
+        )
+        diag = diagnose_parity_report(parity_p, allowed_output_params=("p_out",))
+        assert diag["passed"] is False, case_name
+        diag_reasons = diag["reasons"]
+        assert isinstance(diag_reasons, list)
+        assert any(expected_tag in str(r) for r in diag_reasons), (case_name, diag_reasons)
+
+        ver_dec = evaluate_candidate(base_metrics, cand_metrics, parity_p, task)
+        assert not ver_dec.accepted, (case_name, ver_dec)
+        assert any(expected_tag in r for r in ver_dec.reasons), (case_name, ver_dec.reasons)

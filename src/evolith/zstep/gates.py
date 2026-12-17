@@ -31,6 +31,7 @@ from evolith.formal.ptx_safety import audit_ptx_safety
 from evolith.formal.tensorlean import (
     TensorLeanToleranceSpec,
     classify_precision_track_from_spec_tol,
+    effective_higham_summand_count,
     evaluate_condition_scaled_error_bound,
     higham_gamma,
     verify_factored_moe_router_contract,
@@ -685,20 +686,34 @@ def audit_triton_reduction_layout_drift(
                         if raw_w is not None
                         else [1.0] * len(vals)
                     )
+                    if len(vals) > max_reduction_depth:
+                        reasons.append(
+                            f"[Evolith-Drift-01] `reduction_layout_audit.samples[{idx}]` vector length "
+                            f"`len(values)={len(vals)}` exceeds trusted `max_reduction_depth={max_reduction_depth}` "
+                            "| zero-padding or oversized sample vectors cannot bypass `max_reduction_depth` to widen Higham `gamma_k` bounds (`AGENTS.md`) "
+                            f"| Fix: keep sample vector length `<= {max_reduction_depth}` without phantom zero-padding."
+                        )
+                        continue
+                    acc_u = {"fp64": 2.0**-53, "fp32": 2.0**-24, "fp16": 2.0**-11, "bf16": 2.0**-8}[
+                        cand_acc
+                    ]
+                    active_sample_depth = effective_higham_summand_count(
+                        weights, vals, unit_roundoff=acc_u
+                    )
                     if sample.get("reduction_depth") is not None:
                         s_depth = _strict_int(sample["reduction_depth"], "samples.reduction_depth")
                         if s_depth < 1:
                             raise ValueError("`samples.reduction_depth` must be >= 1")
-                        if s_depth > max(1, len(vals)) or s_depth > max_reduction_depth:
+                        if s_depth > active_sample_depth or s_depth > max_reduction_depth:
                             reasons.append(
                                 f"[Evolith-Drift-01] `reduction_layout_audit.samples[{idx}].reduction_depth={s_depth}` "
-                                f"exceeds concrete sample vector length `{len(vals)}` / trusted ceiling `{max_reduction_depth}` "
-                                "| candidates cannot claim phantom summands to widen sample error bounds (`AGENTS.md`) "
-                                "| Fix: match sample `reduction_depth` to the concrete `values` vector."
+                                f"exceeds non-zero sample summand count `{active_sample_depth}` / trusted ceiling `{max_reduction_depth}` "
+                                "| candidates cannot claim phantom or zero-padded summands to widen sample error bounds (`AGENTS.md`) "
+                                "| Fix: match sample `reduction_depth` to the non-zero `values` summands."
                             )
                             continue
                     sample_tol_spec = tol_spec.model_copy(
-                        update={"reduction_depth": max(1, len(vals))}
+                        update={"reduction_depth": active_sample_depth}
                     )
                     rep = evaluate_condition_scaled_error_bound(
                         cand_v,
@@ -895,6 +910,15 @@ def _check_lachesis_contracts_in_payload(
             )
             if not ptx_rep.passed:
                 reasons.extend(f.message for f in ptx_rep.findings)
+            if not ptx_rep.kernels_audited and not any(
+                "[Evolith-PTX-13]" in f.message or "[Evolith-PTX-09]" in f.message
+                for f in ptx_rep.findings
+            ):
+                reasons.append(
+                    "[Evolith-PTX-09] `ptx_source` contains zero `.entry` kernel entrypoints "
+                    "| comment-only (`// no kernel`) or header-only PTX cannot certify kernel safety "
+                    "| Fix: attach compiled `.ptx` containing at least one `.entry` kernel."
+                )
             has_global_writes = any(
                 bool(roots) for roots in ptx_rep.global_write_roots.values()
             )
@@ -961,7 +985,19 @@ def _check_lachesis_contracts_in_payload(
                             raise ValueError("`spec_tol` must be an object")
                         spec_tol = TensorLeanToleranceSpec.model_validate(item["spec_tol"])
                     label = str(item.get("label") or f"condition_scaled[{idx}]")
-                    sample_vec_depth = max(1, len(vals))
+                    if len(vals) > max_reduction_depth:
+                        reasons.append(
+                            f"[Evolith-TL-04] `{label}` vector length `len(values)={len(vals)}` exceeds "
+                            f"trusted `max_reduction_depth={max_reduction_depth}` "
+                            "| zero-padding or oversized vectors cannot bypass `max_reduction_depth` to widen Higham `gamma_k` bounds (`AGENTS.md`) "
+                            f"| Fix: keep `len(values) <= {max_reduction_depth}` without phantom zero-padding."
+                        )
+                        continue
+                    acc_dt_cs = spec_tol.accumulate_dtype if spec_tol is not None else "fp32"
+                    acc_u_cs = {"fp32": 2.0**-24, "fp16": 2.0**-11, "bf16": 2.0**-8}[acc_dt_cs]
+                    sample_vec_depth = effective_higham_summand_count(
+                        weights, vals, unit_roundoff=acc_u_cs
+                    )
                     declared_item_depths: list[int] = []
                     if item.get("reduction_depth") is not None:
                         d_top = _strict_int(item["reduction_depth"], "reduction_depth")
@@ -1782,6 +1818,12 @@ def build_gate_contract(task: ZStepRSITask) -> tuple[dict[str, object], str]:
         "max_changed_lines": task.max_changed_lines,
         "precision_track": task.precision_track.value,
         "max_cross_mode_logit_drift": task.max_cross_mode_logit_drift,
+        "allowed_output_params": (
+            sorted(set(task.allowed_output_params))
+            if task.allowed_output_params is not None
+            else None
+        ),
+        "max_reduction_depth": task.max_reduction_depth,
         "secondary_benchmark_profiles": list(task.secondary_benchmark_profiles),
         "lossy_quality_gate": (
             task.lossy_quality_gate.model_dump() if task.lossy_quality_gate is not None else None
@@ -1893,7 +1935,7 @@ def validate_monotonic_gate_contract(
                 violations.append(f"gate relaxed `{key}` from {prev_v} to {next_v}")
 
     # Optional hard ceilings (once set, cannot be removed or raised)
-    for key in ("max_vram_used_mib", "max_p99_itl_ms", "max_ttft_ms"):
+    for key in ("max_vram_used_mib", "max_p99_itl_ms", "max_ttft_ms", "max_reduction_depth"):
         prev_raw = previous_contract.get(key)
         next_raw = next_contract.get(key)
         if prev_raw is not None:
@@ -1901,6 +1943,30 @@ def validate_monotonic_gate_contract(
                 violations.append(f"gate removed hard ceiling `{key}` (was {prev_raw})")
             elif _contract_float(next_raw, key=key) > _contract_float(prev_raw, key=key):
                 violations.append(f"gate relaxed hard ceiling `{key}` from {prev_raw} to {next_raw}")
+
+    prev_out_params = previous_contract.get("allowed_output_params")
+    next_out_params = next_contract.get("allowed_output_params")
+    if prev_out_params is not None:
+        if not isinstance(prev_out_params, (list, tuple)):
+            raise TypeError(
+                f"Gate contract field `allowed_output_params` must be list/tuple, got {type(prev_out_params).__name__}"
+            )
+        prev_out_set = {str(p).strip() for p in prev_out_params}
+        if next_out_params is None:
+            violations.append(
+                f"gate removed `allowed_output_params` write-confinement whitelist (was {sorted(prev_out_set)})"
+            )
+        elif not isinstance(next_out_params, (list, tuple)):
+            raise TypeError(
+                f"Gate contract field `allowed_output_params` must be list/tuple, got {type(next_out_params).__name__}"
+            )
+        else:
+            next_out_set = {str(p).strip() for p in next_out_params}
+            widened_out = sorted(next_out_set - prev_out_set)
+            if widened_out:
+                violations.append(
+                    f"gate widened `allowed_output_params` with {widened_out} (was {sorted(prev_out_set)})"
+                )
 
     prev_track = str(previous_contract.get("precision_track") or "").strip().lower()
     next_track = str(next_contract.get("precision_track") or "").strip().lower()

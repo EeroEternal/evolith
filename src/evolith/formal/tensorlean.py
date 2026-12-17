@@ -267,6 +267,49 @@ def emit_tensorlean_spec_module(
     return "\n".join(lines)
 
 
+def effective_higham_summand_count(
+    weights: Sequence[float],
+    values: Sequence[float],
+    *,
+    unit_roundoff: float = 2.0**-24,
+) -> int:
+    """Count effective floating-point reduction steps, excluding zero and sub-ULP dust padding.
+
+    Zero products (`w_j * v_j == 0`) add `+ 0.0` with zero rounding error, and dust terms smaller
+    than `0.5 * u_acc * max_i |w_i * v_i|` can cross an accumulator half-ULP boundary at most
+    `ceil(sum_dust / (0.5 * u_acc * max_prod))` times across any summation tree.
+    """
+    prods: list[float] = []
+    for w_el, v_el in zip(weights, values, strict=True):
+        if not (isinstance(w_el, (int, float)) and isinstance(v_el, (int, float))):
+            return max(1, len(values))
+        fw, fv = float(w_el), float(v_el)
+        if not (math.isfinite(fw) and math.isfinite(fv)):
+            return max(1, len(values))
+        p = abs(fw * fv)
+        if not math.isfinite(p):
+            return max(1, len(values))
+        if p > 0.0:
+            prods.append(p)
+    if not prods:
+        return 1
+    max_p = max(prods)
+    half_ulp = 0.5 * unit_roundoff * max_p
+    if half_ulp <= 0.0 or not math.isfinite(half_ulp):
+        return len(prods)
+    sig_count = 0
+    dust_count = 0
+    dust_sum = 0.0
+    for p in prods:
+        if p >= half_ulp:
+            sig_count += 1
+        else:
+            dust_count += 1
+            dust_sum += p
+    dust_steps = min(dust_count, math.ceil(dust_sum / half_ulp)) if dust_sum > 0.0 else 0
+    return max(1, sig_count + dust_steps)
+
+
 def higham_gamma(reduction_depth: int, unit_roundoff: float) -> float:
     """Compute Higham §3.1 `gamma_k = (k * u) / (1 - k * u)` worst-case FP roundoff factor."""
     ku = float(reduction_depth) * unit_roundoff
@@ -570,9 +613,12 @@ def evaluate_condition_scaled_error_bound(
         eff_out = spec_tol.output_dtype or spec_tol.dtype
         u_out = _UNIT_ROUNDOFF[eff_out]
         u_acc = _UNIT_ROUNDOFF[spec_tol.accumulate_dtype]
-        eff_eps = 3.0 * u_out + higham_gamma(max(len(values), spec_tol.reduction_depth), u_acc)
+        eff_steps = effective_higham_summand_count(weights, values, unit_roundoff=u_acc)
+        eff_eps = 3.0 * u_out + higham_gamma(max(eff_steps, spec_tol.reduction_depth), u_acc)
     else:
-        eff_eps = 3.0 * _UNIT_ROUNDOFF["fp16"] + higham_gamma(max(1, len(values)), _UNIT_ROUNDOFF["fp32"])
+        u_acc_def = _UNIT_ROUNDOFF["fp32"]
+        eff_steps = effective_higham_summand_count(weights, values, unit_roundoff=u_acc_def)
+        eff_eps = 3.0 * _UNIT_ROUNDOFF["fp16"] + higham_gamma(eff_steps, u_acc_def)
 
     eff_delta = float(delta_max_val)
     eff_floor = float(subnormal_floor)
