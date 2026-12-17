@@ -1251,8 +1251,6 @@ def _is_barrier_or_sync_opcode(opcode: str) -> bool:
             "bar.warp.sync",
             "barrier.sync",
             "barrier.cta.sync",
-            "mbarrier.test_wait",
-            "mbarrier.try_wait",
             "fence.proxy.async",
         )
     )
@@ -1416,6 +1414,7 @@ def _audit_cfg_may_reach_sync_and_pdl(
     kernel: _PtxKernel,
     *,
     check_before_thread_sync_fence: bool,
+    confirmed_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
 ) -> list[PtxSafetyFinding]:
     """Propagate pending async/TMEM/PDL hazards across all CFG paths (catching branch/loop fence bypasses)."""
     stmts = kernel.stmts
@@ -1519,15 +1518,6 @@ def _audit_cfg_may_reach_sync_and_pdl(
 
         if _is_barrier_or_sync_opcode(op):
             out.st_bulk = _filter_killed_by_fence(out.st_bulk, st, stmts)
-            if op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
-                out.cp_async = {
-                    (c_idx, gf)
-                    for c_idx, gf in out.cp_async
-                    if not (
-                        stmts[c_idx].opcode.startswith("cp.async.bulk")
-                        and (st.predicate is None or st.predicate == stmts[c_idx].predicate)
-                    )
-                }
 
         is_cond_bra = op.startswith("bra") and st.predicate is not None and bool(st.operands)
         bra_target = (
@@ -1540,6 +1530,15 @@ def _audit_cfg_may_reach_sync_and_pdl(
             if is_cond_bra and bra_target != (i + 1):
                 edge_fact = _branch_edge_fact(st, is_taken=(nxt == bra_target))
             edge_out = out.project_for_edge(edge_fact) if edge_fact is not None else out
+            if confirmed_wait_edges and (i, nxt) in confirmed_wait_edges:
+                if edge_out is out:
+                    edge_out = out.copy()
+                edge_out.st_bulk = set()
+                edge_out.cp_async = {
+                    (c_idx, gf)
+                    for c_idx, gf in edge_out.cp_async
+                    if not stmts[c_idx].opcode.startswith("cp.async.bulk")
+                }
             nxt_state = in_states[nxt]
             if nxt_state is None:
                 in_states[nxt] = edge_out.copy()
@@ -1890,12 +1889,129 @@ def _extract_first_bracket_operand(operands: tuple[str, ...]) -> str | None:
     return None
 
 
+def _compute_confirmed_mbar_wait_edges(
+    kernel: _PtxKernel,
+    *,
+    defs_all: dict[str, list[_PtxStmt]],
+    branch_leader_guards: dict[int, _PredOrigin],
+) -> tuple[
+    dict[tuple[int, int], set[tuple[str, int]]],
+    dict[tuple[int, int], set[tuple[str, int]]],
+]:
+    """Identify CFG edges `(u -> v)` dominated by an acquiring `mbarrier.{try_wait,test_wait}` proven `True`.
+
+    Neither `bar.sync` nor an unchecked/one-shot `mbarrier.{try_wait,test_wait}` whose `waitComplete`
+    predicate is ignored (or whose `.relaxed` qualifier omits `.acquire` ordering) establishes phase
+    completion (`Lachesis` `E-reacquire` / `D-Q1`). An edge `(u -> v)` is certified for normalized
+    mbarrier address `norm` iff:
+      1. Statement `w_idx` is an unpredicated, non-`.relaxed` `mbarrier.{try_wait,test_wait}` on `norm`
+         writing predicate `p_wait`.
+      2. No incoming label or control transfer can enter `(w_idx, u]` without executing `w_idx`, and
+         `p_wait` (or its `mov.pred` / `not.pred` alias) is not overwritten before conditional branch `u`.
+      3. Branch `u` (`@[!]b_reg bra L_TARGET`, with `t_idx != u + 1`) enters `v` exclusively when
+         `p_wait == True` (`(u, t_idx)` for positive `@p_wait bra`, `(u, u + 1)` for negated `@!p_wait bra`).
+    """
+    stmts = kernel.stmts
+    n = len(stmts)
+    all_lane_edges: dict[tuple[int, int], set[tuple[str, int]]] = {}
+    any_lane_edges: dict[tuple[int, int], set[tuple[str, int]]] = {}
+    if n == 0:
+        return all_lane_edges, any_lane_edges
+
+    label_positions = set(kernel.labels.values()) | set(kernel.scoped_labels.values())
+    for w_idx, w in enumerate(stmts):
+        op = w.opcode
+        if not op.startswith(("mbarrier.try_wait", "mbarrier.test_wait")):
+            continue
+        if ".relaxed" in op or w.predicate is not None or not w.operands:
+            continue
+        p_wait = w.operands[0].strip()
+        if not _is_register_ident(p_wait):
+            continue
+        br_op = _extract_first_bracket_operand(w.operands)
+        norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+        if norm is None:
+            continue
+        is_all_lane = (
+            _inline_leader_guard_origin(w.predicate, defs_all) is None
+            and w_idx not in branch_leader_guards
+        )
+
+        pos_preds: set[str] = {p_wait}
+        neg_preds: set[str] = set()
+        for k in range(w_idx + 1, min(n, w_idx + 32)):
+            if k in label_positions:
+                break
+            st_k = stmts[k]
+            op_k = st_k.opcode
+            if op_k.startswith(("mbarrier.inval", "mbarrier.init")):
+                break
+            if op_k.startswith("bra") and st_k.operands:
+                if st_k.predicate is None:
+                    break
+                t_idx = _resolve_label_for_stmt(kernel, st_k, st_k.operands[-1].strip())
+                negated, b_reg = _parse_predicate_token(st_k.predicate)
+                if b_reg is not None and (b_reg in pos_preds or b_reg in neg_preds):
+                    taken_when_complete = (not negated and b_reg in pos_preds) or (
+                        negated and b_reg in neg_preds
+                    )
+                    if taken_when_complete:
+                        if t_idx is not None and 0 <= t_idx < n and t_idx != (k + 1):
+                            any_lane_edges.setdefault((k, t_idx), set()).add(norm)
+                            if is_all_lane:
+                                all_lane_edges.setdefault((k, t_idx), set()).add(norm)
+                    else:
+                        if (k + 1) < n and t_idx != (k + 1):
+                            any_lane_edges.setdefault((k, k + 1), set()).add(norm)
+                            if is_all_lane:
+                                all_lane_edges.setdefault((k, k + 1), set()).add(norm)
+                    break
+                continue
+            if op_k.startswith(("ret", "exit", "trap", "brx.")):
+                if st_k.predicate is None:
+                    break
+                continue
+
+            if st_k.predicate is None and op_k in {"mov.pred", "not.pred"} and len(st_k.operands) >= 2:
+                dst_p = st_k.operands[0].strip()
+                src_p = st_k.operands[1].strip()
+                src_is_pos = src_p in pos_preds
+                src_is_neg = src_p in neg_preds
+                pos_preds.discard(dst_p)
+                neg_preds.discard(dst_p)
+                if op_k == "mov.pred":
+                    if src_is_pos:
+                        pos_preds.add(dst_p)
+                    elif src_is_neg:
+                        neg_preds.add(dst_p)
+                else:
+                    if src_is_pos:
+                        neg_preds.add(dst_p)
+                    elif src_is_neg:
+                        pos_preds.add(dst_p)
+                if not pos_preds and not neg_preds:
+                    break
+                continue
+
+            defined = _stmt_defined_regs(st_k)
+            if defined:
+                for d in defined:
+                    pos_preds.discard(d)
+                    neg_preds.discard(d)
+                if not pos_preds and not neg_preds:
+                    break
+
+    return all_lane_edges, any_lane_edges
+
+
 def _audit_tma_ring_reacquire_and_piecewise_tx(
     kernel: _PtxKernel,
     *,
     defs_all: dict[str, list[_PtxStmt]],
     succs: tuple[tuple[int, ...], ...],
     branch_leader_guards: dict[int, _PredOrigin],
+    all_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
+    any_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
 ) -> list[PtxSafetyFinding]:
     """Audit `[Evolith-PTX-11]` cyclic TMA ring `FULL` re-acquire (`E-reacquire`) & piecewise `expect_tx` (`D-TXP`)."""
     stmts = kernel.stmts
@@ -1905,29 +2021,32 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
     findings: list[PtxSafetyFinding] = []
     reported_keys: set[tuple[str, int]] = set()
 
-    # Precompute normalized mbarrier addresses for wait/init/expect_tx/complete_tx sites:
-    wait_or_init_addrs: dict[int, tuple[str, int]] = {}
-    all_lane_wait_or_init_addrs: dict[int, tuple[str, int]] = {}
-    whole_cta_barriers: set[int] = set()
+    if all_lane_wait_edges is None or any_lane_wait_edges is None:
+        all_lane_wait_edges, any_lane_wait_edges = _compute_confirmed_mbar_wait_edges(
+            kernel,
+            defs_all=defs_all,
+            branch_leader_guards=branch_leader_guards,
+        )
+
+    # Precompute normalized mbarrier addresses for init/expect_tx/complete_tx sites
+    # (`bar.sync` does NOT wait on TMA `complete_tx`, and unconfirmed `try_wait` is excluded):
+    init_addrs: dict[int, tuple[str, int]] = {}
+    all_lane_init_addrs: dict[int, tuple[str, int]] = {}
     complete_tx_copies: list[tuple[int, tuple[str, int]]] = []
     expect_tx_sites: dict[int, tuple[str, int]] = {}
 
     for i, st in enumerate(stmts):
         op = st.opcode
-        if op.startswith(("bar.sync", "barrier.sync", "barrier.cta.sync")) and st.predicate is None:
-            if len(st.operands) <= 1:
-                whole_cta_barriers.add(i)
-        if op.startswith(("mbarrier.try_wait", "mbarrier.test_wait", "mbarrier.init")):
+        if op.startswith("mbarrier.init"):
             br_op = _extract_first_bracket_operand(st.operands)
             norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
-            if norm is not None:
-                if st.predicate is None:
-                    wait_or_init_addrs[i] = norm
-                    if (
-                        _inline_leader_guard_origin(st.predicate, defs_all) is None
-                        and i not in branch_leader_guards
-                    ):
-                        all_lane_wait_or_init_addrs[i] = norm
+            if norm is not None and st.predicate is None:
+                init_addrs[i] = norm
+                if (
+                    _inline_leader_guard_origin(st.predicate, defs_all) is None
+                    and i not in branch_leader_guards
+                ):
+                    all_lane_init_addrs[i] = norm
         if op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in op:
             mbar_op = _extract_last_bracket_operand(st.operands)
             norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
@@ -1940,12 +2059,14 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
                 expect_tx_sites[i] = norm
 
     # 11a. `E-reacquire`: a cyclic `cp.async.bulk...mbarrier::complete_tx` reaching itself across loop
-    # iterations without an intervening all-lane `mbarrier.{try_wait,test_wait}` on that SAME `FULL` barrier:
+    # iterations without traversing a confirmed-True all-lane acquiring wait edge on that SAME `FULL` barrier:
     for c_idx, full_addr in complete_tx_copies:
         c_stmt = stmts[c_idx]
         seen: set[int] = set()
         q: deque[int] = deque()
         for nxt in succs[c_idx]:
+            if full_addr in all_lane_wait_edges.get((c_idx, nxt), ()):
+                continue
             seen.add(nxt)
             q.append(nxt)
         reaches_self_unreacquired = False
@@ -1954,9 +2075,11 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
             if cur == c_idx:
                 reaches_self_unreacquired = True
                 break
-            if cur in whole_cta_barriers or all_lane_wait_or_init_addrs.get(cur) == full_addr:
+            if all_lane_init_addrs.get(cur) == full_addr:
                 continue
             for nxt in succs[cur]:
+                if full_addr in all_lane_wait_edges.get((cur, nxt), ()):
+                    continue
                 if nxt not in seen:
                     seen.add(nxt)
                     q.append(nxt)
@@ -1976,24 +2099,20 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
                         instruction=c_stmt.raw,
                         witness=(
                             f"cyclic TMA refill `{c_stmt.raw}` (line {c_stmt.lineno}) re-enters along a loop "
-                            f"path without an all-lane acquiring `mbarrier.try_wait` on FULL barrier `[{addr_disp}]`"
+                            f"path without a branch-confirmed all-lane acquiring `mbarrier.try_wait` on FULL barrier `[{addr_disp}]`"
                         ),
                         message=(
                             f"[Evolith-PTX-11] `{kernel.name}`:{c_stmt.lineno}: cyclic TMA bulk copy "
-                            f"`{c_stmt.opcode}` refills stage without re-acquiring FULL mbarrier `[{addr_disp}]` across all warp lanes "
-                            "| `tcgen05.commit` on EMPTY orders only the MMA's operand read, NOT the previous TMA fill's write completion — causing an unordered weak write-write race on refill (Lachesis E-reacquire) "
-                            "| Fix: insert an all-lane acquiring parity wait loop on `[FULL]` OUTSIDE `elect.sync` before the EMPTY wait (+0.07% cost vs +5.38% inside `elect.sync`)."
+                            f"`{c_stmt.opcode}` refills stage without a confirmed all-lane acquiring wait on FULL mbarrier `[{addr_disp}]` "
+                            "| `tcgen05.commit` on EMPTY, `bar.sync`, and unconfirmed one-shot `try_wait` do NOT order the previous TMA fill's write completion — causing an unordered weak write-write race on refill (Lachesis E-reacquire / D-Q1) "
+                            "| Fix: insert a retry-confirmed all-lane acquiring parity wait loop (`@!%p bra WAIT` or `@%p bra DONE; bra WAIT`) on `[FULL]` OUTSIDE `elect.sync` before the EMPTY wait."
                         ),
                     )
                 )
 
     # 11b. `D-TXP` / `T1318`: splitting a single mbarrier phase across multiple `expect_tx` + `cp.async.bulk`
-    # waves (`cp.async.bulk [M]` -> `mbarrier.[arrive.]expect_tx [M]` -> `cp.async.bulk [M]` without waiting on `[M]`):
+    # waves (`cp.async.bulk [M]` -> `mbarrier.[arrive.]expect_tx [M]` -> `cp.async.bulk [M]` without a confirmed wait on `[M]`):
     if complete_tx_copies and expect_tx_sites:
-        # Per-node pair `(inflight_copy_addrs, split_expect_addrs)` where:
-        # - `inflight_copy_addrs`: `(mbar_addr, first_copy_idx)` with an unawaited `cp.async.bulk...complete_tx`;
-        # - `split_expect_addrs`: `(mbar_addr, split_exp_idx, first_copy_idx)` where `expect_tx` ran on `mbar_addr`
-        #   while `first_copy_idx` was still unawaited on `mbar_addr` (immune to decoy waits on unrelated barriers!).
         in_tx: list[
             tuple[
                 set[tuple[tuple[str, int], int]],
@@ -2013,11 +2132,8 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
                 continue
             out_cp = set(cur_pair[0])
             out_sp = set(cur_pair[1])
-            if i in whole_cta_barriers:
-                out_cp.clear()
-                out_sp.clear()
-            elif i in wait_or_init_addrs:
-                w_addr = wait_or_init_addrs[i]
+            if i in init_addrs:
+                w_addr = init_addrs[i]
                 out_cp = {item for item in out_cp if item[0] != w_addr}
                 out_sp = {item for item in out_sp if item[0] != w_addr}
             if i in expect_tx_sites:
@@ -2028,15 +2144,26 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
             if i in copy_map:
                 out_cp.add((copy_map[i], i))
             for nxt in succs[i]:
+                waited_addrs = any_lane_wait_edges.get((i, nxt), ())
+                edge_cp = (
+                    {item for item in out_cp if item[0] not in waited_addrs}
+                    if waited_addrs
+                    else out_cp
+                )
+                edge_sp = (
+                    {item for item in out_sp if item[0] not in waited_addrs}
+                    if waited_addrs
+                    else out_sp
+                )
                 nxt_pair = in_tx[nxt]
                 if nxt_pair is None:
-                    in_tx[nxt] = (set(out_cp), set(out_sp))
+                    in_tx[nxt] = (set(edge_cp), set(edge_sp))
                     wl.append(nxt)
                     in_q.add(nxt)
                 else:
                     b0, b1 = len(nxt_pair[0]), len(nxt_pair[1])
-                    nxt_pair[0].update(out_cp)
-                    nxt_pair[1].update(out_sp)
+                    nxt_pair[0].update(edge_cp)
+                    nxt_pair[1].update(edge_sp)
                     if (len(nxt_pair[0]) != b0 or len(nxt_pair[1]) != b1) and nxt not in in_q:
                         wl.append(nxt)
                         in_q.add(nxt)
@@ -2110,69 +2237,155 @@ def _is_compile_time_const_operand(
     return True
 
 
-def _is_pure_integer_offset_reg(
-    reg: str,
+_SPECIAL_INDEX_REG_PREFIXES: tuple[str, ...] = (
+    "%tid.",
+    "%ntid.",
+    "%ctaid.",
+    "%nctaid.",
+    "%laneid",
+    "%warpid",
+    "%nwarpid",
+    "%smid",
+    "%nsmid",
+    "%gridid",
+    "%lanemask_",
+    "%clock",
+    "%globaltimer",
+    "%clusterid.",
+    "%nclusterid.",
+    "%cluster_ctaid.",
+    "%cluster_nctaid.",
+    "%cluster_ctarank",
+    "%cluster_nctarank",
+    "%aggr_smem_size",
+    "%dynamic_smem_size",
+    "%total_smem_size",
+)
+
+_PURE_VALUE_ARITH_PREFIXES: tuple[str, ...] = (
+    "mov.",
+    "cvt.",
+    "add.",
+    "sub.",
+    "mul.",
+    "mad.",
+    "fma.",
+    "sad.",
+    "shl.",
+    "shr.",
+    "shf.",
+    "and.",
+    "or.",
+    "xor.",
+    "not.",
+    "cnot.",
+    "neg.",
+    "abs.",
+    "min.",
+    "max.",
+    "rem.",
+    "div.",
+    "selp.",
+    "slct.",
+    "setp.",
+    "set.",
+    "bfe.",
+    "bfi.",
+    "clz.",
+    "popc.",
+    "brev.",
+    "bfind.",
+    "fns.",
+    "prmt.",
+    "shfl.",
+    "vote.",
+    "redux.",
+    "elect.sync",
+    "rcp.",
+    "sqrt.",
+    "rsqrt.",
+    "lg2.",
+    "ex2.",
+    "tanh.",
+)
+
+
+def _is_narrow_scalar_param_load(opcode: str) -> bool:
+    """Return True iff `opcode` is `ld.param.*` loading `< 64-bit` scalar/vector elements (e.g. `.u32`, `.v2.b8`)."""
+    if not opcode.startswith("ld.param."):
+        return False
+    return "64" not in opcode and "128" not in opcode
+
+
+def _compute_pointer_tainted_regs(
+    stmts: tuple[_PtxStmt, ...],
     defs_all: dict[str, list[_PtxStmt]],
-    kernel_params: frozenset[str] = frozenset(),
-    visited: set[str] | None = None,
-) -> bool:
-    """Return True when `reg` is produced solely by integer index/stride arithmetic (not a 64-bit pointer)."""
-    if reg in kernel_params:
-        return False
-    vis = set() if visited is None else visited
-    if reg in vis:
-        return False
-    defs = defs_all.get(reg)
-    if not defs:
-        return reg.startswith(("%tid.", "%ntid.", "%ctaid.", "%nctaid.", "%laneid", "%warpid"))
-    next_vis = vis | {reg}
-    for st in defs:
-        op = st.opcode
-        if op.startswith(
-            (
-                "mul.",
-                "shl.",
-                "shr.",
-                "and.",
-                "or.",
-                "xor.",
-                "rem.",
-                "div.",
-                "cvt.s64.s32",
-                "cvt.u64.u32",
-                "cvt.s64.u32",
-                "cvt.u64.s32",
-                "cvt.s64.s16",
-                "cvt.u64.u16",
-                "ld.param.u32",
-                "ld.param.s32",
-                "ld.param.b32",
-                "ld.param.u16",
-                "ld.param.s16",
-                "ld.param.u8",
-                "ld.param.s8",
-            )
-        ):
+    kernel_params: frozenset[str],
+) -> frozenset[str]:
+    """Compute the forward least-fixpoint set of registers that may carry 64-bit pointer/address provenance.
+
+    Registers outside this set depend strictly on `< 64-bit` scalar `.param` values, special thread/CTA
+    indices (`%tid`, `%ctaid`, ...), and compile-time literals — handling cyclic loop induction variables
+    (`add.s32 %r_i, %r_i, %r_step`) without false positives while conservatively tainting EVERY register
+    (including 32-bit unpack halves, predicates, shifts, products, and `mad.lo.u64` multipliers) that has
+    any data or predicate dependence on a 64-bit `.param`, memory load, symbol, or address conversion.
+    """
+    tainted: set[str] = set()
+    stmt_defined: list[tuple[str, ...]] = [_stmt_defined_regs(st) for st in stmts]
+    stmt_sources: list[tuple[bool, tuple[str, ...]]] = []
+    for st, dsts in zip(stmts, stmt_defined, strict=True):
+        if not dsts:
+            stmt_sources.append((False, ()))
             continue
-        if op.startswith(("add.", "sub.", "mad.", "mov.", "neg.", "abs.", "min.", "max.", "selp.")) and len(
-            st.operands
-        ) >= 2:
-            src_ops = st.operands[1:3] if op.startswith("selp.") else st.operands[1:]
-            all_int = True
+        op = st.opcode
+        if _is_narrow_scalar_param_load(op) or op.startswith(
+            "clusterlaunchcontrol.query_cancel."
+        ):
+            pred_toks = _extract_ident_tokens(st.predicate) if st.predicate is not None else ()
+            stmt_sources.append((False, pred_toks))
+            continue
+        if not op.startswith(_PURE_VALUE_ARITH_PREFIXES):
+            stmt_sources.append((True, ()))
+            continue
+        dep_toks: list[str] = []
+        if st.predicate is not None:
+            dep_toks.extend(_extract_ident_tokens(st.predicate))
+        src_ops = st.operands if op.startswith("elect.sync") else st.operands[1:]
+        if not op.startswith("elect.sync"):
             for opnd in src_ops:
                 s = opnd.strip()
-                if _INT_LIT_RE.match(s):
+                if _INT_LIT_RE.match(s) or _FLOAT_HEX_LIT_RE.match(s) or _FLOAT_DEC_LIT_RE.match(s):
                     continue
-                sub_toks = _extract_ident_tokens(s)
-                if not sub_toks or not all(
-                    _is_pure_integer_offset_reg(t, defs_all, kernel_params, next_vis) for t in sub_toks
-                ):
-                    all_int = False
+                toks = _extract_ident_tokens(s)
+                if not toks:
+                    stmt_sources.append((True, ()))
                     break
-            if all_int:
+                dep_toks.extend(toks)
+            else:
+                seed_taint = any(
+                    t in kernel_params
+                    or (t not in defs_all and not t.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                    for t in dep_toks
+                )
+                stmt_sources.append((seed_taint, tuple(dep_toks)))
                 continue
-        return False
-    return True
+        else:
+            stmt_sources.append((False, tuple(dep_toks)))
+
+    changed = True
+    while changed:
+        changed = False
+        for dsts, (seed_taint, dep_toks) in zip(stmt_defined, stmt_sources, strict=True):
+            if not dsts:
+                continue
+            if all(d in tainted for d in dsts):
+                continue
+            if seed_taint or any(t in tainted for t in dep_toks):
+                for d in dsts:
+                    if d not in tainted:
+                        tainted.add(d)
+                        changed = True
+    return frozenset(tainted)
 
 
 def _trace_global_pointer_roots(
@@ -2180,9 +2393,10 @@ def _trace_global_pointer_roots(
     *,
     kernel_params: frozenset[str],
     defs_all: dict[str, list[_PtxStmt]],
+    tainted_regs: frozenset[str],
     visited: set[str],
 ) -> set[str]:
-    """Trace all possible `.param`, module-symbol, or unanchored base-pointer roots of 64-bit `reg`."""
+    """Trace all possible `.param`, module-symbol, or unanchored base-pointer roots of `reg`."""
     if reg in visited:
         return set()
     visited.add(reg)
@@ -2214,77 +2428,13 @@ def _trace_global_pointer_roots(
             else:
                 roots.update(
                     _trace_global_pointer_roots(
-                        p_base, kernel_params=kernel_params, defs_all=defs_all, visited=visited
+                        p_base,
+                        kernel_params=kernel_params,
+                        defs_all=defs_all,
+                        tainted_regs=tainted_regs,
+                        visited=visited,
                     )
                 )
-            continue
-
-        if op.startswith(("mov.", "cvta.to.global.", "cvta.global.", "cvt.u64.u64", "cvt.b64.")) and len(st.operands) >= 2:
-            src = st.operands[1].strip()
-            if _INT_LIT_RE.match(src):
-                roots.add(f"const_addr:{src}")
-            else:
-                sub_toks = _extract_ident_tokens(src)
-                if not sub_toks:
-                    roots.add(f"unanchored:{src}")
-                for tok in sub_toks:
-                    if tok in kernel_params:
-                        roots.add(f"param:{tok}")
-                    elif tok in defs_all:
-                        roots.update(
-                            _trace_global_pointer_roots(
-                                tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
-                            )
-                        )
-                    else:
-                        roots.add(f"symbol:{tok}")
-            continue
-
-        if op.startswith(("add.s64", "add.u64", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
-            cand_ops = (st.operands[1],) if op.startswith("sub.") else (st.operands[1], st.operands[2])
-            traced_any = False
-            for opnd in cand_ops:
-                s = opnd.strip()
-                if _INT_LIT_RE.match(s):
-                    continue
-                for tok in _extract_ident_tokens(s):
-                    if _is_pure_integer_offset_reg(tok, defs_all, kernel_params):
-                        continue
-                    traced_any = True
-                    roots.update(
-                        _trace_global_pointer_roots(
-                            tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
-                        )
-                    )
-            if not traced_any:
-                roots.add(f"unanchored:{reg}")
-            continue
-
-        if op.startswith(("mad.lo.s64", "mad.lo.u64", "mad.wide.")) and len(st.operands) >= 4:
-            addend = st.operands[3].strip()
-            if _INT_LIT_RE.match(addend):
-                roots.add(f"const_addr:{addend}")
-            else:
-                for tok in _extract_ident_tokens(addend):
-                    roots.update(
-                        _trace_global_pointer_roots(
-                            tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
-                        )
-                    )
-            continue
-
-        if op.startswith("selp.") and len(st.operands) >= 4:
-            for opnd in (st.operands[1], st.operands[2]):
-                s = opnd.strip()
-                if _INT_LIT_RE.match(s):
-                    roots.add(f"const_addr:{s}")
-                else:
-                    for tok in _extract_ident_tokens(s):
-                        roots.update(
-                            _trace_global_pointer_roots(
-                                tok, kernel_params=kernel_params, defs_all=defs_all, visited=visited
-                            )
-                        )
             continue
 
         if op.startswith(("cvta.shared.", "cvta.local.")):
@@ -2293,6 +2443,92 @@ def _trace_global_pointer_roots(
 
         if op.startswith("ld."):
             roots.add(f"indirect_load:{op}")
+            continue
+
+        if (
+            op.startswith(
+                (
+                    "mov.",
+                    "cvta.to.global.",
+                    "cvta.global.",
+                    "cvt.",
+                    "add.",
+                    "sub.",
+                    "mul.",
+                    "mad.",
+                    "shl.",
+                    "shr.",
+                    "shf.",
+                    "and.",
+                    "or.",
+                    "xor.",
+                    "not.",
+                    "neg.",
+                    "min.",
+                    "max.",
+                    "selp.",
+                    "slct.",
+                    "bfi.",
+                    "bfe.",
+                    "prmt.",
+                )
+            )
+            and len(st.operands) >= 2
+        ):
+            src_operands = st.operands[1:3] if op.startswith("selp.") else st.operands[1:]
+            if op.startswith("sub.") and len(st.operands) >= 3:
+                rhs_s = st.operands[2].strip()
+                if not _INT_LIT_RE.match(rhs_s):
+                    rhs_toks = _extract_ident_tokens(rhs_s)
+                    if any(
+                        t in tainted_regs
+                        or t in kernel_params
+                        or (t not in defs_all and not t.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                        for t in rhs_toks
+                    ):
+                        roots.add("non_affine_ptr_sub")
+            if op.startswith(("mul.", "and.")) and len(st.operands) >= 3:
+                if any(_parse_int_lit(o) == 0 for o in st.operands[1:3]):
+                    roots.add("const_addr:0")
+
+            traced_any = False
+            saw_const_lit = False
+            for opnd in src_operands:
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s):
+                    saw_const_lit = True
+                    continue
+                sub_toks = _extract_ident_tokens(s)
+                for tok in sub_toks:
+                    is_pointer_free = (
+                        tok not in tainted_regs
+                        and tok not in kernel_params
+                        and (tok in defs_all or tok.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                    )
+                    if is_pointer_free:
+                        continue
+                    traced_any = True
+                    if tok in kernel_params:
+                        roots.add(f"param:{tok}")
+                    elif tok in defs_all:
+                        roots.update(
+                            _trace_global_pointer_roots(
+                                tok,
+                                kernel_params=kernel_params,
+                                defs_all=defs_all,
+                                tainted_regs=tainted_regs,
+                                visited=visited,
+                            )
+                        )
+                    else:
+                        roots.add(f"symbol:{tok}")
+            if not traced_any:
+                if saw_const_lit and op.startswith(
+                    ("mov.", "cvta.to.global.", "cvta.global.", "selp.")
+                ):
+                    roots.add(f"const_addr:{src_operands[0].strip()}")
+                else:
+                    roots.add(f"unanchored:{reg}")
             continue
 
         roots.add(f"unanchored_op:{op}")
@@ -2360,6 +2596,7 @@ def _audit_kernel_write_confinement_and_non_vacuity(
 
     # 2. `[Evolith-PTX-13]` Static global write-set confinement (`confined`):
     kernel_param_set = frozenset(kernel.params)
+    tainted_regs = _compute_pointer_tainted_regs(stmts, defs_all, kernel_param_set)
     all_kernel_roots: set[str] = set()
     for st in stmts:
         op = st.opcode
@@ -2368,7 +2605,10 @@ def _audit_kernel_write_confinement_and_non_vacuity(
         )
         is_global_or_generic_store = (
             (op.startswith(("st.", "red.", "atom.")) and not is_explicit_non_global)
-            or (op.startswith("cp.async.bulk") and ".global.shared" in op)
+            or (
+                op.startswith(("cp.async.bulk", "cp.reduce.async.bulk"))
+                and ".global.shared" in op
+            )
         )
         if not is_global_or_generic_store:
             continue
@@ -2378,20 +2618,36 @@ def _audit_kernel_write_confinement_and_non_vacuity(
         m_br = _BRACKET_EXPR_RE.search(dst_br)
         if m_br is None:
             continue
-        addr_head = re.split(r"[+\-,{]", m_br.group(1).strip(), maxsplit=1)[0].strip()
-        if addr_head in kernel_param_set:
-            stmt_roots = {f"param:{addr_head}"}
-        elif addr_head in defs_all:
-            stmt_roots = _trace_global_pointer_roots(
-                addr_head,
-                kernel_params=kernel_param_set,
-                defs_all=defs_all,
-                visited=set(),
-            )
-            if not stmt_roots:
-                stmt_roots = {f"unanchored:{addr_head}"}
+        base_part = m_br.group(1).split("{", 1)[0].strip()
+        addr_tokens = _extract_ident_tokens(base_part)
+        if not addr_tokens:
+            stmt_roots = {f"const_addr:{base_part}"}
         else:
-            stmt_roots = {f"symbol:{addr_head}"}
+            stmt_roots = set()
+            for tok in addr_tokens:
+                is_pointer_free = (
+                    len(addr_tokens) > 1
+                    and tok not in tainted_regs
+                    and tok not in kernel_param_set
+                    and (tok in defs_all or tok.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                )
+                if is_pointer_free:
+                    continue
+                if tok in kernel_param_set:
+                    stmt_roots.add(f"param:{tok}")
+                elif tok in defs_all:
+                    traced = _trace_global_pointer_roots(
+                        tok,
+                        kernel_params=kernel_param_set,
+                        defs_all=defs_all,
+                        tainted_regs=tainted_regs,
+                        visited=set(),
+                    )
+                    stmt_roots.update(traced or {f"unanchored:{tok}"})
+                else:
+                    stmt_roots.add(f"symbol:{tok}")
+            if not stmt_roots:
+                stmt_roots = {f"unanchored:{addr_tokens[0]}"}
 
         stmt_roots.discard("non_global_space")
         if not stmt_roots:
@@ -2452,6 +2708,11 @@ def _audit_kernel_sync_discipline(
 
     succs = _build_kernel_cfg(kernel)
     branch_leader_guards = _compute_branch_leader_guards(kernel, defs_all)
+    all_lane_wait_edges, any_lane_wait_edges = _compute_confirmed_mbar_wait_edges(
+        kernel,
+        defs_all=defs_all,
+        branch_leader_guards=branch_leader_guards,
+    )
 
     # 1. Single-lane leader guard verification for `mbarrier.init` (FA-4 #3197):
     for idx, st in enumerate(stmts):
@@ -2494,12 +2755,10 @@ def _audit_kernel_sync_discipline(
                             "bar.sync",
                             "barrier.sync",
                             "barrier.cta",
-                            "mbarrier.try_wait",
-                            "mbarrier.test_wait",
                         )
                     )
                     for s in loop_slice
-                )
+                ) or any(target_idx <= u <= idx for u, _ in all_lane_wait_edges)
                 if (
                     elect_stmt is not None
                     and has_mbar_op
@@ -2532,6 +2791,7 @@ def _audit_kernel_sync_discipline(
         _audit_cfg_may_reach_sync_and_pdl(
             kernel,
             check_before_thread_sync_fence=check_before_thread_sync_fence,
+            confirmed_wait_edges=any_lane_wait_edges,
         )
     )
 
@@ -2754,6 +3014,8 @@ def _audit_kernel_sync_discipline(
             defs_all=defs_all,
             succs=succs,
             branch_leader_guards=branch_leader_guards,
+            all_lane_wait_edges=all_lane_wait_edges,
+            any_lane_wait_edges=any_lane_wait_edges,
         )
     )
 

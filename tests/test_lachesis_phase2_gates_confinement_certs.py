@@ -704,3 +704,549 @@ def test_zstep_gates_triton_reduction_layout_drift_and_lachesis_contracts(
         ],
     )
     assert cli_fail.exit_code == 1
+
+
+def test_adversarial_pr156_witness_certificate_rejects_malformed_and_disabled_actions() -> None:
+    """PR #156 P0-1: non-existent, malformed, or disabled actions must never check as guard counterexamples."""
+    for proto, bad_actions in (
+        ("double_buffer_ring", ("not_an_action",)),
+        ("double_buffer_ring", ("launch(bad)",)),
+        ("double_buffer_ring", ("launch(-1)",)),
+        ("double_buffer_ring", ("launch(01)",)),
+        ("double_buffer_ring", (" launch(0) ",)),
+        ("kv_prefix_spec", ("not_an_action",)),
+        ("kv_prefix_spec", ("launch(bad)",)),
+        ("workbench_2pc", ("not_an_action",)),
+        ("workbench_2pc", ("launch(bad)",)),
+    ):
+        cert_guard = build_protocol_witness_certificate(
+            protocol=proto,
+            claim_kind="not_safe_counterexample",
+            case_name=f"adv_syntax_{proto}",
+            actions=bad_actions,
+            claimed_violated_invariant="STEP_REJECTED_BY_GUARD",
+        )
+        res_guard = verify_protocol_witness_certificate(cert_guard)
+        assert not res_guard.checked, (proto, bad_actions, res_guard)
+        assert res_guard.reason is not None and "[Evolith-Cert-03]" in res_guard.reason
+
+        cert_admit = build_protocol_witness_certificate(
+            protocol=proto,
+            claim_kind="admits_safe_run",
+            case_name=f"adv_admit_{proto}",
+            actions=bad_actions,
+        )
+        assert not verify_protocol_witness_certificate(cert_admit).checked
+
+    # Disabled protocol transitions (out-of-order step index or unmet state precondition)
+    # are NOT safety-guard rejections and must be rejected even under `STEP_REJECTED_BY_GUARD`:
+    for proto, disabled_trace in (
+        ("double_buffer_ring", ("launch(99)",)),
+        ("double_buffer_ring", ("gpu_done(0)",)),
+        ("double_buffer_ring", ("finish(0)",)),
+        ("workbench_2pc", ("commit_and_resume",)),
+        ("kv_prefix_spec", ("cancel_drafted",)),
+    ):
+        cert_disabled = build_protocol_witness_certificate(
+            protocol=proto,
+            claim_kind="not_safe_counterexample",
+            case_name=f"adv_disabled_{proto}",
+            actions=disabled_trace,
+            claimed_violated_invariant="STEP_REJECTED_BY_GUARD",
+        )
+        res_dis = verify_protocol_witness_certificate(cert_disabled)
+        assert not res_dis.checked, (proto, disabled_trace, res_dis)
+        assert res_dis.reason is not None and "[Evolith-Cert-03]" in res_dis.reason
+
+    # Trailing unexecuted actions after a genuine guard rejection must also fail closed:
+    cert_trailing = build_protocol_witness_certificate(
+        protocol="double_buffer_ring",
+        claim_kind="not_safe_counterexample",
+        case_name="adv_trailing_after_guard",
+        handler_config={"num_slots": 2, "max_inflight": 2, "enforce_slot_wait": True},
+        actions=("launch(0)", "launch(1)", "launch(2)", "gpu_done(0)"),
+        claimed_violated_invariant="STEP_REJECTED_BY_GUARD",
+    )
+    assert not verify_protocol_witness_certificate(cert_trailing).checked
+
+    # Genuine safety-guard blocks at the terminal step still check cleanly:
+    for proto, cfg, guarded_trace, specific_claim in (
+        (
+            "double_buffer_ring",
+            {"num_slots": 2, "max_inflight": 2, "enforce_slot_wait": True},
+            ("launch(0)", "launch(1)", "launch(2)"),
+            "GUARD_REJECTED:INV_SLOT_WAR_ISOLATION",
+        ),
+        (
+            "workbench_2pc",
+            {"require_pause_before_swap": True},
+            ("prepare_v2", "execute_swap"),
+            "GUARD_REJECTED:INV_NO_MIXED_EPOCH_EXECUTION",
+        ),
+        (
+            "workbench_2pc",
+            {"require_persist_before_commit": True},
+            ("prepare_v2", "pause_epoch", "execute_swap", "recapture_graphs", "commit_and_resume"),
+            "GUARD_REJECTED:INV_PERSIST_BEFORE_COMMIT",
+        ),
+    ):
+        cert_ok = build_protocol_witness_certificate(
+            protocol=proto,
+            claim_kind="not_safe_counterexample",
+            case_name=f"genuine_guard_{proto}",
+            handler_config=cfg,
+            actions=guarded_trace,
+            claimed_violated_invariant=specific_claim,
+        )
+        chk_ok = verify_protocol_witness_certificate(cert_ok)
+        assert chk_ok.checked, chk_ok.reason
+
+
+def test_adversarial_pr156_lossless_gate_monotonicity_rejects_candidate_self_weakening(
+    tmp_path: Path,
+) -> None:
+    """PR #156 P0-2: candidate JSON cannot disable LOSSLESS batch invariance or loosen tolerances."""
+    bypass_audit = {
+        "split_k_atomic_add": True,
+        "require_batch_invariance": False,
+    }
+    rep = audit_triton_reduction_layout_drift(
+        bypass_audit,
+        precision_track=PrecisionTrack.LOSSLESS,
+    )
+    assert not rep.passed
+    assert any("[Evolith-Drift-01]" in r for r in rep.reasons), rep.reasons
+
+    # Even when `split_k_atomic_add` is False, attempting to disable `require_batch_invariance`
+    # on `LOSSLESS` fails closed as an illegal gate-weakening attempt:
+    rep_flag_only = audit_triton_reduction_layout_drift(
+        {"split_k_atomic_add": False, "require_batch_invariance": False},
+        precision_track=PrecisionTrack.LOSSLESS,
+    )
+    assert not rep_flag_only.passed
+    assert any("[Evolith-Drift-01]" in r for r in rep_flag_only.reasons)
+
+    # Cousin self-weakening attempts on `LOSSLESS` (forged bf16 incumbent accumulator, sub-BF16 output,
+    # or payload `precision_track: calibrated_lossy`):
+    for cousin_audit in (
+        {
+            "incumbent_accumulate_dtype": "bf16",
+            "candidate_accumulate_dtype": "bf16",
+            "samples": [{"candidate_value": 1.0, "values": [0.5, 0.5]}],
+        },
+        {
+            "output_dtype": "nvfp4_e2m1",
+            "samples": [{"candidate_value": 1.0, "values": [0.5, 0.5]}],
+        },
+        {
+            "precision_track": "calibrated_lossy",
+            "samples": [{"candidate_value": 1.0, "values": [0.5, 0.5]}],
+        },
+    ):
+        rep_c = audit_triton_reduction_layout_drift(
+            cousin_audit,
+            precision_track=PrecisionTrack.LOSSLESS,
+        )
+        assert not rep_c.passed, cousin_audit
+        assert any("[Evolith-Drift-01]" in r for r in rep_c.reasons), rep_c.reasons
+
+    # Both `evaluate_hot_prescreen` and `diagnose_parity_report` reject the exact bypass payload:
+    probe_path = tmp_path / "lossless_bypass_probe.json"
+    probe_path.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "geomean_speedup": 1.12,
+                "reduction_layout_audit": bypass_audit,
+            }
+        ),
+        encoding="utf-8",
+    )
+    hot_dec = evaluate_hot_prescreen(probe_path)
+    assert not hot_dec.passed
+    assert any("[Evolith-Drift-01]" in r for r in hot_dec.reasons), hot_dec.reasons
+
+    parity_path = tmp_path / "lossless_bypass_parity.json"
+    parity_path.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+                "reduction_layout_audit": bypass_audit,
+                "condition_scaled_checks": [
+                    {"candidate_value": 1.4, "values": [0.5, 0.5], "eps_rel_mag": 0.5}
+                ],
+                "moe_router_checks": [
+                    {
+                        "logits": [0.0] * 16,
+                        "computed_sigmoids": [0.5] * 16,
+                        "computed_biased_scores": [0.5] * 16,
+                        "selected_expert_ids": [0, 1],
+                        "num_groups": 4,
+                        "topk_groups": 2,
+                        "topk_experts": 2,
+                        "group_top_m": 1,
+                        "tanh_approx_rel_bound": 0.25,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    diag = diagnose_parity_report(parity_path)
+    assert diag["passed"] is False
+    diag_reasons_list = diag["reasons"]
+    assert isinstance(diag_reasons_list, list)
+    reasons = [str(r) for r in diag_reasons_list]
+    assert any("[Evolith-Drift-01]" in r for r in reasons), reasons
+    assert any("[Evolith-TL-04]" in r for r in reasons), reasons
+    assert any("[Evolith-TL-05]" in r for r in reasons), reasons
+
+    # Monotone tightening on authorized `CALIBRATED_LOSSY` track still works:
+    rep_lossy_tightened = audit_triton_reduction_layout_drift(
+        {"split_k_atomic_add": True, "require_batch_invariance": True},
+        precision_track=PrecisionTrack.CALIBRATED_LOSSY,
+    )
+    assert not rep_lossy_tightened.passed
+
+
+def test_adversarial_pr156_ptx_write_confinement_provenance_and_parity_enforcement(
+    tmp_path: Path,
+) -> None:
+    """PR #156 P0-3: PTX write-set confinement tracks all pointer operands and runs in parity diagnosis."""
+    smuggled_snippets = (
+        # Exact review counterexample (`mad.lo.u64` multiplier carries `p_in`, addend is `0`):
+        "mad.lo.u64 %rd5, %rd3, 1, 0;",
+        # Cousin arithmetic/bitwise/unpack pointer-smuggling channels:
+        "mul.lo.u64 %rd5, %rd3, 1;",
+        "shl.b64 %rd5, %rd3, 0;",
+        "or.b64 %rd5, %rd3, 0;",
+        "sub.s64 %rd6, %rd4, %rd3;\n        sub.s64 %rd5, %rd4, %rd6;",
+        "sub.s64 %rd6, %rd4, %rd4;\n        add.s64 %rd5, %rd6, 4096;",
+        "xor.b64 %rd6, %rd4, %rd3;\n        xor.b64 %rd5, %rd6, %rd4;",
+        "mov.b64 {%r1, %r2}, %rd3;\n        mov.b64 %rd5, {%r1, %r2};",
+    )
+    for snippet in smuggled_snippets:
+        ptx = f"""
+        .version 8.8
+        .target sm_120a
+        .address_size 64
+        .visible .entry sneak_write(.param .u64 p_in, .param .u64 p_out)
+        {{
+            .reg .b32 %r<4>;
+            .reg .b64 %rd<8>;
+            .reg .f32 %f<2>;
+            ld.param.u64 %rd1, [p_in];
+            ld.param.u64 %rd2, [p_out];
+            cvta.to.global.u64 %rd3, %rd1;
+            cvta.to.global.u64 %rd4, %rd2;
+            {snippet}
+            mov.f32 %f1, 0f3F800000;
+            st.global.f32 [%rd5], %f1;
+            ret;
+        }}
+        """
+        rep = audit_ptx_safety(ptx, allowed_output_params=("p_out",))
+        assert not rep.passed, snippet
+        assert any(
+            f.rule_id == "Evolith-PTX-13"
+            and f.hazard_kind == PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS
+            for f in rep.findings
+        ), (snippet, rep.findings)
+
+    # `cp.reduce.async.bulk.global.shared` targeting `p_in` must also fail closed:
+    bulk_reduce_in_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+    .visible .entry sneak_bulk_reduce(.param .u64 p_in, .param .u64 p_out)
+    {
+        .reg .pred %p<2>;
+        .reg .b32 %r<4>;
+        .reg .b64 %rd<4>;
+        .shared .align 128 .b8 smem_buf[128];
+        ld.param.u64 %rd1, [p_in];
+        cvta.to.global.u64 %rd2, %rd1;
+        mov.u32 %r2, smem_buf;
+        elect.sync %r1|%p1, -1;
+        @%p1 cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%rd2], [%r2], 128;
+        cp.async.bulk.commit_group;
+        cp.async.bulk.wait_group.read 0;
+        ret;
+    }
+    """
+    rep_br = audit_ptx_safety(bulk_reduce_in_ptx, allowed_output_params=("p_out",))
+    assert not rep_br.passed
+    assert any(f.rule_id == "Evolith-PTX-13" for f in rep_br.findings)
+
+    # Direct & smuggled input overwrites in `parity.json` must fail `diagnose_parity_report`:
+    direct_overwrite_ptx = """
+    .version 8.8
+    .target sm_120a
+    .address_size 64
+    .visible .entry overwrite_input(.param .u64 p_in, .param .u64 p_out)
+    {
+        .reg .b64 %rd<4>;
+        .reg .f32 %f<2>;
+        ld.param.u64 %rd1, [p_in];
+        cvta.to.global.u64 %rd2, %rd1;
+        mov.f32 %f1, 0f00000000;
+        st.global.f32 [%rd2], %f1;
+        ret;
+    }
+    """
+    parity_overwrite = tmp_path / "parity_overwrite.json"
+    parity_overwrite.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+                "ptx_source": direct_overwrite_ptx,
+                "allowed_output_params": ["p_out"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    diag_ow = diagnose_parity_report(parity_overwrite)
+    assert diag_ow["passed"] is False
+    diag_ow_reasons = diag_ow["reasons"]
+    assert isinstance(diag_ow_reasons, list)
+    assert any("[Evolith-PTX-13]" in str(r) for r in diag_ow_reasons)
+
+    # Candidate payload attempting to widen trusted `allowed_output_params=("p_out",)` or omit `ptx_source`:
+    parity_widen = tmp_path / "parity_widen.json"
+    parity_widen.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+                "ptx_source": direct_overwrite_ptx,
+                "allowed_output_params": ["p_out", "p_in"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    diag_widen = diagnose_parity_report(parity_widen, allowed_output_params=("p_out",))
+    assert diag_widen["passed"] is False
+    diag_widen_reasons = diag_widen["reasons"]
+    assert isinstance(diag_widen_reasons, list)
+    assert any("[Evolith-PTX-13]" in str(r) for r in diag_widen_reasons)
+
+    probe_missing_ptx = tmp_path / "probe_missing_ptx.json"
+    probe_missing_ptx.write_text(
+        json.dumps({"passed": True, "geomean_speedup": 1.05, "allowed_output_params": ["p_out"]}),
+        encoding="utf-8",
+    )
+    dec_no_ptx = evaluate_hot_prescreen(probe_missing_ptx)
+    assert not dec_no_ptx.passed
+    assert any("[Evolith-PTX-13]" in r for r in dec_no_ptx.reasons)
+
+
+def test_adversarial_pr156_tma_reacquire_rejects_bar_sync_and_unconfirmed_try_wait() -> None:
+    """PR #156 P1-4: `bar.sync`, ignored-predicate `try_wait`, or `.relaxed` wait must not pass E-reacquire / D-TXP."""
+    for bad_wait_snippet in (
+        # Exact review counterexample A: CTA thread barrier does NOT order async TMA refill:
+        "bar.sync 0;",
+        # Exact review counterexample B: `try_wait` destination predicate completely ignored:
+        "mbarrier.try_wait.parity.shared.b64 %p4, [mbar_full], %r10;",
+        # Cousin C: conditional branch jumping to immediate fallthrough label (`t_idx == u + 1`):
+        "mbarrier.try_wait.parity.shared.b64 %p4, [mbar_full], %r10;\n        @%p4 bra L_FALL;\n    L_FALL:",
+        # Cousin D: one-shot positive branch without retry loop on fallthrough:
+        "mbarrier.try_wait.parity.shared.b64 %p4, [mbar_full], %r10;\n        @%p4 bra L_SKIP;\n        mov.b32 %r11, 0;\n    L_SKIP:",
+        # Cousin E: `.relaxed` wait loop lacks `.acquire` visibility ordering:
+        "{ .reg .pred %rq; RQ_REL: mbarrier.try_wait.parity.relaxed.cta.shared::cta.b64 %rq, [mbar_full], %r10; @!%rq bra RQ_REL; }",
+        # Cousin F: predicated `try_wait` leaves stale `%rq` when guard predicate is false:
+        "{ .reg .pred %rq; RQ_PRED: @%p3 mbarrier.try_wait.parity.shared.b64 %rq, [mbar_full], %r10; @!%rq bra RQ_PRED; }",
+    ):
+        ptx = f"""
+        .version 8.8
+        .target sm_103a
+        .address_size 64
+        .visible .entry tma_ring_unconfirmed_wait(.param .u64 p_tmap, .param .u32 p_iters)
+        {{
+            .reg .pred %p<6>;
+            .reg .b32 %r<14>;
+            .reg .b64 %rd<4>;
+            .shared .align 128 .b8 smem_ring[16384];
+            .shared .align 8 .b64 mbar_full[1];
+            .shared .align 8 .b64 mbar_empty[1];
+
+            cvta.param.u64 %rd1, p_tmap;
+            ld.param.u32 %r8, [p_iters];
+            mov.b32 %r9, 0;
+            mov.b32 %r10, 0;
+            setp.eq.u32 %p3, %r9, 0;
+
+        L_RING:
+            {bad_wait_snippet}
+            {{ .reg .pred P1; LAB_WAIT: mbarrier.try_wait.parity.shared.b64 P1, [mbar_empty], %r10; @P1 bra DONE; bra LAB_WAIT; DONE: }}
+            elect.sync %r1|%p1, -1;
+            @%p1 mbarrier.arrive.expect_tx.shared.b64 %rd2, [mbar_full], 16384;
+            @%p1 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [smem_ring], [%rd1, {{%r2, %r3}}], [mbar_full];
+            bar.warp.sync 0xffffffff;
+            xor.b32 %r10, %r10, 1;
+            add.s32 %r9, %r9, 1;
+            setp.lt.s32 %p2, %r9, %r8;
+            @%p2 bra L_RING;
+            ret;
+        }}
+        """
+        rep = audit_ptx_safety(ptx)
+        assert not rep.passed, bad_wait_snippet
+        assert any(
+            f.rule_id == "Evolith-PTX-11"
+            and f.hazard_kind == PtxHazardKind.TMA_RING_REACQUIRE_OR_PIECEWISE_TX_HAZARD
+            for f in rep.findings
+        ), (bad_wait_snippet, rep.findings)
+
+    # `D-TXP` piecewise `expect_tx` separated only by `bar.sync 0;` or ignored `try_wait` must also fail:
+    for bad_sep in (
+        "bar.sync 0;",
+        "mbarrier.try_wait.parity.shared.b64 %p2, [mbar_a], 0;",
+    ):
+        dtxp_ptx = f"""
+        .version 8.8
+        .target sm_103a
+        .address_size 64
+        .visible .entry tma_piecewise_unconfirmed(.param .u64 p_tmap)
+        {{
+            .reg .pred %p<4>;
+            .reg .b32 %r<8>;
+            .reg .b64 %rd<4>;
+            .shared .align 128 .b8 smem_a[8192];
+            .shared .align 8 .b64 mbar_a[1];
+
+            cvta.param.u64 %rd1, p_tmap;
+            elect.sync %r1|%p1, -1;
+            @%p1 mbarrier.arrive.expect_tx.shared.b64 %rd2, [mbar_a], 4096;
+            @%p1 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [smem_a], [%rd1, {{%r2, %r3}}], [mbar_a];
+            {bad_sep}
+            @%p1 mbarrier.expect_tx.shared.b64 [mbar_a], 4096;
+            @%p1 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [smem_a+4096], [%rd1, {{%r4, %r5}}], [mbar_a];
+            ret;
+        }}
+        """
+        rep_dtxp = audit_ptx_safety(dtxp_ptx)
+        assert not rep_dtxp.passed, bad_sep
+        assert any(f.rule_id == "Evolith-PTX-11" for f in rep_dtxp.findings)
+
+
+def test_adversarial_pr156_summary_reduction_drift_cannot_be_masked_by_passing_sample(
+    tmp_path: Path,
+) -> None:
+    """PR #156 P1-5: out-of-bounds `observed_max_abs_drift` must fail even when unrelated samples pass."""
+    masked_drift_audit: dict[str, object] = {
+        "observed_max_abs_drift": 1e9,
+        "samples": [{"candidate_value": 1.0, "values": [0.5, 0.5]}],
+    }
+    rep = audit_triton_reduction_layout_drift(masked_drift_audit)
+    assert not rep.passed
+    assert any("[Evolith-Drift-03]" in r for r in rep.reasons), rep.reasons
+
+    # Cousin summary-drift attacks (exceeding bound with explicit `magnitude_sum`, under-reporting sample error,
+    # or inflating `magnitude_sum` past `reduction_depth * max_operand_abs` / IEEE FP32 finite envelope):
+    for cousin_drift, expected_tag in (
+        (
+            {
+                "observed_max_abs_drift": 1e9,
+                "magnitude_sum": 10.0,
+                "samples": [{"candidate_value": 1.0, "values": [0.5, 0.5]}],
+            },
+            "[Evolith-Drift-02]",
+        ),
+        (
+            {
+                "observed_max_abs_drift": 1e-6,
+                "magnitude_sum": 2000.0,
+                "samples": [
+                    {
+                        "candidate_value": 0.0005,
+                        "weights": [0.5, 0.5],
+                        "values": [2000.0, -2000.0],
+                    }
+                ],
+            },
+            "[Evolith-Drift-03]",
+        ),
+        (
+            {
+                "observed_max_abs_drift": 10.0,
+                "magnitude_sum": 1e9,
+                "max_operand_abs": 1.0,
+                "reduction_depth": 128,
+            },
+            "[Evolith-Drift-03]",
+        ),
+        (
+            {
+                "observed_max_abs_drift": 1e45,
+                "magnitude_sum": 1e50,
+                "reduction_depth": 128,
+            },
+            "[Evolith-Drift-03]",
+        ),
+    ):
+        rep_c = audit_triton_reduction_layout_drift(cousin_drift)
+        assert not rep_c.passed, cousin_drift
+        assert any(expected_tag in r for r in rep_c.reasons), rep_c.reasons
+
+    # End-to-end rejection in BOTH `evaluate_hot_prescreen` and `diagnose_parity_report`:
+    probe_masked = tmp_path / "probe_masked_drift.json"
+    probe_masked.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "geomean_speedup": 1.09,
+                "reduction_layout_audit": masked_drift_audit,
+            }
+        ),
+        encoding="utf-8",
+    )
+    dec_probe = evaluate_hot_prescreen(probe_masked)
+    assert not dec_probe.passed
+    assert any("[Evolith-Drift-03]" in r for r in dec_probe.reasons), dec_probe.reasons
+
+    parity_masked = tmp_path / "parity_masked_drift.json"
+    parity_masked.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+                "reduction_layout_audit": masked_drift_audit,
+            }
+        ),
+        encoding="utf-8",
+    )
+    diag_parity = diagnose_parity_report(parity_masked)
+    assert diag_parity["passed"] is False
+    diag_parity_reasons = diag_parity["reasons"]
+    assert isinstance(diag_parity_reasons, list)
+    assert any("[Evolith-Drift-03]" in str(r) for r in diag_parity_reasons)

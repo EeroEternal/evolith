@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -29,7 +30,9 @@ from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.formal.ptx_safety import audit_ptx_safety
 from evolith.formal.tensorlean import (
     TensorLeanToleranceSpec,
+    classify_precision_track_from_spec_tol,
     evaluate_condition_scaled_error_bound,
+    higham_gamma,
     verify_factored_moe_router_contract,
 )
 from evolith.zstep.replay_contract import ReplayReceipt
@@ -450,6 +453,7 @@ def audit_triton_reduction_layout_drift(
     raw_audit: object,
     *,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
+    require_batch_invariance: bool | None = None,
 ) -> ReductionLayoutDriftReport:
     """Audit compiler/Triton reduction-tree layout changes (`BLOCK_K`, `num_warps`, `split_k`) against IEEE bounds."""
     if not isinstance(raw_audit, dict):
@@ -467,6 +471,18 @@ def audit_triton_reduction_layout_drift(
         )
 
     reasons: list[str] = []
+    if (
+        precision_track == PrecisionTrack.LOSSLESS
+        and raw_audit.get("precision_track") is not None
+        and str(raw_audit.get("precision_track")).strip().lower() != "lossless"
+    ):
+        reasons.append(
+            f"[Evolith-Drift-01] Candidate payload attempted to downgrade trusted `LOSSLESS` track to "
+            f"`{raw_audit.get('precision_track')}` in `reduction_layout_audit` "
+            "| admission precision track is trusted Ring-0 configuration (`AGENTS.md`) "
+            "| Fix: remove candidate `precision_track` overrides or run an authorized `CALIBRATED_LOSSY` task."
+        )
+
     inc_acc = str(raw_audit.get("incumbent_accumulate_dtype", "fp32")).strip().lower()
     cand_acc = str(raw_audit.get("candidate_accumulate_dtype", "fp32")).strip().lower()
     out_dtype = str(raw_audit.get("output_dtype", "bf16")).strip().lower()
@@ -478,6 +494,7 @@ def audit_triton_reduction_layout_drift(
             candidate_accumulate_dtype=cand_acc,
             max_bound_utilization=math.inf,
             reasons=(
+                *reasons,
                 f"[Evolith-Drift-01] Unsupported accumulate dtype (`incumbent={inc_acc}`, `candidate={cand_acc}`) "
                 "| reduction accumulator dtype must be one of `fp16`, `bf16`, `fp32`, `fp64` "
                 "| Fix: declare explicit IEEE accumulator dtypes.",
@@ -493,6 +510,7 @@ def audit_triton_reduction_layout_drift(
             candidate_accumulate_dtype=cand_acc,
             max_bound_utilization=math.inf,
             reasons=(
+                *reasons,
                 "[Evolith-Drift-03] `layout_changed` must be a boolean "
                 "| non-boolean `layout_changed` flag | Fix: pass `true` or `false`.",
             ),
@@ -503,26 +521,47 @@ def audit_triton_reduction_layout_drift(
         inc_layout is not None and cand_layout is not None and inc_layout != cand_layout
     )
 
-    if precision_track == PrecisionTrack.LOSSLESS and _ACCUM_RANK[cand_acc] < _ACCUM_RANK[inc_acc]:
-        reasons.append(
-            f"[Evolith-Drift-01] Candidate downgraded reduction accumulator from `{inc_acc}` to `{cand_acc}` on `LOSSLESS` track "
-            "| narrowing reduction accumulation width amplifies rounding drift superlinearly with reduction depth "
-            f"| Fix: keep `tl.dot`/`tl.sum` accumulator in `{inc_acc.upper()}` (`acc_dtype=tl.float32`)."
-        )
+    if precision_track == PrecisionTrack.LOSSLESS:
+        min_required_rank = max(_ACCUM_RANK[inc_acc], _ACCUM_RANK["fp32"])
+        if _ACCUM_RANK[cand_acc] < min_required_rank:
+            reasons.append(
+                f"[Evolith-Drift-01] Candidate reduction accumulator `{cand_acc}` is narrower than required "
+                f"`LOSSLESS` width (`incumbent={inc_acc}`, minimum `fp32`) "
+                "| narrowing reduction accumulation width amplifies rounding drift superlinearly with reduction depth "
+                "| Fix: keep `tl.dot`/`tl.sum` accumulator in `FP32` (`acc_dtype=tl.float32`)."
+            )
 
+    trusted_batch_inv = (precision_track == PrecisionTrack.LOSSLESS) or bool(
+        require_batch_invariance
+    )
     split_k_atomic = raw_audit.get("split_k_atomic_add", False)
-    require_batch_inv = raw_audit.get("require_batch_invariance", precision_track == PrecisionTrack.LOSSLESS)
-    if not isinstance(split_k_atomic, bool) or not isinstance(require_batch_inv, bool):
+    has_cand_batch_inv = (
+        "require_batch_invariance" in raw_audit
+        and raw_audit["require_batch_invariance"] is not None
+    )
+    cand_batch_inv = raw_audit.get("require_batch_invariance")
+    if not isinstance(split_k_atomic, bool) or (
+        has_cand_batch_inv and not isinstance(cand_batch_inv, bool)
+    ):
         reasons.append(
             "[Evolith-Drift-03] `split_k_atomic_add` and `require_batch_invariance` must be booleans "
             "| invalid reduction-layout audit flags | Fix: pass boolean flags."
         )
-    elif split_k_atomic and require_batch_inv:
-        reasons.append(
-            "[Evolith-Drift-01] Candidate enabled non-deterministic cross-CTA `split_k` floating-point `atomic_add` reduction "
-            "| CTA scheduling order varies across batch compositions and waves, causing non-reproducible FP drift "
-            "| Fix: replace `tl.atomic_add` split-K with fixed workspace partial sums + deterministic two-stage tree merge."
-        )
+    else:
+        if trusted_batch_inv and has_cand_batch_inv and cand_batch_inv is False:
+            reasons.append(
+                "[Evolith-Drift-01] Candidate payload attempted to disable trusted `require_batch_invariance` gate "
+                "(`require_batch_invariance=false`) under `LOSSLESS` / batch-invariant contract "
+                "| admission gates are trusted Ring-0 infrastructure; candidates may only tighten constraints (`AGENTS.md`) "
+                "| Fix: remove `require_batch_invariance: false` and keep deterministic reduction order."
+            )
+        eff_require_batch_inv = trusted_batch_inv or bool(cand_batch_inv)
+        if split_k_atomic and eff_require_batch_inv:
+            reasons.append(
+                "[Evolith-Drift-01] Candidate enabled non-deterministic cross-CTA `split_k` floating-point `atomic_add` reduction "
+                "| CTA scheduling order varies across batch compositions and waves, causing non-reproducible FP drift "
+                "| Fix: replace `tl.atomic_add` split-K with fixed workspace partial sums + deterministic two-stage tree merge."
+            )
 
     raw_depth = raw_audit.get("reduction_depth", 128)
     try:
@@ -567,7 +606,21 @@ def audit_triton_reduction_layout_drift(
             ),
         )
 
+    if precision_track == PrecisionTrack.LOSSLESS and out_dtype in {
+        "fp8_e4m3",
+        "fp8_e5m2",
+        "nvfp4_e2m1",
+        "tf32",
+    }:
+        reasons.append(
+            f"[Evolith-Drift-01] `output_dtype={out_dtype}` / `accumulate_dtype={cand_acc}` classifies as "
+            "`CALIBRATED_LOSSY` and cannot be admitted on trusted `LOSSLESS` track "
+            "| sub-BF16 storage or sub-FP32 accumulation violates lossless numerical contract "
+            "| Fix: keep output dtype in `{bf16, fp16, fp32}` with `fp32` accumulation on `LOSSLESS`."
+        )
+
     max_util = 0.0
+    max_sample_abs_err: float | None = None
     raw_samples = raw_audit.get("samples")
     has_summary_drift = "observed_max_abs_drift" in raw_audit
 
@@ -609,6 +662,11 @@ def audit_triton_reduction_layout_drift(
                     )
                     continue
                 max_util = max(max_util, rep.bound_utilization)
+                max_sample_abs_err = (
+                    rep.abs_error
+                    if max_sample_abs_err is None
+                    else max(max_sample_abs_err, rep.abs_error)
+                )
                 if not rep.passed:
                     reasons.append(
                         f"[Evolith-Drift-02] Compiler reduction-layout drift exceeded condition-scaled bound on sample {idx}: "
@@ -617,21 +675,49 @@ def audit_triton_reduction_layout_drift(
 
     if has_summary_drift:
         try:
-            obs_drift = _strict_float(raw_audit.get("observed_max_abs_drift"), "observed_max_abs_drift")
+            obs_drift = _strict_float(
+                raw_audit.get("observed_max_abs_drift"), "observed_max_abs_drift"
+            )
             if not math.isfinite(obs_drift) or obs_drift < 0.0:
                 raise ValueError("`observed_max_abs_drift` must be finite and >= 0.0")
-            if "magnitude_sum" not in raw_audit:
-                if obs_drift > 0.0 and raw_samples is None:
-                    reasons.append(
-                        f"[Evolith-Drift-03] Reduction layout drifted by `observed_max_abs_drift={obs_drift:.6g}` "
-                        "without `magnitude_sum` (`A`) or `samples` to bound condition-scaled error "
-                        "| uncalibrated floating-point drift cannot be assumed benign "
-                        "| Fix: record un-cancelled magnitude sum `magnitude_sum = sum(|w_j * v_j|)` or full `samples`."
-                    )
+            if max_sample_abs_err is not None and obs_drift + 1e-12 < max_sample_abs_err:
+                reasons.append(
+                    f"[Evolith-Drift-03] Summary `observed_max_abs_drift={obs_drift:.6g}` is smaller than "
+                    f"attached sample error `{max_sample_abs_err:.6g}` "
+                    "| summary supremum drift must upper-bound all observed sample errors "
+                    "| Fix: report the true global maximum absolute drift across all evaluated outputs."
+                )
+            if "magnitude_sum" not in raw_audit or raw_audit.get("magnitude_sum") is None:
+                reasons.append(
+                    f"[Evolith-Drift-03] Reduction layout summary `observed_max_abs_drift={obs_drift:.6g}` "
+                    "omits independent `magnitude_sum` (`A`) required to bound condition-scaled error "
+                    "| unrelated passing `samples` cannot mask or certify an unbounded summary drift supremum "
+                    "| Fix: supply finite `magnitude_sum = sum(|w_j * v_j|)` for the worst-case summary drift element."
+                )
             else:
                 mag_sum = _strict_float(raw_audit.get("magnitude_sum"), "magnitude_sum")
                 if not math.isfinite(mag_sum) or mag_sum < 0.0:
                     raise ValueError("`magnitude_sum` must be finite and >= 0.0")
+                if raw_audit.get("max_operand_abs") is not None:
+                    max_op_abs = _strict_float(
+                        raw_audit.get("max_operand_abs"), "max_operand_abs"
+                    )
+                    if not math.isfinite(max_op_abs) or max_op_abs < 0.0:
+                        raise ValueError("`max_operand_abs` must be finite and >= 0.0")
+                    if mag_sum > red_depth * max_op_abs * (1.0 + 1e-6) + 1e-12:
+                        reasons.append(
+                            f"[Evolith-Drift-03] Summary `magnitude_sum={mag_sum:.6g}` exceeds "
+                            f"`reduction_depth * max_operand_abs` (`{red_depth * max_op_abs:.6g}`) "
+                            "| inflated `magnitude_sum` would artificially loosen the condition-scaled drift envelope "
+                            "| Fix: record the exact un-cancelled magnitude sum `sum(|w_j * v_j|)` of the drift witness row."
+                        )
+                if cand_acc != "fp64" and mag_sum > red_depth * 3.4028235e38:
+                    reasons.append(
+                        f"[Evolith-Drift-03] Summary `magnitude_sum={mag_sum:.6g}` exceeds IEEE FP32 finite summand envelope "
+                        f"(`reduction_depth * FLT_MAX`) for `{cand_acc}` accumulator "
+                        "| impossible finite FP32 magnitude sum cannot justify out-of-bounds summary drift "
+                        "| Fix: record genuine FP32/BF16/FP16 magnitude sum `sum(|w_j * v_j|)`."
+                    )
                 sum_rep = evaluate_condition_scaled_error_bound(
                     obs_drift,
                     (0.5, -0.5),
@@ -674,8 +760,90 @@ def _check_lachesis_contracts_in_payload(
     reasons: list[str],
     *,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
+    allowed_output_params: Sequence[str] | None = None,
 ) -> None:
-    """Enforce optional Lachesis condition-scaled bounds, MoE router contracts, reduction-drift, and witness certificates."""
+    """Enforce Lachesis PTX safety + write confinement, condition-scaled bounds, MoE router, reduction-drift, and certificates."""
+    if (
+        precision_track == PrecisionTrack.LOSSLESS
+        and payload.get("precision_track") is not None
+        and str(payload.get("precision_track")).strip().lower() != "lossless"
+    ):
+        reasons.append(
+            f"[Evolith-Drift-01] Candidate payload attempted to downgrade trusted `LOSSLESS` track to "
+            f"`{payload.get('precision_track')}` "
+            "| admission precision track is trusted Ring-0 configuration (`AGENTS.md`) "
+            "| Fix: remove candidate `precision_track` overrides or run an authorized `CALIBRATED_LOSSY` task."
+        )
+
+    trusted_out_list: list[str] | None = (
+        [p.strip() for p in allowed_output_params if isinstance(p, str) and p.strip()]
+        if allowed_output_params is not None
+        else None
+    )
+    trusted_out_set: set[str] | None = (
+        set(trusted_out_list) if trusted_out_list is not None else None
+    )
+    eff_allowed_out: list[str] | None = trusted_out_list
+    allowed_out_malformed = False
+
+    if "allowed_output_params" in payload and payload["allowed_output_params"] is not None:
+        raw_allowed_out = payload["allowed_output_params"]
+        if not isinstance(raw_allowed_out, list) or any(
+            not isinstance(p, str) or not p.strip() for p in raw_allowed_out
+        ):
+            allowed_out_malformed = True
+            reasons.append(
+                "[Evolith-PTX-13] `allowed_output_params` must be a list of non-empty parameter names "
+                "| malformed write-confinement contract | Fix: pass `[\"param_out\", ...]`."
+            )
+        else:
+            cand_out_list = [p.strip() for p in raw_allowed_out]
+            if trusted_out_set is not None:
+                unauthorized = sorted(set(cand_out_list) - trusted_out_set)
+                if unauthorized:
+                    reasons.append(
+                        f"[Evolith-PTX-13] Candidate payload attempted to widen trusted `allowed_output_params` "
+                        f"with unauthorized parameter(s) {unauthorized} (trusted={sorted(trusted_out_set)}) "
+                        "| candidates may only tighten write-set confinement, never widen it (`AGENTS.md`) "
+                        "| Fix: restrict `allowed_output_params` to a subset of trusted output parameters."
+                    )
+                eff_allowed_out = [p for p in cand_out_list if p in trusted_out_set]
+            else:
+                eff_allowed_out = cand_out_list
+
+    raw_ptx_source = payload.get("ptx_source")
+    if "ptx_source" in payload and raw_ptx_source is not None and (
+        not isinstance(raw_ptx_source, str) or not raw_ptx_source.strip()
+    ):
+        reasons.append(
+            "[Evolith-PTX-09] `ptx_source` is empty or non-string "
+            "| blank PTX text cannot be certified SAFE | Fix: supply non-empty compiled `.ptx` text."
+        )
+    elif isinstance(raw_ptx_source, str) and raw_ptx_source.strip():
+        fail_unmodeled = payload.get("fail_closed_unmodeled", False)
+        req_fp_round = payload.get("require_explicit_fp_rounding", False)
+        if not isinstance(fail_unmodeled, bool) or not isinstance(req_fp_round, bool):
+            reasons.append(
+                "[Evolith-PTX-09] `fail_closed_unmodeled` and `require_explicit_fp_rounding` must be booleans "
+                "| invalid PTX audit configuration | Fix: pass boolean flags."
+            )
+        elif not allowed_out_malformed:
+            ptx_rep = audit_ptx_safety(
+                raw_ptx_source,
+                fail_closed_unmodeled=fail_unmodeled,
+                require_explicit_fp_rounding=req_fp_round,
+                allowed_output_params=eff_allowed_out,
+            )
+            if not ptx_rep.passed:
+                reasons.extend(f.message for f in ptx_rep.findings)
+    elif eff_allowed_out is not None and not allowed_out_malformed:
+        reasons.append(
+            f"[Evolith-PTX-13] Write-confinement contract `allowed_output_params={eff_allowed_out}` "
+            "requires non-empty `ptx_source` "
+            "| cannot certify global write-set confinement when compiled PTX is omitted "
+            "| Fix: attach `ptx_source` alongside `allowed_output_params`."
+        )
+
     if "condition_scaled_checks" in payload and payload["condition_scaled_checks"] is not None:
         raw_cs = payload["condition_scaled_checks"]
         if not isinstance(raw_cs, list) or not raw_cs:
@@ -721,6 +889,53 @@ def _check_lachesis_contracts_in_payload(
                             raise ValueError("`spec_tol` must be an object")
                         spec_tol = TensorLeanToleranceSpec.model_validate(item["spec_tol"])
                     label = str(item.get("label") or f"condition_scaled[{idx}]")
+                    if precision_track == PrecisionTrack.LOSSLESS:
+                        if spec_tol is not None:
+                            eff_out_dt = spec_tol.output_dtype or spec_tol.dtype
+                            is_sub_bf16 = spec_tol.dtype in {
+                                "fp8_e4m3",
+                                "fp8_e5m2",
+                                "nvfp4_e2m1",
+                                "tf32",
+                            } or eff_out_dt in {
+                                "fp8_e4m3",
+                                "fp8_e5m2",
+                                "nvfp4_e2m1",
+                                "tf32",
+                            }
+                            spec_track, _ = classify_precision_track_from_spec_tol(spec_tol)
+                            if (
+                                is_sub_bf16
+                                or spec_tol.accumulate_dtype != "fp32"
+                                or (
+                                    "max_rel_err" in item["spec_tol"]
+                                    and spec_track != PrecisionTrack.LOSSLESS
+                                )
+                            ):
+                                reasons.append(
+                                    f"[Evolith-TL-04] `{label}` attempted to use lossy `spec_tol` (`dtype={spec_tol.dtype}`, "
+                                    f"`accumulate_dtype={spec_tol.accumulate_dtype}`) on trusted `LOSSLESS` track "
+                                    "| candidates cannot weaken `LOSSLESS` tolerance envelopes (`AGENTS.md`) "
+                                    "| Fix: use `{bf16, fp16, fp32}` with `fp32` accumulation on `LOSSLESS`."
+                                )
+                                continue
+                        eps_ceiling = 3.0 * (2.0**-8) + higham_gamma(
+                            max(len(vals), spec_tol.reduction_depth if spec_tol is not None else 128),
+                            2.0**-24,
+                        )
+                        if (
+                            (eps_opt is not None and eps_opt > eps_ceiling)
+                            or delta_val > 2.0**-7
+                            or floor_val > 2.0**-14
+                        ):
+                            reasons.append(
+                                f"[Evolith-TL-04] `{label}` supplied loosened tolerance parameters "
+                                f"(`eps_rel_mag={eps_opt}`, `delta_max_val={delta_val}`, `subnormal_floor={floor_val}`) "
+                                "exceeding trusted `LOSSLESS` IEEE/BF16 ceilings "
+                                "| candidates may only tighten numerical tolerances on `LOSSLESS` (`AGENTS.md`) "
+                                "| Fix: omit custom tolerances or tighten them within BF16/FP32 IEEE bounds."
+                            )
+                            continue
                     cs_rep = evaluate_condition_scaled_error_bound(
                         cand_val,
                         weights,
@@ -784,6 +999,16 @@ def _check_lachesis_contracts_in_payload(
                     tanh_bound = _strict_float(
                         item.get("tanh_approx_rel_bound", 2.0**-11), "tanh_approx_rel_bound"
                     )
+                    if precision_track == PrecisionTrack.LOSSLESS and (
+                        tanh_bound > 2.0**-11 or norm_eps > 1e-4
+                    ):
+                        reasons.append(
+                            f"[Evolith-TL-05] `moe_router_checks[{idx}]` loosened hardware router tolerance "
+                            f"(`tanh_approx_rel_bound={tanh_bound}`, `norm_eps={norm_eps}`) on `LOSSLESS` track "
+                            "| candidates cannot widen `tanh.approx.f32` (`<= 2^-11`) router error bounds (`AGENTS.md`) "
+                            "| Fix: keep `tanh_approx_rel_bound <= 2^-11`."
+                        )
+                        continue
                     bias_dt = str(item.get("bias_dtype", "bf16"))
                     weight_dt = str(item.get("weight_dtype", "bf16"))
                     if bias_dt not in {"bf16", "fp32"} or weight_dt not in {"bf16", "fp32"}:
@@ -849,6 +1074,7 @@ def _check_parity_guards(
     max_cross_mode_logit_drift: float = 8.0,
     require_lossless_reference: bool = True,
     require_mixed_canary: bool = False,
+    allowed_output_params: Sequence[str] | None = None,
 ) -> None:
     if not parity_path.is_file():
         reasons.append(f"parity report missing at {parity_path.name}")
@@ -933,6 +1159,7 @@ def _check_parity_guards(
             if require_lossless_reference
             else PrecisionTrack.CALIBRATED_LOSSY
         ),
+        allowed_output_params=allowed_output_params,
     )
 
 
@@ -942,6 +1169,7 @@ def diagnose_parity_report(
     max_cross_mode_logit_drift: float = 8.0,
     require_lossless_reference: bool = True,
     require_mixed_canary: bool = False,
+    allowed_output_params: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Structured parity & batch-composition invariance debugger (`zstep-debug-parity`, INF-2)."""
     reasons: list[str] = []
@@ -951,6 +1179,7 @@ def diagnose_parity_report(
         max_cross_mode_logit_drift=max_cross_mode_logit_drift,
         require_lossless_reference=require_lossless_reference,
         require_mixed_canary=require_mixed_canary,
+        allowed_output_params=allowed_output_params,
     )
     if not parity_path.is_file():
         return {
@@ -1186,6 +1415,8 @@ def evaluate_hot_prescreen(
     probe_json_path: Path,
     *,
     min_speedup: float = 1.01,
+    precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
+    allowed_output_params: Sequence[str] | None = None,
 ) -> ScreenDecision:
     """Validate fast isolated GPU operator/collective hot pre-screen before 475 GiB cold loads."""
     if not probe_json_path.is_file():
@@ -1247,45 +1478,12 @@ def evaluate_hot_prescreen(
         except ValueError as exc:
             reasons.append(f"hot pre-screen malformed canary_audit: {exc}")
 
-    raw_ptx_source = payload.get("ptx_source")
-    if "ptx_source" in payload and raw_ptx_source is not None and (
-        not isinstance(raw_ptx_source, str) or not raw_ptx_source.strip()
-    ):
-        reasons.append(
-            "[Evolith-PTX-09] hot pre-screen `ptx_source` is empty or non-string "
-            "| blank PTX text cannot be certified SAFE | Fix: supply non-empty compiled `.ptx` text."
-        )
-    elif isinstance(raw_ptx_source, str) and raw_ptx_source.strip():
-        raw_allowed_out = payload.get("allowed_output_params")
-        allowed_out_seq: list[str] | None = None
-        if raw_allowed_out is not None:
-            if not isinstance(raw_allowed_out, list) or any(
-                not isinstance(p, str) or not p.strip() for p in raw_allowed_out
-            ):
-                reasons.append(
-                    "[Evolith-PTX-13] hot pre-screen `allowed_output_params` must be a list of non-empty parameter names "
-                    "| malformed write-confinement contract | Fix: pass `[\"param_out\", ...]`."
-                )
-            else:
-                allowed_out_seq = [p.strip() for p in raw_allowed_out]
-        fail_unmodeled = payload.get("fail_closed_unmodeled", False)
-        req_fp_round = payload.get("require_explicit_fp_rounding", False)
-        if not isinstance(fail_unmodeled, bool) or not isinstance(req_fp_round, bool):
-            reasons.append(
-                "[Evolith-PTX-09] `fail_closed_unmodeled` and `require_explicit_fp_rounding` must be booleans "
-                "| invalid PTX audit configuration | Fix: pass boolean flags."
-            )
-        else:
-            ptx_rep = audit_ptx_safety(
-                raw_ptx_source,
-                fail_closed_unmodeled=fail_unmodeled,
-                require_explicit_fp_rounding=req_fp_round,
-                allowed_output_params=allowed_out_seq,
-            )
-            if not ptx_rep.passed:
-                reasons.extend(f.message for f in ptx_rep.findings)
-
-    _check_lachesis_contracts_in_payload(payload, reasons)
+    _check_lachesis_contracts_in_payload(
+        payload,
+        reasons,
+        precision_track=precision_track,
+        allowed_output_params=allowed_output_params,
+    )
 
     raw_speedup = payload.get("geomean_speedup")
     if not isinstance(raw_speedup, (int, float)) or not math.isfinite(float(raw_speedup)) or float(raw_speedup) <= 0.0:
