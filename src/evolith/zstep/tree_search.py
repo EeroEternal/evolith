@@ -62,6 +62,9 @@ _PTX_OR_BOUNDARY_WITNESS_TOKENS: tuple[str, ...] = (
     "[evolith-canary-02]",
     "[evolith-tl-04]",
     "[evolith-tl-05]",
+    "[evolith-drift-",
+    "[evolith-cert-",
+    "[evolith-surf-",
     "ptx_64bit_global_offset_safety",
     "ptx_mbarrier_elect_sync_discipline",
 )
@@ -498,7 +501,9 @@ _CATEGORY_PLAYBOOK_ADVICE: dict[SurgicalRepairCategory, str] = {
         "and repair synchronization using Lachesis's zero/minimal-cost hierarchy — `tcgen05.fence::{before,after}_thread_sync` "
         "(0-cycle NOP), `fence.acquire.cta` (+1 cycle, avoiding `.cluster`/`.gpu` `CCTL.IVALL` L1 flushes that slow L1 tables 2.6x-4.0x) "
         "or `fence.sc.cta` (+6-8 cycles when bulk store reads are pending), `fence.proxy.async.shared::cta` after `wait_group.read`, "
-        "`elect.sync` (never `%laneid == 0`) for single-lane TMA tensor stores, and mbarrier re-acquire hoisted outside `elect.sync`."
+        "`elect.sync` (never `%laneid == 0`) for single-lane TMA tensor stores, all-lane `[FULL]` mbarrier re-acquire hoisted "
+        "outside `elect.sync` (`E-reacquire`) with a single total-byte `expect_tx` per phase (`D-TXP`), FP32 deterministic "
+        "tree reductions without cross-CTA FP `atomic_add`, and global writes confined strictly to declared output buffers."
     ),
     SurgicalRepairCategory.REGIME_OR_TIER_REGRESSION: (
         "Guard the new kernel/scheduler path behind an explicit batch-size or token-count dispatch threshold "

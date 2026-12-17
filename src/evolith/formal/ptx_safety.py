@@ -32,6 +32,7 @@ compiled NVIDIA `.ptx` assembly (`sm_80`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_12
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 import re
@@ -58,6 +59,10 @@ class PtxHazardKind(StrEnum):
     SETMAXNREG_POOL_OR_DIRECTIVE_HAZARD = "setmaxnreg_pool_or_directive_hazard"
     REFUSED_UNMODELED_PTX_CONSTRUCT = "refused_unmodeled_ptx_construct"
     UNMARKED_FLOAT_ROUNDING_CONTRACTION = "unmarked_float_rounding_contraction"
+    TMA_RING_REACQUIRE_OR_PIECEWISE_TX_HAZARD = "tma_ring_reacquire_or_piecewise_tx_hazard"
+    BATCH_INVARIANCE_APPROX_FOLD_OR_FP_ATOMIC = "batch_invariance_approx_fold_or_fp_atomic"
+    GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS = "global_write_outside_declared_outputs"
+    VACUOUS_NO_REACHABLE_KERNEL_EXIT = "vacuous_no_reachable_kernel_exit"
 
 
 class PtxSafetyFinding(BaseModel):
@@ -87,6 +92,9 @@ class PtxSafetyReport(BaseModel):
     z3_used: bool = False
     unmodeled_constructs: tuple[str, ...] = ()
     unmarked_fp_rounding_sites: int = 0
+    constant_folded_approx_sites: int = 0
+    nondeterministic_fp_atomic_sites: int = 0
+    global_write_roots: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     findings: tuple[PtxSafetyFinding, ...] = ()
 
     def to_clause_results(self) -> tuple[ClauseResult, ClauseResult]:
@@ -137,6 +145,7 @@ class _PtxStmt:
 class _PtxKernel:
     name: str
     start_line: int
+    params: tuple[str, ...]
     req_threads_per_cta: int | None
     entry_maxnreg: int | None
     labels: dict[str, int]
@@ -159,6 +168,9 @@ _IDENT_TOKEN_RE = re.compile(r"[%A-Za-z_$][A-Za-z0-9_$.]*")
 _ADDR_BRACKET_RE = re.compile(r"\[\s*(%[A-Za-z0-9_.]+)")
 _INT_LIT_RE = re.compile(r"^-?(?:0x[0-9a-fA-F]+|\d+)$")
 _FLOAT_HEX_LIT_RE = re.compile(r"^0[fFdDehH][0-9a-fA-F]+$")
+_FLOAT_DEC_LIT_RE = re.compile(r"^-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_BRACKET_EXPR_RE = re.compile(r"\[\s*([^\]]+?)\s*\]")
+_MBAR_BASE_OFFSET_RE = re.compile(r"^([%A-Za-z_$][A-Za-z0-9_$.]*)(?:\s*([+-])\s*(0x[0-9a-fA-F]+|\d+))?$")
 
 _NON_WRITING_OPCODE_PREFIXES: tuple[str, ...] = (
     "st.",
@@ -269,6 +281,37 @@ def _build_defs_map(stmts: tuple[_PtxStmt, ...]) -> dict[str, list[_PtxStmt]]:
     return defs_all
 
 
+def _parse_entry_params(header_text: str) -> tuple[str, ...]:
+    """Extract ordered `.param` identifier names from a `.entry name(...)` signature."""
+    open_p = header_text.find("(")
+    if open_p < 0:
+        return ()
+    depth = 0
+    close_p = -1
+    for pos in range(open_p, len(header_text)):
+        ch = header_text[pos]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_p = pos
+                break
+    if close_p <= open_p:
+        return ()
+    sig_inner = header_text[open_p + 1 : close_p]
+    params: list[str] = []
+    for raw_item in sig_inner.split(","):
+        item = raw_item.strip()
+        if ".param" not in item:
+            continue
+        item_no_arr = re.sub(r"\[[^\]]*\]\s*$", "", item).strip()
+        toks = item_no_arr.split()
+        if toks and not toks[-1].startswith(".") and _is_register_ident(toks[-1]):
+            params.append(toks[-1])
+    return tuple(params)
+
+
 def _parse_header_directives(header_text: str) -> tuple[int | None, int | None]:
     maxnreg: int | None = None
     for m_nr in _MAXNREG_DIR_RE.finditer(header_text):
@@ -313,13 +356,27 @@ def _qualify_scoped_expr(
     return _IDENT_TOKEN_RE.sub(_repl, expr)
 
 
+_LINE_ONLY_DIRECTIVE_PREFIXES: tuple[str, ...] = (
+    ".loc ",
+    ".loc\t",
+    ".file ",
+    ".file\t",
+    ".pragma ",
+    ".pragma\t",
+    ".dwarf ",
+    ".dwarf\t",
+)
+
+
 def _tokenize_scoped_clauses(
     body_lines: list[tuple[int, str]],
 ) -> list[tuple[int, tuple[int, ...], str]]:
     """Split an `.entry` body into `(lineno, scope_chain_inner_to_outer, clause)` while tracking `{ ... }` blocks.
 
     Distinguishes statement-block `{ ... }` scopes (which occur before any opcode token in a clause)
-    from operand vector tuples like `mov.b64 {%r1, %r2}, %rd0` or `[%rd1, {%r1, %r2}]`.
+    from operand vector tuples like `mov.b64 {%r1, %r2}, %rd0` or `[%rd1, {%r1, %r2}]`, and strips
+    semicolon-less debug/line-table directives (`.loc`, `.file`, `.pragma`) so they never swallow
+    the next line's instruction.
     """
     clauses: list[tuple[int, tuple[int, ...], str]] = []
     scope_stack: list[int] = []
@@ -348,6 +405,9 @@ def _tokenize_scoped_clauses(
         return True
 
     for lineno, ln in body_lines:
+        stripped_ln = ln.lstrip()
+        if stripped_ln.startswith(_LINE_ONLY_DIRECTIVE_PREFIXES) or stripped_ln in {".loc", ".file", ".pragma"}:
+            continue
         for ch in ln + "\n":
             if not cur_chars and ch.isspace():
                 continue
@@ -454,6 +514,7 @@ def _extract_ptx_kernels(clean_ptx: str) -> list[_PtxKernel]:
             continue
 
         header_text = "\n".join(lines[idx : body_open_line + 1])
+        entry_params = _parse_entry_params(header_text)
         req_threads, entry_maxnreg = _parse_header_directives(header_text)
 
         brace_depth = 0
@@ -546,6 +607,7 @@ def _extract_ptx_kernels(clean_ptx: str) -> list[_PtxKernel]:
             _PtxKernel(
                 name=kname,
                 start_line=entry_line,
+                params=entry_params,
                 req_threads_per_cta=req_threads,
                 entry_maxnreg=entry_maxnreg,
                 labels=labels,
@@ -1122,7 +1184,115 @@ def _reg_depends_on_lane_divergence(
 # ---------------------------------------------------------------------------
 
 
-def _build_kernel_cfg(kernel: _PtxKernel) -> tuple[tuple[int, ...], ...]:
+_SETP_CMP_OPS: frozenset[str] = frozenset(
+    {"eq", "ne", "lt", "le", "gt", "ge", "lo", "ls", "hi", "hs"}
+)
+
+
+def _const_int_value_of_operand(
+    opnd: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> int | None:
+    """Return exact compile-time integer constant if every def of `opnd` is an identical constant `mov`."""
+    s = opnd.strip()
+    lit = _parse_int_lit(s)
+    if lit is not None:
+        return lit
+    if not _is_register_ident(s) or s in visited:
+        return None
+    defs = defs_all.get(s)
+    if not defs:
+        return None
+    next_vis = visited | {s}
+    agreed: int | None = None
+    for st in defs:
+        if st.predicate is not None or not st.opcode.startswith("mov.") or len(st.operands) != 2:
+            return None
+        if "{" in st.operands[1]:
+            return None
+        val = _const_int_value_of_operand(st.operands[1], defs_all, next_vis)
+        if val is None:
+            return None
+        if agreed is None:
+            agreed = val
+        elif agreed != val:
+            return None
+    return agreed
+
+
+def _eval_setp_int_cmp(cmp_op: str, type_tok: str, lhs: int, rhs: int) -> bool | None:
+    width_map = {"8": 8, "16": 16, "32": 32, "64": 64}
+    bits = next((w for suffix, w in width_map.items() if type_tok.endswith(suffix)), None)
+    if bits is None:
+        return None
+    mask = (1 << bits) - 1
+    is_signed = type_tok.startswith("s") and cmp_op not in {"lo", "ls", "hi", "hs"}
+    a = lhs & mask
+    b = rhs & mask
+    if is_signed:
+        sign_bit = 1 << (bits - 1)
+        if a & sign_bit:
+            a -= 1 << bits
+        if b & sign_bit:
+            b -= 1 << bits
+    if cmp_op == "eq":
+        return a == b
+    if cmp_op == "ne":
+        return a != b
+    if cmp_op in {"lt", "lo"}:
+        return a < b
+    if cmp_op in {"le", "ls"}:
+        return a <= b
+    if cmp_op in {"gt", "hi"}:
+        return a > b
+    if cmp_op in {"ge", "hs"}:
+        return a >= b
+    return None
+
+
+def _const_pred_truth_of_token(
+    pred_token: str | None,
+    defs_all: dict[str, list[_PtxStmt]] | None,
+) -> bool | None:
+    """Return `True`/`False` when `@[!]p` is provably constant across all defs in `defs_all`."""
+    if pred_token is None or defs_all is None:
+        return None
+    negated, p_reg = _parse_predicate_token(pred_token)
+    if p_reg is None:
+        return None
+    defs = defs_all.get(p_reg)
+    if not defs:
+        return None
+    agreed: bool | None = None
+    for st in defs:
+        if st.predicate is not None or not st.opcode.startswith("setp.") or len(st.operands) != 3:
+            return None
+        parts = st.opcode.split(".")
+        cmp_op = next((p for p in parts[1:] if p in _SETP_CMP_OPS), None)
+        type_tok = parts[-1] if len(parts) >= 3 else ""
+        if cmp_op is None or not type_tok.startswith(("u", "s", "b")):
+            return None
+        lhs = _const_int_value_of_operand(st.operands[1], defs_all, set())
+        rhs = _const_int_value_of_operand(st.operands[2], defs_all, set())
+        if lhs is None or rhs is None:
+            return None
+        res = _eval_setp_int_cmp(cmp_op, type_tok, lhs, rhs)
+        if res is None:
+            return None
+        if agreed is None:
+            agreed = res
+        elif agreed != res:
+            return None
+    if agreed is None:
+        return None
+    return (not agreed) if negated else agreed
+
+
+def _build_kernel_cfg(
+    kernel: _PtxKernel,
+    defs_all: dict[str, list[_PtxStmt]] | None = None,
+) -> tuple[tuple[int, ...], ...]:
     """Build exact per-statement CFG successor lists across `bra`, `@p bra`, `brx.idx`, `ret`/`exit`."""
     stmts = kernel.stmts
     n = len(stmts)
@@ -1140,8 +1310,14 @@ def _build_kernel_cfg(kernel: _PtxKernel) -> tuple[tuple[int, ...], ...]:
             if st.predicate is None:
                 succs.append(jmp)
             else:
-                ordered = tuple(dict.fromkeys((*fallthrough, *jmp)))
-                succs.append(ordered)
+                const_truth = _const_pred_truth_of_token(st.predicate, defs_all)
+                if const_truth is True:
+                    succs.append(jmp)
+                elif const_truth is False:
+                    succs.append(fallthrough)
+                else:
+                    ordered = tuple(dict.fromkeys((*fallthrough, *jmp)))
+                    succs.append(ordered)
             continue
         if op.startswith("brx.idx") and len(st.operands) >= 2:
             tbl_lbl = st.operands[-1].strip()
@@ -1189,8 +1365,6 @@ def _is_barrier_or_sync_opcode(opcode: str) -> bool:
             "bar.warp.sync",
             "barrier.sync",
             "barrier.cta.sync",
-            "mbarrier.test_wait",
-            "mbarrier.try_wait",
             "fence.proxy.async",
         )
     )
@@ -1354,6 +1528,8 @@ def _audit_cfg_may_reach_sync_and_pdl(
     kernel: _PtxKernel,
     *,
     check_before_thread_sync_fence: bool,
+    confirmed_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
+    succs: tuple[tuple[int, ...], ...] | None = None,
 ) -> list[PtxSafetyFinding]:
     """Propagate pending async/TMEM/PDL hazards across all CFG paths (catching branch/loop fence bypasses)."""
     stmts = kernel.stmts
@@ -1361,7 +1537,8 @@ def _audit_cfg_may_reach_sync_and_pdl(
     if n == 0:
         return []
 
-    succs = _build_kernel_cfg(kernel)
+    if succs is None:
+        succs = _build_kernel_cfg(kernel)
     nodes_with_future_before_fence = _compute_nodes_reaching_before_thread_sync_fence(stmts, succs)
     tcgen_ld_dsts: dict[int, frozenset[str]] = {
         i: frozenset(_stmt_defined_regs(st))
@@ -1457,15 +1634,6 @@ def _audit_cfg_may_reach_sync_and_pdl(
 
         if _is_barrier_or_sync_opcode(op):
             out.st_bulk = _filter_killed_by_fence(out.st_bulk, st, stmts)
-            if op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
-                out.cp_async = {
-                    (c_idx, gf)
-                    for c_idx, gf in out.cp_async
-                    if not (
-                        stmts[c_idx].opcode.startswith("cp.async.bulk")
-                        and (st.predicate is None or st.predicate == stmts[c_idx].predicate)
-                    )
-                }
 
         is_cond_bra = op.startswith("bra") and st.predicate is not None and bool(st.operands)
         bra_target = (
@@ -1478,6 +1646,15 @@ def _audit_cfg_may_reach_sync_and_pdl(
             if is_cond_bra and bra_target != (i + 1):
                 edge_fact = _branch_edge_fact(st, is_taken=(nxt == bra_target))
             edge_out = out.project_for_edge(edge_fact) if edge_fact is not None else out
+            if confirmed_wait_edges and (i, nxt) in confirmed_wait_edges:
+                if edge_out is out:
+                    edge_out = out.copy()
+                edge_out.st_bulk = set()
+                edge_out.cp_async = {
+                    (c_idx, gf)
+                    for c_idx, gf in edge_out.cp_async
+                    if not stmts[c_idx].opcode.startswith("cp.async.bulk")
+                }
             nxt_state = in_states[nxt]
             if nxt_state is None:
                 in_states[nxt] = edge_out.copy()
@@ -1754,6 +1931,1305 @@ def _audit_cfg_may_reach_sync_and_pdl(
     return findings
 
 
+def _normalize_mbar_addr(
+    opnd: str,
+    defs_all: dict[str, list[_PtxStmt]],
+) -> tuple[str, int] | None:
+    """Canonicalize a shared `mbarrier` operand `[base + const]` across single-def constant `add`/`sub`/`mov`."""
+    m_br = _BRACKET_EXPR_RE.search(opnd)
+    if m_br is None:
+        return None
+    inner = m_br.group(1).strip()
+    m_bo = _MBAR_BASE_OFFSET_RE.match(inner)
+    if m_bo is None:
+        return (inner, 0)
+    base = m_bo.group(1)
+    offset = 0
+    if m_bo.group(2) is not None and m_bo.group(3) is not None:
+        lit = int(m_bo.group(3), 0)
+        offset = lit if m_bo.group(2) == "+" else -lit
+
+    visited: set[str] = set()
+    for _ in range(8):
+        if base in visited:
+            break
+        visited.add(base)
+        defs = defs_all.get(base)
+        if not defs or len(defs) != 1:
+            break
+        st = defs[0]
+        if st.predicate is not None:
+            break
+        op = st.opcode
+        if op.startswith(("mov.", "cvta.shared.", "cvta.to.shared.")) and len(st.operands) >= 2:
+            src = st.operands[1].strip()
+            if _is_register_ident(src):
+                base = src
+                continue
+            break
+        if op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            la, lb = _parse_int_lit(a), _parse_int_lit(b)
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset += lb
+                continue
+            if la is not None and _is_register_ident(b):
+                base = b
+                offset += la
+                continue
+            break
+        if op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            lb = _parse_int_lit(b)
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset -= lb
+                continue
+            break
+        break
+    return (base, offset)
+
+
+def _extract_last_bracket_operand(operands: tuple[str, ...]) -> str | None:
+    for opnd in reversed(operands):
+        if "[" in opnd and "]" in opnd:
+            return opnd
+    return None
+
+
+def _extract_first_bracket_operand(operands: tuple[str, ...]) -> str | None:
+    for opnd in operands:
+        if "[" in opnd and "]" in opnd:
+            return opnd
+    return None
+
+
+def _compute_confirmed_mbar_wait_edges(
+    kernel: _PtxKernel,
+    *,
+    defs_all: dict[str, list[_PtxStmt]],
+    branch_leader_guards: dict[int, _PredOrigin],
+) -> tuple[
+    dict[tuple[int, int], set[tuple[str, int]]],
+    dict[tuple[int, int], set[tuple[str, int]]],
+]:
+    """Identify CFG edges `(u -> v)` dominated by an acquiring `mbarrier.{try_wait,test_wait}` proven `True`.
+
+    Neither `bar.sync` nor an unchecked/one-shot `mbarrier.{try_wait,test_wait}` whose `waitComplete`
+    predicate is ignored (or whose `.relaxed` qualifier omits `.acquire` ordering) establishes phase
+    completion (`Lachesis` `E-reacquire` / `D-Q1`). An edge `(u -> v)` is certified for normalized
+    mbarrier address `norm` iff:
+      1. Statement `w_idx` is an unpredicated, non-`.relaxed` `mbarrier.{try_wait,test_wait}` on `norm`
+         writing predicate `p_wait`.
+      2. No incoming label or control transfer can enter `(w_idx, u]` without executing `w_idx`, and
+         `p_wait` (or its `mov.pred` / `not.pred` alias) is not overwritten before conditional branch `u`.
+      3. Branch `u` (`@[!]b_reg bra L_TARGET`, with `t_idx != u + 1`) enters `v` exclusively when
+         `p_wait == True` (`(u, t_idx)` for positive `@p_wait bra`, `(u, u + 1)` for negated `@!p_wait bra`).
+    """
+    stmts = kernel.stmts
+    n = len(stmts)
+    all_lane_edges: dict[tuple[int, int], set[tuple[str, int]]] = {}
+    any_lane_edges: dict[tuple[int, int], set[tuple[str, int]]] = {}
+    if n == 0:
+        return all_lane_edges, any_lane_edges
+
+    label_positions = set(kernel.labels.values()) | set(kernel.scoped_labels.values())
+    for w_idx, w in enumerate(stmts):
+        op = w.opcode
+        if not op.startswith(("mbarrier.try_wait", "mbarrier.test_wait")):
+            continue
+        if ".relaxed" in op or w.predicate is not None or not w.operands:
+            continue
+        p_wait = w.operands[0].strip()
+        if not _is_register_ident(p_wait):
+            continue
+        br_op = _extract_first_bracket_operand(w.operands)
+        norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+        if norm is None:
+            continue
+        is_all_lane = (
+            _inline_leader_guard_origin(w.predicate, defs_all) is None
+            and w_idx not in branch_leader_guards
+        )
+
+        pos_preds: set[str] = {p_wait}
+        neg_preds: set[str] = set()
+        for k in range(w_idx + 1, min(n, w_idx + 32)):
+            if k in label_positions:
+                break
+            st_k = stmts[k]
+            op_k = st_k.opcode
+            if op_k.startswith(("mbarrier.inval", "mbarrier.init")):
+                break
+            if op_k.startswith("bra") and st_k.operands:
+                if st_k.predicate is None:
+                    break
+                t_idx = _resolve_label_for_stmt(kernel, st_k, st_k.operands[-1].strip())
+                negated, b_reg = _parse_predicate_token(st_k.predicate)
+                if b_reg is not None and (b_reg in pos_preds or b_reg in neg_preds):
+                    taken_when_complete = (not negated and b_reg in pos_preds) or (
+                        negated and b_reg in neg_preds
+                    )
+                    if taken_when_complete:
+                        if t_idx is not None and 0 <= t_idx < n and t_idx != (k + 1):
+                            any_lane_edges.setdefault((k, t_idx), set()).add(norm)
+                            if is_all_lane:
+                                all_lane_edges.setdefault((k, t_idx), set()).add(norm)
+                    else:
+                        if (k + 1) < n and t_idx != (k + 1):
+                            any_lane_edges.setdefault((k, k + 1), set()).add(norm)
+                            if is_all_lane:
+                                all_lane_edges.setdefault((k, k + 1), set()).add(norm)
+                    break
+                continue
+            if op_k.startswith(("ret", "exit", "trap", "brx.")):
+                if st_k.predicate is None:
+                    break
+                continue
+
+            if st_k.predicate is None and op_k in {"mov.pred", "not.pred"} and len(st_k.operands) >= 2:
+                dst_p = st_k.operands[0].strip()
+                src_p = st_k.operands[1].strip()
+                src_is_pos = src_p in pos_preds
+                src_is_neg = src_p in neg_preds
+                pos_preds.discard(dst_p)
+                neg_preds.discard(dst_p)
+                if op_k == "mov.pred":
+                    if src_is_pos:
+                        pos_preds.add(dst_p)
+                    elif src_is_neg:
+                        neg_preds.add(dst_p)
+                else:
+                    if src_is_pos:
+                        neg_preds.add(dst_p)
+                    elif src_is_neg:
+                        pos_preds.add(dst_p)
+                if not pos_preds and not neg_preds:
+                    break
+                continue
+
+            defined = _stmt_defined_regs(st_k)
+            if defined:
+                for d in defined:
+                    pos_preds.discard(d)
+                    neg_preds.discard(d)
+                if not pos_preds and not neg_preds:
+                    break
+
+    return all_lane_edges, any_lane_edges
+
+
+def _audit_tma_ring_reacquire_and_piecewise_tx(
+    kernel: _PtxKernel,
+    *,
+    defs_all: dict[str, list[_PtxStmt]],
+    succs: tuple[tuple[int, ...], ...],
+    branch_leader_guards: dict[int, _PredOrigin],
+    all_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
+    any_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
+) -> list[PtxSafetyFinding]:
+    """Audit `[Evolith-PTX-11]` cyclic TMA ring `FULL` re-acquire (`E-reacquire`) & piecewise `expect_tx` (`D-TXP`)."""
+    stmts = kernel.stmts
+    n = len(stmts)
+    if n == 0:
+        return []
+    findings: list[PtxSafetyFinding] = []
+    reported_keys: set[tuple[str, int]] = set()
+
+    if all_lane_wait_edges is None or any_lane_wait_edges is None:
+        all_lane_wait_edges, any_lane_wait_edges = _compute_confirmed_mbar_wait_edges(
+            kernel,
+            defs_all=defs_all,
+            branch_leader_guards=branch_leader_guards,
+        )
+
+    # Precompute normalized mbarrier addresses for init/expect_tx/complete_tx sites
+    # (`bar.sync` does NOT wait on TMA `complete_tx`, and unconfirmed `try_wait` is excluded):
+    init_addrs: dict[int, tuple[str, int]] = {}
+    all_lane_init_addrs: dict[int, tuple[str, int]] = {}
+    complete_tx_copies: list[tuple[int, tuple[str, int]]] = []
+    reacquire_async_arrives: list[tuple[int, tuple[str, int]]] = []
+    expect_tx_sites: dict[int, tuple[str, int]] = {}
+
+    for i, st in enumerate(stmts):
+        op = st.opcode
+        if op.startswith("mbarrier.init"):
+            br_op = _extract_first_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+            if norm is not None and st.predicate is None:
+                init_addrs[i] = norm
+                if (
+                    _inline_leader_guard_origin(st.predicate, defs_all) is None
+                    and i not in branch_leader_guards
+                ):
+                    all_lane_init_addrs[i] = norm
+        if op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in op:
+            mbar_op = _extract_last_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
+            if norm is not None:
+                complete_tx_copies.append((i, norm))
+                reacquire_async_arrives.append((i, norm))
+        elif op.startswith("cp.async.mbarrier.arrive"):
+            mbar_op = _extract_first_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
+            if norm is not None:
+                reacquire_async_arrives.append((i, norm))
+        if op.startswith(("mbarrier.expect_tx", "mbarrier.arrive.expect_tx")):
+            br_op = _extract_first_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+            if norm is not None:
+                expect_tx_sites[i] = norm
+
+    # 11a. `E-reacquire`: a cyclic `cp.async.bulk...mbarrier::complete_tx` (or `cp.async.mbarrier.arrive`)
+    # reaching itself across loop iterations without traversing a confirmed-True all-lane acquiring wait edge:
+    for c_idx, full_addr in reacquire_async_arrives:
+        c_stmt = stmts[c_idx]
+        seen: set[int] = set()
+        q: deque[int] = deque()
+        for nxt in succs[c_idx]:
+            if full_addr in all_lane_wait_edges.get((c_idx, nxt), ()):
+                continue
+            seen.add(nxt)
+            q.append(nxt)
+        reaches_self_unreacquired = False
+        while q:
+            cur = q.popleft()
+            if cur == c_idx:
+                reaches_self_unreacquired = True
+                break
+            if all_lane_init_addrs.get(cur) == full_addr:
+                continue
+            for nxt in succs[cur]:
+                if full_addr in all_lane_wait_edges.get((cur, nxt), ()):
+                    continue
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        if reaches_self_unreacquired:
+            key = ("reacquire", c_stmt.lineno)
+            if key not in reported_keys:
+                reported_keys.add(key)
+                addr_disp = (
+                    f"{full_addr[0]}{full_addr[1]:+d}" if full_addr[1] else full_addr[0]
+                )
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-11",
+                        hazard_kind=PtxHazardKind.TMA_RING_REACQUIRE_OR_PIECEWISE_TX_HAZARD,
+                        kernel_name=kernel.name,
+                        lineno=c_stmt.lineno,
+                        instruction=c_stmt.raw,
+                        witness=(
+                            f"cyclic TMA refill `{c_stmt.raw}` (line {c_stmt.lineno}) re-enters along a loop "
+                            f"path without a branch-confirmed all-lane acquiring `mbarrier.try_wait` on FULL barrier `[{addr_disp}]`"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-11] `{kernel.name}`:{c_stmt.lineno}: cyclic TMA bulk copy "
+                            f"`{c_stmt.opcode}` refills stage without a confirmed all-lane acquiring wait on FULL mbarrier `[{addr_disp}]` "
+                            "| `tcgen05.commit` on EMPTY, `bar.sync`, and unconfirmed one-shot `try_wait` do NOT order the previous TMA fill's write completion — causing an unordered weak write-write race on refill (Lachesis E-reacquire / D-Q1) "
+                            "| Fix: insert a retry-confirmed all-lane acquiring parity wait loop (`@!%p bra WAIT` or `@%p bra DONE; bra WAIT`) on `[FULL]` OUTSIDE `elect.sync` before the EMPTY wait."
+                        ),
+                    )
+                )
+
+    # 11b. `D-TXP` / `T1318`: splitting a single mbarrier phase across multiple `expect_tx` + `cp.async.bulk`
+    # waves (`cp.async.bulk [M]` -> `mbarrier.[arrive.]expect_tx [M]` -> `cp.async.bulk [M]` without a confirmed wait on `[M]`):
+    if complete_tx_copies and expect_tx_sites:
+        in_tx: list[
+            tuple[
+                set[tuple[tuple[str, int], int]],
+                set[tuple[tuple[str, int], int, int]],
+            ]
+            | None
+        ] = [None] * n
+        in_tx[0] = (set(), set())
+        wl: deque[int] = deque([0])
+        in_q: set[int] = {0}
+        copy_map = dict(complete_tx_copies)
+        while wl:
+            i = wl.popleft()
+            in_q.discard(i)
+            cur_pair = in_tx[i]
+            if cur_pair is None:
+                continue
+            out_cp = set(cur_pair[0])
+            out_sp = set(cur_pair[1])
+            if i in init_addrs:
+                w_addr = init_addrs[i]
+                out_cp = {item for item in out_cp if item[0] != w_addr}
+                out_sp = {item for item in out_sp if item[0] != w_addr}
+            if i in expect_tx_sites:
+                e_addr = expect_tx_sites[i]
+                for addr, first_cp_i in sorted(out_cp):
+                    if addr == e_addr:
+                        out_sp.add((e_addr, i, first_cp_i))
+            if i in copy_map:
+                out_cp.add((copy_map[i], i))
+            for nxt in succs[i]:
+                waited_addrs = any_lane_wait_edges.get((i, nxt), ())
+                edge_cp = (
+                    {item for item in out_cp if item[0] not in waited_addrs}
+                    if waited_addrs
+                    else out_cp
+                )
+                edge_sp = (
+                    {item for item in out_sp if item[0] not in waited_addrs}
+                    if waited_addrs
+                    else out_sp
+                )
+                nxt_pair = in_tx[nxt]
+                if nxt_pair is None:
+                    in_tx[nxt] = (set(edge_cp), set(edge_sp))
+                    wl.append(nxt)
+                    in_q.add(nxt)
+                else:
+                    b0, b1 = len(nxt_pair[0]), len(nxt_pair[1])
+                    nxt_pair[0].update(edge_cp)
+                    nxt_pair[1].update(edge_sp)
+                    if (len(nxt_pair[0]) != b0 or len(nxt_pair[1]) != b1) and nxt not in in_q:
+                        wl.append(nxt)
+                        in_q.add(nxt)
+
+        for cp2_idx, cp2_addr in complete_tx_copies:
+            cur_pair = in_tx[cp2_idx]
+            if cur_pair is None:
+                continue
+            matching_splits = sorted(
+                (exp_i, cp1_i)
+                for addr, exp_i, cp1_i in cur_pair[1]
+                if addr == cp2_addr
+            )
+            if matching_splits:
+                exp_idx, cp1_idx = matching_splits[0]
+                exp_stmt = stmts[exp_idx]
+                first_cp = stmts[cp1_idx]
+                second_cp = stmts[cp2_idx]
+                key = ("piecewise_tx", exp_stmt.lineno)
+                if key not in reported_keys:
+                    reported_keys.add(key)
+                    findings.append(
+                        PtxSafetyFinding(
+                            rule_id="Evolith-PTX-11",
+                            hazard_kind=PtxHazardKind.TMA_RING_REACQUIRE_OR_PIECEWISE_TX_HAZARD,
+                            kernel_name=kernel.name,
+                            lineno=exp_stmt.lineno,
+                            instruction=exp_stmt.raw,
+                            witness=(
+                                f"`{exp_stmt.raw}` (line {exp_stmt.lineno}) splits `tx-count` between "
+                                f"`{first_cp.opcode}` (line {first_cp.lineno}) and `{second_cp.opcode}` "
+                                f"(line {second_cp.lineno}) on the same unawaited mbarrier phase"
+                            ),
+                            message=(
+                                f"[Evolith-PTX-11] `{kernel.name}`:{exp_stmt.lineno}: `{exp_stmt.opcode}` "
+                                f"adds `expect_tx` bytes between `{first_cp.opcode}` (line {first_cp.lineno}) and "
+                                f"`{second_cp.opcode}` (line {second_cp.lineno}) on the same mbarrier phase "
+                                "| B300 silicon applies `complete-tx` piecewise as TMA bytes land; splitting `expect_tx` across copies in one phase lets `tx-count` hit zero mid-transfer and fire the phase early (Lachesis D-TXP / T1318) "
+                                "| Fix: issue a SINGLE total-byte `mbarrier.arrive.expect_tx` per phase strictly BEFORE launching all `cp.async.bulk` copies for that phase."
+                            ),
+                        )
+                    )
+
+    return findings
+
+
+def _is_compile_time_const_operand(
+    opnd: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    visited: set[str],
+) -> bool:
+    """Return True if `opnd` is a literal constant or a register defined solely by constant `mov`/`cvt`."""
+    s = opnd.strip()
+    if not s:
+        return False
+    if _INT_LIT_RE.match(s) or _FLOAT_HEX_LIT_RE.match(s) or _FLOAT_DEC_LIT_RE.match(s):
+        return True
+    if not _is_register_ident(s) or s in visited:
+        return False
+    defs = defs_all.get(s)
+    if not defs:
+        return False
+    next_vis = visited | {s}
+    for st in defs:
+        if st.predicate is not None:
+            return False
+        if not st.opcode.startswith(("mov.", "cvt.")) or len(st.operands) < 2:
+            return False
+        if not all(_is_compile_time_const_operand(src, defs_all, next_vis) for src in st.operands[1:]):
+            return False
+    return True
+
+
+_SPECIAL_INDEX_REG_PREFIXES: tuple[str, ...] = (
+    "%tid.",
+    "%ntid.",
+    "%ctaid.",
+    "%nctaid.",
+    "%laneid",
+    "%warpid",
+    "%nwarpid",
+    "%smid",
+    "%nsmid",
+    "%gridid",
+    "%lanemask_",
+    "%clock",
+    "%globaltimer",
+    "%clusterid.",
+    "%nclusterid.",
+    "%cluster_ctaid.",
+    "%cluster_nctaid.",
+    "%cluster_ctarank",
+    "%cluster_nctarank",
+    "%aggr_smem_size",
+    "%dynamic_smem_size",
+    "%total_smem_size",
+)
+
+_PURE_VALUE_ARITH_PREFIXES: tuple[str, ...] = (
+    "mov.",
+    "cvt.",
+    "add.",
+    "sub.",
+    "mul.",
+    "mad.",
+    "fma.",
+    "sad.",
+    "shl.",
+    "shr.",
+    "shf.",
+    "and.",
+    "or.",
+    "xor.",
+    "not.",
+    "cnot.",
+    "neg.",
+    "abs.",
+    "min.",
+    "max.",
+    "rem.",
+    "div.",
+    "selp.",
+    "slct.",
+    "setp.",
+    "set.",
+    "bfe.",
+    "bfi.",
+    "clz.",
+    "popc.",
+    "brev.",
+    "bfind.",
+    "fns.",
+    "prmt.",
+    "shfl.",
+    "vote.",
+    "redux.",
+    "elect.sync",
+    "rcp.",
+    "sqrt.",
+    "rsqrt.",
+    "lg2.",
+    "ex2.",
+    "tanh.",
+)
+
+
+def _ld_param_layout(opcode: str) -> tuple[int, int]:
+    """Return `(vec_lanes, elem_bits)` for an `ld.param.*` opcode (fail-closed `64` on unknown width)."""
+    vec_n = 1
+    if ".v8." in opcode:
+        vec_n = 8
+    elif ".v4." in opcode:
+        vec_n = 4
+    elif ".v2." in opcode:
+        vec_n = 2
+
+    parts = opcode.split(".")
+    tail = parts[-1] if parts else ""
+    if tail.endswith("128"):
+        elem_bits = 128
+    elif tail.endswith("64"):
+        elem_bits = 64
+    elif tail.endswith("32"):
+        elem_bits = 32
+    elif tail.endswith("16"):
+        elem_bits = 16
+    elif tail.endswith("8"):
+        elem_bits = 8
+    else:
+        elem_bits = 64
+    return vec_n, elem_bits
+
+
+def _is_narrow_scalar_param_load(opcode: str) -> bool:
+    """Return True iff `opcode` is `ld.param.*` whose total loaded width `vec * elem_bits` is `< 64` bits."""
+    if not opcode.startswith("ld.param."):
+        return False
+    vec_n, elem_bits = _ld_param_layout(opcode)
+    return (vec_n * elem_bits) < 64
+
+
+def _resolve_param_bracket_slice(
+    br_op: str | None,
+    defs_all: dict[str, list[_PtxStmt]],
+    kernel_params: frozenset[str],
+) -> tuple[str, int] | None:
+    """Resolve `ld.param.* [param + const]` (including via `mov`/`cvta.param`/`add` ptr) to `(param_base, byte_offset)`."""
+    if br_op is None:
+        return None
+    m_br = _BRACKET_EXPR_RE.search(br_op)
+    if m_br is None:
+        return None
+    inner = m_br.group(1).strip()
+    m_bo = _MBAR_BASE_OFFSET_RE.match(inner)
+    if m_bo is None:
+        return None
+    base = m_bo.group(1)
+    offset = 0
+    if m_bo.group(2) is not None and m_bo.group(3) is not None:
+        lit = int(m_bo.group(3), 0)
+        offset = lit if m_bo.group(2) == "+" else -lit
+
+    visited: set[str] = set()
+    for _ in range(8):
+        if base in kernel_params or base not in defs_all:
+            return (base, offset)
+        if base in visited:
+            return None
+        visited.add(base)
+        defs = defs_all.get(base)
+        if not defs or len(defs) != 1:
+            return None
+        st = defs[0]
+        if st.predicate is not None:
+            return None
+        op = st.opcode
+        if op.startswith(("mov.", "cvta.param.")) and len(st.operands) >= 2:
+            src = st.operands[1].strip().strip("[]").strip()
+            m_src = _MBAR_BASE_OFFSET_RE.match(src)
+            if m_src is None:
+                return None
+            base = m_src.group(1)
+            if m_src.group(2) is not None and m_src.group(3) is not None:
+                lit = int(m_src.group(3), 0)
+                offset += lit if m_src.group(2) == "+" else -lit
+            continue
+        if op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            la = _const_int_value_of_operand(a, defs_all, set())
+            lb = _const_int_value_of_operand(b, defs_all, set())
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset += lb
+                continue
+            if la is not None and _is_register_ident(b):
+                base = b
+                offset += la
+                continue
+            return None
+        if op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            lb = _const_int_value_of_operand(b, defs_all, set())
+            if lb is not None and _is_register_ident(a):
+                base = a
+                offset -= lb
+                continue
+            return None
+        return None
+    return (base, offset) if (base in kernel_params or base not in defs_all) else None
+
+
+def _resolve_param_base_from_expr(
+    br_op: str | None,
+    defs_all: dict[str, list[_PtxStmt]],
+    kernel_params: frozenset[str],
+    visited: set[str] | None = None,
+) -> str | None:
+    """Resolve the underlying `.param` symbol of `[%rd_param_array + dyn_idx]` across `mov`/`cvta.param`/`add`."""
+    if br_op is None:
+        return None
+    m_br = _BRACKET_EXPR_RE.search(br_op)
+    inner = m_br.group(1).strip() if m_br is not None else br_op.strip()
+    head = re.split(r"[+\-,]", inner, maxsplit=1)[0].strip()
+    if not head:
+        return None
+    if head in kernel_params:
+        return head
+    vis = set() if visited is None else visited
+    if head in vis or head not in defs_all:
+        return None
+    next_vis = vis | {head}
+    found: set[str] = set()
+    for st in defs_all[head]:
+        op = st.opcode
+        if op.startswith(("mov.", "cvta.param.")) and len(st.operands) >= 2:
+            sub = _resolve_param_base_from_expr(
+                st.operands[1], defs_all, kernel_params, next_vis
+            )
+            if sub is None:
+                return None
+            found.add(sub)
+        elif op.startswith(("add.s64", "add.u64", "add.s32", "add.u32")) and len(st.operands) >= 3:
+            cands = [
+                sub
+                for opnd in (st.operands[1], st.operands[2])
+                if (sub := _resolve_param_base_from_expr(opnd, defs_all, kernel_params, next_vis))
+                is not None
+            ]
+            if len(cands) != 1:
+                return None
+            found.add(cands[0])
+        else:
+            return None
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def canonicalize_output_param_grant(raw_spec: str) -> tuple[str, int | None]:
+    """Parse an output-parameter whitelist grant into `(param_base, exact_byte_offset | None)`.
+
+    - `"params"` -> `("params", None)` (grants the entire parameter / descriptor struct `params`).
+    - `"params+8"` / `"params + 0x8"` -> `("params", 8)` (grants ONLY byte offset `+8` of `params`).
+    - `"params+0"` -> `("params", 0)` (grants ONLY byte offset `+0` of `params`, NOT `params+8`).
+    """
+    compact = re.sub(r"\s+", "", str(raw_spec).strip())
+    m = _MBAR_BASE_OFFSET_RE.match(compact)
+    if m is None:
+        return (compact, None)
+    base = m.group(1)
+    if m.group(2) is None or m.group(3) is None:
+        return (base, None)
+    lit = int(m.group(3), 0)
+    signed_off = lit if m.group(2) == "+" else -lit
+    return (base, signed_off)
+
+
+def format_canonical_output_param_grant(raw_spec: str) -> str:
+    """Format an output-parameter grant into canonical string form (`params`, `params+0`, `params+8`)."""
+    base, off = canonicalize_output_param_grant(raw_spec)
+    if off is None:
+        return base
+    if off >= 0:
+        return f"{base}+{off}"
+    return f"{base}{off}"
+
+
+def is_output_param_grant_subsumed(
+    child_grant: str,
+    parent_grants: Sequence[str] | frozenset[str] | set[str],
+) -> bool:
+    """Return True iff `child_grant` is equal to or strictly narrower than `parent_grants`.
+
+    Whole-parameter `"params"` subsumes `"params+8"`, whereas `"params+8"` does NOT subsume
+    `"params"` or `"params+16"`.
+    """
+    c_base, c_off = canonicalize_output_param_grant(child_grant)
+    if not c_base:
+        return False
+    parent_parsed = {canonicalize_output_param_grant(p) for p in parent_grants}
+    if c_off is None:
+        return (c_base, None) in parent_parsed
+    return (c_base, c_off) in parent_parsed or (c_base, None) in parent_parsed
+
+
+def _format_param_qword_root(param_base: str, byte_offset: int | None) -> str:
+    if byte_offset is None:
+        return f"param_dynamic:{param_base}"
+    qword_off = (byte_offset // 8) * 8
+    if qword_off == 0:
+        return f"param:{param_base}"
+    if qword_off > 0:
+        return f"param:{param_base}+{qword_off}"
+    return f"param:{param_base}{qword_off}"
+
+
+def _compute_pointer_tainted_regs(
+    stmts: tuple[_PtxStmt, ...],
+    defs_all: dict[str, list[_PtxStmt]],
+    kernel_params: frozenset[str],
+) -> tuple[
+    frozenset[str],
+    dict[str, frozenset[str]],
+    dict[str, frozenset[tuple[str, int | None]]],
+]:
+    """Compute forward least-fixpoint pointer taint, tracking narrow `ld.param` slices & 64-bit reassembly.
+
+    In addition to direct `>= 64-bit` `.param` loads (`ld.param.u64`, `ld.param.v2.u32`, `ld.param.v4.u16`),
+    every `< 64-bit` `ld.param` slice `(param_base, byte_offset)` is tracked across register operations.
+    Whenever narrow parameter slices are reassembled into the upper bits of a 64-bit value — via vector
+    pack (`mov.b64 %rd, {%r_lo, %r_hi}`), `bfi.b64`, `brev.b64`, cumulative 64-bit left-shift / scaling
+    reaching `>= 16` bits (`shl.b64`, `mul`, repeated self-`add.u64`), or shifting an upper sub-quadword
+    slice (`byte_offset % 8 != 0`, e.g. `[p_in+4]`) in 64-bit arithmetic — pointer taint is restored and
+    anchored back to `param:<param_base>` (`PR #156` P0-1).
+    """
+    tainted: set[str] = set()
+    narrow_slices: dict[str, set[tuple[str, int | None]]] = {}
+    shift64_bound: dict[str, int] = {}
+    restored_roots: dict[str, set[str]] = {}
+
+    stmt_defined: list[tuple[str, ...]] = [_stmt_defined_regs(st) for st in stmts]
+    stmt_sources: list[tuple[bool, tuple[str, ...]]] = []
+    for st, dsts in zip(stmts, stmt_defined, strict=True):
+        if not dsts:
+            stmt_sources.append((False, ()))
+            continue
+        op = st.opcode
+        if op.startswith("clusterlaunchcontrol.query_cancel."):
+            pred_toks = _extract_ident_tokens(st.predicate) if st.predicate is not None else ()
+            stmt_sources.append((False, pred_toks))
+            continue
+        if _is_narrow_scalar_param_load(op):
+            pred_toks = _extract_ident_tokens(st.predicate) if st.predicate is not None else ()
+            br_first = _extract_first_bracket_operand(st.operands)
+            resolved_slice = _resolve_param_bracket_slice(
+                br_first,
+                defs_all,
+                kernel_params,
+            )
+            if resolved_slice is not None:
+                p_base, base_off = resolved_slice
+                _, elem_bits = _ld_param_layout(op)
+                elem_bytes = max(1, elem_bits // 8)
+                for j, d in enumerate(dsts):
+                    narrow_slices.setdefault(d, set()).add((p_base, base_off + j * elem_bytes))
+                stmt_sources.append((False, pred_toks))
+            else:
+                dyn_p_base = _resolve_param_base_from_expr(br_first, defs_all, kernel_params)
+                if dyn_p_base is not None:
+                    for d in dsts:
+                        narrow_slices.setdefault(d, set()).add((dyn_p_base, None))
+                    stmt_sources.append((False, pred_toks))
+                else:
+                    stmt_sources.append((True, pred_toks))
+            continue
+        if not op.startswith(_PURE_VALUE_ARITH_PREFIXES):
+            stmt_sources.append((True, ()))
+            continue
+        dep_toks: list[str] = []
+        if st.predicate is not None:
+            dep_toks.extend(_extract_ident_tokens(st.predicate))
+        src_ops = st.operands if op.startswith("elect.sync") else st.operands[1:]
+        if not op.startswith("elect.sync"):
+            for opnd in src_ops:
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s) or _FLOAT_HEX_LIT_RE.match(s) or _FLOAT_DEC_LIT_RE.match(s):
+                    continue
+                toks = _extract_ident_tokens(s)
+                if not toks:
+                    stmt_sources.append((True, ()))
+                    break
+                dep_toks.extend(toks)
+            else:
+                seed_taint = any(
+                    t in kernel_params
+                    or (t not in defs_all and not t.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                    for t in dep_toks
+                )
+                stmt_sources.append((seed_taint, tuple(dep_toks)))
+                continue
+        else:
+            stmt_sources.append((False, tuple(dep_toks)))
+
+    changed = True
+    while changed:
+        changed = False
+        for st, dsts, (seed_taint, dep_toks) in zip(
+            stmts, stmt_defined, stmt_sources, strict=True
+        ):
+            if not dsts:
+                continue
+            op = st.opcode
+
+            in_slices: set[tuple[str, int | None]] = set()
+            for t in dep_toks:
+                t_sl = narrow_slices.get(t)
+                if t_sl:
+                    in_slices.update(t_sl)
+            if in_slices:
+                for d in dsts:
+                    cur_sl = narrow_slices.setdefault(d, set())
+                    before_n = len(cur_sl)
+                    cur_sl.update(in_slices)
+                    if len(cur_sl) != before_n:
+                        changed = True
+
+            reassembled_from_narrow = False
+            if in_slices:
+                is_64_or_wide = (
+                    "64" in op or ".wide." in op or ".hi." in op
+                )
+                if op.startswith("mov.") and "64" in op and len(st.operands) >= 2 and "{" in st.operands[1]:
+                    reassembled_from_narrow = True
+                elif op.startswith(("bfi.", "brev.")) and "64" in op:
+                    reassembled_from_narrow = True
+                elif is_64_or_wide:
+                    in_shift = max(
+                        (shift64_bound.get(t, 0) for t in dep_toks if narrow_slices.get(t)),
+                        default=0,
+                    )
+                    next_shift = in_shift
+                    has_upper_subqword = any(off is None or (off % 8) != 0 for _, off in in_slices)
+                    if op.startswith(("shl.", "shf.l")) and len(st.operands) >= 3:
+                        sh_c = _const_int_value_of_operand(st.operands[2], defs_all, set())
+                        if sh_c is None or sh_c < 0:
+                            next_shift = 64
+                        else:
+                            next_shift = min(64, in_shift + sh_c)
+                            if has_upper_subqword and sh_c >= 8:
+                                reassembled_from_narrow = True
+                    elif op.startswith(("mul.", "mad.")) and len(st.operands) >= 3:
+                        m1, m2 = st.operands[1], st.operands[2]
+                        m1_toks = _extract_ident_tokens(m1)
+                        m2_toks = _extract_ident_tokens(m2)
+                        m1_tainted = any(t in tainted for t in m1_toks)
+                        m2_tainted = any(t in tainted for t in m2_toks)
+                        if not (m1_tainted or m2_tainted):
+                            m1_narrow = any(narrow_slices.get(t) for t in m1_toks)
+                            m2_narrow = any(narrow_slices.get(t) for t in m2_toks)
+                            c1 = _const_int_value_of_operand(m1, defs_all, set())
+                            c2 = _const_int_value_of_operand(m2, defs_all, set())
+                            for is_n, other_c in ((m1_narrow, c2), (m2_narrow, c1)):
+                                if is_n and other_c is not None and abs(other_c) > 0:
+                                    gain_bits = abs(other_c).bit_length() - 1
+                                    next_shift = min(64, max(next_shift, in_shift + gain_bits))
+                                    if has_upper_subqword and gain_bits >= 8:
+                                        reassembled_from_narrow = True
+                        if op.startswith("mad.") and len(st.operands) >= 4:
+                            add_toks = _extract_ident_tokens(st.operands[3])
+                            if any(narrow_slices.get(t) for t in add_toks):
+                                next_shift = min(64, next_shift + 1)
+                    elif op.startswith(("add.", "sub.")) and len(st.operands) >= 3:
+                        a_has = any(narrow_slices.get(t) for t in _extract_ident_tokens(st.operands[1]))
+                        b_has = any(narrow_slices.get(t) for t in _extract_ident_tokens(st.operands[2]))
+                        if a_has and b_has:
+                            next_shift = min(64, in_shift + 1)
+
+                    for d in dsts:
+                        if next_shift > shift64_bound.get(d, 0):
+                            shift64_bound[d] = next_shift
+                            changed = True
+                    if next_shift >= 16:
+                        reassembled_from_narrow = True
+
+            if reassembled_from_narrow:
+                rec_roots = {_format_param_qword_root(p, off) for p, off in in_slices}
+                for d in dsts:
+                    cur_rr = restored_roots.setdefault(d, set())
+                    if not rec_roots.issubset(cur_rr):
+                        cur_rr.update(rec_roots)
+                        changed = True
+
+            if seed_taint or reassembled_from_narrow or any(t in tainted for t in dep_toks):
+                for d in dsts:
+                    if d not in tainted:
+                        tainted.add(d)
+                        changed = True
+
+    return (
+        frozenset(tainted),
+        {k: frozenset(v) for k, v in restored_roots.items()},
+        {k: frozenset(v) for k, v in narrow_slices.items()},
+    )
+
+
+def _trace_global_pointer_roots(
+    reg: str,
+    *,
+    kernel_params: frozenset[str],
+    defs_all: dict[str, list[_PtxStmt]],
+    tainted_regs: frozenset[str],
+    restored_roots: dict[str, frozenset[str]],
+    narrow_slices: dict[str, frozenset[tuple[str, int | None]]],
+    visited: set[str],
+) -> set[str]:
+    """Trace all possible `.param`, module-symbol, or unanchored base-pointer roots of `reg`."""
+    if reg in visited:
+        return set()
+    visited.add(reg)
+    if reg in kernel_params:
+        return {f"param:{reg}"}
+    defs = defs_all.get(reg)
+    if not defs:
+        return {f"unanchored:{reg}"}
+
+    roots: set[str] = set(restored_roots.get(reg, ()))
+    for st in defs:
+        op = st.opcode
+        if op.startswith("ld.param."):
+            br = _extract_first_bracket_operand(st.operands)
+            resolved = _resolve_param_bracket_slice(br, defs_all, kernel_params)
+            if resolved is not None:
+                p_base, byte_off = resolved
+                lanes, bits = _ld_param_layout(op)
+                if lanes > 1:
+                    dsts = _stmt_defined_regs(st)
+                    if len(dsts) != lanes or dsts.count(reg) != 1:
+                        roots.add(f"param_dynamic:{p_base}")
+                        continue
+                    byte_off += dsts.index(reg) * (bits // 8)
+                if byte_off == 0:
+                    roots.add(f"param:{p_base}")
+                elif byte_off > 0:
+                    roots.add(f"param:{p_base}+{byte_off}")
+                else:
+                    roots.add(f"param:{p_base}{byte_off}")
+                continue
+            dyn_base = _resolve_param_base_from_expr(br, defs_all, kernel_params)
+            if dyn_base is not None:
+                roots.add(f"param_dynamic:{dyn_base}")
+                continue
+            if br is not None:
+                m_br = _BRACKET_EXPR_RE.search(br)
+                if m_br is not None:
+                    raw_param_expr = re.sub(r"\s+", "", m_br.group(1).strip())
+                    if raw_param_expr in kernel_params or not _is_register_ident(raw_param_expr):
+                        roots.add(f"param:{raw_param_expr}")
+                        continue
+            roots.add(f"unanchored:{reg}")
+            continue
+
+        if op.startswith("cvta.param.") and len(st.operands) >= 2:
+            src_raw = st.operands[1].strip().strip("[]").strip()
+            p_base = re.split(r"[+\-,]", src_raw, maxsplit=1)[0].strip()
+            if p_base in kernel_params or p_base not in defs_all:
+                roots.add(f"param:{p_base}")
+            else:
+                roots.update(
+                    _trace_global_pointer_roots(
+                        p_base,
+                        kernel_params=kernel_params,
+                        defs_all=defs_all,
+                        tainted_regs=tainted_regs,
+                        restored_roots=restored_roots,
+                        narrow_slices=narrow_slices,
+                        visited=visited,
+                    )
+                )
+            continue
+
+        if op.startswith(("cvta.shared.", "cvta.local.")):
+            roots.add("non_global_space")
+            continue
+
+        if op.startswith("ld."):
+            roots.add(f"indirect_load:{op}")
+            continue
+
+        # Value-selection / mux instructions (`selp`, `slct`, `min`, `max`): EVERY candidate value arm
+        # can become the output pointer at runtime (not an additive integer offset!) and must be audited:
+        if op.startswith(("selp.", "slct.", "min.", "max.")) and len(st.operands) >= 3:
+            for opnd in (st.operands[1], st.operands[2]):
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s):
+                    roots.add(f"const_addr:{s}")
+                    continue
+                sub_toks = _extract_ident_tokens(s)
+                if not sub_toks:
+                    roots.add(f"unanchored:{s}")
+                    continue
+                for tok in sub_toks:
+                    if tok in kernel_params:
+                        roots.add(f"param:{tok}")
+                    elif tok in tainted_regs and tok in defs_all:
+                        roots.update(
+                            _trace_global_pointer_roots(
+                                tok,
+                                kernel_params=kernel_params,
+                                defs_all=defs_all,
+                                tainted_regs=tainted_regs,
+                                restored_roots=restored_roots,
+                                narrow_slices=narrow_slices,
+                                visited=visited,
+                            )
+                        )
+                    elif tok in narrow_slices and narrow_slices[tok]:
+                        for p_base, b_off in narrow_slices[tok]:
+                            roots.add(_format_param_qword_root(p_base, b_off))
+                        roots.add(f"unanchored_narrow_mux:{tok}")
+                    elif tok not in defs_all and not tok.startswith(_SPECIAL_INDEX_REG_PREFIXES):
+                        roots.add(f"symbol:{tok}")
+                    else:
+                        roots.add(f"unanchored:{tok}")
+            continue
+
+        if (
+            op.startswith(
+                (
+                    "mov.",
+                    "cvta.to.global.",
+                    "cvta.global.",
+                    "cvt.",
+                    "add.",
+                    "sub.",
+                    "mul.",
+                    "mad.",
+                    "shl.",
+                    "shr.",
+                    "shf.",
+                    "and.",
+                    "or.",
+                    "xor.",
+                    "not.",
+                    "neg.",
+                    "bfi.",
+                    "bfe.",
+                    "brev.",
+                    "prmt.",
+                )
+            )
+            and len(st.operands) >= 2
+        ):
+            if op.startswith("mov.") and "64" in op and "{" in st.operands[1] and reg in restored_roots:
+                roots.update(restored_roots[reg])
+                continue
+            src_operands = st.operands[1:]
+            if op.startswith("sub.") and len(st.operands) >= 3:
+                rhs_s = st.operands[2].strip()
+                if not _INT_LIT_RE.match(rhs_s):
+                    rhs_toks = _extract_ident_tokens(rhs_s)
+                    if any(
+                        t in tainted_regs
+                        or t in kernel_params
+                        or (t not in defs_all and not t.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                        for t in rhs_toks
+                    ):
+                        roots.add("non_affine_ptr_sub")
+            if op.startswith(("mul.", "and.")) and len(st.operands) >= 3:
+                if any(_parse_int_lit(o) == 0 for o in st.operands[1:3]):
+                    roots.add("const_addr:0")
+
+            traced_any = bool(restored_roots.get(reg))
+            saw_const_lit = False
+            for opnd in src_operands:
+                s = opnd.strip()
+                if _INT_LIT_RE.match(s):
+                    saw_const_lit = True
+                    continue
+                sub_toks = _extract_ident_tokens(s)
+                for tok in sub_toks:
+                    is_pointer_free = (
+                        tok not in tainted_regs
+                        and tok not in kernel_params
+                        and (tok in defs_all or tok.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                    )
+                    if is_pointer_free:
+                        continue
+                    traced_any = True
+                    if tok in kernel_params:
+                        roots.add(f"param:{tok}")
+                    elif tok in defs_all:
+                        roots.update(
+                            _trace_global_pointer_roots(
+                                tok,
+                                kernel_params=kernel_params,
+                                defs_all=defs_all,
+                                tainted_regs=tainted_regs,
+                                restored_roots=restored_roots,
+                                narrow_slices=narrow_slices,
+                                visited=visited,
+                            )
+                        )
+                    else:
+                        roots.add(f"symbol:{tok}")
+            if not traced_any:
+                if saw_const_lit and op.startswith(("mov.", "cvta.to.global.", "cvta.global.")):
+                    roots.add(f"const_addr:{src_operands[0].strip()}")
+                else:
+                    roots.add(f"unanchored:{reg}")
+            continue
+
+        roots.add(f"unanchored_op:{op}")
+    return roots
+
+
+def _audit_kernel_write_confinement_and_non_vacuity(
+    kernel: _PtxKernel,
+    *,
+    defs_all: dict[str, list[_PtxStmt]],
+    succs: tuple[tuple[int, ...], ...],
+    allowed_output_params: frozenset[str] | None,
+) -> tuple[list[PtxSafetyFinding], tuple[str, ...]]:
+    """Audit `[Evolith-PTX-13]` global write-set confinement (`confined`) & `[Evolith-PTX-14]` non-vacuity."""
+    findings: list[PtxSafetyFinding] = []
+    stmts = kernel.stmts
+    n = len(stmts)
+    if n == 0:
+        return findings, ()
+
+    # 1. `[Evolith-PTX-14]` Non-vacuity (`Realizable`): at least one normal kernel exit reachable from stmt 0:
+    normal_exits: set[int] = set()
+    for i, st in enumerate(stmts):
+        op = st.opcode
+        if op.startswith(("ret", "exit")):
+            normal_exits.add(i)
+        elif op.startswith("bra") and st.operands:
+            t_idx = _resolve_label_for_stmt(kernel, st, st.operands[-1].strip())
+            if t_idx is not None and t_idx >= n:
+                normal_exits.add(i)
+            elif i == n - 1 and st.predicate is not None:
+                normal_exits.add(i)
+        elif i == n - 1 and not op.startswith("trap"):
+            normal_exits.add(i)
+
+    visited_cfg: set[int] = {0}
+    q: deque[int] = deque([0])
+    reached_normal_exit = False
+    while q:
+        cur = q.popleft()
+        if cur in normal_exits:
+            reached_normal_exit = True
+            break
+        for nxt in succs[cur]:
+            if nxt not in visited_cfg:
+                visited_cfg.add(nxt)
+                q.append(nxt)
+
+    if not reached_normal_exit:
+        findings.append(
+            PtxSafetyFinding(
+                rule_id="Evolith-PTX-14",
+                hazard_kind=PtxHazardKind.VACUOUS_NO_REACHABLE_KERNEL_EXIT,
+                kernel_name=kernel.name,
+                lineno=stmts[0].lineno,
+                instruction=stmts[0].raw,
+                witness=f"entry `{kernel.name}` has 0 reachable `ret`/`exit` nodes across {len(visited_cfg)} reachable statements",
+                message=(
+                    f"[Evolith-PTX-14] `{kernel.name}`:{stmts[0].lineno}: kernel has no reachable normal `ret`/`exit` path from entry "
+                    "| unconditional infinite loops or `trap`-only paths satisfy universal output claims vacuously while hanging or faulting on GPU (Lachesis Realizable) "
+                    "| Fix: ensure every valid launch has a terminating CFG path reaching `ret;` or `exit;`."
+                ),
+            )
+        )
+
+    # 2. `[Evolith-PTX-13]` Static global write-set confinement (`confined`):
+    if allowed_output_params is not None:
+        for st in stmts:
+            if st.opcode.startswith("call"):
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-13",
+                        hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"un-inlined device call `{st.raw}` cannot be certified write-confined "
+                            f"to {sorted(allowed_output_params)}"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-13] `{kernel.name}`:{st.lineno}: un-inlined device function call `{st.raw}` "
+                            f"under active `allowed_output_params={sorted(allowed_output_params)}` "
+                            "| device callees may write arbitrary `.global` addresses outside the `.entry` write-set analysis "
+                            "| Fix: inline device helper functions (`__forceinline__`) before PTX write-set confinement audit."
+                        ),
+                    )
+                )
+
+    kernel_param_set = frozenset(kernel.params)
+    tainted_regs, restored_roots, narrow_slices = _compute_pointer_tainted_regs(
+        stmts, defs_all, kernel_param_set
+    )
+    all_kernel_roots: set[str] = set()
+    for st in stmts:
+        op = st.opcode
+        is_explicit_non_global = any(
+            sp in op for sp in (".shared", ".local", ".param", "st.bulk", "st.async")
+        )
+        is_global_or_generic_store = (
+            (op.startswith(("st.", "red.", "atom.")) and not is_explicit_non_global)
+            or (
+                op.startswith(("cp.async.bulk", "cp.reduce.async.bulk"))
+                and ".global.shared" in op
+            )
+        )
+        if not is_global_or_generic_store:
+            continue
+        dst_br = _extract_first_bracket_operand(st.operands)
+        if dst_br is None:
+            continue
+        m_br = _BRACKET_EXPR_RE.search(dst_br)
+        if m_br is None:
+            continue
+        base_part = m_br.group(1).split("{", 1)[0].strip()
+        addr_tokens = _extract_ident_tokens(base_part)
+        if not addr_tokens:
+            stmt_roots = {f"const_addr:{base_part}"}
+        else:
+            stmt_roots = set()
+            for tok in addr_tokens:
+                is_pointer_free = (
+                    len(addr_tokens) > 1
+                    and tok not in tainted_regs
+                    and tok not in kernel_param_set
+                    and (tok in defs_all or tok.startswith(_SPECIAL_INDEX_REG_PREFIXES))
+                )
+                if is_pointer_free:
+                    continue
+                if tok in kernel_param_set:
+                    stmt_roots.add(f"param:{tok}")
+                elif tok in defs_all:
+                    traced = _trace_global_pointer_roots(
+                        tok,
+                        kernel_params=kernel_param_set,
+                        defs_all=defs_all,
+                        tainted_regs=tainted_regs,
+                        restored_roots=restored_roots,
+                        narrow_slices=narrow_slices,
+                        visited=set(),
+                    )
+                    stmt_roots.update(traced or {f"unanchored:{tok}"})
+                else:
+                    stmt_roots.add(f"symbol:{tok}")
+            if not stmt_roots:
+                stmt_roots = {f"unanchored:{addr_tokens[0]}"}
+
+        stmt_roots.discard("non_global_space")
+        if not stmt_roots:
+            continue
+
+        all_kernel_roots.update(stmt_roots)
+        if allowed_output_params is not None:
+            parsed_allowed = {
+                canonicalize_output_param_grant(p) for p in allowed_output_params
+            }
+            illegal_roots: list[str] = []
+            for r_tag in sorted(stmt_roots):
+                if r_tag.startswith("param_dynamic:"):
+                    if (r_tag.split(":", 1)[1], None) not in parsed_allowed:
+                        illegal_roots.append(r_tag)
+                elif r_tag.startswith("param:"):
+                    p_expr = r_tag.split(":", 1)[1]
+                    r_base, r_off = canonicalize_output_param_grant(p_expr)
+                    actual_off = 0 if r_off is None else r_off
+                    if (
+                        (r_base, None) not in parsed_allowed
+                        and (r_base, actual_off) not in parsed_allowed
+                    ):
+                        illegal_roots.append(r_tag)
+                else:
+                    illegal_roots.append(r_tag)
+            if illegal_roots:
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-13",
+                        hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"`.global` write `{st.raw}` targets root(s) {illegal_roots} "
+                            f"outside declared output params {sorted(allowed_output_params)}"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-13] `{kernel.name}`:{st.lineno}: global write `{st.raw}` "
+                            f"may target {illegal_roots}, outside declared output parameters {sorted(allowed_output_params)} "
+                            "| mutating read-only input tensors, module globals, or unanchored pointers violates write-set confinement (Lachesis `confined` / AGENTS.md) "
+                            "| Fix: confine all `.global` stores, reductions, atomics, and TMA bulk stores strictly to declared output buffers."
+                        ),
+                    )
+                )
+
+    return findings, tuple(sorted(all_kernel_roots))
+
+
 def _audit_kernel_sync_discipline(
     kernel: _PtxKernel,
     *,
@@ -1761,15 +3237,39 @@ def _audit_kernel_sync_discipline(
     check_before_thread_sync_fence: bool,
     fail_closed_unmodeled: bool,
     require_explicit_fp_rounding: bool,
-) -> tuple[list[PtxSafetyFinding], list[str], int]:
+    allowed_output_params: frozenset[str] | None = None,
+) -> tuple[list[PtxSafetyFinding], list[str], int, int, int, tuple[str, ...]]:
     findings: list[PtxSafetyFinding] = []
     unmodeled: list[str] = []
     unmarked_fp_count = 0
+    const_folded_approx_count = 0
+    nondet_fp_atomic_count = 0
     stmts = kernel.stmts
     if not stmts:
-        return findings, unmodeled, 0
+        findings.append(
+            PtxSafetyFinding(
+                rule_id="Evolith-PTX-14",
+                hazard_kind=PtxHazardKind.VACUOUS_NO_REACHABLE_KERNEL_EXIT,
+                kernel_name=kernel.name,
+                lineno=kernel.start_line,
+                instruction=f".entry {kernel.name}",
+                witness=f"entry `{kernel.name}` contains 0 executable statements (missing `ret;`/`exit;`)",
+                message=(
+                    f"[Evolith-PTX-14] `{kernel.name}`:{kernel.start_line}: empty `.entry` kernel body contains zero instructions "
+                    "| stub or empty `.entry` declarations have no terminating `ret`/`exit` instruction and satisfy safety claims vacuously "
+                    "| Fix: supply complete compiled kernel PTX ending with `ret;` or `exit;`."
+                ),
+            )
+        )
+        return findings, unmodeled, 0, 0, 0, ()
 
+    succs = _build_kernel_cfg(kernel, defs_all)
     branch_leader_guards = _compute_branch_leader_guards(kernel, defs_all)
+    all_lane_wait_edges, any_lane_wait_edges = _compute_confirmed_mbar_wait_edges(
+        kernel,
+        defs_all=defs_all,
+        branch_leader_guards=branch_leader_guards,
+    )
 
     # 1. Single-lane leader guard verification for `mbarrier.init` (FA-4 #3197):
     for idx, st in enumerate(stmts):
@@ -1812,12 +3312,10 @@ def _audit_kernel_sync_discipline(
                             "bar.sync",
                             "barrier.sync",
                             "barrier.cta",
-                            "mbarrier.try_wait",
-                            "mbarrier.test_wait",
                         )
                     )
                     for s in loop_slice
-                )
+                ) or any(target_idx <= u <= idx for u, _ in all_lane_wait_edges)
                 if (
                     elect_stmt is not None
                     and has_mbar_op
@@ -1850,6 +3348,8 @@ def _audit_kernel_sync_discipline(
         _audit_cfg_may_reach_sync_and_pdl(
             kernel,
             check_before_thread_sync_fence=check_before_thread_sync_fence,
+            confirmed_wait_edges=any_lane_wait_edges,
+            succs=succs,
         )
     )
 
@@ -1969,7 +3469,8 @@ def _audit_kernel_sync_discipline(
                 )
             )
 
-    # 7. `[Evolith-PTX-09..10]` Unmodeled construct refusal & batch-invariance unmarked float contraction:
+    # 7. `[Evolith-PTX-09..10..12]` Unmodeled construct refusal & bitwise batch-invariance auditing:
+    _fp_atomic_types = (".f16", ".f16x2", ".bf16", ".bf16x2", ".f32", ".f32x2", ".f64")
     for st in stmts:
         op = st.opcode
         is_unmodeled = (
@@ -2016,7 +3517,83 @@ def _audit_kernel_sync_discipline(
                     )
                 )
 
-    return findings, unmodeled, unmarked_fp_count
+        if ".approx" in op and len(st.operands) >= 2 and all(
+            _is_compile_time_const_operand(src, defs_all, set()) for src in st.operands[1:]
+        ):
+            const_folded_approx_count += 1
+            if require_explicit_fp_rounding:
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-12",
+                        hazard_kind=PtxHazardKind.BATCH_INVARIANCE_APPROX_FOLD_OR_FP_ATOMIC,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=(
+                            f"compile-time constant operand(s) `{st.operands[1:]}` fed to `{op}` at line {st.lineno}"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-12] `{kernel.name}`:{st.lineno}: approximate transcendental `{st.raw}` "
+                            "consumes compile-time constant operand(s) "
+                            "| `ptxas` constant-folds `ex2.approx`/`rcp.approx`/`lg2.approx` to IEEE nearest-even while runtime `MUFU` returns 1 ULP lower on 72-75/128 inputs, breaking batch invariance across peeled vs dynamic paths (Lachesis T909 / T1363) "
+                            "| Fix: precompute the constant on host/exact arithmetic or keep operand binding uniform across dynamic and peeled tiles."
+                        ),
+                    )
+                )
+
+        if (
+            op.startswith(("atom.", "red."))
+            and ".global" in op
+            and any(ft in op for ft in _fp_atomic_types)
+        ):
+            nondet_fp_atomic_count += 1
+            if require_explicit_fp_rounding:
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-12",
+                        hazard_kind=PtxHazardKind.BATCH_INVARIANCE_APPROX_FOLD_OR_FP_ATOMIC,
+                        kernel_name=kernel.name,
+                        lineno=st.lineno,
+                        instruction=st.raw,
+                        witness=f"non-deterministic cross-CTA global FP atomic `{st.raw}` at line {st.lineno}",
+                        message=(
+                            f"[Evolith-PTX-12] `{kernel.name}`:{st.lineno}: global floating-point atomic `{st.raw}` "
+                            "accumulates across CTAs in schedule-dependent order "
+                            "| split-K / `tl.atomic_add` global FP reductions reorder non-associative floating-point additions across batch sizes and SM waves, causing floating-point drift "
+                            "| Fix: use deterministic two-stage workspace reduction (fixed CTA partial-sum buffer + deterministic tree merge, e.g. SealKV) when batch invariance is required."
+                        ),
+                    )
+                )
+
+    # 8. `[Evolith-PTX-11]` Cyclic TMA ring `FULL` re-acquire (`E-reacquire`) & piecewise `expect_tx` (`D-TXP`):
+    findings.extend(
+        _audit_tma_ring_reacquire_and_piecewise_tx(
+            kernel,
+            defs_all=defs_all,
+            succs=succs,
+            branch_leader_guards=branch_leader_guards,
+            all_lane_wait_edges=all_lane_wait_edges,
+            any_lane_wait_edges=any_lane_wait_edges,
+        )
+    )
+
+    # 9. `[Evolith-PTX-13..14]` Static global write-set confinement (`confined`) & non-vacuity (`Realizable`):
+    conf_findings, write_roots = _audit_kernel_write_confinement_and_non_vacuity(
+        kernel,
+        defs_all=defs_all,
+        succs=succs,
+        allowed_output_params=allowed_output_params,
+    )
+    findings.extend(conf_findings)
+
+    return (
+        findings,
+        unmodeled,
+        unmarked_fp_count,
+        const_folded_approx_count,
+        nondet_fp_atomic_count,
+        write_roots,
+    )
 
 
 def audit_ptx_safety(
@@ -2028,9 +3605,22 @@ def audit_ptx_safety(
     check_before_thread_sync_fence: bool = True,
     fail_closed_unmodeled: bool = False,
     require_explicit_fp_rounding: bool = False,
+    allowed_output_params: Sequence[str] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
 ) -> PtxSafetyReport:
-    """Audit compiled NVIDIA PTX assembly for 64-bit offset overflows & Lachesis CFG sync hazards."""
+    """Audit compiled NVIDIA PTX assembly for 64-bit offset overflows & Lachesis CFG sync hazards.
+
+    Address-window calibration regimes (`[Evolith-PTX-01]`):
+      - Default unbounded host launch (`max_row_bound=4_194_304`, `max_stride_bound=1_048_576`,
+        up to `2^42` elements): flags 32-bit `mul.lo.{s32,u32}` global-offset calculations that can
+        wrap past `2^31` / `2^32` elements unless bounded by host launch preconditions (`9/13`
+        proved Lachesis kernels pass without host bounds, including `sealkv-reduce`; `4/13` —
+        `fa4-1cta`, `fa4-clc-causal`, `fi-routing-dsv3`, `te-fused-adam` — require `Pre` bounds).
+      - Host `Pre`-bounded launch (e.g. Lachesis `Pre` `max_row_bound=4096`, `max_stride_bound=4096`):
+        certifies `13/13` proved Lachesis kernels overflow-free with base-parameter grants. Dynamic
+        descriptor indexing in `te-fused-adam` requires a whole-parameter grant. Enforces CFG sync, TMA `E-reacquire` /
+        `D-TXP` (`152/152` incremental twin detections), and write-confinement rules.
+    """
     clean = strip_cpp_comments(ptx_source)
     tm = _TARGET_RE.search(clean)
     vm = _VERSION_RE.search(clean)
@@ -2044,10 +3634,90 @@ def audit_ptx_safety(
     if use_z3:
         z3_bin = find_z3_binary(which_fn=which_fn) if which_fn is not None else find_z3_binary()
 
+    allowed_out_set: frozenset[str] | None = (
+        frozenset(
+            format_canonical_output_param_grant(str(p))
+            for p in allowed_output_params
+            if str(p).strip()
+        )
+        if allowed_output_params is not None
+        else None
+    )
+    allowed_out_base_set: frozenset[str] = (
+        frozenset(
+            base
+            for p in allowed_out_set
+            if (base := canonicalize_output_param_grant(p)[0])
+        )
+        if allowed_out_set
+        else frozenset()
+    )
+
     all_findings: list[PtxSafetyFinding] = []
     all_unmodeled: list[str] = []
     total_unmarked_fp = 0
+    total_const_approx = 0
+    total_nondet_fp_atomic = 0
+    write_roots_by_kernel: dict[str, tuple[str, ...]] = {}
     any_z3_used = False
+
+    if not kernels:
+        if fail_closed_unmodeled:
+            all_unmodeled.append("module:zero_entry_kernels")
+            all_findings.append(
+                PtxSafetyFinding(
+                    rule_id="Evolith-PTX-09",
+                    hazard_kind=PtxHazardKind.REFUSED_UNMODELED_PTX_CONSTRUCT,
+                    kernel_name="<module>",
+                    lineno=1,
+                    instruction="<no .entry kernel>",
+                    witness="PTX module decoded 0 `.entry` kernels under `fail_closed_unmodeled=True`",
+                    message=(
+                        "[Evolith-PTX-09] `<module>`:1: PTX text contains zero `.entry` kernels "
+                        "| empty, device-function-only, or truncated PTX cannot be certified SAFE under `fail_closed_unmodeled` "
+                        "| Fix: pass complete compiled `.ptx` containing at least one `.entry` kernel."
+                    ),
+                )
+            )
+        if allowed_out_set is not None:
+            all_findings.append(
+                PtxSafetyFinding(
+                    rule_id="Evolith-PTX-13",
+                    hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                    kernel_name="<module>",
+                    lineno=1,
+                    instruction="<no .entry kernel>",
+                    witness=(
+                        f"PTX module contains 0 `.entry` kernels while `allowed_output_params={sorted(allowed_out_set)}` is active"
+                    ),
+                    message=(
+                        f"[Evolith-PTX-13] `<module>`:1: PTX text contains zero `.entry` kernel entrypoints "
+                        f"under active `allowed_output_params={sorted(allowed_out_set)}` write-confinement contract "
+                        "| comment-only (`// no kernel`), header-only, or `.func`-only PTX cannot attest write-set confinement (`AGENTS.md`) "
+                        "| Fix: supply compiled `.ptx` containing the target `.entry` kernel(s)."
+                    ),
+                )
+            )
+    elif allowed_out_set and not any(bool(allowed_out_base_set & set(k.params)) for k in kernels):
+        all_findings.append(
+            PtxSafetyFinding(
+                rule_id="Evolith-PTX-13",
+                hazard_kind=PtxHazardKind.GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS,
+                kernel_name=kernels[0].name,
+                lineno=kernels[0].start_line,
+                instruction=f".entry {kernels[0].name}",
+                witness=(
+                    f"audited `.entry` signature(s) {[list(k.params) for k in kernels]} declare none of "
+                    f"trusted `allowed_output_params={sorted(allowed_out_set)}`"
+                ),
+                message=(
+                    f"[Evolith-PTX-13] `{kernels[0].name}`:{kernels[0].start_line}: PTX `.entry` parameter list(s) "
+                    f"declare none of trusted `allowed_output_params={sorted(allowed_out_set)}` "
+                    "| decoy or unrelated no-op `.entry` stubs cannot satisfy the target kernel's write-confinement contract "
+                    "| Fix: attach compiled `.ptx` for the actual kernel declaring the trusted output parameter(s)."
+                ),
+            )
+        )
 
     if addr_size != 64:
         all_unmodeled.append(f"module:.address_size={addr_size}")
@@ -2079,16 +3749,27 @@ def audit_ptx_safety(
         )
         any_z3_used = any_z3_used or k_z3
         all_findings.extend(off_findings)
-        sync_findings, k_unmodeled, k_unmarked_fp = _audit_kernel_sync_discipline(
+        (
+            sync_findings,
+            k_unmodeled,
+            k_unmarked_fp,
+            k_const_approx,
+            k_nondet_atomic,
+            k_write_roots,
+        ) = _audit_kernel_sync_discipline(
             k,
             defs_all=defs_all,
             check_before_thread_sync_fence=check_before_thread_sync_fence,
             fail_closed_unmodeled=fail_closed_unmodeled,
             require_explicit_fp_rounding=require_explicit_fp_rounding,
+            allowed_output_params=allowed_out_set,
         )
         all_findings.extend(sync_findings)
         all_unmodeled.extend(k_unmodeled)
         total_unmarked_fp += k_unmarked_fp
+        total_const_approx += k_const_approx
+        total_nondet_fp_atomic += k_nondet_atomic
+        write_roots_by_kernel[k.name] = k_write_roots
 
     return PtxSafetyReport(
         passed=(len(all_findings) == 0),
@@ -2099,5 +3780,8 @@ def audit_ptx_safety(
         z3_used=any_z3_used,
         unmodeled_constructs=tuple(all_unmodeled),
         unmarked_fp_rounding_sites=total_unmarked_fp,
+        constant_folded_approx_sites=total_const_approx,
+        nondeterministic_fp_atomic_sites=total_nondet_fp_atomic,
+        global_write_roots=write_roots_by_kernel,
         findings=tuple(all_findings),
     )
