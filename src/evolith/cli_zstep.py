@@ -1567,6 +1567,20 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         with output.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)
 
+    @app.command("zstep-screen-tactics")
+    def screen_tactics_cmd(
+        measurements: Path = typer.Option(..., exists=True, dir_okay=False),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Screen matched GEMM timings by exact shape for follow-up experiments."""
+        import json
+
+        from evolith.zstep.tactic_screen import screen_tactics
+
+        report = screen_tactics(measurements)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
     @app.command("zstep-screen-bursts")
     def screen_bursts_cmd(
         observations: Path = typer.Option(..., exists=True, dir_okay=False),
