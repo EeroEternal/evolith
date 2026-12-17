@@ -675,3 +675,24 @@ def test_ppu_zw810e_benchmark_script_uses_alixpu_devices_and_sail_env(tmp_path: 
     assert "bash -lc" in script
     assert "--entrypoint bash" not in script
     assert "command -v cargo" in script
+
+
+@pytest.mark.parametrize("allocation", [
+    "NVIDIA_VISIBLE_DEVICES=all",
+    'requests=[{"DeviceIDs":null,"Count":-1}]',
+    'requests=[{"DeviceIDs":["6"]}]',
+])
+def test_preflight_checks_container_reservation_even_on_idle_cards(
+    tmp_path: Path, allocation: str,
+) -> None:
+    calls: list[list[str]] = []
+    idle = successful_executor(calls)
+
+    def reserved(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "DeviceRequests" in " ".join(args):
+            return subprocess.CompletedProcess(args, 0, allocation, "")
+        return idle(args, **kwargs)
+
+    with pytest.raises(RemotePreflightError, match="Requested GPUs"):
+        ZStepRemoteRunner(make_task(tmp_path), executor=reserved).preflight()
+    assert not any("docker run" in " ".join(call) for call in calls)

@@ -15,7 +15,10 @@ Governing invariants (`AGENTS.md`):
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -23,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from evolith.core.hot_screen_rpc import HotScreenClientProtocol
 from evolith.core.surface import (
+    BlastRadiusPlan,
     TargetSurface,
     analyze_changeset_blast_radius,
     default_zstep_surface,
@@ -52,6 +56,7 @@ class Tier0MiniStackSpec(BaseModel):
 
 
 class Tier0Eligibility(BaseModel):
+    plan: BlastRadiusPlan | None = None
     eligible: bool
     mode: Literal["persistent_worker_python_only", "cold_container_required"]
     reason: str
@@ -144,6 +149,8 @@ def evaluate_tier0_eligibility(
     patch_stats: PatchStats,
     *,
     surface: TargetSurface | None = None,
+    baseline_root: Path | None = None,
+    source_root: Path | None = None,
 ) -> Tier0Eligibility:
     """Classify whether a candidate patch can safely use persistent-worker Tier-0 pre-screen.
 
@@ -176,14 +183,23 @@ def evaluate_tier0_eligibility(
             touched_worker_files=worker_files,
         )
 
+    if baseline_root is None or source_root is None:
+        return Tier0Eligibility(
+            eligible=False, mode="cold_container_required",
+            reason="Tier-0 requires both source revisions",
+            touched_worker_files=worker_files,
+        )
     active_surface = surface or default_zstep_surface()
     blast = analyze_changeset_blast_radius(
         active_surface,
         changed_files=changed,
+        baseline_root=baseline_root,
+        source_root=source_root,
         patch_text=patch_stats.patch.decode("utf-8", errors="replace"),
     )
     if not blast.can_hot_apply_in_workbench:
         return Tier0Eligibility(
+            plan=blast,
             eligible=False,
             mode="cold_container_required",
             reason=(
@@ -195,6 +211,7 @@ def evaluate_tier0_eligibility(
         )
 
     return Tier0Eligibility(
+        plan=blast,
         eligible=True,
         mode="persistent_worker_python_only",
         reason=(
@@ -262,9 +279,13 @@ def run_workbench_tier0_prescreen(
         raise RuntimeError(
             f"Workbench baseline inner_screen failed: {base_resp.get('error', base_resp)}"
         )
-    base_tok_s = max(1e-6, float(base_resp.get("geomean_tok_s") or 1e-6))
+    base_tok_s = float(base_resp["geomean_tok_s"])
+    if not math.isfinite(base_tok_s) or base_tok_s <= 0:
+        raise RuntimeError("Invalid incumbent throughput")
     base_step_ms = 1000.0 / base_tok_s
 
+    patch_digest = hashlib.sha256(patch_stats.patch).hexdigest()
+    started = time.monotonic()
     apply_resp = rpc_client.call(
         "hot_apply",
         candidate_id=candidate_id,
@@ -273,59 +294,36 @@ def run_workbench_tier0_prescreen(
         hook_code=hook_code,
         shadow_check=True,
     )
+    apply_seconds = time.monotonic() - started
     try:
-        if not apply_resp.get("ok", False) or not apply_resp.get("committed", False):
-            f_kind = str(apply_resp.get("failure_kind") or "hot_apply_failed")
-            f_det = str(apply_resp.get("failure_detail") or apply_resp.get("error") or f_kind)
-            is_shadow_fail = "shadow" in f_kind.lower() or "token" in f_det.lower() or "parity" in f_det.lower()
-            metrics = Tier0MiniStackMetrics(
-                cuda_graph_captured=(not ("graph" in f_kind.lower() or "capture" in f_det.lower())),
-                triton_recompilations=0,
-                greedy_exact_match_rate=(0.0 if is_shadow_fail else 1.0),
-                baseline_step_ms=round(base_step_ms, 4),
-                candidate_step_ms=round(base_step_ms * 2.0, 4),
-            )
-            decision = evaluate_tier0_ministack_decision(metrics, cfg)
-            decision = decision.model_copy(
-                update={
-                    "passed_prescreen": False,
-                    "proceed_to_cold_verify": False,
-                    "reasons": [f"[TKCC-2-HOTAPPLY] {f_kind}: {f_det}", *decision.reasons],
-                }
-            )
-            if evidence_dir is not None:
-                evidence_dir.mkdir(parents=True, exist_ok=True)
-                (evidence_dir / "tier0-workbench-report.json").write_text(
-                    json.dumps(
-                        {
-                            "baseline": base_resp,
-                            "hot_apply": apply_resp,
-                            "metrics": metrics.model_dump(mode="json"),
-                            "decision": decision.model_dump(mode="json"),
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
-            return metrics, decision
-
+        if apply_resp.get("ok") is not True or apply_resp.get("committed") is not True:
+            raise RuntimeError(f"Tier-0 apply failed: {apply_resp.get('failure_kind')}")
+        if apply_resp.get("applied_patch_sha256") != patch_digest:
+            raise RuntimeError("Tier-0 patch execution evidence missing or mismatched")
         cand_resp = rpc_client.call("inner_screen")
         if not cand_resp.get("ok", False):
             raise RuntimeError(
                 f"Workbench candidate inner_screen failed: {cand_resp.get('error', cand_resp)}"
             )
-        cand_tok_s = max(1e-6, float(cand_resp.get("geomean_tok_s") or 1e-6))
+        if cand_resp.get("active_patch_sha256") != patch_digest:
+            raise RuntimeError("Tier-0 screen did not exercise the applied patch")
+        cand_tok_s = float(cand_resp["geomean_tok_s"])
+        if not math.isfinite(cand_tok_s) or cand_tok_s <= 0:
+            raise RuntimeError("Invalid candidate throughput")
         cand_step_ms = 1000.0 / cand_tok_s
-        eager_steps = int(cand_resp.get("eager_fallback_steps") or 0)
-        guard_fails = int(cand_resp.get("graph_guard_failures") or 0)
-        recomps = int(cand_resp.get("triton_recompilations") or 0)
-        token_match = float(apply_resp.get("shadow_token_match_rate", 1.0))
-
+        eager_steps = cand_resp["eager_fallback_steps"]
+        guard_fails = cand_resp["graph_guard_failures"]
+        recomps = cand_resp["triton_recompilations"]
+        counters = (eager_steps, guard_fails, recomps, cand_resp["graph_replay_steps"])
+        if any(type(value) is not int or value < 0 for value in counters):
+            raise RuntimeError("Invalid Tier-0 graph telemetry")
+        token_match = float(apply_resp["shadow_token_match_rate"])
+        if not 0 <= token_match <= 1:
+            raise RuntimeError("Invalid shadow match rate")
         metrics = Tier0MiniStackMetrics(
-            cuda_graph_captured=(eager_steps == 0 and guard_fails == 0),
+            cuda_graph_captured=(eager_steps == 0 and guard_fails == 0 and cand_resp["graph_replay_steps"] > 0),
             triton_recompilations=recomps,
-            greedy_exact_match_rate=min(1.0, max(0.0, token_match)),
+            greedy_exact_match_rate=token_match,
             baseline_step_ms=round(base_step_ms, 4),
             candidate_step_ms=round(cand_step_ms, 4),
         )
@@ -348,13 +346,25 @@ def run_workbench_tier0_prescreen(
             )
         return metrics, decision
     finally:
-        if apply_resp.get("committed", False):
-            # Restore resident daemon state to clean baseline hooks after trial measurement
-            rpc_client.call(
-                "hot_apply",
-                candidate_id=f"{candidate_id}-restore-incumbent",
-                changed_files=list(patch_stats.changed_files),
-                patch_text="",
-                hook_code="",
-                shadow_check=False,
-            )
+        restored = None
+        rollback_seconds = None
+        try:
+            if apply_resp.get("committed"):
+                started = time.monotonic()
+                restored = rpc_client.call("rollback_last", candidate_id=candidate_id)
+                rollback_seconds = time.monotonic() - started
+                if restored.get("ok") is not True or restored.get("rolled_back") is not True:
+                    raise RuntimeError("Tier-0 incumbent restoration failed")
+        finally:
+            if evidence_dir is not None:
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                with (evidence_dir / "tier0-transitions.jsonl").open("a", encoding="utf-8") as stream:
+                    record = {
+                        "candidate_id": candidate_id,
+                        "patch_sha256": patch_digest,
+                        "apply_s": apply_seconds,
+                        "rollback_s": rollback_seconds,
+                        "apply": apply_resp,
+                        "restore": restored,
+                    }
+                    stream.write(json.dumps(record, sort_keys=True) + "\n")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -106,12 +107,16 @@ class MorphableWorkbenchEngine:
         changed_files: tuple[str, ...] = (),
         changed_config_keys: tuple[str, ...] = (),
         patch_text: str = "",
+        baseline_root: Path | None = None,
+        source_root: Path | None = None,
     ) -> BlastRadiusPlan:
         return analyze_changeset_blast_radius(
             self.surface,
             changed_files=changed_files,
             changed_config_keys=changed_config_keys,
             patch_text=patch_text,
+            baseline_root=baseline_root,
+            source_root=source_root,
         )
 
     def hot_apply(
@@ -121,6 +126,8 @@ class MorphableWorkbenchEngine:
         changed_files: tuple[str, ...] = (),
         changed_config_keys: tuple[str, ...] = (),
         patch_text: str = "",
+        baseline_root: Path | None = None,
+        source_root: Path | None = None,
         mutation_fn: Callable[[MorphableWorkbenchEngine], None] | None = None,
         refit_buffers: dict[str, Callable[[Any], Any]] | None = None,
         shadow_stages: Sequence[tuple[str, Callable[[Any], Any], Callable[[Any], Any]]] = (),
@@ -132,6 +139,8 @@ class MorphableWorkbenchEngine:
             changed_files=changed_files,
             changed_config_keys=changed_config_keys,
             patch_text=patch_text,
+            baseline_root=baseline_root,
+            source_root=source_root,
         )
 
         if not plan.can_hot_apply_in_workbench:

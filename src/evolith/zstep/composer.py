@@ -30,6 +30,7 @@ from typing import Callable, Literal
 
 from pydantic import BaseModel, Field
 
+from evolith.core.source_graph import check_composition
 from evolith.core.surface import (
     TargetSurface,
     are_patches_closure_orthogonal,
@@ -129,7 +130,7 @@ def _parse_changed_files(raw: object, patch_bytes: bytes) -> tuple[str, ...]:
             pass
     files: set[str] = set()
     for line in patch_bytes.decode("utf-8", errors="replace").splitlines():
-        if line.startswith("+++ b/"):
+        if line.startswith(("+++ b/", "--- a/")):
             files.add(line[6:].strip())
     return tuple(sorted(files))
 
@@ -275,6 +276,10 @@ def compose_patch_sequence(
                 raise ValueError(f"Patch composition conflict on {label} patch: {err}")
             subprocess.run(["git", "apply", "-"], input=p_bytes, cwd=work, env=git_env, check=True)
 
+        if len(labeled_patches) > 1:
+            check_composition(
+                base_dir, work, [_parse_changed_files(None, patch) for _, patch in labeled_patches]
+            )
         subprocess.run(["git", "add", "-N", "."], cwd=work, env=git_env, check=True)
         diff_res = subprocess.run(
             [

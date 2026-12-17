@@ -53,12 +53,20 @@ class _MockHotScreenDaemonClient:
         self.calls: list[str] = []
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
+        import hashlib
+
         self.calls.append(method)
+        if method == "ping":
+            return {"ok": True, "verified_patch_rollback": True}
+        if method == "rollback_last":
+            self._active_patch = ""
+            return {"ok": True, "rolled_back": True}
         if method == "inner_screen":
             tok_s = self._current_cand_tok_s if self._active_patch else 100.0
             return {
                 "ok": True,
                 "elapsed_ms": 12.0,
+                "active_patch_sha256": hashlib.sha256(self._active_patch.encode()).hexdigest(),
                 "context_len": 512,
                 "geomean_tok_s": tok_s,
                 "eager_fallback_steps": 0,
@@ -75,6 +83,7 @@ class _MockHotScreenDaemonClient:
             return {
                 "ok": True,
                 "committed": True,
+                "applied_patch_sha256": hashlib.sha256(patch_txt.encode()).hexdigest(),
                 "rolled_back": False,
                 "shadow_token_match_rate": 1.0,
             }
@@ -117,8 +126,12 @@ class _Tier0Workspace:
 
     def freeze_source(self, source_dir: Path, destination: Path) -> Path:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(destination.name.encode("utf-8"))
-        return destination
+        from evolith.zstep.workspace import ZStepWorkspace
+
+        module = source_dir / "worker/zstep_worker/models/deepseek_v41.py"
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_text(f"revision = {destination.name!r}")
+        return ZStepWorkspace(self.task).freeze_source(source_dir, destination)
 
 
 class _SimpleProposer:

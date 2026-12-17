@@ -23,7 +23,7 @@ from evolith.core.register_wall import (
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.formal.ptx_safety import audit_ptx_safety
-from evolith.zstep.agent_replay import validate_agent_replay_run
+from evolith.zstep.replay_contract import ReplayReceipt
 from evolith.zstep.execution_evidence import evaluate_policy_execution_evidence
 from evolith.zstep.forced_replay import (
     evaluate_forced_replay_audit,
@@ -980,6 +980,8 @@ def build_gate_contract(task: ZStepRSITask) -> tuple[dict[str, object], str]:
             task.forced_replay_spec.model_dump() if task.forced_replay_spec is not None else None
         ),
     }
+    if task.agent_replay_contract is not None:
+        contract["agent_replay_contract"] = task.agent_replay_contract.model_dump(mode="json")
     canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return contract, digest
@@ -1099,6 +1101,9 @@ def validate_monotonic_gate_contract(
     ):
         violations.append("gate disabled `require_policy_execution_evidence`")
 
+    previous_replay = previous_contract.get("agent_replay_contract")
+    if previous_replay is not None and next_contract.get("agent_replay_contract") != previous_replay:
+        violations.append("Registered replay contract removed or changed")
     prev_fr = previous_contract.get("forced_replay_spec")
     next_fr = next_contract.get("forced_replay_spec")
     if isinstance(prev_fr, dict):
@@ -1116,6 +1121,7 @@ def _check_extended_verification_gates(
     task: ZStepRSITask,
     evidence_dir: Path,
     reasons: list[str],
+    source_hash: str = "",
 ) -> None:
     """Enforce pre-registered streaming stall, cross-rank policy execution, and replay validity gates (`P0-3`)."""
     if task.stall_gate_contract_path is not None:
@@ -1179,32 +1185,18 @@ def _check_extended_verification_gates(
                 reasons.append(f"[ExecEvidence] evaluation failed: {exc}")
 
     replay_path = task.agent_replay_receipt_path or (evidence_dir / "agent-replay-receipt.json")
-    if task.agent_replay_receipt_path is not None or replay_path.is_file():
-        if not replay_path.is_file():
-            reasons.append(
-                f"[AgentReplay] configured replay receipt missing at {replay_path} (fail-closed)"
-            )
+    spec = task.agent_replay_contract
+    if spec is not None or task.agent_replay_receipt_path is not None or replay_path.is_file():
+        if spec is None:
+            reasons.append("[AgentReplay] missing pre-registered replay contract")
+        elif not replay_path.is_file():
+            reasons.append("[AgentReplay] required replay receipt missing")
         else:
             try:
-                rep_data = json.loads(replay_path.read_text(encoding="utf-8"))
-                rep_verdict = validate_agent_replay_run(
-                    workload_sha256=str(rep_data["workload_sha256"]),
-                    expected_workload_sha256=str(rep_data["expected_workload_sha256"]),
-                    tokenizer_sha256=str(rep_data["tokenizer_sha256"]),
-                    expected_tokenizer_sha256=str(rep_data["expected_tokenizer_sha256"]),
-                    pre_run_queue_depths=list(rep_data["pre_run_queue_depths"]),
-                    pre_run_counter_deltas=list(rep_data["pre_run_counter_deltas"]),
-                    completed_requests=int(rep_data["completed_requests"]),
-                    failed_requests=int(rep_data["failed_requests"]),
-                    worker_request_counters=dict(rep_data["worker_request_counters"]),
-                    speculative_enabled=bool(rep_data.get("speculative_enabled", False)),
-                    replay_context_mode=str(rep_data.get("replay_context_mode", "actual_output")),
-                    entry_mode=rep_data.get("entry_mode", "cold"),
-                    warmup_completed_requests=int(rep_data.get("warmup_completed_requests", 0)),
-                )
-                if not rep_verdict.passed:
-                    reasons.extend(f"[AgentReplay] {r}" for r in rep_verdict.reasons)
-            except Exception as exc:
+                receipt = ReplayReceipt.model_validate_json(replay_path.read_bytes())
+                errors = receipt.check(spec, evidence_dir.name, source_hash)
+                reasons.extend(f"[AgentReplay] {error}" for error in errors)
+            except (OSError, ValueError) as exc:
                 reasons.append(f"[AgentReplay] malformed replay receipt: {exc}")
 
     default_fr_jsonl = evidence_dir / "forced-replay-audit.jsonl"
@@ -1252,6 +1244,7 @@ def evaluate_candidate(
     task: ZStepRSITask,
     *,
     changed_lines: int = 0,
+    source_hash: str = "",
 ) -> VerificationDecision:
     reasons: list[str] = []
     if not baseline:
@@ -1428,6 +1421,7 @@ def evaluate_candidate(
         task,
         parity_path.parent,
         reasons,
+        source_hash,
     )
 
     paired = compute_paired_round_stats(baseline, candidate)
