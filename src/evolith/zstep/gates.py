@@ -39,6 +39,7 @@ from evolith.formal.tensorlean import (
     evaluate_condition_scaled_error_bound,
     higham_gamma,
     verify_factored_moe_router_contract,
+    verify_sealkv_split_attention_merge,
 )
 from evolith.zstep.replay_contract import ReplayReceipt
 from evolith.zstep.execution_evidence import evaluate_policy_execution_evidence
@@ -446,6 +447,24 @@ def _strict_float_seq(val: object, field_name: str) -> list[float]:
     if not isinstance(val, list):
         raise ValueError(f"`{field_name}` must be a list of numbers")
     return [_strict_float(item, f"{field_name}[]") for item in val]
+
+
+def _strict_float_or_neg_inf(val: object, field_name: str) -> float:
+    if isinstance(val, str) and val.strip().lower() in {"-inf", "-infinity"}:
+        return -math.inf
+    return _strict_float(val, field_name)
+
+
+def _strict_float_or_neg_inf_seq(val: object, field_name: str) -> list[float]:
+    if not isinstance(val, list):
+        raise ValueError(f"`{field_name}` must be a list of numbers or '-inf'")
+    return [_strict_float_or_neg_inf(item, f"{field_name}[]") for item in val]
+
+
+def _strict_float_matrix(val: object, field_name: str) -> list[list[float]]:
+    if not isinstance(val, list):
+        raise ValueError(f"`{field_name}` must be a 2D list of numbers")
+    return [_strict_float_seq(row, f"{field_name}[]") for row in val]
 
 
 def _strict_int_seq(val: object, field_name: str) -> list[int]:
@@ -1193,6 +1212,113 @@ def _check_lachesis_contracts_in_payload(
                     reasons.append(
                         f"[Evolith-TL-05] Malformed `moe_router_checks[{idx}]`: {exc} "
                         "| invalid MoE router check schema | Fix: supply matching numeric arrays and group dimensions."
+                    )
+
+    if "sealkv_merge_checks" in payload and payload["sealkv_merge_checks"] is not None:
+        raw_skv = payload["sealkv_merge_checks"]
+        if not isinstance(raw_skv, list) or not raw_skv:
+            reasons.append(
+                "[Evolith-TL-06] `sealkv_merge_checks` must be a non-empty list of split-KV merge check objects "
+                "| empty or malformed SealKV merge verification array | Fix: emit >=1 split-KV merge check object."
+            )
+        else:
+            for idx, item in enumerate(raw_skv):
+                if not isinstance(item, dict):
+                    reasons.append(
+                        f"[Evolith-TL-06] `sealkv_merge_checks[{idx}]` must be an object "
+                        "| malformed SealKV check entry | Fix: pass `{split_outputs, candidate_output, split_lses | (split_maxes, split_sums)}`."
+                    )
+                    continue
+                try:
+                    label = str(item.get("label") or f"sealkv_merge[{idx}]")
+                    split_outs = _strict_float_matrix(item.get("split_outputs"), "split_outputs")
+                    if len(split_outs) > max_reduction_depth:
+                        reasons.append(
+                            f"[Evolith-TL-06] `{label}` split count `len(split_outputs)={len(split_outs)}` exceeds "
+                            f"trusted `max_reduction_depth={max_reduction_depth}` "
+                            "| phantom masked/zero split padding cannot bypass `max_reduction_depth` to widen `SealKV` `epsO(k)` bounds (`AGENTS.md`) "
+                            f"| Fix: keep `len(split_outputs) <= {max_reduction_depth}` without phantom split padding."
+                        )
+                        continue
+                    cand_out = _strict_float_seq(item.get("candidate_output"), "candidate_output")
+                    sp_lses = (
+                        _strict_float_or_neg_inf_seq(item["split_lses"], "split_lses")
+                        if item.get("split_lses") is not None
+                        else None
+                    )
+                    sp_maxes = (
+                        _strict_float_or_neg_inf_seq(item["split_maxes"], "split_maxes")
+                        if item.get("split_maxes") is not None
+                        else None
+                    )
+                    sp_sums = (
+                        _strict_float_seq(item["split_sums"], "split_sums")
+                        if item.get("split_sums") is not None
+                        else None
+                    )
+                    cand_lse = (
+                        _strict_float_or_neg_inf(item["candidate_lse"], "candidate_lse")
+                        if item.get("candidate_lse") is not None
+                        else None
+                    )
+                    log_base = str(item.get("log_base", "exp2")).strip().lower()
+                    if log_base not in {"exp2", "exp"}:
+                        raise ValueError("`log_base` must be 'exp2' or 'exp'")
+                    out_dt = str(item.get("output_dtype", "bf16")).strip().lower()
+                    acc_dt = str(item.get("accumulate_dtype", "fp32")).strip().lower()
+                    lse_dt = str(item.get("lse_dtype", "fp32")).strip().lower()
+                    if (
+                        out_dt not in {"bf16", "fp16", "fp32"}
+                        or acc_dt not in {"fp32", "fp16", "bf16"}
+                        or lse_dt not in {"fp32", "bf16", "fp16"}
+                    ):
+                        raise ValueError(
+                            "`output_dtype`/`accumulate_dtype`/`lse_dtype` must be in {'bf16', 'fp16', 'fp32'}"
+                        )
+                    if precision_track == PrecisionTrack.LOSSLESS and (
+                        acc_dt != "fp32" or lse_dt != "fp32"
+                    ):
+                        reasons.append(
+                            f"[Evolith-TL-06] `{label}` declared narrow `accumulate_dtype={acc_dt}` / `lse_dtype={lse_dt}` on trusted `LOSSLESS` track "
+                            "| split-KV online softmax rescaling, accumulation, and LSE output must remain in `fp32` on `LOSSLESS` (`AGENTS.md`) "
+                            "| Fix: keep `accumulate_dtype='fp32'` and `lse_dtype='fp32'`."
+                        )
+                        continue
+                    part_norm = item.get("partials_normalized", True)
+                    if not isinstance(part_norm, bool):
+                        raise ValueError("`partials_normalized` must be a boolean")
+                    max_spread = (
+                        _strict_float(item["max_lse_spread"], "max_lse_spread")
+                        if item.get("max_lse_spread") is not None
+                        else None
+                    )
+                    skv_rep = verify_sealkv_split_attention_merge(
+                        split_outputs=split_outs,
+                        candidate_output=cand_out,
+                        split_lses=sp_lses,
+                        split_maxes=sp_maxes,
+                        split_sums=sp_sums,
+                        candidate_lse=cand_lse,
+                        log_base="exp2" if log_base == "exp2" else "exp",
+                        output_dtype=(
+                            "bf16" if out_dt == "bf16" else ("fp16" if out_dt == "fp16" else "fp32")
+                        ),
+                        accumulate_dtype=(
+                            "fp32" if acc_dt == "fp32" else ("fp16" if acc_dt == "fp16" else "bf16")
+                        ),
+                        lse_dtype=(
+                            "fp32" if lse_dt == "fp32" else ("bf16" if lse_dt == "bf16" else "fp16")
+                        ),
+                        partials_normalized=part_norm,
+                        max_lse_spread=max_spread,
+                        context_label=label,
+                    )
+                    if not skv_rep.passed:
+                        reasons.extend(skv_rep.violations)
+                except ValueError as exc:
+                    reasons.append(
+                        f"[Evolith-TL-06] Malformed `sealkv_merge_checks[{idx}]`: {exc} "
+                        "| invalid SealKV split-KV merge check schema | Fix: supply valid numeric `split_outputs`, `candidate_output`, and `split_lses` / `(split_maxes, split_sums)`."
                     )
 
     if "reduction_layout_audit" in payload and payload["reduction_layout_audit"] is not None:

@@ -63,6 +63,7 @@ class PtxHazardKind(StrEnum):
     BATCH_INVARIANCE_APPROX_FOLD_OR_FP_ATOMIC = "batch_invariance_approx_fold_or_fp_atomic"
     GLOBAL_WRITE_OUTSIDE_DECLARED_OUTPUTS = "global_write_outside_declared_outputs"
     VACUOUS_NO_REACHABLE_KERNEL_EXIT = "vacuous_no_reachable_kernel_exit"
+    CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL = "clc_async_response_or_weak_mbarrier_inval"
 
 
 class PtxSafetyFinding(BaseModel):
@@ -1966,10 +1967,17 @@ def _normalize_mbar_addr(
             if _is_register_ident(src):
                 base = src
                 continue
+            m_sym = _MBAR_BASE_OFFSET_RE.match(src)
+            if m_sym is not None and not _INT_LIT_RE.match(m_sym.group(1)):
+                base = m_sym.group(1)
+                if m_sym.group(2) is not None and m_sym.group(3) is not None:
+                    lit = int(m_sym.group(3), 0)
+                    offset += lit if m_sym.group(2) == "+" else -lit
             break
         if op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
             a, b = st.operands[1].strip(), st.operands[2].strip()
-            la, lb = _parse_int_lit(a), _parse_int_lit(b)
+            la = _const_int_value_of_operand(a, defs_all, set())
+            lb = _const_int_value_of_operand(b, defs_all, set())
             if lb is not None and _is_register_ident(a):
                 base = a
                 offset += lb
@@ -1981,7 +1989,7 @@ def _normalize_mbar_addr(
             break
         if op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
             a, b = st.operands[1].strip(), st.operands[2].strip()
-            lb = _parse_int_lit(b)
+            lb = _const_int_value_of_operand(b, defs_all, set())
             if lb is not None and _is_register_ident(a):
                 base = a
                 offset -= lb
@@ -2005,27 +2013,78 @@ def _extract_first_bracket_operand(operands: tuple[str, ...]) -> str | None:
     return None
 
 
+def _stmt_mutates_mbar_phase(
+    st: _PtxStmt,
+    target_norm: tuple[str, int],
+    defs_all: dict[str, list[_PtxStmt]],
+) -> bool:
+    """Return True if `st` starts, resets, or invalidates an `mbarrier` phase on `target_norm`."""
+    op = st.opcode
+    if op.startswith(("mbarrier.init", "mbarrier.inval", "mbarrier.arrive", "mbarrier.expect_tx")):
+        br = _extract_first_bracket_operand(st.operands)
+        return br is not None and _normalize_mbar_addr(br, defs_all) == target_norm
+    if (
+        (op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in op)
+        or op.startswith("cp.async.mbarrier.arrive")
+        or op.startswith("clusterlaunchcontrol.try_cancel")
+    ):
+        br = _extract_last_bracket_operand(st.operands)
+        return br is not None and _normalize_mbar_addr(br, defs_all) == target_norm
+    return False
+
+
+def _cfg_can_retry_mbar_wait(
+    start_false_idx: int,
+    wait_idx: int,
+    target_norm: tuple[str, int],
+    stmts: tuple[_PtxStmt, ...],
+    defs_all: dict[str, list[_PtxStmt]],
+    succs: tuple[tuple[int, ...], ...],
+) -> bool:
+    """Return True iff the `waitComplete == False` branch can loop back to `wait_idx` without starting a new phase (`D-Q1`)."""
+    n = len(stmts)
+    if not (0 <= start_false_idx < n and 0 <= wait_idx < n):
+        return False
+    if start_false_idx == wait_idx:
+        return True
+    visited: set[int] = {start_false_idx}
+    queue: deque[int] = deque([start_false_idx])
+    while queue:
+        u = queue.popleft()
+        if _stmt_mutates_mbar_phase(stmts[u], target_norm, defs_all):
+            continue
+        for v in succs[u]:
+            if v == wait_idx:
+                return True
+            if 0 <= v < n and v not in visited:
+                visited.add(v)
+                queue.append(v)
+    return False
+
+
 def _compute_confirmed_mbar_wait_edges(
     kernel: _PtxKernel,
     *,
     defs_all: dict[str, list[_PtxStmt]],
     branch_leader_guards: dict[int, _PredOrigin],
+    succs: tuple[tuple[int, ...], ...] | None = None,
 ) -> tuple[
     dict[tuple[int, int], set[tuple[str, int]]],
     dict[tuple[int, int], set[tuple[str, int]]],
 ]:
-    """Identify CFG edges `(u -> v)` dominated by an acquiring `mbarrier.{try_wait,test_wait}` proven `True`.
+    """Identify CFG edges `(u -> v)` dominated by a retry-loop acquiring `mbarrier.{try_wait,test_wait}` proven `True`.
 
-    Neither `bar.sync` nor an unchecked/one-shot `mbarrier.{try_wait,test_wait}` whose `waitComplete`
-    predicate is ignored (or whose `.relaxed` qualifier omits `.acquire` ordering) establishes phase
-    completion (`Lachesis` `E-reacquire` / `D-Q1`). An edge `(u -> v)` is certified for normalized
-    mbarrier address `norm` iff:
+    Neither `bar.sync` nor an unchecked/one-shot `mbarrier.{try_wait,test_wait}` outside a retry loop
+    (or whose `.relaxed` qualifier omits `.acquire` ordering) establishes phase completion (`Lachesis`
+    `E-reacquire` / `D-Q1`: "an mbarrier query outside a retry loop orders nothing"). An edge `(u -> v)`
+    is certified for normalized mbarrier address `norm` iff:
       1. Statement `w_idx` is an unpredicated, non-`.relaxed` `mbarrier.{try_wait,test_wait}` on `norm`
          writing predicate `p_wait`.
       2. No incoming label or control transfer can enter `(w_idx, u]` without executing `w_idx`, and
          `p_wait` (or its `mov.pred` / `not.pred` alias) is not overwritten before conditional branch `u`.
       3. Branch `u` (`@[!]b_reg bra L_TARGET`, with `t_idx != u + 1`) enters `v` exclusively when
-         `p_wait == True` (`(u, t_idx)` for positive `@p_wait bra`, `(u, u + 1)` for negated `@!p_wait bra`).
+         `p_wait == True`, while its `p_wait == False` successor loops back to `w_idx` without
+         re-initializing or re-arming `norm`.
     """
     stmts = kernel.stmts
     n = len(stmts)
@@ -2033,6 +2092,7 @@ def _compute_confirmed_mbar_wait_edges(
     any_lane_edges: dict[tuple[int, int], set[tuple[str, int]]] = {}
     if n == 0:
         return all_lane_edges, any_lane_edges
+    cfg_succs = succs if succs is not None else _build_kernel_cfg(kernel, defs_all)
 
     label_positions = set(kernel.labels.values()) | set(kernel.scoped_labels.values())
     for w_idx, w in enumerate(stmts):
@@ -2072,15 +2132,23 @@ def _compute_confirmed_mbar_wait_edges(
                         negated and b_reg in neg_preds
                     )
                     if taken_when_complete:
-                        if t_idx is not None and 0 <= t_idx < n and t_idx != (k + 1):
-                            any_lane_edges.setdefault((k, t_idx), set()).add(norm)
-                            if is_all_lane:
-                                all_lane_edges.setdefault((k, t_idx), set()).add(norm)
+                        v_true = t_idx
+                        v_false = (k + 1) if (k + 1) < n else None
                     else:
-                        if (k + 1) < n and t_idx != (k + 1):
-                            any_lane_edges.setdefault((k, k + 1), set()).add(norm)
-                            if is_all_lane:
-                                all_lane_edges.setdefault((k, k + 1), set()).add(norm)
+                        v_true = (k + 1) if (k + 1) < n else None
+                        v_false = t_idx
+                    if (
+                        v_true is not None
+                        and 0 <= v_true < n
+                        and t_idx != (k + 1)
+                        and v_false is not None
+                        and _cfg_can_retry_mbar_wait(
+                            v_false, w_idx, norm, stmts, defs_all, cfg_succs
+                        )
+                    ):
+                        any_lane_edges.setdefault((k, v_true), set()).add(norm)
+                        if is_all_lane:
+                            all_lane_edges.setdefault((k, v_true), set()).add(norm)
                     break
                 continue
             if op_k.startswith(("ret", "exit", "trap", "brx.")):
@@ -2329,6 +2397,722 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
                             ),
                         )
                     )
+
+    return findings
+
+
+def _extract_all_bracket_operands(operands: tuple[str, ...]) -> list[str]:
+    return [opnd for opnd in operands if "[" in opnd and "]" in opnd]
+
+
+def _shared_access_width_bytes(opcode: str) -> int:
+    """Estimate byte footprint of a shared-memory instruction from its PTX type/vector qualifiers."""
+    vec_mul = 1
+    if ".v4." in opcode:
+        vec_mul = 4
+    elif ".v2." in opcode:
+        vec_mul = 2
+    if ".b128" in opcode:
+        elem = 16
+    elif any(t in opcode for t in (".b64", ".u64", ".s64", ".f64")):
+        elem = 8
+    elif any(t in opcode for t in (".b16", ".u16", ".s16", ".f16", ".bf16")):
+        elem = 2
+    elif any(t in opcode for t in (".b8", ".u8", ".s8")):
+        elem = 1
+    else:
+        elem = 4
+    return vec_mul * elem
+
+
+def _shared_ranges_overlap(
+    a: tuple[str, int] | None,
+    a_bytes: int,
+    b: tuple[str, int] | None,
+    b_bytes: int,
+) -> bool:
+    if a is None or b is None or a[0] != b[0]:
+        return False
+    return max(a[1], b[1]) < min(a[1] + a_bytes, b[1] + b_bytes)
+
+
+def _possible_normalized_shared_addrs(
+    opnd: str | None,
+    defs_all: dict[str, list[_PtxStmt]],
+) -> set[tuple[str, int]]:
+    """Resolve all candidate `(base, byte_offset)` shared slots reachable through multi-def / `selp` chains."""
+    if opnd is None:
+        return set()
+    direct = _normalize_mbar_addr(opnd, defs_all)
+    if direct is None:
+        return set()
+    results: set[tuple[str, int]] = {direct}
+    visited: set[tuple[str, int]] = set()
+    work: deque[tuple[str, int]] = deque([direct])
+    while work and len(results) < 16:
+        base, off = work.popleft()
+        if (base, off) in visited:
+            continue
+        visited.add((base, off))
+        if not _is_register_ident(base):
+            continue
+        for st in defs_all.get(base, ()):
+            op = st.opcode
+            if op.startswith(("mov.", "cvta.shared.", "cvta.to.shared.")) and len(st.operands) >= 2:
+                cand = _normalize_mbar_addr(f"[{st.operands[1].strip()}]", defs_all)
+                if cand is not None:
+                    shifted = (cand[0], cand[1] + off)
+                    results.add(shifted)
+                    work.append(shifted)
+            elif op.startswith(("selp.", "slct.", "min.", "max.")) and len(st.operands) >= 3:
+                for arm in (st.operands[1].strip(), st.operands[2].strip()):
+                    if _INT_LIT_RE.match(arm):
+                        continue
+                    cand = _normalize_mbar_addr(f"[{arm}]", defs_all)
+                    if cand is not None:
+                        shifted = (cand[0], cand[1] + off)
+                        results.add(shifted)
+                        work.append(shifted)
+            elif op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
+                a, b = st.operands[1].strip(), st.operands[2].strip()
+                la = _const_int_value_of_operand(a, defs_all, set())
+                lb = _const_int_value_of_operand(b, defs_all, set())
+                if lb is not None and _is_register_ident(a):
+                    cand = _normalize_mbar_addr(f"[{a}]", defs_all)
+                    if cand is not None:
+                        shifted = (cand[0], cand[1] + off + lb)
+                        results.add(shifted)
+                        work.append(shifted)
+                elif la is not None and _is_register_ident(b):
+                    cand = _normalize_mbar_addr(f"[{b}]", defs_all)
+                    if cand is not None:
+                        shifted = (cand[0], cand[1] + off + la)
+                        results.add(shifted)
+                        work.append(shifted)
+    return results
+
+
+def _is_unpredicated_cta_barrier(st: _PtxStmt) -> bool:
+    return st.predicate is None and st.opcode.startswith(
+        ("bar.sync", "barrier.sync", "barrier.cta")
+    )
+
+
+def _audit_clc_and_mbarrier_inval_hazards(
+    kernel: _PtxKernel,
+    *,
+    defs_all: dict[str, list[_PtxStmt]],
+    succs: tuple[tuple[int, ...], ...],
+    any_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]],
+) -> list[PtxSafetyFinding]:
+    """Audit `[Evolith-PTX-06]` CLC `E4-clcpred` provenance & `[Evolith-PTX-15]` CLC async / `mbarrier.inval` hazards.
+
+    Enforces five Lachesis PTX ISA / B300 silicon rules:
+      1. `E4-clcpred` (`S:30511-30512`, `NVIDIA/cutlass#3937`): `clusterlaunchcontrol.query_cancel.get_first_ctaid`
+         must be positively guarded (via `@%p_ok` or CFG branch dominance) by `is_canceled` on the SAME
+         128-bit response handle.
+      2. Unawaited CLC async response read/overwrite (`S:30336-30357`): `clusterlaunchcontrol.try_cancel [resp], [mbar]`
+         writes `[resp]` asynchronously; reading `ld.shared* [resp]` or re-issuing `try_cancel [resp], ...`
+         before a retry-loop-confirmed acquiring wait on `[mbar]` races.
+      3. Multicast CLC in-flight exit (`S:30367-30368`): `.multicast::cluster::all` `try_cancel` issuer CTA
+         must wait on `[mbar]` before exiting (`ret`/`exit`).
+      4. `try_cancel` after observed failure (`S:30378-30379`): after `query_cancel.is_canceled`, issuing a
+         subsequent `try_cancel` on a path where `is_canceled` was not confirmed `True` is PTX UB.
+      5. Weak `mbarrier.inval` & live-mbarrier reuse (`D-Q1` `S:7099-7119`, `T825` `S:28749-28750`):
+         `mbarrier.inval [mb]` after a one-shot (non-looping) `test_wait`/`try_wait` or active unawaited
+         phase without CTA barrier races against peer `arrive`, and `st.shared [mb]` on a live mbarrier
+         without intervening `mbarrier.inval [mb]` loses writes to B300/H200 barrier write-back.
+    """
+    stmts = kernel.stmts
+    n = len(stmts)
+    if n == 0:
+        return []
+
+    findings: list[PtxSafetyFinding] = []
+    reported_keys: set[tuple[str, int]] = set()
+
+    # --- Part A: Unawaited `clusterlaunchcontrol.try_cancel` response read, overwrite, or multicast exit ---
+    for tc_idx, tc_stmt in enumerate(stmts):
+        if not tc_stmt.opcode.startswith("clusterlaunchcontrol.try_cancel"):
+            continue
+        brackets = _extract_all_bracket_operands(tc_stmt.operands)
+        resp_norm = _normalize_mbar_addr(brackets[0], defs_all) if len(brackets) >= 1 else None
+        mbar_norm = _normalize_mbar_addr(brackets[-1], defs_all) if len(brackets) >= 2 else None
+        is_multicast = ".multicast::cluster::all" in tc_stmt.opcode
+
+        visited_tc: set[int] = set()
+        queue_tc: deque[int] = deque()
+        unawaited_exit = False
+        for first_v in succs[tc_idx]:
+            if mbar_norm is not None and mbar_norm in any_lane_wait_edges.get((tc_idx, first_v), ()):
+                continue
+            if first_v >= n:
+                unawaited_exit = True
+                continue
+            if first_v not in visited_tc:
+                visited_tc.add(first_v)
+                queue_tc.append(first_v)
+
+        if not succs[tc_idx] and not tc_stmt.opcode.startswith("trap"):
+            unawaited_exit = True
+
+        while queue_tc:
+            u = queue_tc.popleft()
+            st_u = stmts[u]
+            op_u = st_u.opcode
+
+            if resp_norm is not None and (
+                (
+                    op_u.startswith("ld.")
+                    and not op_u.startswith(("ld.param", "ld.global", "ld.local", "ld.const"))
+                )
+                or (op_u.startswith("cp.async.bulk") and ".shared" in op_u)
+            ):
+                u_brackets = _extract_all_bracket_operands(st_u.operands)
+                src_br = (
+                    u_brackets[1]
+                    if (op_u.startswith("cp.async.bulk.global.shared") and len(u_brackets) >= 2)
+                    else (u_brackets[0] if u_brackets else None)
+                )
+                src_width = (
+                    16
+                    if op_u.startswith("cp.async.bulk")
+                    else _shared_access_width_bytes(op_u)
+                )
+                src_norms = _possible_normalized_shared_addrs(src_br, defs_all)
+                if any(_shared_ranges_overlap(resp_norm, 16, sn, src_width) for sn in src_norms):
+                    key = ("clc_unawaited_read", st_u.lineno)
+                    if key not in reported_keys:
+                        reported_keys.add(key)
+                        findings.append(
+                            PtxSafetyFinding(
+                                rule_id="Evolith-PTX-15",
+                                hazard_kind=PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL,
+                                kernel_name=kernel.name,
+                                lineno=st_u.lineno,
+                                instruction=st_u.raw,
+                                witness=(
+                                    f"`{tc_stmt.opcode}` (line {tc_stmt.lineno}) writes `{resp_norm[0]}+{resp_norm[1]}` "
+                                    f"asynchronously, reaching `{st_u.raw}` (line {st_u.lineno}) without confirmed "
+                                    f"retry-loop wait on `{mbar_norm}`"
+                                ),
+                                message=(
+                                    f"[Evolith-PTX-15] `{kernel.name}`:{st_u.lineno}: `{st_u.raw}` reads CLC response "
+                                    f"slot `{resp_norm[0]}+{resp_norm[1]}` before a retry-loop-confirmed acquiring "
+                                    f"`mbarrier.{{try_wait,test_wait}}` on `{mbar_norm}` (issued at line {tc_stmt.lineno}) "
+                                    "| `clusterlaunchcontrol.try_cancel` writes its 16-byte response asynchronously via `complete_tx`; reading before acquiring barrier completion races (PTX S:30336-30357) "
+                                    "| Fix: poll `mbarrier.try_wait.parity.acquire.cta.shared::cta.b64` in a retry loop on the CLC barrier before loading `[resp]`."
+                                ),
+                            )
+                        )
+
+            if (
+                u != tc_idx
+                and resp_norm is not None
+                and op_u.startswith("clusterlaunchcontrol.try_cancel")
+            ):
+                u_brs = _extract_all_bracket_operands(st_u.operands)
+                u_resps = _possible_normalized_shared_addrs(u_brs[0] if u_brs else None, defs_all)
+                if any(_shared_ranges_overlap(resp_norm, 16, ur, 16) for ur in u_resps):
+                    key = ("clc_unawaited_overwrite", st_u.lineno)
+                    if key not in reported_keys:
+                        reported_keys.add(key)
+                        findings.append(
+                            PtxSafetyFinding(
+                                rule_id="Evolith-PTX-15",
+                                hazard_kind=PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL,
+                                kernel_name=kernel.name,
+                                lineno=st_u.lineno,
+                                instruction=st_u.raw,
+                                witness=(
+                                    f"`{st_u.raw}` (line {st_u.lineno}) overwrites in-flight CLC response buffer "
+                                    f"`{resp_norm[0]}+{resp_norm[1]}` from line {tc_stmt.lineno} before barrier wait"
+                                ),
+                                message=(
+                                    f"[Evolith-PTX-15] `{kernel.name}`:{st_u.lineno}: `{st_u.opcode}` re-uses CLC "
+                                    f"response buffer `{resp_norm[0]}+{resp_norm[1]}` while prior `try_cancel` (line {tc_stmt.lineno}) is still unawaited "
+                                    "| concurrent async `try_cancel` writes to the same 16-byte shared response slot corrupt the response handle (PTX S:30336-30357) "
+                                    "| Fix: complete the retry-loop acquiring `mbarrier.try_wait` (or pipeline distinct `[resp_stage]` slots) before issuing another `try_cancel`."
+                                ),
+                            )
+                        )
+
+            if op_u.startswith(("ret", "exit")):
+                unawaited_exit = True
+                continue
+            if not succs[u] and not op_u.startswith("trap"):
+                unawaited_exit = True
+                continue
+
+            for v in succs[u]:
+                if mbar_norm is not None and mbar_norm in any_lane_wait_edges.get((u, v), ()):
+                    continue
+                if v >= n:
+                    unawaited_exit = True
+                    continue
+                if v not in visited_tc:
+                    visited_tc.add(v)
+                    queue_tc.append(v)
+
+        if is_multicast and unawaited_exit:
+            key = ("clc_multicast_exit", tc_stmt.lineno)
+            if key not in reported_keys:
+                reported_keys.add(key)
+                findings.append(
+                    PtxSafetyFinding(
+                        rule_id="Evolith-PTX-15",
+                        hazard_kind=PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL,
+                        kernel_name=kernel.name,
+                        lineno=tc_stmt.lineno,
+                        instruction=tc_stmt.raw,
+                        witness=(
+                            f"multicast `{tc_stmt.raw}` (line {tc_stmt.lineno}) can reach CTA exit without "
+                            f"confirmed acquiring wait on `{mbar_norm}`"
+                        ),
+                        message=(
+                            f"[Evolith-PTX-15] `{kernel.name}`:{tc_stmt.lineno}: `.multicast::cluster::all` "
+                            f"`{tc_stmt.opcode}` issuer can exit CTA while multicast response/complete-tx is in flight "
+                            "| PTX S:30367-30368 makes `.multicast::cluster::all` undefined if any cluster CTA exits before completion (`clc-multicast-try-cancel-issuer-exits-in-flight-bad`) "
+                            "| Fix: wait on the local multicast `mbarrier` in a retry loop and synchronize the cluster (`barrier.cluster.{arrive,wait}`) before CTA exit."
+                        ),
+                    )
+                )
+
+    # --- Part B: Forward CFG dataflow for `E4-clcpred` (`get_first_ctaid`) & post-failure `try_cancel` ---
+    has_clc_queries = any(
+        s.opcode.startswith("clusterlaunchcontrol.") for s in stmts
+    )
+    if has_clc_queries:
+        _ClcInState = tuple[
+            frozenset[tuple[str, str, tuple[str, ...]]],
+            frozenset[tuple[str, str, int]],
+            frozenset[tuple[str, str, int]],
+            frozenset[str],
+            frozenset[int],
+        ]
+        in_states: dict[int, _ClcInState] = {
+            0: (frozenset(), frozenset(), frozenset(), frozenset(), frozenset())
+        }
+        worklist: deque[int] = deque([0])
+
+        def _lookup_handle_id(
+            h_reg: str,
+            h_prov: frozenset[tuple[str, str, tuple[str, ...]]],
+        ) -> str:
+            for reg, cid, _deps in h_prov:
+                if reg == h_reg:
+                    return cid
+            return f"reg128:{h_reg}"
+
+        def _transfer_clc_node(
+            u: int,
+            state: _ClcInState,
+        ) -> list[tuple[int, _ClcInState]]:
+            h_prov, pos_p, neg_p, conf_h, pend_q = state
+            st = stmts[u]
+            op = st.opcode
+
+            if op.startswith("bra") and st.predicate is not None and st.operands:
+                t_idx = _resolve_label_for_stmt(kernel, st, st.operands[-1].strip())
+                negated, b_reg = _parse_predicate_token(st.predicate)
+                matched_pos = [item for item in pos_p if item[0] == b_reg] if b_reg else []
+                matched_neg = [item for item in neg_p if item[0] == b_reg] if b_reg else []
+                if (matched_pos or matched_neg) and t_idx is not None and 0 <= t_idx < n and t_idx != (u + 1):
+                    item_cid, item_q = (
+                        (matched_pos[0][1], matched_pos[0][2])
+                        if matched_pos
+                        else (matched_neg[0][1], matched_neg[0][2])
+                    )
+                    taken_is_true = (bool(matched_pos) and not negated) or (
+                        bool(matched_neg) and negated
+                    )
+                    true_state: _ClcInState = (
+                        h_prov,
+                        pos_p,
+                        neg_p,
+                        conf_h | {item_cid},
+                        pend_q - {item_q},
+                    )
+                    false_state: _ClcInState = (h_prov, pos_p, neg_p, conf_h, pend_q)
+                    out_edges: list[tuple[int, _ClcInState]] = []
+                    for v in succs[u]:
+                        if v == t_idx:
+                            out_edges.append((v, true_state if taken_is_true else false_state))
+                        else:
+                            out_edges.append((v, false_state if taken_is_true else true_state))
+                    return out_edges
+
+            next_h = set(h_prov)
+            next_pos = set(pos_p)
+            next_neg = set(neg_p)
+            next_conf = set(conf_h)
+            next_pend = set(pend_q)
+
+            defined = _stmt_defined_regs(st)
+            if defined:
+                def_set = set(defined)
+                invalidated_cids = {f"reg128:{d}" for d in def_set} | {
+                    cid
+                    for _reg, cid, deps in next_h
+                    if (set(deps) & def_set)
+                }
+                next_h = {
+                    item
+                    for item in next_h
+                    if item[0] not in def_set and not (set(item[2]) & def_set)
+                }
+                next_pos = {
+                    item
+                    for item in next_pos
+                    if item[0] not in def_set and item[1] not in invalidated_cids
+                }
+                next_neg = {
+                    item
+                    for item in next_neg
+                    if item[0] not in def_set and item[1] not in invalidated_cids
+                }
+                next_conf -= invalidated_cids
+
+            if st.predicate is None:
+                if op == "mov.b128" and len(st.operands) >= 2:
+                    dst = st.operands[0].strip()
+                    rhs = st.operands[1].strip()
+                    if _is_register_ident(dst):
+                        if rhs.startswith("{") and rhs.endswith("}"):
+                            parts = tuple(p.strip() for p in rhs[1:-1].split(",") if p.strip())
+                            cid = f"pack128:{':'.join(parts)}"
+                            deps = tuple(p for p in parts if _is_register_ident(p))
+                            next_h.add((dst, cid, deps))
+                        elif _is_register_ident(rhs):
+                            src_cid = _lookup_handle_id(rhs, h_prov)
+                            next_h.add((dst, src_cid, (rhs,)))
+                elif (
+                    op.startswith("ld.")
+                    and not op.startswith(("ld.param", "ld.global", "ld.local", "ld.const"))
+                    and ".b128" in op
+                    and len(st.operands) >= 2
+                ):
+                    dst = st.operands[0].strip()
+                    if _is_register_ident(dst):
+                        next_h.add((dst, f"ld128:{u}:{dst}", ()))
+                elif op in {"mov.pred", "not.pred"} and len(st.operands) >= 2:
+                    dst_p = st.operands[0].strip()
+                    src_p = st.operands[1].strip()
+                    if _is_register_ident(dst_p):
+                        src_pos = [item for item in pos_p if item[0] == src_p]
+                        src_neg = [item for item in neg_p if item[0] == src_p]
+                        if op == "mov.pred":
+                            for _, cid, q_i in src_pos:
+                                next_pos.add((dst_p, cid, q_i))
+                            for _, cid, q_i in src_neg:
+                                next_neg.add((dst_p, cid, q_i))
+                        else:
+                            for _, cid, q_i in src_pos:
+                                next_neg.add((dst_p, cid, q_i))
+                            for _, cid, q_i in src_neg:
+                                next_pos.add((dst_p, cid, q_i))
+                elif op.startswith("clusterlaunchcontrol.query_cancel.is_canceled") and len(st.operands) >= 2:
+                    dst_p = st.operands[0].strip()
+                    src_h = st.operands[-1].strip()
+                    if _is_register_ident(dst_p) and _is_register_ident(src_h):
+                        cid = _lookup_handle_id(src_h, h_prov)
+                        next_pos.add((dst_p, cid, u))
+                        next_pend.add(u)
+            elif op.startswith("clusterlaunchcontrol.query_cancel.is_canceled"):
+                next_pend.add(u)
+
+            out_st: _ClcInState = (
+                frozenset(next_h),
+                frozenset(next_pos),
+                frozenset(next_neg),
+                frozenset(next_conf),
+                frozenset(next_pend),
+            )
+            return [(v, out_st) for v in succs[u]]
+
+        while worklist:
+            u = worklist.popleft()
+            cur_in = in_states[u]
+            for v, cand_state in _transfer_clc_node(u, cur_in):
+                if not (0 <= v < n):
+                    continue
+                prev = in_states.get(v)
+                if prev is None:
+                    in_states[v] = cand_state
+                    worklist.append(v)
+                else:
+                    merged: _ClcInState = (
+                        prev[0] & cand_state[0],
+                        prev[1] & cand_state[1],
+                        prev[2] & cand_state[2],
+                        prev[3] & cand_state[3],
+                        prev[4] | cand_state[4],
+                    )
+                    if merged != prev:
+                        in_states[v] = merged
+                        worklist.append(v)
+
+        for idx, st in enumerate(stmts):
+            if idx not in in_states:
+                continue
+            h_prov, pos_p, neg_p, conf_h, pend_q = in_states[idx]
+            op = st.opcode
+
+            if op.startswith("clusterlaunchcontrol.query_cancel.get_first_ctaid") and st.operands:
+                src_h = st.operands[-1].strip()
+                cid = _lookup_handle_id(src_h, h_prov)
+                authorized = cid in conf_h
+                if not authorized and st.predicate is not None:
+                    negated, p_reg = _parse_predicate_token(st.predicate)
+                    if p_reg is not None:
+                        if not negated and any(
+                            pr == p_reg and pcid == cid for pr, pcid, _ in pos_p
+                        ):
+                            authorized = True
+                        elif negated and any(
+                            pr == p_reg and pcid == cid for pr, pcid, _ in neg_p
+                        ):
+                            authorized = True
+                if not authorized:
+                    key = ("clc_get_first_ctaid", st.lineno)
+                    if key not in reported_keys:
+                        reported_keys.add(key)
+                        findings.append(
+                            PtxSafetyFinding(
+                                rule_id="Evolith-PTX-06",
+                                hazard_kind=PtxHazardKind.DIVERGENT_BRA_UNI_OR_UNPREDICATED_CLC,
+                                kernel_name=kernel.name,
+                                lineno=st.lineno,
+                                instruction=st.raw,
+                                witness=(
+                                    f"`{st.raw}` at line {st.lineno} executes without confirmed positive "
+                                    f"`is_canceled` guard for response handle `{src_h}` (`{cid}`)"
+                                ),
+                                message=(
+                                    f"[Evolith-PTX-06] `{kernel.name}`:{st.lineno}: `{st.raw}` is not guarded by a positive "
+                                    f"`clusterlaunchcontrol.query_cancel.is_canceled` predicate/branch on `{src_h}` "
+                                    "| decoding `get_first_ctaid` on a failed `try_cancel` response (including unpredicated fallthrough, inverted `@!%p_ok`, or unrelated predicate/handle) is PTX UB (S:30511-30512, Lachesis E4-clcpred, CUTLASS #3937) "
+                                    "| Fix: zero-initialize destination and guard with the matching positive `is_canceled` predicate (`mov.b32 %dst, 0; @%p_ok clusterlaunchcontrol.query_cancel.get_first_ctaid...`)."
+                                ),
+                            )
+                        )
+
+            if op.startswith("clusterlaunchcontrol.try_cancel") and pend_q:
+                cleared_by_inline: set[int] = set()
+                if st.predicate is not None:
+                    negated, p_reg = _parse_predicate_token(st.predicate)
+                    if p_reg is not None:
+                        if not negated:
+                            cleared_by_inline.update(q_i for pr, _c, q_i in pos_p if pr == p_reg)
+                        else:
+                            cleared_by_inline.update(q_i for pr, _c, q_i in neg_p if pr == p_reg)
+                remaining_failed = sorted(pend_q - cleared_by_inline)
+                if remaining_failed:
+                    q_stmt = stmts[remaining_failed[0]]
+                    key = ("clc_retry_after_failure", st.lineno)
+                    if key not in reported_keys:
+                        reported_keys.add(key)
+                        findings.append(
+                            PtxSafetyFinding(
+                                rule_id="Evolith-PTX-15",
+                                hazard_kind=PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL,
+                                kernel_name=kernel.name,
+                                lineno=st.lineno,
+                                instruction=st.raw,
+                                witness=(
+                                    f"`{st.raw}` (line {st.lineno}) is reachable when `{q_stmt.raw}` "
+                                    f"(line {q_stmt.lineno}) returned `is_canceled == False`"
+                                ),
+                                message=(
+                                    f"[Evolith-PTX-15] `{kernel.name}`:{st.lineno}: `{st.opcode}` can execute after "
+                                    f"`{q_stmt.opcode}` (line {q_stmt.lineno}) observed a failed cancellation "
+                                    "| issuing `clusterlaunchcontrol.try_cancel` after the executing CTA observed a failed `try_cancel` response is PTX UB (PTX S:30378-30379, `clc-try-cancel-again-after-observed-failure-bad`) "
+                                    "| Fix: exit the persistent tile-claim loop immediately when `is_canceled` returns false (`@%p_ok bra L_NEXT_TILE;`)."
+                                ),
+                            )
+                        )
+
+    # --- Part C: Weak `mbarrier.inval` after unconfirmed wait (`D-Q1`) & live-mbarrier `st.shared` reuse (`T825`) ---
+    known_mbar_addrs: set[tuple[str, int]] = set()
+    for st in stmts:
+        if st.opcode.startswith("mbarrier."):
+            br = _extract_first_bracket_operand(st.operands)
+            norm = _normalize_mbar_addr(br, defs_all) if br is not None else None
+            if norm is not None:
+                known_mbar_addrs.add(norm)
+
+    if known_mbar_addrs:
+        for inv_idx, inv_stmt in enumerate(stmts):
+            if not inv_stmt.opcode.startswith("mbarrier.inval"):
+                continue
+            br = _extract_first_bracket_operand(inv_stmt.operands)
+            mb_norm = _normalize_mbar_addr(br, defs_all) if br is not None else None
+            if mb_norm is None:
+                continue
+
+            for src_idx, src_stmt in enumerate(stmts):
+                if src_idx == inv_idx:
+                    continue
+                src_op = src_stmt.opcode
+                is_wait_on_mb = False
+                is_active_phase_on_mb = False
+                if src_op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
+                    s_br = _extract_first_bracket_operand(src_stmt.operands)
+                    is_wait_on_mb = (
+                        s_br is not None and _normalize_mbar_addr(s_br, defs_all) == mb_norm
+                    )
+                elif src_op.startswith(("mbarrier.arrive", "mbarrier.expect_tx")):
+                    s_br = _extract_first_bracket_operand(src_stmt.operands)
+                    is_active_phase_on_mb = (
+                        s_br is not None and _normalize_mbar_addr(s_br, defs_all) == mb_norm
+                    )
+                elif (
+                    (src_op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in src_op)
+                    or src_op.startswith("cp.async.mbarrier.arrive")
+                    or src_op.startswith("clusterlaunchcontrol.try_cancel")
+                ):
+                    s_br = _extract_last_bracket_operand(src_stmt.operands)
+                    is_active_phase_on_mb = (
+                        s_br is not None and _normalize_mbar_addr(s_br, defs_all) == mb_norm
+                    )
+                if not (is_wait_on_mb or is_active_phase_on_mb):
+                    continue
+
+                vis_inv: set[int] = set()
+                q_inv: deque[int] = deque()
+                reached_unconfirmed = False
+                for first_v in succs[src_idx]:
+                    if mb_norm in any_lane_wait_edges.get((src_idx, first_v), ()):
+                        continue
+                    if first_v == inv_idx:
+                        reached_unconfirmed = True
+                        break
+                    if 0 <= first_v < n and first_v not in vis_inv:
+                        vis_inv.add(first_v)
+                        q_inv.append(first_v)
+
+                while q_inv and not reached_unconfirmed:
+                    u = q_inv.popleft()
+                    st_u = stmts[u]
+                    if _is_unpredicated_cta_barrier(st_u):
+                        continue
+                    if st_u.opcode.startswith(("mbarrier.inval", "mbarrier.init")):
+                        u_br = _extract_first_bracket_operand(st_u.operands)
+                        if u_br is not None and _normalize_mbar_addr(u_br, defs_all) == mb_norm:
+                            continue
+                    for v in succs[u]:
+                        if mb_norm in any_lane_wait_edges.get((u, v), ()):
+                            continue
+                        if v == inv_idx:
+                            reached_unconfirmed = True
+                            break
+                        if 0 <= v < n and v not in vis_inv:
+                            vis_inv.add(v)
+                            q_inv.append(v)
+
+                if reached_unconfirmed:
+                    key = ("weak_mbar_inval", inv_stmt.lineno)
+                    if key not in reported_keys:
+                        reported_keys.add(key)
+                        findings.append(
+                            PtxSafetyFinding(
+                                rule_id="Evolith-PTX-15",
+                                hazard_kind=PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL,
+                                kernel_name=kernel.name,
+                                lineno=inv_stmt.lineno,
+                                instruction=inv_stmt.raw,
+                                witness=(
+                                    f"`{src_stmt.raw}` (line {src_stmt.lineno}) reaches weak `{inv_stmt.raw}` "
+                                    f"(line {inv_stmt.lineno}) without a retry-loop-confirmed acquiring wait or CTA `bar.sync`"
+                                ),
+                                message=(
+                                    f"[Evolith-PTX-15] `{kernel.name}`:{inv_stmt.lineno}: `{inv_stmt.raw}` invalidates "
+                                    f"`{mb_norm[0]}+{mb_norm[1]}` without a retry-loop-confirmed acquiring wait or CTA barrier "
+                                    f"after `{src_stmt.opcode}` (line {src_stmt.lineno}) "
+                                    "| one-shot `mbarrier.{test_wait,try_wait}` outside a retry loop orders nothing in PTX, so weak `mbarrier.inval` races with peer `mbarrier.arrive` (PTX S:7099-7119, S:29197-29209, Lachesis D-Q1) "
+                                    "| Fix: spin-retry `mbarrier.{test_wait,try_wait}` (`LW: mbarrier.test_wait %p, [mb], parity; @!%p bra LW;`) or execute CTA-wide `bar.sync` before `mbarrier.inval`."
+                                ),
+                            )
+                        )
+                    break
+
+        for st_idx, st_s in enumerate(stmts):
+            if not (
+                st_s.opcode.startswith("st.")
+                and not st_s.opcode.startswith(
+                    ("st.global", "st.local", "st.param", "st.bulk", "st.async")
+                )
+            ):
+                continue
+            br = _extract_first_bracket_operand(st_s.operands)
+            dst_norms = _possible_normalized_shared_addrs(br, defs_all)
+            if not dst_norms:
+                continue
+            st_width = _shared_access_width_bytes(st_s.opcode)
+            overlapping_mbars = [
+                mb_addr
+                for mb_addr in sorted(known_mbar_addrs)
+                if any(_shared_ranges_overlap(mb_addr, 8, dn, st_width) for dn in dst_norms)
+            ]
+            if not overlapping_mbars:
+                continue
+            target_mb = overlapping_mbars[0]
+            for src_idx, src_stmt in enumerate(stmts):
+                if src_idx == st_idx or not src_stmt.opcode.startswith(
+                    ("mbarrier.init", "mbarrier.arrive", "mbarrier.expect_tx", "mbarrier.try_wait", "mbarrier.test_wait")
+                ):
+                    continue
+                s_br = _extract_first_bracket_operand(src_stmt.operands)
+                if s_br is None or _normalize_mbar_addr(s_br, defs_all) != target_mb:
+                    continue
+                vis_live: set[int] = set()
+                q_live: deque[int] = deque()
+                reached_live_store = False
+                for first_v in succs[src_idx]:
+                    if first_v == st_idx:
+                        reached_live_store = True
+                        break
+                    if 0 <= first_v < n and first_v not in vis_live:
+                        vis_live.add(first_v)
+                        q_live.append(first_v)
+                while q_live and not reached_live_store:
+                    u = q_live.popleft()
+                    st_u = stmts[u]
+                    if st_u.opcode.startswith("mbarrier.inval") and st_u.predicate is None:
+                        u_br = _extract_first_bracket_operand(st_u.operands)
+                        if u_br is not None and _normalize_mbar_addr(u_br, defs_all) == target_mb:
+                            continue
+                    for v in succs[u]:
+                        if v == st_idx:
+                            reached_live_store = True
+                            break
+                        if 0 <= v < n and v not in vis_live:
+                            vis_live.add(v)
+                            q_live.append(v)
+                if reached_live_store:
+                    key = ("live_mbar_store", st_s.lineno)
+                    if key not in reported_keys:
+                        reported_keys.add(key)
+                        findings.append(
+                            PtxSafetyFinding(
+                                rule_id="Evolith-PTX-15",
+                                hazard_kind=PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL,
+                                kernel_name=kernel.name,
+                                lineno=st_s.lineno,
+                                instruction=st_s.raw,
+                                witness=(
+                                    f"`{st_s.raw}` (line {st_s.lineno}) writes plain shared data overlapping live mbarrier "
+                                    f"`{target_mb[0]}+{target_mb[1]}` (used at line {src_stmt.lineno}) without `mbarrier.inval`"
+                                ),
+                                message=(
+                                    f"[Evolith-PTX-15] `{kernel.name}`:{st_s.lineno}: `{st_s.raw}` reuses live `mbarrier` "
+                                    f"slot `{target_mb[0]}+{target_mb[1]}` as plain shared memory without `mbarrier.inval` "
+                                    "| PTX S:28749-28750 forbids non-mbarrier access before `mbarrier.inval`, and B300/H200 barrier hardware writes back `0xfffff800001ffffe` overwriting the store (Lachesis T825) "
+                                    "| Fix: execute `mbarrier.inval.shared::cta.b64 [mb]` (ordered after phase completion) before reusing `[mb]` for `st.shared`."
+                                ),
+                            )
+                        )
+                    break
 
     return findings
 
@@ -3269,6 +4053,7 @@ def _audit_kernel_sync_discipline(
         kernel,
         defs_all=defs_all,
         branch_leader_guards=branch_leader_guards,
+        succs=succs,
     )
 
     # 1. Single-lane leader guard verification for `mbarrier.init` (FA-4 #3197):
@@ -3394,7 +4179,8 @@ def _audit_kernel_sync_discipline(
                     )
                 )
 
-    # 5. `[Evolith-PTX-06]` Divergent `bra.uni`/`ret.uni` (`T1286`) & unpredicated CLC `get_first_ctaid` (`E4-clcpred`):
+    # 5. `[Evolith-PTX-06]` Divergent `bra.uni`/`ret.uni` (`T1286`):
+    #    (CLC `get_first_ctaid` `E4-clcpred` provenance & `[Evolith-PTX-15]` are audited via CFG dataflow below)
     for st in stmts:
         if st.opcode in {"bra.uni", "brx.idx.uni", "ret.uni"} and st.predicate is not None:
             _neg, pred_reg = _parse_predicate_token(st.predicate)
@@ -3417,22 +4203,6 @@ def _audit_kernel_sync_discipline(
                         ),
                     )
                 )
-        if st.opcode.startswith("clusterlaunchcontrol.query_cancel.get_first_ctaid") and st.predicate is None:
-            findings.append(
-                PtxSafetyFinding(
-                    rule_id="Evolith-PTX-06",
-                    hazard_kind=PtxHazardKind.DIVERGENT_BRA_UNI_OR_UNPREDICATED_CLC,
-                    kernel_name=kernel.name,
-                    lineno=st.lineno,
-                    instruction=st.raw,
-                    witness=f"unpredicated `{st.opcode}` at line {st.lineno}",
-                    message=(
-                        f"[Evolith-PTX-06] `{kernel.name}`:{st.lineno}: unpredicated `{st.raw}` "
-                        "| extracting `get_first_ctaid` from a failed `try_cancel` response is PTX UB (S:30511, Lachesis E4-clcpred) "
-                        "| Fix: zero-initialize destination and guard with `is_canceled` predicate (`mov.b32 %dst, 0; @%p_ok clusterlaunchcontrol.query_cancel.get_first_ctaid...`)."
-                    ),
-                )
-            )
 
     # 6. `[Evolith-PTX-08]` Dynamic warpgroup `setmaxnreg` directive & CTA register-pool deadlock (`T1353`, `T169`):
     inc_targets: list[int] = []
@@ -3541,11 +4311,16 @@ def _audit_kernel_sync_discipline(
                     )
                 )
 
-        if (
+        is_global_or_generic_fp_atomic = (
             op.startswith(("atom.", "red."))
-            and ".global" in op
+            and not any(sp in op for sp in (".shared", ".local", ".param"))
             and any(ft in op for ft in _fp_atomic_types)
-        ):
+        ) or (
+            op.startswith("cp.reduce.async.bulk")
+            and ".global.shared" in op
+            and any(ft in op for ft in _fp_atomic_types)
+        )
+        if is_global_or_generic_fp_atomic:
             nondet_fp_atomic_count += 1
             if require_explicit_fp_rounding:
                 findings.append(
@@ -3573,6 +4348,16 @@ def _audit_kernel_sync_discipline(
             succs=succs,
             branch_leader_guards=branch_leader_guards,
             all_lane_wait_edges=all_lane_wait_edges,
+            any_lane_wait_edges=any_lane_wait_edges,
+        )
+    )
+
+    # 8b. `[Evolith-PTX-06]` CLC `E4-clcpred` provenance & `[Evolith-PTX-15]` CLC async / `mbarrier.inval` hazards:
+    findings.extend(
+        _audit_clc_and_mbarrier_inval_hazards(
+            kernel,
+            defs_all=defs_all,
+            succs=succs,
             any_lane_wait_edges=any_lane_wait_edges,
         )
     )
@@ -3784,4 +4569,103 @@ def audit_ptx_safety(
         nondeterministic_fp_atomic_sites=total_nondet_fp_atomic,
         global_write_roots=write_roots_by_kernel,
         findings=tuple(all_findings),
+    )
+
+
+class PtxModuleSignature(BaseModel):
+    """Canonical structural & numerical signature of a compiled PTX module (`[Evolith-Drift-04]`)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    target_arch: str = ""
+    ptx_version: str = ""
+    entry_params: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    entry_aggregate_params: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    has_global_fp_atomic: bool = False
+    global_fp_atomic_instructions: tuple[str, ...] = ()
+    narrow_mma_accum_dtypes: tuple[str, ...] = ()
+    has_fp32_or_fp64_accum_ops: bool = False
+    has_half_precision_arith_ops: bool = False
+
+
+_MMA_SHAPE_DTYPE_RE = re.compile(r"\.m\d+n\d+k\d+(?:\.[a-z0-9_]+)*?\.([fb]f?16|f32|f64)\.")
+_AGGREGATE_PARAM_DECL_RE = re.compile(
+    r"\.param\b[^,)]*?\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*\d+\s*\]"
+)
+
+
+def inspect_ptx_module_signature(ptx_source: str) -> PtxModuleSignature:
+    """Extract `.entry` ABI signatures, global FP atomics, and MMA/FP accumulation width cues from PTX."""
+    clean = strip_cpp_comments(ptx_source)
+    tm = _TARGET_RE.search(clean)
+    vm = _VERSION_RE.search(clean)
+    kernels = _extract_ptx_kernels(clean)
+    fp_atomic_types = (".f16", ".f16x2", ".bf16", ".bf16x2", ".f32", ".f64")
+
+    agg_by_entry: dict[str, tuple[str, ...]] = {}
+    clean_lines = clean.splitlines()
+    for k in kernels:
+        hdr_chunks: list[str] = []
+        for l_idx in range(max(0, k.start_line - 1), len(clean_lines)):
+            ln = clean_lines[l_idx]
+            if "{" in ln:
+                hdr_chunks.append(ln.split("{", 1)[0])
+                break
+            hdr_chunks.append(ln)
+        agg_names = tuple(
+            m_agg.group(1) for m_agg in _AGGREGATE_PARAM_DECL_RE.finditer("\n".join(hdr_chunks))
+        )
+        if agg_names:
+            agg_by_entry[k.name] = agg_names
+
+    entry_params: dict[str, tuple[str, ...]] = {}
+    fp_atomics: list[str] = []
+    narrow_mma: set[str] = set()
+    has_wide_acc = False
+    has_half_arith = False
+
+    for k in kernels:
+        entry_params[k.name] = k.params
+        for st in k.stmts:
+            op = st.opcode
+            is_fp_atom = (
+                op.startswith(("atom.", "red."))
+                and not any(sp in op for sp in (".shared", ".local", ".param"))
+                and any(ft in op for ft in fp_atomic_types)
+            ) or (
+                op.startswith("cp.reduce.async.bulk")
+                and ".global.shared" in op
+                and any(ft in op for ft in fp_atomic_types)
+            )
+            if is_fp_atom:
+                fp_atomics.append(f"{k.name}:{st.lineno}:{st.raw}")
+
+            if op.startswith(("mma.sync.", "wgmma.mma_async.")):
+                m_dt = _MMA_SHAPE_DTYPE_RE.search(op)
+                if m_dt is not None:
+                    d_tok = m_dt.group(1)
+                    if d_tok == "f16":
+                        narrow_mma.add("fp16")
+                    elif d_tok == "bf16":
+                        narrow_mma.add("bf16")
+                    elif d_tok in {"f32", "f64"}:
+                        has_wide_acc = True
+            elif op.startswith("tcgen05.mma"):
+                has_wide_acc = True
+            elif op.startswith(("fma.", "add.", "sub.", "mad.")):
+                if ".f32" in op or ".f64" in op:
+                    has_wide_acc = True
+                elif ".f16" in op or ".bf16" in op:
+                    has_half_arith = True
+
+    return PtxModuleSignature(
+        target_arch=tm.group(1) if tm else "",
+        ptx_version=vm.group(1) if vm else "",
+        entry_params=entry_params,
+        entry_aggregate_params=agg_by_entry,
+        has_global_fp_atomic=bool(fp_atomics),
+        global_fp_atomic_instructions=tuple(fp_atomics),
+        narrow_mma_accum_dtypes=tuple(sorted(narrow_mma)),
+        has_fp32_or_fp64_accum_ops=has_wide_acc,
+        has_half_precision_arith_ops=has_half_arith,
     )

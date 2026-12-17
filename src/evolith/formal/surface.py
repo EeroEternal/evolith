@@ -129,12 +129,12 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         rule_id="Evolith-PTX-06",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(PtxHazardKind.DIVERGENT_BRA_UNI_OR_UNPREDICATED_CLC,),
-        citations=("S:30511", "T1286", "E4-clcpred"),
+        citations=("S:30500-30512", "T1286", "E4-clcpred", "CUTLASS-#3937"),
         premise_or_abstraction=(
-            "Rejects `.uni` branches tainted by `%tid.*`/`%laneid`/`elect.sync` and unpredicated "
-            "`clusterlaunchcontrol.query_cancel.get_first_ctaid`."
+            "Rejects `.uni` branches tainted by `%tid.*`/`%laneid`/`elect.sync` and verifies CFG/predicate "
+            "provenance of `clusterlaunchcontrol.query_cancel.get_first_ctaid` against matching `is_canceled`."
         ),
-        capability_boundary="Syntactic data-dependency taint from lane-divergent special registers.",
+        capability_boundary="Syntactic data-dependency taint + forward CFG `.b128` handle provenance.",
     ),
     FormalSurfaceEntry(
         rule_id="Evolith-PTX-07",
@@ -234,6 +234,29 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         ),
     ),
     FormalSurfaceEntry(
+        rule_id="Evolith-PTX-15",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL,),
+        citations=(
+            "S:30336-30379",
+            "S:7099-7119",
+            "S:28749-28750",
+            "S:29197-29209",
+            "D-Q1",
+            "T825",
+            "T1039",
+        ),
+        premise_or_abstraction=(
+            "Verifies retry-loop acquiring `mbarrier.{try_wait,test_wait}` before reading/overwriting CLC "
+            "`try_cancel` response buffers, before multicast CTA exit, and before weak `mbarrier.inval`; "
+            "bans post-failure `try_cancel` re-issue and plain `st.shared` overwrites of live mbarriers."
+        ),
+        capability_boundary=(
+            "Intra-entry CFG + normalized `[base + const]` shared slot aliasing; dynamic runtime shared-memory "
+            "pointer tables remain subject to runtime Compute Sanitizer / canary validation."
+        ),
+    ),
+    FormalSurfaceEntry(
         rule_id="Evolith-TL-04",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(),
@@ -256,6 +279,20 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         capability_boundary="Checks token-level routing functional contract; downstream permutation kernels are separate.",
     ),
     FormalSurfaceEntry(
+        rule_id="Evolith-TL-06",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(),
+        citations=("SealKV-Theorem.lean:13-69", "SealKV-Sample.lean:14-150", "S:13457-13458"),
+        premise_or_abstraction=(
+            "80-digit `Decimal` two-stage split-KV online-softmax / LSE merge verifier (`epsO(k_eff)` with "
+            "`ex2.approx` 2-ULP + `rcp.rn` + output cast `b` and `effective_higham_summand_count` anti-padding)."
+        ),
+        capability_boundary=(
+            "Certifies the Stage-2 split-KV merge over Stage-1 partial `(LSE, O)` or `(m, l, O)` tensors; "
+            "Stage-1 intra-tile attention accuracy is audited separately via `[Evolith-TL-04]`."
+        ),
+    ),
+    FormalSurfaceEntry(
         rule_id="Evolith-Cert-01..03",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(),
@@ -265,6 +302,21 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
             "(`admits_safe_run` with unweakened Ring-0 guards vs `not_safe_counterexample`)."
         ),
         capability_boundary="Covers finite-step protocol traces over Evolith's runtime state ledgers.",
+    ),
+    FormalSurfaceEntry(
+        rule_id="Evolith-Drift-01..04",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(),
+        citations=("FA4-Invariance.lean:15-16", "Higham-3.1", "PR-154-Round6-Drift"),
+        premise_or_abstraction=(
+            "Auto-extracts `@triton.jit` reduction layout, transitive helper calls, and accumulator widths, "
+            "cross-validates AST claims against compiled `.ptx` specializations (FP atomics & MMA widths), "
+            "and resolves writable ABI `.param` grants strictly from the frozen incumbent signature."
+        ),
+        capability_boundary=(
+            "Covers `@triton.jit`/`@triton.autotune` AST + compiled `.ptx` modules; dynamic Python metaprogramming "
+            "outside `ast.parse` requires compiled `.ptx` verification (`require_compiled_ptx=True`)."
+        ),
     ),
     FormalSurfaceEntry(
         rule_id="Evolith-PTX-LB-GAP",

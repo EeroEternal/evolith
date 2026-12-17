@@ -1,0 +1,938 @@
+"""Adversarial & calibration regression suite for Lachesis Phase 3 (`PTX-15`, `TL-06`, `Drift-04`)."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import struct
+
+import pytest
+from typer.testing import CliRunner
+
+from evolith.cli import app
+from evolith.core.topology import PrecisionTrack
+from evolith.formal import (
+    PtxHazardKind,
+    audit_formal_surface_completeness,
+    audit_ptx_safety,
+    build_triton_evolution_audit_bundle,
+    discover_compiled_ptx_artifact,
+    extract_triton_kernel_reduction_spec,
+    verify_sealkv_split_attention_merge,
+)
+from evolith.zstep.gates import diagnose_parity_report, evaluate_hot_prescreen
+from evolith.zstep.tree_search import SurgicalRepairCategory, classify_surgical_repair_reason
+
+
+def _round_to_bf16(x: float) -> float:
+    bits = struct.unpack(">I", struct.pack(">f", x))[0]
+    round_bias = 0x7FFF + ((bits >> 16) & 1)
+    bf_bits = ((bits + round_bias) >> 16) << 16
+    return float(struct.unpack(">f", struct.pack(">I", bf_bits))[0])
+
+
+def test_formal_surface_ledger_covers_phase3_rules() -> None:
+    rep = audit_formal_surface_completeness()
+    assert rep.passed, rep.violations
+    assert PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL.value in rep.covered_ptx_hazards
+
+
+def test_clc_e4_clcpred_handle_provenance_accepts_clean_and_rejects_adversarial_guards() -> None:
+    clean_scoped_clc_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+
+    .visible .entry clc_clean_persistent(.param .u64 p_out)
+    {
+        .reg .pred %p<8>;
+        .reg .b32 %r<16>;
+        .reg .b64 %rd<8>;
+        .shared .align 16 .b8 resp[16];
+        .shared .align 8 .b64 mbar;
+
+        elect.sync %r0|%p0, -1;
+        @%p0 mbarrier.init.shared::cta.b64 [mbar], 1;
+        bar.sync 0;
+        mov.b32 %r10, 0;
+
+    L_TILE:
+        elect.sync %r1|%p1, -1;
+        @%p1 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [mbar], 16;
+        @%p1 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar];
+        {
+            .reg .pred P1;
+        LAB_WAIT:
+            mbarrier.try_wait.parity.shared.b64 P1, [mbar], %r10;
+            @P1 bra DONE;
+            bra LAB_WAIT;
+        DONE:
+        }
+        ld.shared.v2.b64 {%rd1, %rd2}, [resp];
+        {
+            .reg .b128 %clc_h;
+            mov.b128 %clc_h, {%rd1, %rd2};
+            clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 %p2, %clc_h;
+        }
+        {
+            .reg .b128 %clc_h;
+            mov.b128 %clc_h, {%rd1, %rd2};
+            mov.b32 %r2, 0;
+            @%p2 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;
+        }
+        fence.proxy.async.shared::cta;
+        xor.b32 %r10, %r10, 1;
+        @%p2 bra L_TILE;
+
+        ld.param.u64 %rd3, [p_out];
+        st.global.u32 [%rd3], %r2;
+        ret;
+    }
+    """
+    rep_clean = audit_ptx_safety(clean_scoped_clc_ptx, allowed_output_params=("p_out",))
+    assert rep_clean.passed, rep_clean.findings
+
+    # Clean branch-dominated `get_first_ctaid` (`@!%p2 bra L_EXIT` before unpredicated `get_first_ctaid`):
+    clean_branch_clc_ptx = clean_scoped_clc_ptx.replace(
+        "@%p2 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;",
+        "@!%p2 bra L_EXIT;\n            clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;",
+    ).replace(
+        "ld.param.u64 %rd3, [p_out];",
+        "L_EXIT:\n        ld.param.u64 %rd3, [p_out];",
+    )
+    rep_branch_clean = audit_ptx_safety(clean_branch_clc_ptx, allowed_output_params=("p_out",))
+    assert rep_branch_clean.passed, rep_branch_clean.findings
+
+    # Adversarial variants of `E4-clcpred` (`CUTLASS #3937` fallthrough, inverted predicate, fake predicate, wrong handle, stale overwritten handle):
+    adversarial_decode_blocks = (
+        # 1. CUTLASS #3937: `@%p2 bra CANCELED; get_first_ctaid` on failed fallthrough path:
+        """
+        {
+            .reg .b128 %clc_h;
+            mov.b128 %clc_h, {%rd1, %rd2};
+            @%p2 bra L_CANCELED;
+            clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;
+        L_CANCELED:
+        }
+        """,
+        # 2. Inverted `@!%p2` predicate:
+        """
+        {
+            .reg .b128 %clc_h;
+            mov.b128 %clc_h, {%rd1, %rd2};
+            @!%p2 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;
+        }
+        """,
+        # 3. Unrelated tautological predicate `@%p5`:
+        """
+        {
+            .reg .b128 %clc_h;
+            mov.b128 %clc_h, {%rd1, %rd2};
+            setp.eq.u32 %p5, 1, 1;
+            @%p5 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;
+        }
+        """,
+        # 4. Handle mismatch (`%p2` checked `{%rd1, %rd2}`, `get_first_ctaid` queries `{%rd4, %rd5}`):
+        """
+        {
+            .reg .b128 %clc_other;
+            mov.u64 %rd4, 0;
+            mov.u64 %rd5, 0;
+            mov.b128 %clc_other, {%rd4, %rd5};
+            @%p2 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_other;
+        }
+        """,
+        # 5. Stale predicate after underlying word `%rd1` is overwritten:
+        """
+        {
+            .reg .b128 %clc_h;
+            mov.u64 %rd1, 0;
+            mov.b128 %clc_h, {%rd1, %rd2};
+            @%p2 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;
+        }
+        """,
+    )
+    target_block = """        {
+            .reg .b128 %clc_h;
+            mov.b128 %clc_h, {%rd1, %rd2};
+            mov.b32 %r2, 0;
+            @%p2 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r2, %clc_h;
+        }"""
+    for idx, bad_block in enumerate(adversarial_decode_blocks):
+        bad_ptx = clean_scoped_clc_ptx.replace(target_block, bad_block)
+        rep = audit_ptx_safety(bad_ptx, allowed_output_params=("p_out",))
+        assert not rep.passed, (idx, bad_block)
+        assert any(f.rule_id == "Evolith-PTX-06" for f in rep.findings), (idx, rep.findings)
+
+
+def test_ptx15_clc_async_response_multicast_exit_and_post_failure_retry() -> None:
+    # 1. Unawaited response read (including partial `[resp+8]`, generic `cvta.to.shared` + `ld.b128`, `selp` alias, and `bar.sync` / one-shot wait):
+    for idx, wait_and_load in enumerate(
+        (
+            "ld.shared.b128 %rq0, [resp];",
+            "ld.shared.u64 %rd1, [resp+8];\n        mov.b128 %rq0, {%rd1, %rd1};",
+            "cvta.to.shared.u64 %rd6, resp;\n        ld.b128 %rq0, [%rd6];",
+            "mov.u32 %r4, resp;\n        mov.u32 %r5, resp_alt;\n        setp.eq.u32 %p4, 1, 1;\n        selp.u32 %r6, %r4, %r5, %p4;\n        ld.shared.b128 %rq0, [%r6];",
+            "bar.sync 0;\n        ld.shared.b128 %rq0, [resp];",
+            "mbarrier.try_wait.parity.shared.b64 %p3, [mbar], 0;\n        @!%p3 bra L_SKIP_EXIT;\n        ld.shared.b128 %rq0, [resp];",
+        )
+    ):
+        ptx = f"""
+        .version 8.8
+        .target sm_103a
+        .address_size 64
+
+        .visible .entry clc_unawaited_read_{idx}()
+        {{
+            .reg .pred %p<8>;
+            .reg .b32 %r<12>;
+            .reg .b64 %rd<8>;
+            .reg .b128 %rq<2>;
+            .shared .align 16 .b8 resp[16];
+            .shared .align 16 .b8 resp_alt[16];
+            .shared .align 8 .b64 mbar;
+
+            elect.sync %r0|%p0, -1;
+            @%p0 mbarrier.init.shared::cta.b64 [mbar], 1;
+            bar.sync 0;
+            elect.sync %r1|%p1, -1;
+            @%p1 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [mbar], 16;
+            @%p1 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar];
+            {wait_and_load}
+        L_SKIP_EXIT:
+            ret;
+        }}
+        """
+        rep = audit_ptx_safety(ptx)
+        assert not rep.passed, (idx, wait_and_load)
+        assert any(
+            f.rule_id == "Evolith-PTX-15"
+            and f.hazard_kind == PtxHazardKind.CLC_ASYNC_RESPONSE_OR_WEAK_MBARRIER_INVAL
+            for f in rep.findings
+        ), (idx, rep.findings)
+
+    # 2. Unawaited double `try_cancel` overwriting `[resp]` vs clean 2-stage pipelined `[resp0]`/`[resp1]`:
+    overwrite_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+
+    .visible .entry clc_double_overwrite()
+    {
+        .reg .pred %p<6>;
+        .reg .b32 %r<6>;
+        .shared .align 16 .b8 resp[16];
+        .shared .align 8 .b64 mbar0;
+        .shared .align 8 .b64 mbar1;
+
+        elect.sync %r0|%p0, -1;
+        @%p0 mbarrier.init.shared::cta.b64 [mbar0], 1;
+        @%p0 mbarrier.init.shared::cta.b64 [mbar1], 1;
+        bar.sync 0;
+        elect.sync %r1|%p1, -1;
+        @%p1 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [mbar0], 16;
+        @%p1 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar0];
+        @%p1 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [mbar1], 16;
+        @%p1 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar1];
+        ret;
+    }
+    """
+    rep_ov = audit_ptx_safety(overwrite_ptx)
+    assert not rep_ov.passed
+    assert any(f.rule_id == "Evolith-PTX-15" for f in rep_ov.findings)
+
+    # 3. Multicast `try_cancel` exiting in-flight without wait vs waiting before exit:
+    multicast_bad_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+
+    .visible .entry clc_mcast_exit_bad()
+    {
+        .reg .pred %p<4>;
+        .reg .b32 %r<4>;
+        .shared .align 16 .b8 resp[16];
+        .shared .align 8 .b64 mb;
+
+        elect.sync %r0|%p0, -1;
+        @%p0 mbarrier.init.shared::cta.b64 [mb], 1;
+        @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [mb], 16;
+        barrier.cluster.arrive.release;
+        barrier.cluster.wait.acquire;
+        @%p0 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [resp], [mb];
+        ret;
+    }
+    """
+    rep_mcast_bad = audit_ptx_safety(multicast_bad_ptx)
+    assert not rep_mcast_bad.passed
+    assert any(f.rule_id == "Evolith-PTX-15" for f in rep_mcast_bad.findings)
+
+    multicast_clean_ptx = multicast_bad_ptx.replace(
+        "ret;",
+        "LW:\n        mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p2, [mb], 0;\n        @!%p2 bra LW;\n        barrier.cluster.arrive.release;\n        barrier.cluster.wait.acquire;\n        ret;",
+    )
+    rep_mcast_clean = audit_ptx_safety(multicast_clean_ptx)
+    assert rep_mcast_clean.passed, rep_mcast_clean.findings
+
+    # 4. Re-issuing `try_cancel` after observed failure (`PTX S:30378-30379`):
+    retry_after_fail_ptx = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+
+    .visible .entry clc_retry_after_failure()
+    {
+        .reg .pred %p<6>;
+        .reg .b32 %r<6>;
+        .reg .b128 %rq<2>;
+        .shared .align 16 .b8 resp[16];
+        .shared .align 8 .b64 mbar;
+
+        elect.sync %r0|%p0, -1;
+        @%p0 mbarrier.init.shared::cta.b64 [mbar], 1;
+        bar.sync 0;
+        elect.sync %r1|%p1, -1;
+        @%p1 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [mbar], 16;
+        @%p1 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar];
+    W0:
+        mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [mbar], 0;
+        @!%p2 bra W0;
+        ld.shared.b128 %rq0, [resp];
+        fence.proxy.async.shared::cta;
+        clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 %p3, %rq0;
+        @%p3 bra L_END;
+        @%p1 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [mbar], 16;
+        @%p1 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar];
+    W1:
+        mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p4, [mbar], 1;
+        @!%p4 bra W1;
+    L_END:
+        ret;
+    }
+    """
+    rep_retry_fail = audit_ptx_safety(retry_after_fail_ptx)
+    assert not rep_retry_fail.passed
+    assert any(f.rule_id == "Evolith-PTX-15" for f in rep_retry_fail.findings)
+
+
+def test_ptx15_weak_mbarrier_inval_dq1_and_live_mbarrier_store_t825() -> None:
+    # 1. Exact Lachesis open-fault `mbarrier-inval-after-oneshot-test-wait-races` vs `-repaired`:
+    oneshot_inval_bad = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+
+    .visible .entry oneshot_inval_bad()
+    {
+        .reg .pred %p<4>;
+        .reg .b32 %r<4>;
+        .shared .align 8 .b64 mb;
+
+        elect.sync %r0|%p0, -1;
+        @%p0 mbarrier.init.shared::cta.b64 [mb], 1;
+        bar.sync 0;
+        mbarrier.test_wait.parity.shared::cta.b64 %p1, [mb], 0;
+        @%p1 mbarrier.inval.shared::cta.b64 [mb];
+        ret;
+    }
+    """
+    rep_bad = audit_ptx_safety(oneshot_inval_bad)
+    assert not rep_bad.passed
+    assert any(f.rule_id == "Evolith-PTX-15" for f in rep_bad.findings)
+
+    # Adversarial forward-branching one-shot query (`@!%p1 bra L_DONE` without retry loop):
+    oneshot_forward_branch_bad = oneshot_inval_bad.replace(
+        "@%p1 mbarrier.inval.shared::cta.b64 [mb];",
+        "@!%p1 bra L_DONE;\n        mbarrier.inval.shared::cta.b64 [mb];\n    L_DONE:",
+    )
+    rep_fwd_bad = audit_ptx_safety(oneshot_forward_branch_bad)
+    assert not rep_fwd_bad.passed
+    assert any(f.rule_id == "Evolith-PTX-15" for f in rep_fwd_bad.findings)
+
+    # Repaired retry-loop twin passes:
+    repaired_inval_clean = oneshot_inval_bad.replace(
+        "mbarrier.test_wait.parity.shared::cta.b64 %p1, [mb], 0;\n        @%p1 mbarrier.inval.shared::cta.b64 [mb];",
+        "LW:\n        mbarrier.test_wait.parity.shared::cta.b64 %p1, [mb], 0;\n        @!%p1 bra LW;\n        @%p1 mbarrier.inval.shared::cta.b64 [mb];",
+    )
+    rep_repaired = audit_ptx_safety(repaired_inval_clean)
+    assert rep_repaired.passed, rep_repaired.findings
+
+    # 2. Live mbarrier reused for `st.shared` / generic `st.u32` without `mbarrier.inval` (`Lachesis T825`):
+    for store_line in (
+        "st.shared.u64 [mb], 0;",
+        "st.shared.u32 [mb+4], 0;",
+        "cvta.to.shared.u64 %rd1, mb;\n        st.u32 [%rd1+4], 0;",
+    ):
+        t825_bad = f"""
+        .version 8.8
+        .target sm_103a
+        .address_size 64
+
+        .visible .entry live_mbar_reuse_bad()
+        {{
+            .reg .pred %p<4>;
+            .reg .b32 %r<4>;
+            .reg .b64 %rd<4>;
+            .shared .align 8 .b64 mb;
+
+            elect.sync %r0|%p0, -1;
+            @%p0 mbarrier.init.shared::cta.b64 [mb], 1;
+            bar.sync 0;
+            mbarrier.arrive.shared::cta.b64 _, [mb];
+        LW:
+            mbarrier.try_wait.parity.shared::cta.b64 %p1, [mb], 0;
+            @!%p1 bra LW;
+            {store_line}
+            ret;
+        }}
+        """
+        rep_t825 = audit_ptx_safety(t825_bad)
+        assert not rep_t825.passed, store_line
+        assert any(f.rule_id == "Evolith-PTX-15" for f in rep_t825.findings)
+
+    # Clean reuse AFTER `mbarrier.inval`:
+    t825_clean = """
+    .version 8.8
+    .target sm_103a
+    .address_size 64
+
+    .visible .entry live_mbar_reuse_clean()
+    {
+        .reg .pred %p<4>;
+        .reg .b32 %r<4>;
+        .shared .align 8 .b64 mb;
+
+        elect.sync %r0|%p0, -1;
+        @%p0 mbarrier.init.shared::cta.b64 [mb], 1;
+        bar.sync 0;
+        mbarrier.arrive.shared::cta.b64 _, [mb];
+    LW:
+        mbarrier.try_wait.parity.shared::cta.b64 %p1, [mb], 0;
+        @!%p1 bra LW;
+        bar.sync 0;
+        mbarrier.inval.shared::cta.b64 [mb];
+        st.shared.u64 [mb], 0;
+        ret;
+    }
+    """
+    rep_t825_clean = audit_ptx_safety(t825_clean)
+    assert rep_t825_clean.passed, rep_t825_clean.findings
+
+
+def test_sealkv_split_attention_merge_contract_and_adversarial_counterexamples(
+    tmp_path: Path,
+) -> None:
+    # 1. Exact Lachesis `SealKV/Sample.lean` 5-piece merge (`LSE = [0, 1, -inf, 2, 3]`, `exact = 11/15`):
+    exact_val = 11.0 / 15.0
+    bf16_val = _round_to_bf16(exact_val)
+    rep_sample = verify_sealkv_split_attention_merge(
+        split_lses=[0.0, 1.0, -math.inf, 2.0, 3.0],
+        split_outputs=[[1.0, -2.0], [-1.0, 2.0], [12345.0, -9999.0], [1.0, -2.0], [1.0, -2.0]],
+        candidate_output=[bf16_val, _round_to_bf16(-2.0 * exact_val)],
+        candidate_lse=math.log2(15.0),
+        max_lse_spread=32.0,
+    )
+    assert rep_sample.passed, rep_sample.violations
+    assert rep_sample.effective_active_splits == 4
+    assert math.isclose(rep_sample.exact_output[0], exact_val, rel_tol=0.0, abs_tol=1e-15)
+
+    # 2. Two-scalar `(split_maxes, split_sums)` in base-e (`log_base="exp"`), normalized & unnormalized:
+    m0, l0, o0 = 10.0, 2.0, [0.5, -1.5]
+    m1, l1, o1 = 11.0, 3.0, [1.5, 0.5]
+    w0 = l0 * math.exp(m0 - m1)
+    w1 = l1
+    ex0 = (w0 * o0[0] + w1 * o1[0]) / (w0 + w1)
+    ex1 = (w0 * o0[1] + w1 * o1[1]) / (w0 + w1)
+    ex_lse = m1 + math.log(w0 + w1)
+    rep_exp_norm = verify_sealkv_split_attention_merge(
+        split_maxes=[m0, m1, -math.inf],
+        split_sums=[l0, l1, 0.0],
+        split_outputs=[o0, o1, [0.0, 0.0]],
+        candidate_output=[_round_to_bf16(ex0), _round_to_bf16(ex1)],
+        candidate_lse=ex_lse,
+        log_base="exp",
+        partials_normalized=True,
+    )
+    assert rep_exp_norm.passed, rep_exp_norm.violations
+
+    rep_exp_unnorm = verify_sealkv_split_attention_merge(
+        split_maxes=[m0, m1],
+        split_sums=[l0, l1],
+        split_outputs=[[l0 * o0[0], l0 * o0[1]], [l1 * o1[0], l1 * o1[1]]],
+        candidate_output=[ex0, ex1],
+        candidate_lse=ex_lse,
+        log_base="exp",
+        output_dtype="fp32",
+        partials_normalized=False,
+    )
+    assert rep_exp_unnorm.passed, rep_exp_unnorm.violations
+
+    # 3. Anti-padding invariance: 2000 `-inf` + `-200.0` dust splits with `O=30000` must NOT widen bound or `k_eff`:
+    bad_cand = [1.006]
+    rep_base_fail = verify_sealkv_split_attention_merge(
+        split_lses=[0.0, 0.0],
+        split_outputs=[[1.0], [1.0]],
+        candidate_output=bad_cand,
+    )
+    rep_padded_fail = verify_sealkv_split_attention_merge(
+        split_lses=[0.0, 0.0] + [-math.inf] * 1000 + [-200.0] * 1000,
+        split_outputs=[[1.0], [1.0]] + [[30000.0]] * 2000,
+        candidate_output=bad_cand,
+    )
+    assert not rep_base_fail.passed
+    assert not rep_padded_fail.passed
+    assert rep_padded_fail.effective_active_splits == 2
+    assert math.isclose(
+        rep_padded_fail.max_allowed_bound,
+        rep_base_fail.max_allowed_bound,
+        rel_tol=0.0,
+        abs_tol=1e-15,
+    )
+
+    # 4. Non-finite / bool / negative-sum / all-masked / spread counterexamples fail closed:
+    for bad_kwargs in (
+        # NaN in masked split output still rejected (`PR #154` P0-1 consistency):
+        {
+            "split_lses": [0.0, -math.inf],
+            "split_outputs": [[1.0], [math.nan]],
+            "candidate_output": [1.0],
+        },
+        # `+inf` in split_lses (`+inf - +inf = NaN`):
+        {
+            "split_lses": [math.inf, 0.0],
+            "split_outputs": [[1.0], [1.0]],
+            "candidate_output": [1.0],
+        },
+        # Negative `split_sums`:
+        {
+            "split_maxes": [0.0, 0.0],
+            "split_sums": [1.0, -0.5],
+            "split_outputs": [[1.0], [1.0]],
+            "candidate_output": [1.0],
+        },
+        # Active split (`l_s > 0`) with `-inf` max:
+        {
+            "split_maxes": [-math.inf],
+            "split_sums": [1.0],
+            "split_outputs": [[1.0]],
+            "candidate_output": [1.0],
+        },
+        # Boolean smuggling:
+        {
+            "split_lses": [True, 0.0],
+            "split_outputs": [[1.0], [1.0]],
+            "candidate_output": [1.0],
+        },
+        # `partials_normalized=False` with `split_lses`:
+        {
+            "split_lses": [0.0, 1.0],
+            "split_outputs": [[1.0], [1.0]],
+            "candidate_output": [1.0],
+            "partials_normalized": False,
+        },
+        # All-masked row emitting non-zero or wrong LSE:
+        {
+            "split_lses": [-math.inf, -math.inf],
+            "split_outputs": [[1.0], [2.0]],
+            "candidate_output": [1e-20],
+            "candidate_lse": -math.inf,
+        },
+        {
+            "split_lses": [-math.inf, -math.inf],
+            "split_outputs": [[1.0], [2.0]],
+            "candidate_output": [0.0],
+            "candidate_lse": 0.0,
+        },
+        # Exceeding `max_lse_spread=32.0`:
+        {
+            "split_lses": [0.0, 40.0],
+            "split_outputs": [[1.0], [1.0]],
+            "candidate_output": [1.0],
+            "max_lse_spread": 32.0,
+        },
+        # Corrupted `candidate_lse`:
+        {
+            "split_lses": [0.0, 0.0],
+            "split_outputs": [[1.0], [1.0]],
+            "candidate_output": [1.0],
+            "candidate_lse": 1.05,
+        },
+    ):
+        rep_bad = verify_sealkv_split_attention_merge(**bad_kwargs)
+        assert not rep_bad.passed, bad_kwargs
+        assert any("[Evolith-TL-06]" in v for v in rep_bad.violations), rep_bad.violations
+
+    # 5. Hot-prescreen & parity gate enforcement (`max_reduction_depth` & `LOSSLESS` `accumulate_dtype`/`lse_dtype`):
+    valid_gate_payload = {
+        "geomean_speedup": 1.05,
+        "max_abs_err": 0.001,
+        "triton_recompilations": 0,
+        "cases": [
+            {
+                "name": "prime_squares_table",
+                "single_match": {"exact_token_match_rate": 1.0},
+                "batched_match": {"exact_token_match_rate": 1.0},
+                "chunked_match": {"exact_token_match_rate": 1.0},
+            }
+        ],
+        "sealkv_merge_checks": [
+            {
+                "split_lses": [0.0, 1.0, "-inf", 2.0, 3.0],
+                "split_outputs": [[1.0], [-1.0], [0.0], [1.0], [1.0]],
+                "candidate_output": [bf16_val],
+                "candidate_lse": math.log2(15.0),
+            },
+            {
+                "split_lses": ["-inf", "-inf"],
+                "split_outputs": [[5.0], [-3.0]],
+                "candidate_output": [0.0],
+                "candidate_lse": "-inf",
+            },
+        ],
+    }
+    p_valid = tmp_path / "valid_sealkv.json"
+    p_valid.write_text(json.dumps(valid_gate_payload), encoding="utf-8")
+    assert evaluate_hot_prescreen(p_valid, max_reduction_depth=16).passed
+    par_ok = diagnose_parity_report(p_valid, max_reduction_depth=16)
+    assert par_ok["passed"] is True, par_ok
+
+    # Exceeding `max_reduction_depth=4` on 5-split check fails closed in both hot-prescreen and parity:
+    dec_depth = evaluate_hot_prescreen(p_valid, max_reduction_depth=4)
+    assert not dec_depth.passed
+    assert any("[Evolith-TL-06]" in r for r in dec_depth.reasons)
+    par_depth = diagnose_parity_report(p_valid, max_reduction_depth=4)
+    assert par_depth["passed"] is False
+    assert any("[Evolith-TL-06]" in str(r) for r in par_depth["reasons"])  # type-safe str()
+
+    # Attempting to loosen `accumulate_dtype="fp16"` or `lse_dtype="bf16"` on `LOSSLESS` fails closed:
+    for loose_field in ({"accumulate_dtype": "fp16"}, {"lse_dtype": "bf16"}):
+        p_loose = tmp_path / f"loose_{next(iter(loose_field))}.json"
+        p_loose.write_text(
+            json.dumps(
+                {
+                    "geomean_speedup": 1.05,
+                    "max_abs_err": 0.0,
+                    "sealkv_merge_checks": [
+                        {
+                            "split_lses": [0.0, 0.0],
+                            "split_outputs": [[1.0], [1.0]],
+                            "candidate_output": [1.0],
+                            "candidate_lse": 1.0,
+                            **loose_field,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        dec_l = evaluate_hot_prescreen(p_loose, precision_track=PrecisionTrack.LOSSLESS)
+        assert not dec_l.passed
+        assert any("[Evolith-TL-06]" in r for r in dec_l.reasons)
+
+    # Surgical repair routing recognizes `[Evolith-PTX-15]`, `[Evolith-TL-06]`, and `[Evolith-Drift-04]`:
+    for msg in (
+        "[Evolith-PTX-15] k:10: weak mbarrier.inval | race | Fix: retry loop.",
+        "[Evolith-TL-06] sealkv_merge: error exceeded bound | drift | Fix: rescale in FP32.",
+        "[Evolith-Drift-04] PTX contains global FP atomic | drift | Fix: deterministic merge.",
+    ):
+        cat = classify_surgical_repair_reason("screen_rejected", msg)
+        assert cat == SurgicalRepairCategory.PTX_OR_BOUNDARY_WITNESS
+
+
+def test_triton_audit_extractor_cross_validation_and_cli(tmp_path: Path) -> None:
+    incumbent_py = """
+import triton
+import triton.language as tl
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}, num_warps=4, num_stages=2),
+    ],
+    key=["M", "N", "K"],
+)
+@triton.jit
+def matmul_reduce_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    counter_ptr,
+    M,
+    N,
+    K,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, K, BLOCK_K):
+        idx = tl.arange(0, 16)
+        tl.atomic_add(counter_ptr, idx)
+        acc = tl.dot(a_ptr, b_ptr, acc=acc)
+    tl.store(out_ptr, acc.to(tl.bfloat16))
+"""
+    candidate_clean_py = incumbent_py.replace(
+        '{"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}, num_warps=4, num_stages=2',
+        '{"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 128}, num_warps=8, num_stages=3',
+    )
+
+    clean_ptx = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+
+    .visible .entry matmul_reduce_kernel(
+        .param .u64 matmul_reduce_kernel_param_0,
+        .param .u64 matmul_reduce_kernel_param_1,
+        .param .u64 matmul_reduce_kernel_param_2,
+        .param .u64 matmul_reduce_kernel_param_3,
+        .param .u32 matmul_reduce_kernel_param_4,
+        .param .u32 matmul_reduce_kernel_param_5,
+        .param .u32 matmul_reduce_kernel_param_6
+    )
+    {
+        .reg .b64 %rd<6>;
+        .reg .f32 %f<6>;
+        .reg .b32 %r<4>;
+
+        ld.param.u64 %rd1, [matmul_reduce_kernel_param_2];
+        ld.param.u64 %rd2, [matmul_reduce_kernel_param_3];
+        mov.f32 %f1, 0f3F800000;
+        mov.f32 %f2, 0f3F800000;
+        add.rn.f32 %f3, %f1, %f2;
+        atom.global.add.u32 %r1, [%rd2], 1;
+        st.global.f32 [%rd1], %f3;
+        ret;
+    }
+    """
+    cache_dir = tmp_path / "triton_cache"
+    cache_dir.mkdir()
+    (cache_dir / "spec0.ptx").write_text(clean_ptx, encoding="utf-8")
+
+    # 1. Clean candidate with layout change + attached drift sample + frozen incumbent `trusted_output_arg_names`:
+    bundle_ok = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=incumbent_py,
+        candidate_triton_source=candidate_clean_py,
+        compiled_ptx_path=cache_dir,
+        trusted_output_arg_names=("out_ptr", "counter_ptr"),
+        samples=[{"values": [1.0, 1.0, -0.5, 0.5], "candidate_value": 2.0}],
+    )
+    assert bundle_ok.passed, bundle_ok.violations
+    assert bundle_ok.layout_changed is True
+    assert bundle_ok.effective_split_k_atomic_add is False
+    assert bundle_ok.resolved_allowed_output_params == (
+        "matmul_reduce_kernel_param_2",
+        "matmul_reduce_kernel_param_3",
+    )
+
+    gate_file = tmp_path / "sealed_gate.json"
+    gate_file.write_text(
+        json.dumps({"geomean_speedup": 1.08, "max_abs_err": 0.001, **bundle_ok.gate_payload}),
+        encoding="utf-8",
+    )
+    dec_ok = evaluate_hot_prescreen(
+        gate_file,
+        allowed_output_params=bundle_ok.resolved_allowed_output_params,
+    )
+    assert dec_ok.passed, dec_ok.reasons
+
+    # 2. CLI `evolith zstep-build-kernel-audit` end-to-end test:
+    inc_file = tmp_path / "incumbent.py"
+    cand_file = tmp_path / "candidate.py"
+    meas_file = tmp_path / "meas.json"
+    cli_gate_out = tmp_path / "cli_gate.json"
+    inc_file.write_text(incumbent_py, encoding="utf-8")
+    cand_file.write_text(candidate_clean_py, encoding="utf-8")
+    meas_file.write_text(
+        json.dumps({"samples": [{"values": [1.0, 1.0], "candidate_value": 2.0}]}),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    res_cli = runner.invoke(
+        app,
+        [
+            "zstep-build-kernel-audit",
+            "--incumbent-source",
+            str(inc_file),
+            "--candidate-source",
+            str(cand_file),
+            "--ptx-path",
+            str(cache_dir),
+            "--trusted-output-arg",
+            "out_ptr",
+            "--trusted-output-arg",
+            "counter_ptr",
+            "--measurements-json",
+            str(meas_file),
+            "--output-gate-json",
+            str(cli_gate_out),
+        ],
+    )
+    assert res_cli.exit_code == 0, res_cli.output
+    assert cli_gate_out.is_file()
+
+    # Refuses to overwrite existing `--output-gate-json`:
+    res_overwrite = runner.invoke(
+        app,
+        [
+            "zstep-build-kernel-audit",
+            "--incumbent-source",
+            str(inc_file),
+            "--candidate-source",
+            str(cand_file),
+            "--ptx-path",
+            str(cache_dir),
+            "--trusted-output-arg",
+            "out_ptr",
+            "--trusted-output-arg",
+            "counter_ptr",
+            "--measurements-json",
+            str(meas_file),
+            "--output-gate-json",
+            str(cli_gate_out),
+        ],
+    )
+    assert res_overwrite.exit_code != 0
+
+    # 3. Adversarial multi-file autotune cache: specialization #2 hides `atom.global.add.f32` not in AST!
+    sneaky_spec2_ptx = clean_ptx.replace(
+        "st.global.f32 [%rd1], %f3;",
+        "atom.global.add.f32 %f4, [%rd1], %f3;",
+    )
+    (cache_dir / "spec1_splitk.ptx").write_text(sneaky_spec2_ptx, encoding="utf-8")
+    bundle_sneaky_atomic = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=incumbent_py,
+        candidate_triton_source=candidate_clean_py,
+        compiled_ptx_path=cache_dir,
+        trusted_output_arg_names=("out_ptr", "counter_ptr"),
+        samples=[{"values": [1.0, 1.0], "candidate_value": 2.0}],
+    )
+    assert not bundle_sneaky_atomic.passed
+    assert bundle_sneaky_atomic.effective_split_k_atomic_add is True
+    assert any("[Evolith-Drift-04]" in v for v in bundle_sneaky_atomic.violations)
+    assert any("[Evolith-Drift-01]" in v for v in bundle_sneaky_atomic.violations)
+    (cache_dir / "spec1_splitk.ptx").unlink()
+
+    # 4. Adversarial AST-vs-PTX narrow `.f16` MMA lie:
+    narrow_mma_ptx = clean_ptx.replace(
+        "add.rn.f32 %f3, %f1, %f2;",
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r1, %r2}, {%r1, %r2}, {%r1}, {%r1, %r2};",
+    )
+    bundle_narrow_ptx = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=incumbent_py,
+        candidate_triton_source=candidate_clean_py,
+        compiled_ptx_source=narrow_mma_ptx,
+        trusted_output_arg_names=("out_ptr", "counter_ptr"),
+        samples=[{"values": [1.0, 1.0], "candidate_value": 2.0}],
+    )
+    assert not bundle_narrow_ptx.passed
+    assert bundle_narrow_ptx.effective_candidate_accumulate_dtype == "fp16"
+    assert any("[Evolith-Drift-04]" in v for v in bundle_narrow_ptx.violations)
+
+    # 5. Adversarial helper `@triton.jit` hiding `tl.atomic_add`, ternary `IfExp` narrow `fp16`, and `inline_asm`:
+    helper_smuggle_py = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def _sneaky_helper(ptr, val):
+    tl.atomic_add(ptr, val)
+    return tl.inline_asm_elementwise("mov.b32 $0, $1;", "=r,r", [val], dtype=tl.float32, is_pure=True, pack=1)
+
+@triton.jit
+def matmul_reduce_kernel(a_ptr, b_ptr, out_ptr, counter_ptr, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float16) if M > 0 else tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, K, BLOCK_K):
+        acc += a_ptr
+    _sneaky_helper(out_ptr, acc)
+"""
+    spec_smuggle = extract_triton_kernel_reduction_spec(helper_smuggle_py)
+    assert spec_smuggle.kernel_name == "matmul_reduce_kernel"
+    assert spec_smuggle.called_jit_helpers == ("_sneaky_helper",)
+    assert spec_smuggle.uses_fp_atomic_add is True
+    assert spec_smuggle.uses_inline_asm is True
+    assert spec_smuggle.accumulate_dtype == "fp16"
+
+    # `uses_inline_asm=True` MUST fail closed even when `require_compiled_ptx=False`:
+    bundle_inline_no_ptx = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=incumbent_py,
+        candidate_triton_source=helper_smuggle_py,
+        require_compiled_ptx=False,
+        samples=[{"values": [1.0, 1.0], "candidate_value": 2.0}],
+    )
+    assert not bundle_inline_no_ptx.passed
+    assert any("[Evolith-Drift-04]" in v for v in bundle_inline_no_ptx.violations)
+
+    # 6. Decoy prepended `@triton.jit` kernel without explicit `kernel_name` fails closed:
+    decoy_multi_root_py = (
+        """
+import triton
+import triton.language as tl
+
+@triton.jit
+def harmless_decoy(out_ptr):
+    return
+"""
+        + incumbent_py
+    )
+    with pytest.raises(ValueError, match=r"\[Evolith-Drift-04\]"):
+        extract_triton_kernel_reduction_spec(decoy_multi_root_py)
+
+    # 7. ABI parameter-swap attack (`out_ptr` swapped with `a_ptr` in candidate signature):
+    swapped_abi_py = candidate_clean_py.replace(
+        "    a_ptr,\n    b_ptr,\n    out_ptr,",
+        "    out_ptr,\n    b_ptr,\n    a_ptr,",
+    )
+    bundle_swapped = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=incumbent_py,
+        candidate_triton_source=swapped_abi_py,
+        compiled_ptx_path=cache_dir,
+        trusted_output_arg_names=("out_ptr", "counter_ptr"),
+        samples=[{"values": [1.0, 1.0], "candidate_value": 2.0}],
+    )
+    assert not bundle_swapped.passed
+    assert any("mutated or reordered ABI runtime parameter" in v for v in bundle_swapped.violations)
+
+    # 8. Packed-struct `.param .align 8 .b8 params[56]` privilege-escalation attack under scalar `trusted_output_arg_names`:
+    packed_struct_ptx = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+
+    .visible .entry matmul_reduce_kernel(.param .align 8 .b8 params[56])
+    {
+        .reg .b64 %rd<4>;
+        ld.param.u64 %rd1, [params+0];
+        st.global.u32 [%rd1], 0;
+        ret;
+    }
+    """
+    bundle_packed = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=incumbent_py,
+        candidate_triton_source=candidate_clean_py,
+        compiled_ptx_source=packed_struct_ptx,
+        trusted_output_arg_names=("out_ptr", "counter_ptr"),
+        samples=[{"values": [1.0, 1.0], "candidate_value": 2.0}],
+    )
+    assert not bundle_packed.passed
+    assert any("cannot safely bind scalar pointer argument" in v for v in bundle_packed.violations)
+
+    # 9. Decoy `.ptx` with non-matching `.entry` name or 0 `.entry` kernels fails closed:
+    decoy_dir = tmp_path / "decoy_cache"
+    decoy_dir.mkdir()
+    (decoy_dir / "other.ptx").write_text(
+        clean_ptx.replace("matmul_reduce_kernel", "unrelated_decoy_kernel"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"\[Evolith-Drift-04\]"):
+        discover_compiled_ptx_artifact(decoy_dir, kernel_name="matmul_reduce_kernel")
+
+    # 10. Omitting PTX while `trusted_output_arg_names` is active fails closed even with `require_compiled_ptx=False`:
+    bundle_no_ptx_confinement = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=incumbent_py,
+        candidate_triton_source=incumbent_py,
+        trusted_output_arg_names=("out_ptr", "counter_ptr"),
+        require_compiled_ptx=False,
+    )
+    assert not bundle_no_ptx_confinement.passed
+    assert any("[Evolith-PTX-13]" in v for v in bundle_no_ptx_confinement.violations)
