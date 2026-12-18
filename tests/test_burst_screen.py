@@ -76,3 +76,42 @@ def test_threshold_counts_match_direct_strict_gap_check(tmp_path):
             all(b < a + gap for a, b in zip(times, times[1:]))
             for times in (row["arrivals_ns"] for row in rows)
         )
+
+
+def test_short_first_gap_keeps_later_wait_fixed(tmp_path):
+    path = tmp_path / "trace.json"
+    rows = [
+        batch("a", [0, 999, 4998]),
+        batch("b", [0, 999, 4999]),
+        batch("c", [0, 4000]),
+        batch("d", [0, 2000, 2001]),
+        batch("e", [0, 0]),
+        batch("f", [0], 1),
+    ]
+    trace = dict(
+        experiment_sha256="e" * 64,
+        batches=rows,
+        max_wait_us=10,
+        single_request_budget_us=2,
+        followup_gap_us=4,
+    )
+    path.write_text(json.dumps(trace))
+    report = screen_bursts(path)
+    assert report["gap_scope"] == "first_request_only"
+    assert report["followup_gap_us"] == 4
+    assert [r["reason"] for r in report["batches"]] == [
+        "timing_feasible",
+        "followup_cap",
+        "followup_cap",
+        "single_request_budget",
+        "timing_feasible",
+        "singleton",
+    ]
+    assert [(t["gap_us"], t["feasible_split_batches"]) for t in report["trials"]] == [
+        (0, 0),
+        (1, 2),
+    ]
+    for bad in [0, False, -1, 2.2]:
+        path.write_text(json.dumps(dict(trace, followup_gap_us=bad)))
+        with pytest.raises(ValueError):
+            screen_bursts(path)

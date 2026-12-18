@@ -41,6 +41,7 @@ class Trace(BaseModel):
     experiment_sha256: str = Field(pattern="^[0-9a-f]{64}$")
     max_wait_us: Positive
     single_request_budget_us: Offset
+    followup_gap_us: Positive | None = None
     batches: list[Burst] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -54,18 +55,24 @@ def screen_bursts(path: Path) -> dict:
     raw = path.read_bytes()
     trace = Trace.model_validate_json(raw)
     limit = min(trace.single_request_budget_us, trace.max_wait_us)
+    followup = trace.followup_gap_us
     evidence = []
     gaps = Counter({0: 0})
     for batch in sorted(trace.batches, key=lambda b: b.batch_id):
         n = len(batch.arrivals_ns)
         span = batch.arrivals_ns[-1]
-        gap = batch.min_gap_us
+        uniform_gap = batch.min_gap_us
+        gap = uniform_gap
+        if followup is not None and n > 1:
+            gap = batch.arrivals_ns[1] // 1000 + 1
         if gap is None:
             reason = "singleton"
         elif batch.prefill_steps == 1:
             reason = "already_grouped"
         elif span >= trace.max_wait_us * 1000:
             reason = "wait_cap"
+        elif followup is not None and uniform_gap is not None and uniform_gap > followup:
+            reason = "followup_cap"
         elif gap > limit:
             reason = "single_request_budget"
         else:
@@ -79,7 +86,7 @@ def screen_bursts(path: Path) -> dict:
     for gap, additional in sorted(gaps.items()):
         count += additional
         trials.append(dict(gap_us=gap, singleton_wait_us=gap, feasible_split_batches=count))
-    return dict(
+    report = dict(
         scope="arrival_timing_only",
         experiment_sha256=trace.experiment_sha256,
         input_sha256=sha256(raw).hexdigest(),
@@ -88,3 +95,7 @@ def screen_bursts(path: Path) -> dict:
         batches=evidence,
         trials=trials,
     )
+    if followup is not None:
+        report["followup_gap_us"] = followup
+        report["gap_scope"] = "first_request_only"
+    return report
