@@ -1223,18 +1223,105 @@ def extract_triton_kernel_reduction_spec(
     )
 
 
+_TRITON_LEGACY_SPEC_RE = re.compile(r"^0d[0-9cde_]*$")
+_NUMBERED_PARAM_SUFFIX_RE = re.compile(r"(?:^|_)param_(\d+)$")
+
+
+def _skip_itanium_template_args(symbol: str, pos: int) -> int | None:
+    """Advance past a balanced Itanium `I ... E` template-argument block, or None if malformed."""
+    if pos >= len(symbol) or symbol[pos] != "I":
+        return pos
+    depth = 0
+    idx = pos
+    n = len(symbol)
+    while idx < n:
+        ch = symbol[idx]
+        if ch.isdigit():
+            start = idx
+            while idx < n and symbol[idx].isdigit():
+                idx += 1
+            seg_len = int(symbol[start:idx])
+            if seg_len <= 0 or idx + seg_len > n:
+                return None
+            idx += seg_len
+            continue
+        if ch == "I":
+            depth += 1
+            idx += 1
+        elif ch == "E":
+            depth -= 1
+            idx += 1
+            if depth == 0:
+                return idx
+        else:
+            idx += 1
+    return None
+
+
+def _demangle_itanium_kernel_basename(symbol: str) -> str | None:
+    """Extract the exact unqualified function identifier from an Itanium C++ ABI `_Z...` `.entry` symbol."""
+    if not symbol.startswith("_Z") or len(symbol) < 4:
+        return None
+    n = len(symbol)
+    if symbol.startswith("_ZN"):
+        pos = 3
+        while pos < n and symbol[pos] in "rVK":
+            pos += 1
+        segments: list[str] = []
+        while pos < n and symbol[pos] != "E":
+            if not symbol[pos].isdigit():
+                return None
+            start = pos
+            while pos < n and symbol[pos].isdigit():
+                pos += 1
+            seg_len = int(symbol[start:pos])
+            if seg_len <= 0 or pos + seg_len > n:
+                return None
+            seg = symbol[pos : pos + seg_len]
+            pos += seg_len
+            segments.append(seg)
+            if pos < n and symbol[pos] == "I":
+                after_tpl = _skip_itanium_template_args(symbol, pos)
+                if after_tpl is None:
+                    return None
+                pos = after_tpl
+        if pos >= n or symbol[pos] != "E" or not segments or pos + 1 >= n:
+            return None
+        return segments[-1]
+
+    pos = 2
+    if not symbol[pos].isdigit():
+        return None
+    start = pos
+    while pos < n and symbol[pos].isdigit():
+        pos += 1
+    seg_len = int(symbol[start:pos])
+    if seg_len <= 0 or pos + seg_len > n:
+        return None
+    fn_name = symbol[pos : pos + seg_len]
+    pos += seg_len
+    if pos < n and symbol[pos] == "I":
+        after_tpl = _skip_itanium_template_args(symbol, pos)
+        if after_tpl is None:
+            return None
+        pos = after_tpl
+    if pos >= n:
+        return None
+    return fn_name
+
+
 def _entry_name_matches_kernel(entry_name: str, kernel_name: str) -> bool:
+    if not entry_name or not kernel_name:
+        return False
     base_entry = entry_name.split("__autotune_spec_", 1)[0]
     if base_entry == kernel_name:
         return True
-    # Match Triton specialization suffix `<kernel_name>_<digit>...` or Itanium C++ mangled `_Z...<len><kernel_name>E...`:
-    triton_pat = re.compile(rf"^{re.escape(kernel_name)}(?:$|__|_[0-9])")
-    if triton_pat.search(base_entry) is not None:
-        return True
-    cpp_pat = re.compile(
-        rf"^_Z[A-Za-z0-9_]*?(?<!\d){len(kernel_name)}{re.escape(kernel_name)}(?:$|E|_)"
-    )
-    return cpp_pat.search(base_entry) is not None
+    prefix = f"{kernel_name}_"
+    if base_entry.startswith(prefix):
+        suffix = base_entry[len(prefix) :]
+        if _TRITON_LEGACY_SPEC_RE.fullmatch(suffix) is not None:
+            return True
+    return _demangle_itanium_kernel_basename(base_entry) == kernel_name
 
 
 def discover_compiled_ptx_artifact(
@@ -1281,9 +1368,22 @@ def discover_compiled_ptx_artifact(
             )
         entries = list(sig.entry_params)
         all_seen_entries.extend(entries)
-        if kernel_name is None or any(_entry_name_matches_kernel(en, kernel_name) for en in entries):
+        if kernel_name is None:
             matched_files.append(pf)
             matched_texts.append(txt)
+        else:
+            matching_entries = [en for en in entries if _entry_name_matches_kernel(en, kernel_name)]
+            if matching_entries:
+                unrelated = [en for en in entries if not _entry_name_matches_kernel(en, kernel_name)]
+                if unrelated:
+                    raise ValueError(
+                        f"[Evolith-Drift-04] Compiled PTX file `{pf.name}` mixes target kernel `{kernel_name}` "
+                        f"with unrelated `.entry` kernel(s) {unrelated} "
+                        "| mixed `.entry` modules could smuggle unverified or name-colliding kernels into a single artifact "
+                        "| Fix: emit dedicated `.ptx` modules containing only `.entry` specializations for `kernel_name`."
+                    )
+                matched_files.append(pf)
+                matched_texts.append(txt)
 
     if not matched_files:
         raise ValueError(
@@ -1399,23 +1499,47 @@ def _resolve_trusted_output_params_from_incumbent_abi(
             )
             return tuple(sorted(resolved))
 
+        inc_rt_set = set(inc_rt)
+        abi_positions_to_bind: list[tuple[int, str]] = []
+        abi_intact = True
         for arg_raw in trusted_output_arg_names:
             arg_name = str(arg_raw).strip()
-            if arg_name not in inc_rt:
+            if arg_name not in inc_rt_set:
                 violations.append(
                     f"[Evolith-Drift-04] Trusted output argument `{arg_name}` is not a runtime parameter "
                     f"of frozen incumbent `{incumbent_spec.kernel_name}` ({list(inc_rt)}) "
                     "| output write-set grants must bind to the frozen incumbent ABI signature "
                     "| Fix: pass exact runtime pointer parameter names from the incumbent kernel."
                 )
+                abi_intact = False
                 continue
-            pos_idx = inc_rt.index(arg_name)
-            if ptx_sig is None or not ptx_sig.entry_params:
-                resolved.add(format_canonical_output_param_grant(arg_name))
-                continue
+            abi_positions_to_bind.append((inc_rt.index(arg_name), arg_name))
+
+        if abi_intact and abi_positions_to_bind and ptx_sig is not None and ptx_sig.entry_params:
+            valid_out_positions = {pos for pos, _ in abi_positions_to_bind}
+            entry_grants: set[str] = set()
+            ptx_abi_valid = True
+
             for en, raw_e_params in ptx_sig.entry_params.items():
+                en_base = en.split("__autotune_spec_", 1)[0]
                 if not _entry_name_matches_kernel(en, candidate_spec.kernel_name):
+                    violations.append(
+                        f"[Evolith-Drift-04] Compiled PTX contains unrelated `.entry {en}` while binding "
+                        f"ABI output parameters for `{candidate_spec.kernel_name}` "
+                        "| unrelated `.entry` definitions cannot share module-wide output parameter grants "
+                        "| Fix: supply compiled `.ptx` containing only `.entry` specializations of the candidate kernel."
+                    )
+                    ptx_abi_valid = False
                     continue
+                if len(set(raw_e_params)) != len(raw_e_params):
+                    violations.append(
+                        f"[Evolith-Drift-04] Compiled PTX `.entry {en}` contains duplicate `.param` names `{list(raw_e_params)}` "
+                        "| duplicate PTX parameter identifiers make write-confinement binding ambiguous "
+                        "| Fix: emit unique `.param` identifiers per ABI slot."
+                    )
+                    ptx_abi_valid = False
+                    continue
+
                 agg_params = set(ptx_sig.entry_aggregate_params.get(en, ()))
                 user_e_params = _strip_triton_trailing_scratch_params(raw_e_params)
                 if len(user_e_params) != len(inc_rt):
@@ -1425,24 +1549,66 @@ def _resolve_trusted_output_params_from_incumbent_abi(
                         "| elided `stride == 1` constants or packed struct `.param` layouts shift positional indices "
                         "| Fix: pass explicit `trusted_allowed_output_params` matching the compiled `.entry` `.param` names."
                     )
+                    ptx_abi_valid = False
                     continue
-                if arg_name in user_e_params and user_e_params.index(arg_name) != pos_idx:
-                    violations.append(
-                        f"[Evolith-Drift-04] Compiled PTX `.entry {en}` places `.param {arg_name}` at index "
-                        f"{user_e_params.index(arg_name)} != incumbent ABI index {pos_idx} "
-                        "| PTX `.param` name spoofing at a mismatched positional slot would authorize writes to a caller input argument "
-                        "| Fix: keep PTX `.entry` parameter positions aligned 1-to-1 with the incumbent signature."
-                    )
-                    continue
-                target_param = user_e_params[pos_idx]
-                if target_param in agg_params:
-                    violations.append(
-                        f"[Evolith-Drift-04] Compiled PTX `.entry {en}` `.param {target_param}` is an aggregate byte-array struct "
-                        "| mapping a scalar pointer grant onto an aggregate struct could over-authorize sibling input fields "
-                        "| Fix: pass explicit struct-field `trusted_allowed_output_params` (e.g. `('params+8',)`)."
-                    )
-                    continue
-                resolved.add(format_canonical_output_param_grant(target_param))
+
+                entry_prefixes = (f"{en}_", f"{en_base}_")
+                for idx, p_name in enumerate(user_e_params):
+                    m_num = _NUMBERED_PARAM_SUFFIX_RE.search(p_name)
+                    if m_num is not None and int(m_num.group(1)) != idx:
+                        violations.append(
+                            f"[Evolith-Drift-04] Compiled PTX `.entry {en}` places numbered `.param {p_name}` "
+                            f"at index {idx} != expected ABI index {int(m_num.group(1))} "
+                            "| reordered `_param_<N>` identifiers cannot redirect positional output grants "
+                            "| Fix: keep PTX `.entry` parameter positions aligned 1-to-1 with the incumbent signature."
+                        )
+                        ptx_abi_valid = False
+
+                    matched_src: str | None = None
+                    if p_name in inc_rt_set:
+                        matched_src = p_name
+                    else:
+                        for ep in entry_prefixes:
+                            if p_name.startswith(ep) and p_name[len(ep) :] in inc_rt_set:
+                                matched_src = p_name[len(ep) :]
+                                break
+                    if matched_src is not None and inc_rt[idx] != matched_src:
+                        exp_idx = inc_rt.index(matched_src)
+                        violations.append(
+                            f"[Evolith-Drift-04] Compiled PTX `.entry {en}` places `.param {p_name}` at index "
+                            f"{idx} != incumbent ABI index {exp_idx} "
+                            "| PTX `.param` name spoofing at a mismatched positional slot would authorize writes to a caller input argument "
+                            "| Fix: keep PTX `.entry` parameter positions aligned 1-to-1 with the incumbent signature."
+                        )
+                        ptx_abi_valid = False
+
+                for pos_idx, _arg_name in abi_positions_to_bind:
+                    target_param = user_e_params[pos_idx]
+                    if target_param in agg_params:
+                        violations.append(
+                            f"[Evolith-Drift-04] Compiled PTX `.entry {en}` `.param {target_param}` is an aggregate byte-array struct "
+                            "| mapping a scalar pointer grant onto an aggregate struct could over-authorize sibling input fields "
+                            "| Fix: pass explicit struct-field `trusted_allowed_output_params` (e.g. `('params+8',)`)."
+                        )
+                        ptx_abi_valid = False
+                        continue
+                    entry_grants.add(format_canonical_output_param_grant(target_param))
+
+            if ptx_abi_valid and entry_grants:
+                for en, raw_e_params in ptx_sig.entry_params.items():
+                    for idx, p_name in enumerate(raw_e_params):
+                        canon_p = format_canonical_output_param_grant(p_name)
+                        if idx not in valid_out_positions and canon_p in entry_grants:
+                            violations.append(
+                                f"[Evolith-Drift-04] Compiled PTX `.entry {en}` non-output ABI slot {idx} "
+                                f"(`{p_name}`) collides with resolved output parameter grant `{canon_p}` "
+                                "| cross-entry parameter-name collision could authorize writes to a read-only input slot "
+                                "| Fix: use distinct parameter names per `.entry` ABI slot."
+                            )
+                            ptx_abi_valid = False
+
+            if ptx_abi_valid:
+                resolved.update(entry_grants)
 
     if trusted_allowed_output_params is None and trusted_output_arg_names is None:
         return None
@@ -1509,14 +1675,14 @@ def build_triton_evolution_audit_bundle(
                     "| comment-only or header-only PTX fails closed (`PR #156` P0-3) "
                     "| Fix: attach compiled `.ptx` with `.entry` kernel definitions."
                 )
-            elif not any(
+            elif not all(
                 _entry_name_matches_kernel(en, cand_spec.kernel_name) for en in sig.entry_params
             ):
                 violations.append(
                     f"[Evolith-Drift-04] `compiled_ptx_source` `.entry` names {sorted(sig.entry_params)} "
-                    f"do not match candidate kernel `{cand_spec.kernel_name}` "
-                    "| unrelated decoy `.entry` PTX cannot certify the candidate kernel "
-                    "| Fix: attach compiled PTX emitted from the candidate `@triton.jit` kernel."
+                    f"do not all match candidate kernel `{cand_spec.kernel_name}` "
+                    "| unrelated or mixed decoy `.entry` PTX cannot certify the candidate kernel "
+                    "| Fix: attach compiled PTX emitted exclusively from the candidate `@triton.jit` kernel."
                 )
             else:
                 ptx_artifact = CompiledPtxArtifact(
