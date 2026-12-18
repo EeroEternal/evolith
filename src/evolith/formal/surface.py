@@ -296,9 +296,9 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         rule_id="Evolith-TL-07",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(),
-        citations=("FA4-Theorem.lean:5-54", "FA4-Output-Statement.lean"),
+        citations=("FA4-Theorem.lean:5-54", "FA4-Output-Statement.lean", "FA4Clc-Theorem.lean:36-60"),
         premise_or_abstraction=(
-            "Recompute unmasked f16 FA4 attention and natural-log LSE from sampled 128-wide rows "
+            "Recompute unmasked f16 or right-aligned causal bf16 FA4 output and LSE from 128-wide rows "
             "with exact score ticks, subnormal charges and a 100-digit Decimal reference."
         ),
         capability_boundary=(
@@ -310,9 +310,9 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         rule_id="Evolith-TL-08",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(),
-        citations=("FA4-Theorem.lean:5-54",),
+        citations=("FA4-Theorem.lean:5-54", "FA4Clc-Theorem.lean:95-110"),
         premise_or_abstraction=(
-            "Controller reconstructs fresh unmasked f16 inputs and checks all four GPU rows "
+            "Controller reconstructs fresh inputs and contiguous GQA groups for four queries per head "
             "from a callable in the digest-checked XEngine archive or its pinned EvoKernels wheel."
         ),
         capability_boundary=(

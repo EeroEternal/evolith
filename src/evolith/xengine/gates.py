@@ -2069,7 +2069,7 @@ def build_gate_contract(task: XEngineRSITask) -> tuple[dict[str, object], str]:
         ),
     }
     if task.fa4_execution is not None:
-        contract["fa4_execution"] = {**task.fa4_execution.model_dump(), "image": task.image}
+        contract["fa4_execution"] = {**task.fa4_execution.model_dump(exclude_defaults=True), "image": task.image}
     if task.fa4_inputs_sha256 is not None:
         contract["fa4_inputs_sha256"] = task.fa4_inputs_sha256
     if task.agent_replay_contract is not None:

@@ -54,7 +54,7 @@ def check_fa4_execution(
         ):
             raise ValueError("stale response or wrong archive")
         outputs = response.get("outputs")
-        q, k, v = challenge_inputs(seed, spec.keys)
+        q, k, v = challenge_inputs(seed, spec.keys, spec.query_heads, spec.kv_heads)
         if (
             not isinstance(outputs, list)
             or len(outputs) != len(q)
@@ -62,19 +62,28 @@ def check_fa4_execution(
         ):
             raise ValueError("incomplete FA4 GPU output")
         scale_log2 = struct.unpack("f", struct.pack("f", 0.125 * math.log2(math.e)))[0]
-        rows = [
-            dict(
+        causal = spec.mode == "bf16_causal"
+        keys = [k[h :: spec.kv_heads] for h in range(spec.kv_heads)]
+        values = [v[h :: spec.kv_heads] for h in range(spec.kv_heads)]
+        rows = []
+        for index, (query, pair) in enumerate(zip(q, outputs, strict=True)):
+            position, head = divmod(index, spec.query_heads)
+            kv = head * spec.kv_heads // spec.query_heads
+            row = dict(
                 query=query,
-                keys=k,
-                values=v,
+                keys=keys[kv],
+                values=values[kv],
                 scale_log2=scale_log2,
                 candidate_output=pair[0],
                 candidate_lse=pair[1],
             )
-            for query, pair in zip(q, outputs, strict=True)
-        ]
+            if causal:
+                row.update(query_index=position, query_length=len(q) // spec.query_heads)
+            rows.append(row)
         result = verify_fa4_row_checks(
-            rows, output_dtype="fp16", max_reduction_depth=task.max_reduction_depth
+            rows,
+            output_dtype="bf16" if causal else "fp16",
+            max_reduction_depth=task.max_reduction_depth,
         )
         errors.extend(result.violations)
         receipt.update(inputs_sha256=result.inputs_sha256, peak=result.max_bound_utilization)

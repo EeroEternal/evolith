@@ -12,31 +12,36 @@ import tempfile
 from zipfile import ZipFile
 
 
-def challenge_inputs(seed: str, keys: int):
-    """Exactly representable fp16 inputs, reproducible without torch or GPU RNG."""
-    data = hashlib.shake_256(bytes.fromhex(seed)).digest((4 + 2 * keys) * 128)
+def challenge_inputs(seed: str, keys: int, query_heads: int = 1, kv_heads: int = 1):
+    """Sequence-major, then head-major. Every sample fits both binary formats."""
+    nq = 4 * query_heads
+    nk = keys * kv_heads
+    data = hashlib.shake_256(bytes.fromhex(seed)).digest((nq + 2 * nk) * 128)
     rows = [[(x - 128) / 128 for x in data[i : i + 128]] for i in range(0, len(data), 128)]
-    return rows[:4], rows[4 : 4 + keys], rows[4 + keys :]
+    return rows[:nq], rows[nq : nq + nk], rows[nq + nk :]
 
 
-def capture_fa4_rows(kernel, q, k, v, scale, indices):
-    """Invoke an unmasked single-head candidate and snapshot samples outside timing."""
+def capture_fa4_rows(kernel, q, k, v, scale, indices, *, causal=False):
+    """Invoke a single-batch candidate, returning samples ordered by query and head."""
     import torch
 
+    dtype = torch.bfloat16 if causal else torch.float16
     if (
         not q.is_cuda
         or any(
             x.device != q.device
-            or x.dtype != torch.float16
+            or x.dtype != dtype
             or x.ndim != 4
             or x.shape[0] != 1
-            or x.shape[2:] != (1, 128)
+            or x.shape[-1] != 128
             or not x.shape[1]
+            or not x.shape[2]
             for x in (q, k, v)
         )
         or k.shape != v.shape
+        or q.shape[2] % k.shape[2]
     ):
-        raise ValueError("expected matching CUDA FP16 [1, sequence, 1, 128] inputs")
+        raise ValueError("expected matching CUDA [1, sequence, heads, 128] inputs")
     indices = tuple(indices)
     if not indices or any(type(i) is not int or not 0 <= i < q.shape[1] for i in indices):
         raise ValueError("expected in-range query indices")
@@ -46,7 +51,7 @@ def capture_fa4_rows(kernel, q, k, v, scale, indices):
     scale_log2 = struct.unpack("f", struct.pack("f", scale * math.log2(math.e)))[0]
     before = [x.clone() for x in (q, k, v)]
     torch.cuda.synchronize(q.device)
-    out, lse = kernel(q, k, v, softmax_scale=scale, causal=False, return_lse=True)
+    out, lse = kernel(q, k, v, softmax_scale=scale, causal=causal, return_lse=True)
     torch.cuda.synchronize(q.device)
     if any(
         x.device != y.device
@@ -59,27 +64,38 @@ def capture_fa4_rows(kernel, q, k, v, scale, indices):
     if (
         out.device != q.device
         or lse.device != q.device
-        or out.dtype != torch.float16
+        or out.dtype != dtype
         or lse.dtype != torch.float32
         or out.shape != q.shape
-        or lse.shape != (1, 1, q.shape[1])
+        or lse.shape != (1, q.shape[2], q.shape[1])
     ):
         raise ValueError("unexpected attention output device, shape or dtype")
-    if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
+    empty = max(0, q.shape[1] - k.shape[1]) if causal else 0
+    if not torch.isfinite(out).all() or not torch.isfinite(lse[:, :, empty:]).all():
         raise ValueError("nonfinite attention output")
-    query, keys, values = (x[0, :, 0] for x in before)
-    keys, values = keys.tolist(), values.tolist()
-    return [
-        dict(
-            query=query[i].tolist(),
-            keys=keys,
-            values=values,
-            scale_log2=scale_log2,
-            candidate_output=out[0, i, 0].tolist(),
-            candidate_lse=lse[0, 0, i].item(),
-        )
-        for i in indices
-    ]
+    if empty and (
+        torch.count_nonzero(out[:, :empty]) or not torch.isneginf(lse[:, :, :empty]).all()
+    ):
+        raise ValueError("fully masked rows must return zero and negative infinity")
+    queries, keys, values = (x[0].transpose(0, 1).tolist() for x in before)
+    outputs, logs = out[0].tolist(), lse[0].tolist()
+    group = q.shape[2] // k.shape[2]
+    rows = []
+    for i in indices:
+        for head in range(q.shape[2]):
+            kv = head // group
+            row = dict(
+                query=queries[head][i],
+                keys=keys[kv],
+                values=values[kv],
+                scale_log2=scale_log2,
+                candidate_output=outputs[i][head],
+                candidate_lse="-inf" if i < empty else logs[head][i],
+            )
+            if causal:
+                row.update(query_index=i, query_length=q.shape[1])
+            rows.append(row)
+    return rows
 
 
 def unpack_worker(archive: Path, expected: str, root: Path, wheel: str, pin: str):
@@ -128,11 +144,15 @@ def main():
         kernel = getattr(module, symbol)
         if Path(module.__file__).resolve() != expected or kernel.__module__ != module_name:
             raise ValueError("FA4 entrypoint must be defined by the frozen module")
-        inputs = challenge_inputs(request["seed"], request["keys"])
+        heads, kv = request["query_heads"], request["kv_heads"]
+        causal = request["mode"] == "bf16_causal"
+        dtype = torch.bfloat16 if causal else torch.float16
+        inputs = challenge_inputs(request["seed"], request["keys"], heads, kv)
         q, k, v = [
-            torch.tensor(x, dtype=torch.float16, device="cuda")[None, :, None, :] for x in inputs
+            torch.tensor(x, dtype=dtype, device="cuda").reshape(1, -1, h, 128)
+            for x, h in zip(inputs, (heads, kv, kv), strict=True)
         ]
-        rows = capture_fa4_rows(kernel, q, k, v, 0.125, range(len(inputs[0])))
+        rows = capture_fa4_rows(kernel, q, k, v, 0.125, range(q.shape[1]), causal=causal)
         result = dict(
             seed=request["seed"],
             source_hash=request["source_hash"],
