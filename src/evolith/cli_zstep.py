@@ -1966,7 +1966,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         measurements_json: Path | None = typer.Option(
             None,
             "--measurements-json",
-            help="Optional JSON file containing `samples`, `observed_max_abs_drift`, `magnitude_sum`, or `sealkv_merge_checks`.",
+            help="Optional JSON file containing `samples`, `observed_max_abs_drift`, `magnitude_sum`, `fa4_row_checks`, or `sealkv_merge_checks`.",
         ),
         output_gate_json: Path | None = typer.Option(
             None,
@@ -2006,6 +2006,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         samples = None
         obs_drift = None
         mag_sum = None
+        fa4_checks = None
         sealkv_checks = None
         if measurements_json is not None:
             if not measurements_json.is_file():
@@ -2022,6 +2023,10 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 obs_drift = m_data["observed_max_abs_drift"]
             if m_data.get("magnitude_sum") is not None:
                 mag_sum = m_data["magnitude_sum"]
+            if "fa4_row_checks" in m_data:
+                fa4_checks = m_data["fa4_row_checks"]
+                if not isinstance(fa4_checks, list):
+                    raise typer.BadParameter("`fa4_row_checks` must be a list")
             if m_data.get("sealkv_merge_checks") is not None:
                 sealkv_checks = m_data["sealkv_merge_checks"]
 
@@ -2035,6 +2040,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
                 samples=samples,
                 observed_max_abs_drift=obs_drift,
                 magnitude_sum=mag_sum,
+                fa4_row_checks=fa4_checks,
                 sealkv_merge_checks=sealkv_checks,
                 trusted_allowed_output_params=allowed_output_param,
                 trusted_output_arg_names=trusted_output_arg,

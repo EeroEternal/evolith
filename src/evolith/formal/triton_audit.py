@@ -29,6 +29,7 @@ hand-authored or candidate-self-reported metadata:
 from __future__ import annotations
 
 import ast
+from copy import deepcopy
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from evolith.core.topology import PrecisionTrack
+from evolith.formal.fa4 import verify_fa4_row_checks
 from evolith.formal.ptx_safety import (
     PtxModuleSignature,
     PtxSafetyReport,
@@ -1826,6 +1828,7 @@ def build_triton_evolution_audit_bundle(
     samples: Sequence[dict[str, object]] | None = None,
     observed_max_abs_drift: float | None = None,
     magnitude_sum: float | None = None,
+    fa4_row_checks: list[dict[str, object]] | None = None,
     sealkv_merge_checks: Sequence[dict[str, object]] | None = None,
     trusted_allowed_output_params: Sequence[str] | None = None,
     trusted_output_arg_names: Sequence[str] | None = None,
@@ -2367,6 +2370,16 @@ def build_triton_evolution_audit_bundle(
     if magnitude_sum is not None:
         reduction_audit_dict["magnitude_sum"] = magnitude_sum
 
+    serialized_fa4 = None
+    if fa4_row_checks is not None:
+        fa4 = verify_fa4_row_checks(
+            fa4_row_checks, output_dtype=out_dt_clean, max_reduction_depth=max_reduction_depth
+        )
+        if fa4.passed:
+            serialized_fa4 = deepcopy(fa4_row_checks)
+        violations.extend(fa4.violations)
+        max_util = max(max_util, fa4.max_bound_utilization)
+
     passed_all = len(violations) == 0
     gate_payload: dict[str, object] = {
         "kernel_audit_passed": passed_all,
@@ -2377,6 +2390,8 @@ def build_triton_evolution_audit_bundle(
     }
     if ptx_artifact is not None:
         gate_payload["ptx_source"] = ptx_artifact.combined_ptx_source
+    if serialized_fa4 is not None:
+        gate_payload["fa4_row_checks"] = serialized_fa4
     if serialized_sealkv is not None:
         gate_payload["sealkv_merge_checks"] = serialized_sealkv
 

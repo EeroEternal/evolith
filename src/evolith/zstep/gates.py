@@ -27,6 +27,7 @@ from evolith.core.register_wall import (
     parse_ptxas_verbose_log,
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
+from evolith.formal.fa4 import verify_fa4_row_checks
 from evolith.formal.ptx_safety import (
     audit_ptx_safety,
     format_canonical_output_param_grant,
@@ -1239,6 +1240,15 @@ def _check_lachesis_contracts_in_payload(
                         f"[Evolith-TL-05] Malformed `moe_router_checks[{idx}]`: {exc} "
                         "| invalid MoE router check schema | Fix: supply matching numeric arrays and group dimensions."
                     )
+
+    if "fa4_row_checks" in payload:
+        layout = payload.get("reduction_layout_audit")
+        fa4 = verify_fa4_row_checks(
+            payload["fa4_row_checks"],
+            output_dtype=layout.get("output_dtype") if isinstance(layout, dict) else None,
+            max_reduction_depth=max_reduction_depth,
+        )
+        reasons.extend(fa4.violations)
 
     if "sealkv_merge_checks" in payload and payload["sealkv_merge_checks"] is not None:
         raw_skv = payload["sealkv_merge_checks"]
