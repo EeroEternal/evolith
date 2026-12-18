@@ -729,12 +729,14 @@ def test_fa4_probe_checks_archive_and_wheel_before_import(tmp_path: Path) -> Non
     import tarfile
     from zipfile import ZipFile
 
-    from evolith.xengine.evokernels import WHEEL, PIN
+    from evolith.xengine.evokernels import PIN
     from evolith.xengine.fa4_probe import unpack_worker
 
-    wheel = tmp_path / WHEEL
+    wheel = tmp_path / "worker/third_party/evokernels-0.2.0-py3-none-any.whl"
     wheel.parent.mkdir(parents=True)
     with ZipFile(wheel, "w") as bundle:
+        bundle.writestr("evokernels-0.2.0.dist-info/METADATA", "Name: evokernels\nVersion: 0.2.0\n")
+        bundle.writestr("evokernels-0.2.0.dist-info/RECORD", "")
         bundle.writestr("evokernels/sm120/kernel.py", "def forward(): pass")
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     archive = tmp_path / "candidate.tar.gz"
@@ -745,12 +747,12 @@ def test_fa4_probe_checks_archive_and_wheel_before_import(tmp_path: Path) -> Non
         sha = hashlib.sha256(archive.read_bytes()).hexdigest()
         root = tmp_path / pin
         with pytest.raises(ValueError, match="archive digest"):
-            unpack_worker(archive, "0" * 64, root, WHEEL, PIN)
+            unpack_worker(archive, "0" * 64, root)
         if pin != digest:
             with pytest.raises(ValueError, match="wheel digest"):
-                unpack_worker(archive, sha, root, WHEEL, PIN)
+                unpack_worker(archive, sha, root)
         else:
-            unpack_worker(archive, sha, root, WHEEL, PIN)
+            unpack_worker(archive, sha, root)
             assert (root / "wheel/evokernels/sm120/kernel.py").is_file()
 
 

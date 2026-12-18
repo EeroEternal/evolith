@@ -11,18 +11,18 @@ import time
 from typing import Callable
 
 from evolith.core.cuda_slot import build_remote_flock_slot_snippet
-from evolith.xengine.evokernels import WHEEL
 from evolith.xengine.task import XEngineRSITask
 
 Executor = Callable[..., subprocess.CompletedProcess[str]]
 
 
 def _install_evokernels(python: str) -> str:
+    verifier = Path(__file__).with_name("wheel_pin.py").read_text()
     return (
-        "if [ -f /workspace/worker/third_party/evokernels.sha256 ]; then\n"
-        "  (cd /workspace/worker/third_party && sha256sum -c evokernels.sha256)\n"
+        f'wheel=$({python} -I -c {shlex.quote(verifier)})\n'
+        'if [ -n "$wheel" ]; then\n'
         f"  {python} -m pip install --disable-pip-version-check --no-index --no-deps "
-        f"--force-reinstall /workspace/{WHEEL}\n"
+        '--force-reinstall "$wheel"\n'
         "fi\n"
     )
 
@@ -908,7 +908,11 @@ cd {shlex.quote(source_dir)}
             with tempfile.TemporaryDirectory() as temp:
                 spec = Path(temp) / "request.json"
                 spec.write_text(json.dumps(request), encoding="utf-8")
-                for path, name in ((spec, "request.json"), (driver, driver.name), (archive, "candidate.tar.gz")):
+                verifier = driver.with_name("wheel_pin.py")
+                for path, name in (
+                    (spec, "request.json"), (driver, driver.name),
+                    (verifier, verifier.name), (archive, "candidate.tar.gz"),
+                ):
                     self._require_success(
                         self._scp(str(path), f"{self.destination}:{stage}/{name}"), f"upload {name}"
                     )

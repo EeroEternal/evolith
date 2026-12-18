@@ -10,7 +10,6 @@ import secrets
 import struct
 
 from evolith.formal.fa4 import verify_fa4_row_checks
-from evolith.xengine.evokernels import PIN, WHEEL
 from evolith.xengine.fa4_probe import challenge_inputs
 from evolith.xengine.task import XEngineRSITask
 
@@ -33,13 +32,14 @@ def check_fa4_execution(
         seed=seed,
         source_hash=source_hash,
         image=task.image,
-        wheel=WHEEL,
-        pin=PIN,
         **spec.model_dump(),
     )
     receipt = dict(
         request=request,
         image=task.image,
+        wheel_verifier_sha256=hashlib.sha256(
+            Path(__file__).with_name("wheel_pin.py").read_bytes()
+        ).hexdigest(),
         driver_sha256=hashlib.sha256(
             Path(__file__).with_name("fa4_probe.py").read_bytes()
         ).hexdigest(),

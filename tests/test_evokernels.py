@@ -71,30 +71,49 @@ def test_mixed_changes_do_not_emit_partial_library_candidate(tmp_path: Path) -> 
     assert json.loads((tmp_path / "evokernels.json").read_text())["status"] == "unsupported"
 
 
-def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", ["0.2.0", "0.2.1", "1.12.3"])
+def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path, version: str) -> None:
     import hashlib
     from io import BytesIO
     import tarfile
     from zipfile import ZipFile
 
     from evolith.core.xengine_hot_reload import classify_xengine_patch_from_archive
-    from evolith.xengine.evokernels import PIN, WHEEL, frozen_wheel
+    from evolith.xengine.evokernels import PIN, frozen_wheel
+    from evolith.xengine.remote import _install_evokernels
     from evolith.xengine.task import XEngineRSITask
     from evolith.xengine.workspace import XEngineWorkspace
 
     root = tmp_path / "candidate"
-    wheel = root / WHEEL
+    path = f"worker/third_party/evokernels-{version}-py3-none-any.whl"
+    wheel = root / path
     wheel.parent.mkdir(parents=True)
+    project = root / "worker/pyproject.toml"
+    project.write_text(f'[project.optional-dependencies]\ngpu = ["evokernels=={version}"]\n')
+    info = f"evokernels-{version}.dist-info"
     with ZipFile(wheel, "w") as bundle:
+        bundle.writestr(f"{info}/METADATA", f"Name: evokernels\nVersion: {version}\n")
         bundle.writestr("evokernels/sm120/op.py", "STAGES = 2\n")
-        bundle.writestr("evokernels-0.2.1.dist-info/RECORD", "")
+        bundle.writestr(f"{info}/RECORD", "")
     raw = wheel.read_bytes()
     pin = root / PIN
     pin.write_text(f"{hashlib.sha256(raw).hexdigest()}  {wheel.name}\n")
     op = root / ENGINE / "op.py"
     op.parent.mkdir(parents=True)
     op.write_text("STAGES = 2\n")
-    assert frozen_wheel(root)[WHEEL] == raw
+    assert frozen_wheel(root)[path] == raw
+    command = """
+set -euo pipefail
+worker_python() {
+    if [ "$1" = "-I" ]; then
+        python3 "$@"
+    else
+        echo "$@"
+    fi
+}
+""" + _install_evokernels("worker_python").replace("/workspace", ".")
+    output = subprocess.check_output(["bash", "-c", command], cwd=root, text=True)
+    assert output.split()[-1] == path
     op.write_text("STAGES = 4\n")
     task = XEngineRSITask(project_root=tmp_path, source_repo=root)
     workspace = XEngineWorkspace(task)
@@ -106,14 +125,34 @@ def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path) -> None:
     assert "EvoKernels" in plan.cold_reasons[0]
     assert wheel.read_bytes() == raw
     with tarfile.open(first) as archive:
-        packed = archive.extractfile(WHEEL).read()
+        packed = archive.extractfile(path).read()
         assert (
             archive.extractfile(PIN).read().decode().split()[0]
             == hashlib.sha256(packed).hexdigest()
         )
     with ZipFile(BytesIO(packed)) as bundle:
         assert bundle.read("evokernels/sm120/op.py") == b"STAGES = 4\n"
-        assert b"op.py,sha256=" in bundle.read("evokernels-0.2.1.dist-info/RECORD")
-    pin.write_text("incorrect")
+        assert b"op.py,sha256=" in bundle.read(f"{info}/RECORD")
+    valid = pin.read_text()
+    for invalid in (valid * 2, valid.replace(wheel.name, "../" + wheel.name), "incorrect"):
+        pin.write_text(invalid)
+        with pytest.raises(ValueError, match="checksum"):
+            frozen_wheel(root)
+    pin.write_text(f"{'0' * 64}  {wheel.name}\n")
+    with pytest.raises(ValueError, match="digest"):
+        frozen_wheel(root)
+    failed = subprocess.run(["bash", "-c", command], cwd=root, capture_output=True)
+    assert failed.returncode != 0 and not failed.stdout
+    pin.write_text(valid)
+    project.write_text('[project.optional-dependencies]\ngpu = ["evokernels==0.0.1"]\n')
+    with pytest.raises(ValueError, match="version"):
+        frozen_wheel(root)
+    with ZipFile(wheel, "w") as bundle:
+        bundle.writestr(f"{info}/METADATA", "Name: evokernels\nVersion: 0.0.1\n")
+        bundle.writestr(f"{info}/RECORD", "")
+    pin.write_text(f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}\n")
+    with pytest.raises(ValueError, match="name or version"):
+        frozen_wheel(root)
+    pin.unlink()
     with pytest.raises(ValueError, match="checksum"):
         frozen_wheel(root)

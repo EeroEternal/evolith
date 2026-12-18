@@ -2,9 +2,11 @@
 
 import hashlib
 import importlib
+from io import BytesIO
 import json
 import math
 from pathlib import Path
+import runpy
 import struct
 import sys
 import tarfile
@@ -98,7 +100,7 @@ def capture_fa4_rows(kernel, q, k, v, scale, indices, *, causal=False):
     return rows
 
 
-def unpack_worker(archive: Path, expected: str, root: Path, wheel: str, pin: str):
+def unpack_worker(archive: Path, expected: str, root: Path):
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
             raise ValueError("frozen candidate archive digest mismatch")
@@ -108,12 +110,10 @@ def unpack_worker(archive: Path, expected: str, root: Path, wheel: str, pin: str
                 if member.name.startswith("worker/") and member.isfile():
                     bundle.extract(member, root, filter="data")
     worker = root / "worker"
-    if (root / pin).exists() or (root / wheel).exists():
-        raw = root / wheel
-        digest = hashlib.sha256(raw.read_bytes()).hexdigest()
-        if (root / pin).read_text().split() != [digest, raw.name]:
-            raise ValueError("frozen EvoKernels wheel digest mismatch")
-        with ZipFile(raw) as package:
+    verifier = runpy.run_path(str(Path(__file__).with_name("wheel_pin.py")))
+    checked = verifier["checked_wheel"](root)
+    if checked:
+        with ZipFile(BytesIO(checked.raw)) as package:
             package.extractall(root / "wheel")
     return worker
 
@@ -131,8 +131,6 @@ def main():
             stage / "candidate.tar.gz",
             request["source_hash"],
             root,
-            request["wheel"],
-            request["pin"],
         )
         module_name, symbol = request["entrypoint"].split(":")
         base = root / "wheel" if module_name.startswith("evokernels.") else worker
