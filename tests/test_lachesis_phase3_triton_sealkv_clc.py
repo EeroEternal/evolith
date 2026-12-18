@@ -2180,3 +2180,167 @@ def matmul_reduce_kernel(in_ptr, out_ptr, BLOCK: tl.constexpr = 64):
     assert not b_cross.passed
     assert b_cross.resolved_allowed_output_params == ()
     assert any("collides with resolved output parameter grant" in v for v in b_cross.violations)
+
+
+def test_adversarial_pr161_post_merge_itanium_autotune_and_user_param_hardening(
+    tmp_path: Path,
+) -> None:
+    """Permanent regression suite closing Itanium nested-scope, `__autotune_spec_` spoofing, and `*_param_<N>` false-positive bugs."""
+    inc_py = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def matmul_reduce_kernel(in_ptr, out_ptr, BLOCK: tl.constexpr = 64):
+    x = tl.load(in_ptr)
+    tl.store(out_ptr, x)
+"""
+    aligned_ptx = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+
+    .visible .entry matmul_reduce_kernel(
+        .param .u64 in_ptr,
+        .param .u64 out_ptr
+    )
+    {
+        .reg .b64 %rd<3>;
+        ld.param.u64 %rd1, [out_ptr];
+        st.global.u32 [%rd1], 0;
+        ret;
+    }
+    """
+
+    # 1. Valid Itanium C++ template specializations with `S0_`, array `A16_f`, vector `Dv4_f`,
+    # scoped enum literal `LN2ns6MyEnumE3E`, and function-pointer template args pass:
+    for valid_entry in (
+        "_Z20matmul_reduce_kernelIPfS0_EvT_S0_",
+        "_Z20matmul_reduce_kernelIA16_fEvPf",
+        "_Z20matmul_reduce_kernelIDv4_fEvPf",
+        "_Z20matmul_reduce_kernelILN2ns6MyEnumE3EEvPf",
+        "_Z20matmul_reduce_kernelIPFvN2ns3FooEEEvPf",
+        "_ZN7evolith20matmul_reduce_kernelIPfS1_EEvT_S1_",
+    ):
+        ok_ptx = aligned_ptx.replace(
+            ".visible .entry matmul_reduce_kernel(",
+            f".visible .entry {valid_entry}(",
+        )
+        b_ok = build_triton_evolution_audit_bundle(
+            incumbent_triton_source=inc_py,
+            candidate_triton_source=inc_py,
+            compiled_ptx_source=ok_ptx,
+            trusted_output_arg_names=("out_ptr",),
+        )
+        assert b_ok.passed, (valid_entry, b_ok.violations)
+
+    # 2. Nested `N...E` inside `I...E`, substitution `S2_E`, parameter-pack `J...E`,
+    # function-type `F...E`, enum-type `L...E`, and forged `__autotune_spec_` decoys fail closed:
+    for decoy_entry in (
+        "_ZN6holderIN2ns3FooE20matmul_reduce_kernelE11evil_kernelEi",
+        "_ZN20matmul_reduce_kernelIPiPfPdS2_E11evil_kernelEii",
+        "_ZN20matmul_reduce_kernelIPiPfPdS2_E11evil_kernelEEv",
+        "_Z12decoy_kernelIJiN2ns3FooE20matmul_reduce_kernelEEvi",
+        "_Z12decoy_kernelIPFv20matmul_reduce_kernelEEvi",
+        "_Z12decoy_kernelILN20matmul_reduce_kernel6MyEnumE3EEvi",
+        "matmul_reduce_kernel__autotune_spec_evil_decoy",
+        "matmul_reduce_kernel__autotune_spec_1",
+        "matmul_reduce_kernel__autotune_spec_0",
+    ):
+        bad_ptx = aligned_ptx.replace(
+            ".visible .entry matmul_reduce_kernel(",
+            f".visible .entry {decoy_entry}(",
+        )
+        b_bad = build_triton_evolution_audit_bundle(
+            incumbent_triton_source=inc_py,
+            candidate_triton_source=inc_py,
+            compiled_ptx_source=bad_ptx,
+            trusted_output_arg_names=("out_ptr",),
+        )
+        assert not b_bad.passed, decoy_entry
+        assert any("[Evolith-Drift-04]" in v for v in b_bad.violations)
+
+    spoof_dir = tmp_path / "spoof_autotune_file"
+    spoof_dir.mkdir()
+    (spoof_dir / "forged.ptx").write_text(
+        aligned_ptx.replace(
+            ".visible .entry matmul_reduce_kernel(",
+            ".visible .entry matmul_reduce_kernel__autotune_spec_1(",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="reserved internal disambiguation suffix"):
+        discover_compiled_ptx_artifact(spoof_dir, kernel_name="matmul_reduce_kernel")
+
+    # Genuine multi-file autotune cache directory with duplicate `.entry matmul_reduce_kernel` still passes:
+    multi_ok_dir = tmp_path / "multi_ok"
+    multi_ok_dir.mkdir()
+    (multi_ok_dir / "spec0.ptx").write_text(aligned_ptx, encoding="utf-8")
+    (multi_ok_dir / "spec1.ptx").write_text(aligned_ptx, encoding="utf-8")
+    b_multi_ok = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=inc_py,
+        candidate_triton_source=inc_py,
+        compiled_ptx_path=multi_ok_dir,
+        trusted_output_arg_names=("out_ptr",),
+    )
+    assert b_multi_ok.passed, b_multi_ok.violations
+    assert b_multi_ok.resolved_allowed_output_params == ("out_ptr",)
+
+    # 3. Legitimate incumbent Python runtime parameter named `quant_param_1` at ABI index 0 passes
+    # when 1-to-1 aligned, while swapped/reordered `_param_<N>` still fails closed:
+    inc_user_param = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def matmul_reduce_kernel(quant_param_1, out_ptr):
+    x = tl.load(quant_param_1)
+    tl.store(out_ptr, x)
+"""
+    ptx_user_param_ok = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+    .visible .entry matmul_reduce_kernel(
+        .param .u64 quant_param_1,
+        .param .u64 out_ptr
+    )
+    {
+        .reg .b64 %rd<3>;
+        ld.param.u64 %rd1, [out_ptr];
+        st.global.u32 [%rd1], 0;
+        ret;
+    }
+    """
+    b_up_ok = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=inc_user_param,
+        candidate_triton_source=inc_user_param,
+        compiled_ptx_source=ptx_user_param_ok,
+        trusted_output_arg_names=("out_ptr",),
+    )
+    assert b_up_ok.passed, b_up_ok.violations
+    assert b_up_ok.resolved_allowed_output_params == ("out_ptr",)
+
+    ptx_user_param_swapped = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+    .visible .entry matmul_reduce_kernel(
+        .param .u64 matmul_reduce_kernel_param_1,
+        .param .u64 matmul_reduce_kernel_param_0
+    )
+    {
+        .reg .b64 %rd<3>;
+        ld.param.u64 %rd1, [matmul_reduce_kernel_param_0];
+        st.global.u32 [%rd1], 0;
+        ret;
+    }
+    """
+    b_up_bad = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=inc_user_param,
+        candidate_triton_source=inc_user_param,
+        compiled_ptx_source=ptx_user_param_swapped,
+        trusted_output_arg_names=("out_ptr",),
+    )
+    assert not b_up_bad.passed
+    assert b_up_bad.resolved_allowed_output_params == ()

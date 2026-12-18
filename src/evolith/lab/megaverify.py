@@ -95,6 +95,10 @@ class LinkSpec:
             raise ValueError(
                 f"GRID_BARRIER link {self.name!r} requires equal givers/takers and monotonic/safe epoch reset."
             )
+        if self.kind == LinkContractKind.SPLIT_JOIN and not self.epoch_monotonic:
+            raise ValueError(
+                f"SPLIT_JOIN link {self.name!r} requires monotonic/safe epoch reset under CUDA Graph replay."
+            )
 
 
 @dataclass(frozen=True)
@@ -217,8 +221,10 @@ class TaskExecutionContext:
             self._apply_grant(grant, add=False, where=f"task {self.task_id} give({link_name})")
         self.given_links.append(link_name)
         sync_node = f"link:{link_name}"
+        after_node = f"after_give:{self.task_id}:{link_name}"
         self.phase_edges.append((self._last_sync_node, sync_node))
-        self._last_sync_node = f"after_give:{self.task_id}:{link_name}"
+        self.phase_edges.append((self._last_sync_node, after_node))
+        self._last_sync_node = after_node
 
     def read(self, buffer: str, index: int) -> float:
         self.access_count += 1
@@ -338,6 +344,18 @@ def verify_megakernel(
             max_abs_error=0.0,
             max_rel_error=0.0,
             reasons=["Duplicate link specification."],
+        )
+
+    if not output_buffers or len(set(output_buffers)) != len(output_buffers):
+        return VerificationReport(
+            kernel_name=kernel_name,
+            verified=False,
+            num_tasks=len(tasks),
+            num_links=len(links),
+            traced_accesses=0,
+            max_abs_error=0.0,
+            max_rel_error=0.0,
+            reasons=["output_buffers must be non-empty with unique buffer names."],
         )
 
     task_ids = [t.task_id for t in tasks]
@@ -686,6 +704,9 @@ def verify_megakernel(
             continue
         if not np.all(np.isfinite(actual)):
             reasons.append(f"Output {out_name!r} contains NaN or Inf.")
+            continue
+        if not np.all(np.isfinite(expected)):
+            reasons.append(f"Reference output {out_name!r} contains NaN or Inf.")
             continue
         diff = np.abs(actual - expected)
         abs_err = float(np.max(diff)) if diff.size else 0.0

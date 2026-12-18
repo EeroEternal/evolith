@@ -774,3 +774,16 @@ def test_p1_container_and_shm_ipc_isolation(tmp_path: Path) -> None:
 
     assert not os.path.exists(dir_a)
     assert not os.path.exists(dir_b)
+
+
+def test_sm120_grid_barrier_epoch_enforces_gpu_scope_producer_and_consumer_fences() -> None:
+    from evolith.lab.qwen4_megakernel_worker import CUDA_EXTENSION_NAME, CUDA_SOURCE
+
+    assert CUDA_EXTENSION_NAME == "evolith_sm120_qwen4_ext_v10"
+    start = CUDA_SOURCE.index("void grid_barrier_epoch(")
+    end = CUDA_SOURCE.index("\n}", start) + 2
+    body = CUDA_SOURCE[start:end]
+    first_sync = body.index("__syncthreads();")
+    second_sync = body.rindex("__syncthreads();")
+    assert 'fence.acq_rel.gpu' in body[:first_sync]
+    assert 'fence.acq_rel.gpu' in body[second_sync:]

@@ -459,3 +459,67 @@ def test_megaverify_catches_asymmetric_split_join_missing_dedicated_cta_share():
     assert any("ws_sh_inter" in r for r in report.reasons)
 
 
+def test_megaverify_catches_self_deadlock_across_intermediate_give_and_non_monotonic_split_join():
+    """Regression coverage for post-#159 hardening: intra-task `after_give` chain, monotonic SPLIT_JOIN, and non-empty output_buffers."""
+    with pytest.raises(ValueError, match="epoch reset"):
+        LinkSpec("unsafe_split_join", LinkContractKind.SPLIT_JOIN, 4, 8, epoch_monotonic=False)
+
+    buffers = [
+        BufferSpec("a", 1, immutable=False),
+        BufferSpec("b", 1, immutable=False),
+    ]
+    links = [
+        LinkSpec("l_self", LinkContractKind.POINT_TO_POINT, 1, 1),
+        LinkSpec("l_dummy", LinkContractKind.POINT_TO_POINT, 1, 1),
+    ]
+    tasks = [
+        TaskSpec(
+            "self_deadlock_task",
+            lambda ctx: (ctx.take("l_self"), ctx.give("l_dummy"), ctx.give("l_self")),
+            initial_grants=[
+                PermGrant("a", 0, 1, Fraction(1, 2), PermMode.READ),
+                PermGrant("b", 0, 1, Fraction(1, 1), PermMode.WRITE),
+            ],
+            takes={"l_self": [PermGrant("a", 0, 1, Fraction(1, 2), PermMode.READ)]},
+            gives={
+                "l_dummy": [PermGrant("b", 0, 1, Fraction(1, 1), PermMode.WRITE)],
+                "l_self": [PermGrant("a", 0, 1, Fraction(1, 2), PermMode.READ)],
+            },
+        ),
+        TaskSpec(
+            "dummy_sink",
+            lambda ctx: ctx.take("l_dummy"),
+            takes={"l_dummy": [PermGrant("b", 0, 1, Fraction(1, 1), PermMode.READ)]},
+        ),
+    ]
+    rep_deadlock = verify_megakernel(
+        kernel_name="self_deadlock_with_intermediate_give",
+        buffers=buffers,
+        initial_data={"a": np.zeros(1), "b": np.zeros(1)},
+        links=links,
+        tasks=tasks,
+        output_buffers=["a"],
+        reference_fn=lambda d: {"a": np.zeros(1)},
+    )
+    assert rep_deadlock.verified is False
+    assert any("Deadlock" in r for r in rep_deadlock.reasons)
+
+    rep_empty_out = verify_megakernel(
+        kernel_name="empty_outputs",
+        buffers=[BufferSpec("a", 1, immutable=False)],
+        initial_data={"a": np.zeros(1)},
+        links=[],
+        tasks=[
+            TaskSpec(
+                "noop_writer",
+                lambda ctx: ctx.write("a", 0, 1.0),
+                initial_grants=[PermGrant("a", 0, 1, Fraction(1, 1), PermMode.WRITE)],
+            )
+        ],
+        output_buffers=[],
+        reference_fn=lambda d: {},
+    )
+    assert rep_empty_out.verified is False
+    assert any("output_buffers" in r for r in rep_empty_out.reasons)
+
+
