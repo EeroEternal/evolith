@@ -46,7 +46,7 @@ from evolith.formal.tensorlean import (
     verify_sealkv_split_attention_merge,
 )
 from evolith.xengine.replay_contract import ReplayReceipt
-from evolith.xengine.evokernels import WHEEL, frozen_wheel
+from evolith.xengine.evokernels import frozen_wheel
 from evolith.xengine.execution_evidence import evaluate_policy_execution_evidence
 from evolith.xengine.forced_replay import (
     evaluate_forced_replay_audit,
@@ -220,8 +220,9 @@ def run_local_gates(candidate_dir: Path, task: XEngineRSITask, evidence_dir: Pat
         worker_path = str(candidate_dir / "worker")
         wheel_files = frozen_wheel(candidate_dir)
         if wheel_files:
-            installed = evidence_dir.resolve() / "local-wheel" / hashlib.sha256(wheel_files[WHEEL]).hexdigest()
-            with ZipFile(BytesIO(wheel_files[WHEEL])) as wheel:
+            (raw,) = (data for name, data in wheel_files.items() if name.endswith(".whl"))
+            installed = evidence_dir.resolve() / "local-wheel" / hashlib.sha256(raw).hexdigest()
+            with ZipFile(BytesIO(raw)) as wheel:
                 wheel.extractall(installed)
             worker_path = f"{installed}{os.pathsep}{worker_path}"
         existing_pp = py_env.get("PYTHONPATH", "")

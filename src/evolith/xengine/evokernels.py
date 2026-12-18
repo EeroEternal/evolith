@@ -10,7 +10,15 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+from evolith.xengine.wheel_pin import PIN, checked_wheel
 
 LIB = "src/evokernels/sm120/"
 ENGINE = "worker/xengine_worker/kernels_sm120/"
@@ -135,21 +143,27 @@ def export_kernel_patch(patch: bytes, evidence: Path, candidate_id: str) -> None
     (evidence / "evokernels.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
-WHEEL = "worker/third_party/evokernels-0.2.1-py3-none-any.whl"
-PIN = "worker/third_party/evokernels.sha256"
-
-
 def frozen_wheel(root: Path) -> dict[str, bytes]:
     """Produce a deterministic offline wheel for this exact candidate or replayed parent."""
-    wheel_path = root / WHEEL
-    pin = root / PIN
-    if not wheel_path.exists() and not pin.exists():
+    checked = checked_wheel(root)
+    project = root / "worker/pyproject.toml"
+    dependencies = []
+    if project.exists() or project.is_symlink():
+        if not project.is_file() or project.resolve() != root.resolve() / "worker/pyproject.toml":
+            raise ValueError("Unsafe worker dependency manifest")
+        with project.open("rb") as stream:
+            extras = tomllib.load(stream).get("project", {}).get("optional-dependencies", {})
+        dependencies = [
+            dep.strip()
+            for dep in extras.get("gpu", [])
+            if re.match(r"(?i)^evokernels(?![a-z0-9_.-])", dep.strip())
+        ]
+    if not checked and not dependencies:
         return {}
-    if any(p.resolve() != root.resolve() / rel for p, rel in ((wheel_path, WHEEL), (pin, PIN))):
-        raise ValueError("EvoKernels wheel and checksum must be regular checkout files")
-    raw = wheel_path.read_bytes()
-    if pin.read_text().split() != [hashlib.sha256(raw).hexdigest(), wheel_path.name]:
-        raise ValueError("EvoKernels template wheel checksum mismatch")
+    if not checked or dependencies != [f"evokernels=={checked.version}"]:
+        raise ValueError("EvoKernels wheel version must match the exact worker GPU dependency")
+    wheel_path, raw, manifest, version = checked
+    wheel = wheel_path.relative_to(root).as_posix()
     sources = _files(root / ENGINE)
     with ZipFile(BytesIO(raw)) as archive:
         files = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
@@ -166,9 +180,9 @@ def frozen_wheel(root: Path) -> dict[str, bytes]:
         changed |= files[prefix + rel] != data
         files[prefix + rel] = data
     if not changed:
-        return {WHEEL: raw, PIN: pin.read_bytes()}
+        return {wheel: raw, PIN: manifest}
 
-    record = next(name for name in files if name.endswith(".dist-info/RECORD"))
+    record = f"evokernels-{version}.dist-info/RECORD"
     del files[record]
     rows = []
     for name, data in sorted(files.items()):
@@ -183,4 +197,4 @@ def frozen_wheel(root: Path) -> dict[str, bytes]:
             archive.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
     candidate = output.getvalue()
     checksum = f"{hashlib.sha256(candidate).hexdigest()}  {wheel_path.name}\n"
-    return {WHEEL: candidate, PIN: checksum.encode()}
+    return {wheel: candidate, PIN: checksum.encode()}
