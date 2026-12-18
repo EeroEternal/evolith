@@ -1225,44 +1225,179 @@ def extract_triton_kernel_reduction_spec(
 
 _TRITON_LEGACY_SPEC_RE = re.compile(r"^0d[0-9cde_]*$")
 _NUMBERED_PARAM_SUFFIX_RE = re.compile(r"(?:^|_)param_(\d+)$")
+_INTERNAL_AUTOTUNE_SUFFIX_RE = re.compile(r"^(?P<base>.+)__autotune_spec_(?P<idx>[1-9]\d*)$")
 
 
-def _skip_itanium_template_args(symbol: str, pos: int) -> int | None:
-    """Advance past a balanced Itanium `I ... E` template-argument block, or None if malformed."""
-    if pos >= len(symbol) or symbol[pos] != "I":
-        return pos
-    depth = 0
-    idx = pos
+def _consume_itanium_source_name(symbol: str, pos: int) -> tuple[str, int] | None:
+    """Parse an Itanium `<source-name>` (`<positive-length><identifier>`) starting at `pos`."""
     n = len(symbol)
-    while idx < n:
-        ch = symbol[idx]
-        if ch.isdigit():
-            start = idx
-            while idx < n and symbol[idx].isdigit():
-                idx += 1
-            seg_len = int(symbol[start:idx])
-            if seg_len <= 0 or idx + seg_len > n:
+    if pos >= n or not symbol[pos].isdigit() or symbol[pos] == "0":
+        return None
+    start = pos
+    while pos < n and symbol[pos].isdigit():
+        pos += 1
+    seg_len = int(symbol[start:pos])
+    if seg_len <= 0 or pos + seg_len > n:
+        return None
+    seg = symbol[pos : pos + seg_len]
+    if not all(c.isalnum() or c in "_$" for c in seg):
+        return None
+    return seg, pos + seg_len
+
+
+def _step_itanium_token(symbol: str, idx: int, depth: int) -> tuple[int, int] | None:
+    """Advance one token in an Itanium C++ ABI `<type>` / `<template-arg>`, tracking `... E` scope depth."""
+    n = len(symbol)
+    ch = symbol[idx]
+    if ch == "E":
+        if depth <= 0:
+            return None
+        return idx + 1, depth - 1
+    if ch in ("I", "N", "J", "X", "F", "Z"):
+        return idx + 1, depth + 1
+    if ch == "D":
+        if idx + 1 >= n:
+            return None
+        nxt = symbol[idx + 1]
+        if nxt in ("t", "T"):
+            return idx + 2, depth + 1
+        if nxt == "v":
+            j = idx + 2
+            if j < n and symbol[j].isdigit():
+                while j < n and symbol[j].isdigit():
+                    j += 1
+                if j >= n or symbol[j] != "_":
+                    return None
+                return j + 1, depth
+            if j < n and symbol[j] == "_":
+                return j + 1, depth
+            return j, depth
+        if nxt == "F":
+            j = idx + 2
+            start = j
+            while j < n and symbol[j].isdigit():
+                j += 1
+            if j == start or j >= n:
                 return None
-            idx += seg_len
-            continue
-        if ch == "L":
-            # Primary literal `L <type> <value> E` (e.g. `Li64E`): digits inside are literal values, not `<len><id>`
-            end_lit = symbol.find("E", idx + 1)
-            if end_lit < 0:
+            if symbol[j] == "_" or symbol[j].isalpha():
+                return j + 1, depth
+            return None
+        return idx + 2, depth
+    if ch == "S":
+        if idx + 1 >= n:
+            return None
+        nxt = symbol[idx + 1]
+        if nxt in "tasbiod_":
+            return idx + 2, depth
+        j = idx + 1
+        while j < n and (symbol[j].isdigit() or ("A" <= symbol[j] <= "Z")):
+            j += 1
+        if j == idx + 1 or j >= n or symbol[j] != "_":
+            return None
+        return j + 1, depth
+    if ch == "T":
+        j = idx + 1
+        while j < n and symbol[j].isdigit():
+            j += 1
+        if j >= n or symbol[j] != "_":
+            return None
+        return j + 1, depth
+    if ch == "A":
+        j = idx + 1
+        if j < n and symbol[j].isdigit():
+            while j < n and symbol[j].isdigit():
+                j += 1
+            if j >= n or symbol[j] != "_":
                 return None
-            idx = end_lit + 1
-            continue
-        if ch == "I":
-            depth += 1
-            idx += 1
-        elif ch == "E":
-            depth -= 1
-            idx += 1
-            if depth == 0:
-                return idx
+            return j + 1, depth
+        if j < n and symbol[j] == "_":
+            return j + 1, depth
+        return j, depth
+    if ch == "L":
+        j = idx + 1
+        if j >= n:
+            return None
+        if symbol[j : j + 2] == "_Z":
+            return j, depth + 1
+        if symbol[j] == "N":
+            after_n = _skip_itanium_e_scope(symbol, j)
+            if after_n is None:
+                return None
+            j = after_n
+        elif symbol[j].isdigit():
+            after_id = _consume_itanium_source_name(symbol, j)
+            if after_id is None:
+                return None
+            j = after_id[1]
+            if j < n and symbol[j] == "I":
+                after_tpl = _skip_itanium_e_scope(symbol, j)
+                if after_tpl is None:
+                    return None
+                j = after_tpl
+        elif symbol[j] == "S":
+            st = _step_itanium_token(symbol, j, depth)
+            if st is None:
+                return None
+            j = st[0]
+        elif symbol[j : j + 2] == "Dn":
+            j += 2
         else:
-            idx += 1
-    return None
+            j += 1
+        end_lit = symbol.find("E", j)
+        if end_lit < 0:
+            return None
+        if not all(c.isalnum() or c in "_-" for c in symbol[j:end_lit]):
+            return None
+        return end_lit + 1, depth
+    if ch == "f" and symbol[idx : idx + 2] == "fp":
+        j = idx + 2
+        while j < n and symbol[j] in "rVK":
+            j += 1
+        while j < n and symbol[j].isdigit():
+            j += 1
+        if j >= n or symbol[j] != "_":
+            return None
+        return j + 1, depth
+    if ch.isdigit():
+        res = _consume_itanium_source_name(symbol, idx)
+        if res is None:
+            return None
+        return res[1], depth
+    if not (ch.isalnum() or ch in "_$"):
+        return None
+    return idx + 1, depth
+
+
+def _skip_itanium_e_scope(symbol: str, pos: int) -> int | None:
+    """Advance past a balanced `... E` Itanium scope (`I...E`, `N...E`, etc.), or None if malformed."""
+    n = len(symbol)
+    if pos >= n:
+        return None
+    st = _step_itanium_token(symbol, pos, 0)
+    if st is None or st[1] != 1:
+        return None
+    idx, depth = st
+    while idx < n and depth > 0:
+        st = _step_itanium_token(symbol, idx, depth)
+        if st is None:
+            return None
+        idx, depth = st
+    return idx if depth == 0 else None
+
+
+def _validate_itanium_bare_function_tail(symbol: str, pos: int) -> bool:
+    """Verify `<bare-function-type>` tail has >=1 token and balanced `... E` scopes with no extra `E`."""
+    n = len(symbol)
+    if pos >= n:
+        return False
+    idx = pos
+    depth = 0
+    while idx < n:
+        st = _step_itanium_token(symbol, idx, depth)
+        if st is None:
+            return False
+        idx, depth = st
+    return depth == 0
 
 
 def _demangle_itanium_kernel_basename(symbol: str) -> str | None:
@@ -1275,52 +1410,84 @@ def _demangle_itanium_kernel_basename(symbol: str) -> str | None:
         while pos < n and symbol[pos] in "rVK":
             pos += 1
         segments: list[str] = []
+        if pos < n and symbol[pos : pos + 2] == "St":
+            segments.append("std")
+            pos += 2
         while pos < n and symbol[pos] != "E":
-            if not symbol[pos].isdigit():
+            if symbol[pos] == "S" and not segments:
+                st = _step_itanium_token(symbol, pos, 0)
+                if st is None or st[1] != 0:
+                    return None
+                segments.append("<subst>")
+                pos = st[0]
+                if pos < n and symbol[pos] == "I":
+                    after_tpl = _skip_itanium_e_scope(symbol, pos)
+                    if after_tpl is None:
+                        return None
+                    pos = after_tpl
+                continue
+            src = _consume_itanium_source_name(symbol, pos)
+            if src is None:
                 return None
-            start = pos
-            while pos < n and symbol[pos].isdigit():
-                pos += 1
-            seg_len = int(symbol[start:pos])
-            if seg_len <= 0 or pos + seg_len > n:
-                return None
-            seg = symbol[pos : pos + seg_len]
-            pos += seg_len
+            seg, pos = src
             segments.append(seg)
             if pos < n and symbol[pos] == "I":
-                after_tpl = _skip_itanium_template_args(symbol, pos)
+                after_tpl = _skip_itanium_e_scope(symbol, pos)
                 if after_tpl is None:
                     return None
                 pos = after_tpl
-        if pos >= n or symbol[pos] != "E" or not segments or pos + 1 >= n:
+        if pos >= n or symbol[pos] != "E" or not segments or segments[-1] == "<subst>":
+            return None
+        pos += 1
+        while pos < n and symbol[pos] in "rVKRO":
+            pos += 1
+        if not _validate_itanium_bare_function_tail(symbol, pos):
             return None
         return segments[-1]
 
-    pos = 2
-    if not symbol[pos].isdigit():
+    src = _consume_itanium_source_name(symbol, 2)
+    if src is None:
         return None
-    start = pos
-    while pos < n and symbol[pos].isdigit():
-        pos += 1
-    seg_len = int(symbol[start:pos])
-    if seg_len <= 0 or pos + seg_len > n:
-        return None
-    fn_name = symbol[pos : pos + seg_len]
-    pos += seg_len
+    fn_name, pos = src
     if pos < n and symbol[pos] == "I":
-        after_tpl = _skip_itanium_template_args(symbol, pos)
+        after_tpl = _skip_itanium_e_scope(symbol, pos)
         if after_tpl is None:
             return None
         pos = after_tpl
-    if pos >= n:
+    if not _validate_itanium_bare_function_tail(symbol, pos):
         return None
     return fn_name
 
 
-def _entry_name_matches_kernel(entry_name: str, kernel_name: str) -> bool:
+def _strip_internal_autotune_suffix(
+    entry_name: str,
+    *,
+    allow_internal_autotune_suffix: bool,
+) -> str | None:
+    if "__autotune_spec_" not in entry_name:
+        return entry_name
+    if not allow_internal_autotune_suffix:
+        return None
+    m = _INTERNAL_AUTOTUNE_SUFFIX_RE.fullmatch(entry_name)
+    if m is None or "__autotune_spec_" in m.group("base"):
+        return None
+    return m.group("base")
+
+
+def _entry_name_matches_kernel(
+    entry_name: str,
+    kernel_name: str,
+    *,
+    allow_internal_autotune_suffix: bool = False,
+) -> bool:
     if not entry_name or not kernel_name:
         return False
-    base_entry = entry_name.split("__autotune_spec_", 1)[0]
+    base_entry = _strip_internal_autotune_suffix(
+        entry_name,
+        allow_internal_autotune_suffix=allow_internal_autotune_suffix,
+    )
+    if base_entry is None:
+        return False
     if base_entry == kernel_name:
         return True
     prefix = f"{kernel_name}_"
@@ -1374,6 +1541,14 @@ def discover_compiled_ptx_artifact(
                 "| Fix: emit complete `.ptx` modules containing `.entry` kernel definitions."
             )
         entries = list(sig.entry_params)
+        reserved_entries = [en for en in entries if "__autotune_spec_" in en]
+        if reserved_entries:
+            raise ValueError(
+                f"[Evolith-Drift-04] Compiled PTX file `{pf.name}` contains reserved internal "
+                f"disambiguation suffix `__autotune_spec_` in `.entry` {reserved_entries} "
+                "| external `.ptx` artifacts cannot forge internal multi-specialization tags "
+                "| Fix: emit unmodified compiler `.entry` identifiers without `__autotune_spec_`."
+            )
         all_seen_entries.extend(entries)
         if kernel_name is None:
             matched_files.append(pf)
@@ -1455,6 +1630,7 @@ def _resolve_trusted_output_params_from_incumbent_abi(
     trusted_allowed_output_params: Sequence[str] | None,
     trusted_output_arg_names: Sequence[str] | None,
     violations: list[str],
+    allow_internal_autotune_suffix: bool = False,
 ) -> tuple[str, ...] | None:
     """Resolve canonical writable PTX `.param` names strictly from trusted task config / frozen incumbent ABI."""
     resolved: set[str] = set()
@@ -1528,8 +1704,15 @@ def _resolve_trusted_output_params_from_incumbent_abi(
             ptx_abi_valid = True
 
             for en, raw_e_params in ptx_sig.entry_params.items():
-                en_base = en.split("__autotune_spec_", 1)[0]
-                if not _entry_name_matches_kernel(en, candidate_spec.kernel_name):
+                en_base = _strip_internal_autotune_suffix(
+                    en,
+                    allow_internal_autotune_suffix=allow_internal_autotune_suffix,
+                )
+                if en_base is None or not _entry_name_matches_kernel(
+                    en,
+                    candidate_spec.kernel_name,
+                    allow_internal_autotune_suffix=allow_internal_autotune_suffix,
+                ):
                     violations.append(
                         f"[Evolith-Drift-04] Compiled PTX contains unrelated `.entry {en}` while binding "
                         f"ABI output parameters for `{candidate_spec.kernel_name}` "
@@ -1560,16 +1743,21 @@ def _resolve_trusted_output_params_from_incumbent_abi(
                     continue
 
                 entry_prefixes = (f"{en}_", f"{en_base}_")
+                all_source_aligned = all(
+                    p_tok == inc_rt[j] or any(p_tok == f"{ep}{inc_rt[j]}" for ep in entry_prefixes)
+                    for j, p_tok in enumerate(user_e_params)
+                )
                 for idx, p_name in enumerate(user_e_params):
-                    m_num = _NUMBERED_PARAM_SUFFIX_RE.search(p_name)
-                    if m_num is not None and int(m_num.group(1)) != idx:
-                        violations.append(
-                            f"[Evolith-Drift-04] Compiled PTX `.entry {en}` places numbered `.param {p_name}` "
-                            f"at index {idx} != expected ABI index {int(m_num.group(1))} "
-                            "| reordered `_param_<N>` identifiers cannot redirect positional output grants "
-                            "| Fix: keep PTX `.entry` parameter positions aligned 1-to-1 with the incumbent signature."
-                        )
-                        ptx_abi_valid = False
+                    if not all_source_aligned:
+                        m_num = _NUMBERED_PARAM_SUFFIX_RE.search(p_name)
+                        if m_num is not None and int(m_num.group(1)) != idx:
+                            violations.append(
+                                f"[Evolith-Drift-04] Compiled PTX `.entry {en}` places numbered `.param {p_name}` "
+                                f"at index {idx} != expected ABI index {int(m_num.group(1))} "
+                                "| reordered `_param_<N>` identifiers cannot redirect positional output grants "
+                                "| Fix: keep PTX `.entry` parameter positions aligned 1-to-1 with the incumbent signature."
+                            )
+                            ptx_abi_valid = False
 
                     matched_src: str | None = None
                     if p_name in inc_rt_set:
@@ -1762,6 +1950,11 @@ def build_triton_evolution_audit_bundle(
         trusted_allowed_output_params=trusted_allowed_output_params,
         trusted_output_arg_names=trusted_output_arg_names,
         violations=violations,
+        allow_internal_autotune_suffix=(
+            ptx_artifact is not None
+            and len(ptx_artifact.ptx_files) > 1
+            and ptx_artifact.ptx_files != ("<inline_ptx>",)
+        ),
     )
 
     ptx_report: PtxSafetyReport | None = None

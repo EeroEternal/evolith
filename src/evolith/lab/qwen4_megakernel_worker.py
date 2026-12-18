@@ -26,7 +26,7 @@ import time
 
 import numpy as np
 
-CUDA_EXTENSION_NAME = "evolith_sm120_qwen4_ext_v9"
+CUDA_EXTENSION_NAME = "evolith_sm120_qwen4_ext_v10"
 
 CPP_SOURCE = r"""
 void run_hc_fused(
@@ -90,6 +90,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ void grid_barrier_epoch(uint32_t* barrier_slot, uint32_t target) {
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
     __syncthreads();
     if (threadIdx.x == 0) {
         uint32_t old;
@@ -100,6 +101,7 @@ __device__ __forceinline__ void grid_barrier_epoch(uint32_t* barrier_slot, uint3
         } while (cur < target);
     }
     __syncthreads();
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
 }
 
 __device__ __forceinline__ float dot8_bf16(uint4 a, uint4 b) {
