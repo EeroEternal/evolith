@@ -1,0 +1,66 @@
+{
+  "runs": [
+    {
+      "device": "p2-0",
+      "gpu": "NVIDIA RTX 6000D",
+      "capability": [
+        12,
+        0
+      ],
+      "torch": "2.14.1+cu130",
+      "cuda": "13.0",
+      "flash_attn_4": "4.0.0b37",
+      "verifier_sha256": "b8386ec48d162640bf2ef5675655b48951507928cda77da6f0b319a4cfdc178a",
+      "seed": 731,
+      "scale_log2": 0.1803368777036667,
+      "cases": [
+        {
+          "keys": 129,
+          "kind": "uniform",
+          "rows": 4,
+          "inputs_sha256": "f1ed7a6f66a8863544772fb7d5e8c6e3e1988b6e9fc312261329390c7a952baf",
+          "peak": 0.08912570682500291,
+          "violations": [],
+          "rejected": 2
+        }
+      ]
+    },
+    {
+      "device": "p3-3",
+      "gpu": "NVIDIA RTX 6000D",
+      "capability": [
+        12,
+        0
+      ],
+      "torch": "2.14.1+cu130",
+      "cuda": "13.0",
+      "flash_attn_4": "4.0.0b37",
+      "verifier_sha256": "b8386ec48d162640bf2ef5675655b48951507928cda77da6f0b319a4cfdc178a",
+      "seed": 731,
+      "scale_log2": 0.1803368777036667,
+      "cases": [
+        {
+          "keys": 129,
+          "kind": "uniform",
+          "rows": 4,
+          "inputs_sha256": "f1ed7a6f66a8863544772fb7d5e8c6e3e1988b6e9fc312261329390c7a952baf",
+          "peak": 0.08912570682500291,
+          "violations": [],
+          "rejected": 2
+        }
+      ]
+    }
+  ],
+  "gate_replay": {
+    "accepted": [
+      "original"
+    ],
+    "rejected": [
+      "omitted",
+      "dropped",
+      "reordered",
+      "replaced",
+      "lse"
+    ]
+  }
+}

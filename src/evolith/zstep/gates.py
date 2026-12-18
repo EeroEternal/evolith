@@ -27,6 +27,7 @@ from evolith.core.register_wall import (
     parse_ptxas_verbose_log,
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
+from evolith.formal.fa4 import verify_fa4_row_checks
 from evolith.formal.ptx_safety import (
     audit_ptx_safety,
     format_canonical_output_param_grant,
@@ -851,6 +852,7 @@ def _check_lachesis_contracts_in_payload(
     *,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
     allowed_output_params: Sequence[str] | None = None,
+    fa4_inputs_sha256: str | None = None,
     max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> None:
     """Enforce Lachesis PTX safety + write confinement, condition-scaled bounds, MoE router, reduction-drift, and certificates."""
@@ -1240,6 +1242,20 @@ def _check_lachesis_contracts_in_payload(
                         "| invalid MoE router check schema | Fix: supply matching numeric arrays and group dimensions."
                     )
 
+    if "fa4_row_checks" in payload or fa4_inputs_sha256 is not None:
+        layout = payload.get("reduction_layout_audit")
+        fa4 = verify_fa4_row_checks(
+            payload.get("fa4_row_checks"),
+            output_dtype=layout.get("output_dtype") if isinstance(layout, dict) else None,
+            max_reduction_depth=max_reduction_depth,
+        )
+        reasons.extend(fa4.violations)
+        if fa4_inputs_sha256 is not None and fa4.inputs_sha256 != fa4_inputs_sha256:
+            reasons.append(
+                "[Evolith-TL-07] FA4 input digest mismatch | required rows missing or changed "
+                "| Fix: rerun the trusted probe on the pinned Q/K/V rows and scale."
+            )
+
     if "sealkv_merge_checks" in payload and payload["sealkv_merge_checks"] is not None:
         raw_skv = payload["sealkv_merge_checks"]
         if not isinstance(raw_skv, list) or not raw_skv:
@@ -1408,6 +1424,7 @@ def _check_parity_guards(
     require_lossless_reference: bool = True,
     require_mixed_canary: bool = False,
     allowed_output_params: Sequence[str] | None = None,
+    fa4_inputs_sha256: str | None = None,
     max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> None:
     if not parity_path.is_file():
@@ -1494,6 +1511,7 @@ def _check_parity_guards(
             else PrecisionTrack.CALIBRATED_LOSSY
         ),
         allowed_output_params=allowed_output_params,
+        fa4_inputs_sha256=fa4_inputs_sha256,
         max_reduction_depth=max_reduction_depth,
     )
 
@@ -1505,6 +1523,7 @@ def diagnose_parity_report(
     require_lossless_reference: bool = True,
     require_mixed_canary: bool = False,
     allowed_output_params: Sequence[str] | None = None,
+    fa4_inputs_sha256: str | None = None,
     max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> dict[str, object]:
     """Structured parity & batch-composition invariance debugger (`zstep-debug-parity`, INF-2)."""
@@ -1516,6 +1535,7 @@ def diagnose_parity_report(
         require_lossless_reference=require_lossless_reference,
         require_mixed_canary=require_mixed_canary,
         allowed_output_params=allowed_output_params,
+        fa4_inputs_sha256=fa4_inputs_sha256,
         max_reduction_depth=max_reduction_depth,
     )
     if not parity_path.is_file():
@@ -1595,8 +1615,11 @@ def evaluate_screen(
             max_cross_mode_logit_drift=task.max_cross_mode_logit_drift,
             require_lossless_reference=(task.precision_track == PrecisionTrack.LOSSLESS),
             allowed_output_params=task.allowed_output_params,
+            fa4_inputs_sha256=task.fa4_inputs_sha256,
             max_reduction_depth=task.max_reduction_depth,
         )
+    elif task.fa4_inputs_sha256 is not None:
+        reasons.append("[Evolith-TL-07] Missing screen parity | FA4 samples required | Fix: emit parity with fa4_row_checks.")
     elif require_parity or task.allowed_output_params is not None:
         if task.allowed_output_params is not None:
             reasons.append(
@@ -1764,6 +1787,7 @@ def evaluate_hot_prescreen(
     min_speedup: float = 1.01,
     precision_track: PrecisionTrack = PrecisionTrack.LOSSLESS,
     allowed_output_params: Sequence[str] | None = None,
+    fa4_inputs_sha256: str | None = None,
     max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> ScreenDecision:
     """Validate fast isolated GPU operator/collective hot pre-screen before 475 GiB cold loads."""
@@ -1831,6 +1855,7 @@ def evaluate_hot_prescreen(
         reasons,
         precision_track=precision_track,
         allowed_output_params=allowed_output_params,
+        fa4_inputs_sha256=fa4_inputs_sha256,
         max_reduction_depth=max_reduction_depth,
     )
 
@@ -1916,8 +1941,11 @@ def evaluate_secondary_guard(
             max_cross_mode_logit_drift=guard_task.max_cross_mode_logit_drift,
             require_lossless_reference=(guard_task.precision_track == PrecisionTrack.LOSSLESS),
             allowed_output_params=guard_task.allowed_output_params,
+            fa4_inputs_sha256=guard_task.fa4_inputs_sha256,
             max_reduction_depth=guard_task.max_reduction_depth,
         )
+    elif guard_task.fa4_inputs_sha256 is not None:
+        reasons.append("[Evolith-TL-07] Missing secondary parity | FA4 samples required | Fix: emit parity with fa4_row_checks.")
     elif guard_task.allowed_output_params is not None:
         reasons.append(
             f"[Evolith-PTX-13] {profile_id}: parity/PTX report missing while trusted "
@@ -2030,6 +2058,8 @@ def build_gate_contract(task: ZStepRSITask) -> tuple[dict[str, object], str]:
             task.forced_replay_spec.model_dump() if task.forced_replay_spec is not None else None
         ),
     }
+    if task.fa4_inputs_sha256 is not None:
+        contract["fa4_inputs_sha256"] = task.fa4_inputs_sha256
     if task.agent_replay_contract is not None:
         contract["agent_replay_contract"] = task.agent_replay_contract.model_dump(mode="json")
     canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
@@ -2134,6 +2164,10 @@ def validate_monotonic_gate_contract(
                 violations.append(f"gate removed hard ceiling `{key}` (was {prev_raw})")
             elif _contract_float(next_raw, key=key) > _contract_float(prev_raw, key=key):
                 violations.append(f"gate relaxed hard ceiling `{key}` from {prev_raw} to {next_raw}")
+
+    pinned = previous_contract.get("fa4_inputs_sha256")
+    if pinned is not None and next_contract.get("fa4_inputs_sha256") != pinned:
+        violations.append("gate changed or removed pinned `fa4_inputs_sha256`")
 
     prev_out_params = previous_contract.get("allowed_output_params")
     next_out_params = next_contract.get("allowed_output_params")
@@ -2487,6 +2521,7 @@ def evaluate_candidate(
         max_cross_mode_logit_drift=task.max_cross_mode_logit_drift,
         require_lossless_reference=(task.precision_track == PrecisionTrack.LOSSLESS),
         allowed_output_params=task.allowed_output_params,
+        fa4_inputs_sha256=task.fa4_inputs_sha256,
         max_reduction_depth=task.max_reduction_depth,
     )
     _check_precision_track_gates(

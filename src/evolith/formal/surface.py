@@ -293,6 +293,20 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         ),
     ),
     FormalSurfaceEntry(
+        rule_id="Evolith-TL-07",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(),
+        citations=("FA4-Theorem.lean:5-54", "FA4-Output-Statement.lean"),
+        premise_or_abstraction=(
+            "Recompute unmasked f16 FA4 attention and natural-log LSE from sampled 128-wide rows "
+            "with exact score ticks, subnormal charges and a 100-digit Decimal reference."
+        ),
+        capability_boundary=(
+            "Checks supplied rows only. Assumes the decoded f32 scale includes log2(e). "
+            "Does not establish sample provenance, launch safety or Lean equivalence."
+        ),
+    ),
+    FormalSurfaceEntry(
         rule_id="Evolith-Cert-01..03",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(),

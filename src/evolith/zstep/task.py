@@ -181,6 +181,7 @@ class ZStepRSITask(BaseModel):
     hot_prescreen_script: Path | None = None
     min_hot_prescreen_speedup: float = Field(default=1.01, ge=0.0)
     allowed_output_params: tuple[str, ...] | None = None
+    fa4_inputs_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     max_reduction_depth: int = Field(default=8192, ge=1, le=65536)
     enable_tier0_prescreen: bool = False
     workbench_rpc_endpoint: str = ""
