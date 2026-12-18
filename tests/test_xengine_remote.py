@@ -696,3 +696,76 @@ def test_preflight_checks_container_reservation_even_on_idle_cards(
     with pytest.raises(RemotePreflightError, match="Requested GPUs"):
         XEngineRemoteRunner(make_task(tmp_path), executor=reserved).preflight()
     assert not any("docker run" in " ".join(call) for call in calls)
+
+
+def test_fa4_remote_uses_fresh_readonly_stage(tmp_path: Path) -> None:
+    calls = []
+    stage = "/tmp/evolith-fa4.ABCD987654"
+    runner = successful_executor(calls)
+
+    def execute(args, **kwargs):
+        result = runner(args, **kwargs)
+        if "mktemp -d" in args[-1]:
+            result.stdout = stage + "\n"
+        elif "/probe/fa4_probe.py" in args[-1]:
+            result.stdout = 'EVOLITH_FA4 {"tag": "run"}\n'
+        return result
+
+    remote = XEngineRemoteRunner(make_task(tmp_path, gpu_devices="2"), executor=execute)
+    with pytest.raises(RemotePreflightError, match="image"):
+        remote.run_fa4_probe(tmp_path / "candidate.tar.gz", {"image": "other"})
+    assert remote.run_fa4_probe(tmp_path / "candidate.tar.gz", {"image": remote.task.image}) == {
+        "tag": "run"
+    }
+    script = next(call[-1] for call in calls if "/probe/fa4_probe.py" in call[-1])
+    assert "--network none" in script and "--pull=never" in script
+    assert "--gpus device=2" in script and f"{stage}:/probe:ro" in script
+    assert "--cap-drop ALL" in script and "-I -B" in script
+    assert calls[-1][-1].endswith(stage) and "rm -rf --" in calls[-1][-1]
+
+
+def test_fa4_probe_checks_archive_and_wheel_before_import(tmp_path: Path) -> None:
+    import hashlib
+    import tarfile
+    from zipfile import ZipFile
+
+    from evolith.xengine.evokernels import WHEEL, PIN
+    from evolith.xengine.fa4_probe import unpack_worker
+
+    wheel = tmp_path / WHEEL
+    wheel.parent.mkdir(parents=True)
+    with ZipFile(wheel, "w") as bundle:
+        bundle.writestr("evokernels/sm120/kernel.py", "def forward(): pass")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    archive = tmp_path / "candidate.tar.gz"
+    for pin in ("0" * 64, digest):
+        (tmp_path / PIN).write_text(f"{pin}  {wheel.name}\n")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(tmp_path / "worker", arcname="worker")
+        sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+        root = tmp_path / pin
+        with pytest.raises(ValueError, match="archive digest"):
+            unpack_worker(archive, "0" * 64, root, WHEEL, PIN)
+        if pin != digest:
+            with pytest.raises(ValueError, match="wheel digest"):
+                unpack_worker(archive, sha, root, WHEEL, PIN)
+        else:
+            unpack_worker(archive, sha, root, WHEEL, PIN)
+            assert (root / "wheel/evokernels/sm120/kernel.py").is_file()
+
+
+@pytest.mark.parametrize("command", ["xengine-evolve", "xengine-submit", "xengine-resume"])
+def test_fa4_execution_cli_rejects_invalid_spec(tmp_path, command):
+    from typer.testing import CliRunner
+    from evolith.cli import app
+
+    spec = tmp_path / "invalid.json"
+    spec.write_text('{"entrypoint":"installed.attention:forward","keys":129}')
+    args = [command, "--fa4-execution", str(spec)]
+    if command == "xengine-submit":
+        args.extend(["--patch", str(spec), "--hypothesis", "FA4"])
+    elif command == "xengine-resume":
+        args.append("test")
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2
+    assert "entrypoint" in result.output

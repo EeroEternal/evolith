@@ -799,3 +799,76 @@ def test_p4_calibrated_screen_tightens_default_regression_floor_without_overridi
     assert not dec.passed
     assert any("regressed" in r and "-1.00%" in r for r in dec.reasons)
 
+
+
+def test_fa4_final_gate_requires_new_execution_for_each_decision(tmp_path: Path) -> None:
+    import math
+    import struct
+
+    from evolith.xengine.fa4_probe import challenge_inputs
+
+    spec = {"entrypoint": "xengine_worker.attention:forward", "keys": 3}
+    task = make_task(tmp_path, fa4_execution=spec)
+    baseline = benchmark(tmp_path, "fa4-base", 100.0)
+    candidate = benchmark(tmp_path, "fa4-candidate", 105.0, 102.0, 10.2, 20.5)
+    parity = parity_report(tmp_path, 0, 1.0)
+    sha = "a" * 64
+
+    def decide(probe=None):
+        return evaluate_candidate(
+            baseline, candidate, parity, task, source_hash=sha, fa4_probe=probe
+        )
+
+    def cast(x, fmt):
+        return struct.unpack(fmt, struct.pack(fmt, x))[0]
+
+    saved = []
+
+    def reference(request):
+        assert request["source_hash"] == sha
+        q, k, v = challenge_inputs(request["seed"], request["keys"])
+        outputs = []
+        for row in q:
+            weights = [math.exp(sum(x * y for x, y in zip(row, key)) * 0.125) for key in k]
+            total = sum(weights)
+            out = [cast(sum(x * y for x, y in zip(weights, col)) / total, "e") for col in zip(*v)]
+            outputs.append([out, cast(math.log(total), "f")])
+        response = dict(seed=request["seed"], source_hash=sha, outputs=outputs)
+        saved.append(response)
+        return response
+
+    assert not decide().accepted
+    assert decide(reference).accepted
+    assert decide(reference).accepted
+    assert saved[0]["seed"] != saved[1]["seed"]
+    assert not decide(lambda req: saved[0]).accepted
+    assert not decide(lambda req: saved[0] | {"seed": req["seed"]}).accepted
+    assert not decide(lambda req: reference(req) | {"source_hash": "b" * 64}).accepted
+    assert not decide(lambda req: reference(req) | {"outputs": []}).accepted
+    assert not decide().accepted
+    assert len(list(tmp_path.glob("fa4-execution-*.json"))) == 6
+
+
+def test_fa4_execution_contract_is_pinned(tmp_path: Path) -> None:
+    spec = {"entrypoint": "evokernels.sm120.attention:forward", "keys": 129}
+    task = make_task(tmp_path, fa4_execution=spec)
+    contract, sha = build_gate_contract(task)
+    for changes in (
+        {"fa4_execution": None},
+        {"image": "changed"},
+        {"fa4_execution": spec | {"keys": 128}},
+        {"fa4_execution": spec | {"entrypoint": "xengine_worker.test:other"}},
+    ):
+        new, digest = build_gate_contract(
+            make_task(tmp_path, **({"fa4_execution": spec} | changes))
+        )
+        assert sha != digest
+        assert not validate_monotonic_gate_contract(contract, new)[0]
+    for invalid in (
+        {"keys": True},
+        {"keys": 8193},
+        {"entrypoint": "a.b:f"},
+        {"entrypoint": "xengine_worker..a:f"},
+    ):
+        with pytest.raises(ValueError):
+            make_task(tmp_path, fa4_execution=spec | invalid)

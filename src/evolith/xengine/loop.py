@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -734,7 +735,17 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             eff_task,
             changed_lines=changed_lines,
             source_hash=source_hash,
+            fa4_probe=(
+                partial(self.remote.run_fa4_probe, candidate_archive)
+                if eff_task.fa4_execution is not None
+                else None
+            ),
         )
+        if (
+            eff_task.fa4_execution is not None
+            and hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash
+        ):
+            raise RuntimeError("candidate archive changed during FA4 verification")
         if parity_json.is_file():
             raw_parity = parity_json.read_text(encoding="utf-8", errors="replace")
             verify_trace_conformance(

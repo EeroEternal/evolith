@@ -266,8 +266,9 @@ def test_preflight_failure_is_recorded_without_retry(
     assert len(archive.list_candidates()) == 1
 
 
+@pytest.mark.parametrize("require_fa4", [False, True])
 def test_resume_completes_interrupted_candidate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_fa4: bool
 ) -> None:
     loop, archive, _, remote = make_loop(
         tmp_path, monkeypatch, remote=FakeRemote([106.0])
@@ -290,7 +291,28 @@ def test_resume_completes_interrupted_candidate(
         evidence_dir=str(evidence),
     )
 
+    probes = []
+    if require_fa4:
+        from evolith.xengine.task import Fa4ExecutionSpec
+
+        loop.task.fa4_execution = Fa4ExecutionSpec(entrypoint="xengine_worker.test:forward", keys=3)
+        (evidence / "fa4-execution-old.json").write_text('{"passed": true}')
+
+        def stale_response(archive_path, request):
+            assert archive_path == cand_tar
+            assert request["source_hash"] == cand_sha
+            probes.append(request)
+            return {"seed": "stale"}
+
+        monkeypatch.setattr(remote, "run_fa4_probe", stale_response, raising=False)
+
     status = loop.resume("g0003-resume")
+
+    if require_fa4:
+        assert status == CandidateStatus.VERIFY_REJECTED
+        assert len(probes) == 1
+        assert not archive.accepted_patches()
+        return
 
     assert status == CandidateStatus.ACCEPTED
     assert archive.current_parent() == "g0003-resume"
