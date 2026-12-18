@@ -1996,3 +1996,187 @@ def test_adversarial_pr158_round4_counterexamples() -> None:
     rep_r4_2 = audit_ptx_safety(r4_2_merge_dtxp)
     assert not rep_r4_2.passed
     assert any(f.rule_id == "Evolith-PTX-11" for f in rep_r4_2.findings)
+
+
+def test_adversarial_pr158_post_merge_abi_and_entry_hardening(tmp_path: Path) -> None:
+    """Permanent regression suite closing residual entry-name & cross-entry ABI slot bypasses after #158."""
+    inc_py = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def matmul_reduce_kernel(in_ptr, out_ptr, BLOCK: tl.constexpr = 64):
+    x = tl.load(in_ptr)
+    tl.store(out_ptr, x)
+"""
+    aligned_ptx = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+
+    .visible .entry matmul_reduce_kernel(
+        .param .u64 in_ptr,
+        .param .u64 out_ptr
+    )
+    {
+        .reg .b64 %rd<3>;
+        ld.param.u64 %rd1, [out_ptr];
+        st.global.u32 [%rd1], 0;
+        ret;
+    }
+    """
+
+    # 1. Exact, legacy Triton `0d1d...`, and true Itanium C++ mangled entry symbols (including non-type `ILi64EE`) pass:
+    for valid_entry in (
+        "matmul_reduce_kernel",
+        "matmul_reduce_kernel_0d1d",
+        "_Z20matmul_reduce_kernelPvS_",
+        "_Z20matmul_reduce_kernelILi64EEvPvS_",
+        "_ZN7evolith20matmul_reduce_kernelEPvS0_",
+        "_ZN7evolith3GpuILi120EE20matmul_reduce_kernelILi64EEEvPvS_",
+    ):
+        ok_ptx = aligned_ptx.replace(
+            ".visible .entry matmul_reduce_kernel(",
+            f".visible .entry {valid_entry}(",
+        )
+        b_ok = build_triton_evolution_audit_bundle(
+            incumbent_triton_source=inc_py,
+            candidate_triton_source=inc_py,
+            compiled_ptx_source=ok_ptx,
+            trusted_output_arg_names=("out_ptr",),
+        )
+        assert b_ok.passed, (valid_entry, b_ok.violations)
+
+    # 2. Substring, unanchored trailing suffix, Itanium template-arg, and namespace smuggles fail closed:
+    for decoy_entry in (
+        "other_matmul_reduce_kernel_debug",
+        "matmul_reduce_kernel_debug",
+        "matmul_reduce_kernel_2_unrelated",
+        "matmul_reduce_kernel__unrelated_helper",
+        "_Z32other_matmul_reduce_kernel_debugPvS_",
+        "_Z12decoy_kernelI20matmul_reduce_kernelEv",
+        "_ZN20matmul_reduce_kernel12other_kernelEv",
+    ):
+        bad_ptx = aligned_ptx.replace(
+            ".visible .entry matmul_reduce_kernel(",
+            f".visible .entry {decoy_entry}(",
+        )
+        b_bad = build_triton_evolution_audit_bundle(
+            incumbent_triton_source=inc_py,
+            candidate_triton_source=inc_py,
+            compiled_ptx_source=bad_ptx,
+            trusted_output_arg_names=("out_ptr",),
+        )
+        assert not b_bad.passed, decoy_entry
+        assert any("[Evolith-Drift-04]" in v for v in b_bad.violations)
+
+    # 3. Mixed `.ptx` module smuggling an unrelated `.entry` alongside a matching `.entry` fails closed:
+    mixed_ptx = (
+        aligned_ptx
+        + "\n.visible .entry evil_sibling(.param .u64 out_ptr) { .reg .b64 %rd1; ld.param.u64 %rd1, [out_ptr]; st.global.u32 [%rd1], 0; ret; }\n"
+    )
+    b_mixed = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=inc_py,
+        candidate_triton_source=inc_py,
+        compiled_ptx_source=mixed_ptx,
+        trusted_output_arg_names=("out_ptr",),
+    )
+    assert not b_mixed.passed
+    assert any("do not all match candidate kernel" in v for v in b_mixed.violations)
+
+    mixed_file = tmp_path / "mixed.ptx"
+    mixed_file.write_text(mixed_ptx, encoding="utf-8")
+    with pytest.raises(ValueError, match="mixes target kernel"):
+        discover_compiled_ptx_artifact(mixed_file, kernel_name="matmul_reduce_kernel")
+
+    # 4. Prefixed `<entry>_out_ptr` at ABI slot 0, swapped `_param_1` at ABI slot 0, and cross-spec collision fail closed:
+    prefixed_slot0_ptx = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+    .visible .entry matmul_reduce_kernel(
+        .param .u64 matmul_reduce_kernel_out_ptr,
+        .param .u64 p_actual_out
+    )
+    {
+        .reg .b64 %rd<3>;
+        ld.param.u64 %rd1, [matmul_reduce_kernel_out_ptr];
+        st.global.u32 [%rd1], 0;
+        ret;
+    }
+    """
+    b_pref = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=inc_py,
+        candidate_triton_source=inc_py,
+        compiled_ptx_source=prefixed_slot0_ptx,
+        trusted_output_arg_names=("out_ptr",),
+    )
+    assert not b_pref.passed
+    assert b_pref.resolved_allowed_output_params == ()
+
+    swapped_num_ptx = """
+    .version 8.8
+    .target sm_90a
+    .address_size 64
+    .visible .entry matmul_reduce_kernel(
+        .param .u64 matmul_reduce_kernel_param_1,
+        .param .u64 matmul_reduce_kernel_param_0
+    )
+    {
+        .reg .b64 %rd<3>;
+        ld.param.u64 %rd1, [matmul_reduce_kernel_param_1];
+        st.global.u32 [%rd1], 0;
+        ret;
+    }
+    """
+    b_swnum = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=inc_py,
+        candidate_triton_source=inc_py,
+        compiled_ptx_source=swapped_num_ptx,
+        trusted_output_arg_names=("out_ptr",),
+    )
+    assert not b_swnum.passed
+    assert b_swnum.resolved_allowed_output_params == ()
+
+    # Cross-autotune-spec collision: spec0 binds `shared_p` at output slot 1, spec1 puts `shared_p` at input slot 0!
+    cross_dir = tmp_path / "cross_spec"
+    cross_dir.mkdir()
+    (cross_dir / "s0.ptx").write_text(
+        """
+        .version 8.8
+        .target sm_90a
+        .address_size 64
+        .visible .entry matmul_reduce_kernel(.param .u64 p_in0, .param .u64 shared_p)
+        {
+            .reg .b64 %rd1;
+            ld.param.u64 %rd1, [shared_p];
+            st.global.u32 [%rd1], 0;
+            ret;
+        }
+        """,
+        encoding="utf-8",
+    )
+    (cross_dir / "s1.ptx").write_text(
+        """
+        .version 8.8
+        .target sm_90a
+        .address_size 64
+        .visible .entry matmul_reduce_kernel(.param .u64 shared_p, .param .u64 p_out1)
+        {
+            .reg .b64 %rd1;
+            ld.param.u64 %rd1, [shared_p];
+            st.global.u32 [%rd1], 0;
+            ret;
+        }
+        """,
+        encoding="utf-8",
+    )
+    b_cross = build_triton_evolution_audit_bundle(
+        incumbent_triton_source=inc_py,
+        candidate_triton_source=inc_py,
+        compiled_ptx_path=cross_dir,
+        trusted_output_arg_names=("out_ptr",),
+    )
+    assert not b_cross.passed
+    assert b_cross.resolved_allowed_output_params == ()
+    assert any("collides with resolved output parameter grant" in v for v in b_cross.violations)
