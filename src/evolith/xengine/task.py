@@ -86,6 +86,13 @@ class VerificationDecision(BaseModel):
 class XEngineRSITask(BaseModel):
     project_root: Path
     source_repo: Path
+    evokernels_repo: Path | None = Field(
+        default_factory=lambda: (
+            Path(v).expanduser().resolve()
+            if (v := os.environ.get("EVOLITH_EVOKERNELS_REPO", "").strip())
+            else None
+        )
+    )
     auto_sync_accepted_branches: bool = Field(
         default_factory=lambda: (
             os.environ.get("EVOLITH_AUTO_SYNC_ENGINES", "1").strip().lower()

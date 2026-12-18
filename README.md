@@ -196,6 +196,8 @@ isolated `evolith/accepted-<id>` branch unless `EVOLITH_AUTO_SYNC_ENGINES=0`.
 The Docker publisher builds XEngine alone. The optional [two-service Compose deployment](deploy/agentic/README.md)
 pairs it with Nebula. [Bundle both image digests](docs/gcp-mobile-ops-and-release-workflow.md#xengine-and-nebula-deployment-bundle)
 for a reproducible SM120 deployment.
+See [EvoKernels integration](docs/evokernels.md) for pinned SM120 wheels and candidate source verification.
+
 
 `xengine-submit`, `xengine-evolve`, `xengine-resume`, `xengine-status`,
 `xengine-campaigns`, `xengine-evidence`, `xengine-distill`, `xengine-calibrate-shadow`,

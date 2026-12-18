@@ -853,3 +853,31 @@ def test_loop_prompt_excludes_inflight_placeholder_and_allows_third_gen_after_di
         archive.close()
 
 
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_evokernels_baseline_before_proposal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aligned: bool
+) -> None:
+    library = tmp_path / "library"
+    monkeypatch.setenv("EVOLITH_EVOKERNELS_REPO", str(library))
+    loop, archive, proposer, remote = make_loop(tmp_path, monkeypatch, generations=2)
+    source = library / "src/evokernels/sm120/op.py"
+    upstream = loop.task.upstream_dir / "worker/xengine_worker/kernels_sm120/op.py"
+    source.parent.mkdir(parents=True)
+    upstream.parent.mkdir(parents=True)
+    source.write_text("stages = 2\n")
+    upstream.write_text("stages = 2\n" if aligned else "stages = 4\n")
+    statuses = loop.run()
+    row = archive.list_candidates()[0]
+    if aligned:
+        assert "EvoKernels projection" in proposer.prompts[0]
+        receipt = Path(str(row["evidence_dir"])) / "evokernels-baseline.json"
+        assert json.loads(receipt.read_text())["files"]["op.py"] == hashlib.sha256(
+            source.read_bytes()
+        ).hexdigest()
+    else:
+        assert statuses == [CandidateStatus.FAILED]
+        assert "source drift" in str(row["failure_reason"])
+        assert not proposer.prompts
+        assert remote.screen_calls == 0

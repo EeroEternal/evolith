@@ -237,9 +237,22 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             console.print(f"xengine candidate: {status.value}")
 
 
+    @app.command("evokernels-check")
+    def evokernels_check(
+        repo: Path = typer.Argument(..., exists=True, file_okay=False),
+        engine: Path = typer.Argument(..., exists=True, file_okay=False),
+    ) -> None:
+        """Verify SM120 source parity and print per-file SHA-256 digests."""
+        from evolith.xengine.evokernels import check_sources
+
+        try:
+            console.print_json(data=check_sources(repo, engine))
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
     @app.command("xengine-submit")
     def xengine_submit_cmd(
-        patch: str = typer.Option(..., "--patch", "-p", help="Path to unified git diff patch file."),
+        patch: str = typer.Option(..., "--patch", "-p", help="xengine git diff or EvoKernels SM120 git diff --full-index."),
         hypothesis: str = typer.Option(
             ...,
             "--hypothesis",
