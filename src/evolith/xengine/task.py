@@ -3,6 +3,7 @@ from __future__ import annotations
 from enum import Enum
 import os
 from pathlib import Path
+from typing import Literal
 import re
 
 from pydantic import BaseModel, Field, model_validator
@@ -88,6 +89,15 @@ class Fa4ExecutionSpec(BaseModel, frozen=True, extra="forbid"):
         pattern=r"^(xengine_worker|evokernels)(\.[a-zA-Z_][a-zA-Z_0-9]*)+:[a-zA-Z_][a-zA-Z_0-9]*$"
     )
     keys: int = Field(strict=True, ge=1, le=65536)
+    mode: Literal["fp16", "bf16_causal"] = "fp16"
+    query_heads: int = Field(default=1, strict=True, ge=1, le=128)
+    kv_heads: int = Field(default=1, strict=True, ge=1, le=128)
+
+    @model_validator(mode="after")
+    def validate_heads(self) -> Fa4ExecutionSpec:
+        if self.query_heads % self.kv_heads:
+            raise ValueError("query_heads must be a multiple of kv_heads")
+        return self
 
 
 class XEngineRSITask(BaseModel):

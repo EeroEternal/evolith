@@ -1,0 +1,100 @@
+{
+  "gpu": "NVIDIA RTX 6000D",
+  "image": "sglang:v0.5.23",
+  "driver_sha256": "a43804931f4b8b6bd240bfae60a7cec13f7a27f3e812d94bd96c15898359824b",
+  "queries": 4,
+  "query_heads": 4,
+  "kv_heads": 2,
+  "width": 128,
+  "scale": 0.125,
+  "description": "Offline XEngine worker and EvoKernels test wrappers with generated inputs. Replays permute measured output pairs on the coordinator. Two deliberately incorrect wrappers executed on GPU.",
+  "cases": [
+    {
+      "case": "correct",
+      "mode": "fp16",
+      "keys": 129,
+      "entrypoint": "xengine_worker.fa4_test:forward",
+      "archive_sha256": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "1527cba0b7c1d7ce1fc39b63fd21884bdaef5c633a8f2dc083d7f3be750e93d0",
+      "inputs_sha256": "896700868e2a7e686c295cffd5fdfe36bd4855159ede8553bfba869e9fc61e26",
+      "passed": true,
+      "peak": 0.08433419774434826,
+      "first_violation": null,
+      "rejected_replays": {}
+    },
+    {
+      "case": "correct",
+      "mode": "bf16_causal",
+      "keys": 4,
+      "entrypoint": "xengine_worker.fa4_test:forward",
+      "archive_sha256": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "e377f1ea83cfc6b48011a466da1ea92e8d71ea7077571500e9853e201671d36e",
+      "inputs_sha256": "d13d49cbbf6bcedfaecb4f668b8db081b46c5e4155de4b7bc7121e39b6ccf508",
+      "passed": true,
+      "peak": 0.5408192076313731,
+      "first_violation": null,
+      "rejected_replays": {
+        "rotate_query_positions": "[Evolith-TL-07] fa4_row_checks row 0 candidate_output[45] exceeds its error bound (4692.59x) | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE.",
+        "swap_group_outputs": "[Evolith-TL-07] fa4_row_checks row 0 candidate_output[41] exceeds its error bound (5314.50x) | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE."
+      }
+    },
+    {
+      "case": "disabled_causal_mask",
+      "mode": "bf16_causal",
+      "keys": 4,
+      "entrypoint": "xengine_worker.fa4_test:forward",
+      "archive_sha256": "ad0ef3728cd05c8ae6b1ebeb2d9dce951101a264707dd93ee99414254ead8575",
+      "seed": "e68f9199554caa3a52274c5ce015a1894c377bc10c3ded995625f25c4c7e5fe9",
+      "inputs_sha256": null,
+      "passed": false,
+      "peak": 4.678218968004322e+36,
+      "first_violation": "[Evolith-TL-07] fa4_row_checks row 0 candidate_lse exceeds its error bound (11354.7x) | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE.",
+      "rejected_replays": {}
+    },
+    {
+      "case": "reversed_kv_heads",
+      "mode": "bf16_causal",
+      "keys": 129,
+      "entrypoint": "xengine_worker.fa4_test:forward",
+      "archive_sha256": "228ffcd02c3d416006ec2388184615edeedad6ac4a1ede0f6b095311abf265c7",
+      "seed": "70e8042aa10b7a3e8a8d67f3d2046a8019634abe2ba09ad08f19fdae95f82c16",
+      "inputs_sha256": null,
+      "passed": false,
+      "peak": 987.0863137250528,
+      "first_violation": "[Evolith-TL-07] fa4_row_checks row 0 candidate_lse exceeds its error bound (199.295x) | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE.",
+      "rejected_replays": {}
+    },
+    {
+      "case": "correct",
+      "mode": "bf16_causal",
+      "keys": 129,
+      "entrypoint": "xengine_worker.fa4_test:forward",
+      "archive_sha256": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "408785e6e4a96493c1fd04fe04a000fbdb28e28ab9f1b594e2bdcb884fdb6813",
+      "inputs_sha256": "7647df083c10d76db630034b89c13aeea28a12f3e74d0475d8ed9171a00879c2",
+      "passed": true,
+      "peak": 0.17375560404459492,
+      "first_violation": null,
+      "rejected_replays": {
+        "rotate_query_positions": "[Evolith-TL-07] fa4_row_checks row 0 candidate_lse exceeds its error bound (394.920x) | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE.",
+        "swap_group_outputs": "[Evolith-TL-07] fa4_row_checks row 0 candidate_lse exceeds its error bound (430.937x) | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE."
+      }
+    },
+    {
+      "case": "correct",
+      "mode": "bf16_causal",
+      "keys": 2,
+      "entrypoint": "evokernels.sm120.__init__:forward",
+      "archive_sha256": "dde1b8db1bc33696a0ab1448554b894f7280c22c4bc9eee90b19589bfafef48e",
+      "seed": "a6a8cdf3d88bb792dbb3d157177e956a9ad3ec4b7424f080fb818de2c8cf44f7",
+      "inputs_sha256": "e7e59304ca7d686f5d9fd24b24d806c069820fcfa9b4841183268e6735571237",
+      "passed": true,
+      "peak": 0.49967696386164073,
+      "first_violation": null,
+      "rejected_replays": {
+        "rotate_query_positions": "[Evolith-TL-07] fa4_row_checks row 4 empty causal row requires zero output and '-inf' LSE | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE.",
+        "swap_group_outputs": "[Evolith-TL-07] fa4_row_checks row 8 candidate_output[92] exceeds its error bound (5316.14x) | FA4 accuracy unverified | Fix: check unmasked FP16 or causal BF16 rows, decoded scale_log2 and natural-log LSE."
+      }
+    }
+  ]
+}

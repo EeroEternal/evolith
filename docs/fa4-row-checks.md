@@ -28,8 +28,50 @@ Treat these files as containing raw model data.
 
 This optional check covers only supplied rows. Collect complete keys and
 values from the same run as the outputs. The checker cannot detect omitted
-samples or establish launch safety. Causal masks, BF16 kernels and
-split-KV merges have different contracts.
+samples or establish launch safety. Split-KV merges have their own contract.
+
+## BF16 causal attention and grouped-query attention
+
+For the causal contract use `--output-dtype bf16` and supply the same fields
+above with BF16 Q, K, V and output. Each row also requires a zero-based
+`query_index` and the total `query_length`. Include **all** keys and values
+in order, including the masked tail. Query and key magnitudes must be at
+most 65536. The audit checks the entire input and binds the geometry and
+masked tail into the digest.
+
+The mask aligns the bottom right corners. Row i retains the first
+`max(0, N + i + 1 - query_length)` keys. For an empty row the output must
+be all zeros and the JSON LSE must be the string `"-inf"`. Other rows need
+a finite FP32 LSE. The BF16 bound uses the number of blocks visited by the
+whole 256-query tile, the minimum score magnitude charge and the column
+maximum floor from Lachesis `Proofs/FA4Clc/Theorem.lean` and
+`Proofs/FA4Clc/Output/Statement.lean` at revision `e1566d2`.
+
+To test grouped-query dispatch use a live execution spec, for example
+
+```json
+{
+  "entrypoint": "xengine_worker.attention:forward",
+  "keys": 129,
+  "mode": "bf16_causal",
+  "query_heads": 4,
+  "kv_heads": 2
+}
+```
+
+Set each head count between 1 and 128. The query count in heads must be
+divisible by the KV head count. Both default to 1. The default mode
+`fp16` uses unmasked attention. The coordinator checks four query positions
+per head and selects KV head `floor(h * kv_heads / query_heads)` for query
+head h. For the example, query heads 0 and 1 share KV head 0, and heads
+2 and 3 share KV head 1. The gate contract locks these settings. Static
+rows alone cannot establish which KV head the candidate actually read.
+
+The [SM120 measurements](benchmarks/fa4-causal-gqa-2026-12-18.json) cover
+BF16 causal GQA with 2, 4 and 129 keys and FP16 unmasked GQA with 129 keys.
+GPU negative controls disabled masking or reversed the KV head order.
+The head mapping is tested numerically. The Lean proof covers the edited
+causal BF16 PTX under its stated premises.
 
 ## RTX 6000D validation
 
@@ -103,8 +145,8 @@ configuration when resuming. For example, if the frozen worker contains
 Replace the example with the actual candidate function and a key count
 within the task's reduction limit. A function defined in the candidate's
 pinned wheel can use a path such as `evokernels.sm120.attention:forward`.
-The function must accept `(q, k, v, softmax_scale=..., causal=False,
-return_lse=True)` and return CUDA FP16 output and FP32 natural-log LSE.
+The function must accept `(q, k, v, softmax_scale=..., causal=...,
+return_lse=True)` and return CUDA output matching Q and FP32 natural-log LSE.
 The probe uses the first configured CUDA device and the task image. Its
 `python3` needs PyTorch and the dependencies of the selected function.
 Use an immutable image digest when image identity matters.
@@ -112,8 +154,8 @@ Use an immutable image digest when image identity matters.
 The final admission check runs after the primary benchmark and parity
 checks pass. It runs again on resume even when benchmark artifacts are
 cached. The coordinator chooses a new 256-bit seed, reconstructs the
-single-head FP16 inputs independently, and checks every output element and
-LSE for four queries of width 128 at softmax scale 0.125. The offline
+configured inputs independently, and checks every output element and
+LSE for four queries per head of width 128 at softmax scale 0.125. The offline
 driver checks the frozen archive SHA-256 before import, checks the
 EvoKernels wheel pin when present, and verifies the selected module path.
 Each decision writes a separate `fa4-execution-<seed>.json` beside the
