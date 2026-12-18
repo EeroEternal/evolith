@@ -1,0 +1,87 @@
+{
+  "gpu": "NVIDIA RTX 6000D",
+  "image": "sglang:v0.5.23",
+  "torch": "2.14.1+cu130",
+  "driver_sha256": "2c14ced349e77b4fe3bec8157b7b60123b158778e761786fa151c3f4fdede45a",
+  "keys": 129,
+  "queries": 4,
+  "scale": 0.125,
+  "description": "Frozen test wrappers invoking FlashAttention 4 with generated FP16 inputs. Replay controls reused the first worker response on the coordinator.",
+  "cases": [
+    {
+      "case": "worker",
+      "archive_sha256": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "8997fc13549055b61d0a32f6339ae35850345f5624a5bcbbd9e82e70df3a288a",
+      "inputs_sha256": "94bc8fa0232205a51f0d2a1fe5f1c530499c56289989ce9918497809378f22f0",
+      "peak": 0.11407274145544638,
+      "passed": true,
+      "violations": []
+    },
+    {
+      "case": "worker",
+      "archive_sha256": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "17d7613e13cc7018d5e932d18f3cdb2d49cb73695869b42e274ff556a39c120a",
+      "inputs_sha256": "22ff18910cb359b07a89f72e1ec48c7750f2a64731d1a9168b738f7be17927f4",
+      "peak": 0.08625168764113815,
+      "passed": true,
+      "violations": []
+    },
+    {
+      "case": "replayed_response",
+      "archive_sha256": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "3cbc72feee10804292e586c16375c247cab71dbe7db047f77a1d1cdc09f28f86",
+      "inputs_sha256": null,
+      "peak": null,
+      "passed": false,
+      "violations": [
+        "[Evolith-TL-08] stale response or wrong archive | FA4 execution unverified | Fix: rerun the frozen candidate."
+      ]
+    },
+    {
+      "case": "relabelled_response",
+      "archive_sha256": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "09a3d53007885ab61845f9ce4fc95675d3c80778cd5306d42e137eb4e148e4a4",
+      "inputs_sha256": null,
+      "peak": 352.9478250973004,
+      "passed": false,
+      "violations": [
+        "[Evolith-TL-07] fa4_row_checks row 0 candidate_lse exceeds its error bound (352.948x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE.",
+        "[Evolith-TL-07] fa4_row_checks row 1 candidate_output[94] exceeds its error bound (262.473x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE.",
+        "[Evolith-TL-07] fa4_row_checks row 2 candidate_output[29] exceeds its error bound (309.650x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE.",
+        "[Evolith-TL-07] fa4_row_checks row 3 candidate_output[88] exceeds its error bound (280.172x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE."
+      ]
+    },
+    {
+      "case": "zero_output",
+      "archive_sha256": "53506fad114389d2f93f18cf5b408d959ead08ec25e85ad1c62bbbfdfe85d926",
+      "seed": "af445c0f492890c3fcd49148488026648f141600c0e6df7bc930a63d8c7f407d",
+      "inputs_sha256": null,
+      "peak": 201.83990903710256,
+      "passed": false,
+      "violations": [
+        "[Evolith-TL-07] fa4_row_checks row 0 candidate_output[43] exceeds its error bound (167.586x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE.",
+        "[Evolith-TL-07] fa4_row_checks row 1 candidate_output[43] exceeds its error bound (200.438x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE.",
+        "[Evolith-TL-07] fa4_row_checks row 2 candidate_output[52] exceeds its error bound (201.840x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE.",
+        "[Evolith-TL-07] fa4_row_checks row 3 candidate_output[126] exceeds its error bound (188.571x) | FA4 accuracy unverified | Fix: supply unmasked f16 rows, decoded f32 scale_log2 and natural-log f32 LSE."
+      ]
+    },
+    {
+      "case": "wheel",
+      "archive_sha256": "dde1b8db1bc33696a0ab1448554b894f7280c22c4bc9eee90b19589bfafef48e",
+      "seed": "f42cab1b404e5d8b4cc8ee5030348e868e3d3216863e4a60aba312eb32cc86f8",
+      "inputs_sha256": "0ad418d4382459ef11f428a41b26e7ebd206c9213038b7d7d185b7d271a1933c",
+      "peak": 0.06256757390713505,
+      "passed": true,
+      "violations": []
+    },
+    {
+      "case": "wheel",
+      "archive_sha256": "dde1b8db1bc33696a0ab1448554b894f7280c22c4bc9eee90b19589bfafef48e",
+      "seed": "cfbf91d8fa271ebf26ce6beb3cbbc41d8d1ec71e60251d65d6be864857927c89",
+      "inputs_sha256": "d1dfd26dcb180d9eb087260063f47e40a4e1af678e99fb24d7d3ebddbe928f46",
+      "peak": 0.08465566945773192,
+      "passed": true,
+      "violations": []
+    }
+  ]
+}

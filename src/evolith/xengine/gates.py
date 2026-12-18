@@ -30,6 +30,7 @@ from evolith.core.register_wall import (
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.formal.fa4 import verify_fa4_row_checks
+from evolith.xengine.fa4_execution import Probe, check_fa4_execution
 from evolith.formal.ptx_safety import (
     audit_ptx_safety,
     format_canonical_output_param_grant,
@@ -2067,6 +2068,8 @@ def build_gate_contract(task: XEngineRSITask) -> tuple[dict[str, object], str]:
             task.forced_replay_spec.model_dump() if task.forced_replay_spec is not None else None
         ),
     }
+    if task.fa4_execution is not None:
+        contract["fa4_execution"] = {**task.fa4_execution.model_dump(), "image": task.image}
     if task.fa4_inputs_sha256 is not None:
         contract["fa4_inputs_sha256"] = task.fa4_inputs_sha256
     if task.agent_replay_contract is not None:
@@ -2174,6 +2177,9 @@ def validate_monotonic_gate_contract(
             elif _contract_float(next_raw, key=key) > _contract_float(prev_raw, key=key):
                 violations.append(f"gate relaxed hard ceiling `{key}` from {prev_raw} to {next_raw}")
 
+    execution = previous_contract.get("fa4_execution")
+    if execution is not None and next_contract.get("fa4_execution") != execution:
+        violations.append("gate changed or removed trusted `fa4_execution`")
     pinned = previous_contract.get("fa4_inputs_sha256")
     if pinned is not None and next_contract.get("fa4_inputs_sha256") != pinned:
         violations.append("gate changed or removed pinned `fa4_inputs_sha256`")
@@ -2364,6 +2370,7 @@ def evaluate_candidate(
     *,
     changed_lines: int = 0,
     source_hash: str = "",
+    fa4_probe: Probe | None = None,
 ) -> VerificationDecision:
     reasons: list[str] = []
     if not baseline:
@@ -2561,6 +2568,9 @@ def evaluate_candidate(
                 reasons.append(
                     f"paired round mean gain {mean_g:+.2%} <= {task.min_paired_se_z:.1f}*SE ({threshold:.2%})"
                 )
+
+    if not reasons and task.fa4_execution is not None:
+        reasons.extend(check_fa4_execution(task, source_hash, fa4_probe, parity_path.parent))
 
     lcb_suffix = f", lcb_2se={paired_lcb_2se:+.2%}" if paired_lcb_2se is not None else ""
     metric_delta = (

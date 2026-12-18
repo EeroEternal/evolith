@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from typing import Callable
 
@@ -884,6 +885,53 @@ cd {shlex.quote(source_dir)}
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
   {backend_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
+
+    def run_fa4_probe(self, archive: Path, request: dict[str, object]) -> dict[str, object]:
+        """Execute the controller's probe in a fresh offline container, independent of benchmark caches."""
+        if request.get("image") != self.task.image:
+            raise RemotePreflightError("FA4 image differs from the trusted gate contract")
+        if self._is_ascend() or self._is_ppu():
+            raise RemotePreflightError("FA4 execution needs a CUDA device")
+        device = self._expected_gpu_ids()[0]
+        if not device.isdecimal():
+            raise RemotePreflightError("FA4 execution needs a numeric GPU index")
+        self._check_gpus()
+        self._check_docker()
+        self._check_container_allocations()
+        stage = self._require_success(
+            self._ssh(["mktemp", "-d", "/tmp/evolith-fa4.XXXXXXXXXX"]), "create FA4 stage"
+        ).strip()
+        if not re.fullmatch(r"/tmp/evolith-fa4\.[a-zA-Z0-9]{10}", stage):
+            raise RemoteInfraError("Invalid FA4 stage")
+        try:
+            driver = Path(__file__).with_name("fa4_probe.py")
+            with tempfile.TemporaryDirectory() as temp:
+                spec = Path(temp) / "request.json"
+                spec.write_text(json.dumps(request), encoding="utf-8")
+                for path, name in ((spec, "request.json"), (driver, driver.name), (archive, "candidate.tar.gz")):
+                    self._require_success(
+                        self._scp(str(path), f"{self.destination}:{stage}/{name}"), f"upload {name}"
+                    )
+            script = (
+                f'{self._sudo_shell_prefix()}docker run --rm --init --network none --pull=never '
+                f'--gpus device={device} --cap-drop ALL --security-opt no-new-privileges '
+                '--user "$(id -u):$(id -g)" --workdir /tmp --pids-limit 512 --memory 12g '
+                '--shm-size 2g -e HOME=/tmp -e USER=evolith -e HF_HUB_OFFLINE=1 '
+                f'-v {stage}:/probe:ro --entrypoint python3 {shlex.quote(self.task.image)} '
+                '-I -B /probe/fa4_probe.py'
+            )
+            result = self._ssh(["bash", "-lc", script])
+            if result.returncode == 255:
+                raise RemoteInfraError("FA4 SSH transport failed")
+            if result.returncode:
+                raise ValueError(f"FA4 GPU driver failed: {result.stderr[-800:]}")
+            reports = [line.removeprefix("EVOLITH_FA4 ") for line in result.stdout.splitlines()
+                       if line.startswith("EVOLITH_FA4 ")]
+            if len(reports) != 1:
+                raise ValueError("expected exactly one FA4 GPU report")
+            return json.loads(reports[0])
+        finally:
+            self._ssh(["rm", "-rf", "--", stage], timeout=60)
 
     def run_probe(
         self,

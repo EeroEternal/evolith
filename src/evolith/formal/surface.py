@@ -307,6 +307,20 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         ),
     ),
     FormalSurfaceEntry(
+        rule_id="Evolith-TL-08",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(),
+        citations=("FA4-Theorem.lean:5-54",),
+        premise_or_abstraction=(
+            "Controller reconstructs fresh unmasked f16 inputs and checks all four GPU rows "
+            "from a callable in the digest-checked XEngine archive or its pinned EvoKernels wheel."
+        ),
+        capability_boundary=(
+            "Depends on a trusted host, image and probe process. Does not attest arbitrary Python "
+            "or establish which kernel ran inside a model benchmark."
+        ),
+    ),
+    FormalSurfaceEntry(
         rule_id="Evolith-Cert-01..03",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(),

@@ -72,7 +72,7 @@ The [two-device capture report](benchmarks/fa4-sm120-pinned-2026-12-18.json)
 records the same digest on both devices.
 
 In a trusted GPU probe call `capture_fa4_rows(candidate, q, k, v, scale, indices)`
-from the script outside the timed region. Pass the actual candidate callable
+from `evolith.xengine.fa4_probe` outside the timed region. Pass the actual candidate callable
 with the FlashAttention forward signature, the same single-head inputs,
 the ordinary FP32 softmax scale and the ordered query indices. The helper
 synchronizes the device, checks input preservation and returns rows including
@@ -88,3 +88,42 @@ Leaving the task field unset preserves optional checks. A digest supplied
 by a candidate cannot activate or replace a trusted pin. The digest does
 not attest execution or prevent replay of a prior output for the same
 inputs. Keep probe execution and artifact collection under trusted control.
+
+## Fresh execution before XEngine acceptance
+
+Enable `Evolith-TL-08` by passing `--fa4-execution fa4.json` to
+`xengine-evolve`, `xengine-submit` or `xengine-resume`. Use the same trusted
+configuration when resuming. For example, if the frozen worker contains
+`worker/xengine_worker/attention.py` defining `forward`, use
+
+```json
+{"entrypoint":"xengine_worker.attention:forward","keys":129}
+```
+
+Replace the example with the actual candidate function and a key count
+within the task's reduction limit. A function defined in the candidate's
+pinned wheel can use a path such as `evokernels.sm120.attention:forward`.
+The function must accept `(q, k, v, softmax_scale=..., causal=False,
+return_lse=True)` and return CUDA FP16 output and FP32 natural-log LSE.
+The probe uses the first configured CUDA device and the task image. Its
+`python3` needs PyTorch and the dependencies of the selected function.
+Use an immutable image digest when image identity matters.
+
+The final admission check runs after the primary benchmark and parity
+checks pass. It runs again on resume even when benchmark artifacts are
+cached. The coordinator chooses a new 256-bit seed, reconstructs the
+single-head FP16 inputs independently, and checks every output element and
+LSE for four queries of width 128 at softmax scale 0.125. The offline
+driver checks the frozen archive SHA-256 before import, checks the
+EvoKernels wheel pin when present, and verifies the selected module path.
+Each decision writes a separate `fa4-execution-<seed>.json` beside the
+parity report. These files are for audit and are never used to admit
+another candidate. Fixed-input replay checks remain independently configurable.
+
+The [GPU validation summary](benchmarks/fa4-xengine-2026-12-18.json)
+uses small test wrappers calling FlashAttention 4. Both worker and wheel
+paths ran on an RTX 6000D. Reusing an old response, relabeling its outputs
+with the new seed, and returning zeros all failed. The controller trusts
+the host, image and Python process. A candidate could delegate to another
+correct implementation. This check does not establish hardware attestation
+or demonstrate that a model benchmark dispatched the tested function.

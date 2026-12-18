@@ -13,69 +13,12 @@ import torch
 from flash_attn.cute import flash_attn_func
 
 
-def capture_fa4_rows(kernel, q, k, v, scale, indices):
-    """Invoke an unmasked single-head candidate and snapshot samples outside timing."""
-    if (
-        not q.is_cuda
-        or any(
-            x.device != q.device
-            or x.dtype != torch.float16
-            or x.ndim != 4
-            or x.shape[0] != 1
-            or x.shape[2:] != (1, 128)
-            or not x.shape[1]
-            for x in (q, k, v)
-        )
-        or k.shape != v.shape
-    ):
-        raise ValueError("expected matching CUDA FP16 [1, sequence, 1, 128] inputs")
-    indices = tuple(indices)
-    if not indices or any(type(i) is not int or not 0 <= i < q.shape[1] for i in indices):
-        raise ValueError("expected in-range query indices")
-    if len(set(indices)) != len(indices):
-        raise ValueError("duplicate query index")
-    scale = struct.unpack("f", struct.pack("f", scale))[0]
-    scale_log2 = struct.unpack("f", struct.pack("f", scale * math.log2(math.e)))[0]
-    before = [x.clone() for x in (q, k, v)]
-    torch.cuda.synchronize(q.device)
-    out, lse = kernel(q, k, v, softmax_scale=scale, causal=False, return_lse=True)
-    torch.cuda.synchronize(q.device)
-    if any(
-        x.device != y.device
-        or x.shape != y.shape
-        or x.dtype != y.dtype
-        or not torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
-        for x, y in zip((q, k, v), before)
-    ):
-        raise ValueError("candidate changed attention inputs")
-    if (
-        out.device != q.device
-        or lse.device != q.device
-        or out.dtype != torch.float16
-        or lse.dtype != torch.float32
-        or out.shape != q.shape
-        or lse.shape != (1, 1, q.shape[1])
-    ):
-        raise ValueError("unexpected attention output device, shape or dtype")
-    if not torch.isfinite(out).all() or not torch.isfinite(lse).all():
-        raise ValueError("nonfinite attention output")
-    query, keys, values = (x[0, :, 0] for x in before)
-    keys, values = keys.tolist(), values.tolist()
-    return [
-        dict(
-            query=query[i].tolist(),
-            keys=keys,
-            values=values,
-            scale_log2=scale_log2,
-            candidate_output=out[0, i, 0].tolist(),
-            candidate_lse=lse[0, 0, i].item(),
-        )
-        for i in indices
-    ]
+ROOT = Path(__file__).resolve().parents[1] / "src/evolith"
+capture_fa4_rows = runpy.run_path(str(ROOT / "xengine/fa4_probe.py"))["capture_fa4_rows"]
 
 
 def main():
-    source = Path(__file__).resolve().parents[1] / "src/evolith/formal/fa4.py"
+    source = ROOT / "formal/fa4.py"
     verify = runpy.run_path(str(source))["verify_fa4_row_checks"]
     if torch.cuda.device_count() != 1:
         raise RuntimeError("expose exactly one GPU")

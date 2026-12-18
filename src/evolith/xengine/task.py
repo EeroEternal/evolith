@@ -83,6 +83,13 @@ class VerificationDecision(BaseModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class Fa4ExecutionSpec(BaseModel, frozen=True, extra="forbid"):
+    entrypoint: str = Field(
+        pattern=r"^(xengine_worker|evokernels)(\.[a-zA-Z_][a-zA-Z_0-9]*)+:[a-zA-Z_][a-zA-Z_0-9]*$"
+    )
+    keys: int = Field(strict=True, ge=1, le=65536)
+
+
 class XEngineRSITask(BaseModel):
     project_root: Path
     source_repo: Path
@@ -183,6 +190,7 @@ class XEngineRSITask(BaseModel):
     hot_prescreen_script: Path | None = None
     min_hot_prescreen_speedup: float = Field(default=1.01, ge=0.0)
     allowed_output_params: tuple[str, ...] | None = None
+    fa4_execution: Fa4ExecutionSpec | None = None
     fa4_inputs_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     max_reduction_depth: int = Field(default=8192, ge=1, le=65536)
     enable_tier0_prescreen: bool = False
@@ -305,6 +313,8 @@ class XEngineRSITask(BaseModel):
 
     @model_validator(mode="after")
     def validate_tiers(self) -> XEngineRSITask:
+        if self.fa4_execution is not None and self.fa4_execution.keys > self.max_reduction_depth:
+            raise ValueError("FA4 execution exceeds max_reduction_depth")
         # Divide-and-Conquer (AV-5 × TKCC-4): enabling divide_and_conquer without an
         # explicit fanout defaults to 3 parallel phase workers; passing fanout > 1
         # automatically enables divide_and_conquer.

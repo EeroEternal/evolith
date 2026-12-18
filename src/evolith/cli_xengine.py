@@ -48,6 +48,15 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
 
             path = Path(str(values["agent_replay_contract"]))
             values["agent_replay_contract"] = ReplayContract.model_validate_json(path.read_bytes())
+        if values.get("fa4_execution") is not None:
+            from evolith.xengine.task import Fa4ExecutionSpec
+
+            try:
+                values["fa4_execution"] = Fa4ExecutionSpec.model_validate_json(
+                    Path(str(values["fa4_execution"])).read_bytes()
+                )
+            except (OSError, ValueError) as exc:
+                raise typer.BadParameter(str(exc), param_hint="--fa4-execution") from exc
         task = XEngineRSITask.model_validate(values)
         if not propose_only and not task.remote_host.strip():
             raise typer.BadParameter(
@@ -193,6 +202,10 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             help="Optional resident `xengine serve` public URL paired with --hot-reload-admin-url.",
         ),
         replay_contract: Path | None = typer.Option(None, "--replay-contract", exists=True),
+        fa4_execution: Path | None = typer.Option(
+            None, "--fa4-execution", exists=True, dir_okay=False,
+            help="Require a fresh FA4 GPU challenge using this trusted JSON entrypoint and key count.",
+        ),
     ) -> None:
         """Evaluate XEngine patches and create isolated local branches without deployment."""
         from evolith.xengine.archive import XEngineArchive
@@ -208,6 +221,7 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             propose_only=propose_only,
             extra_fields={
                 "agent_replay_contract": replay_contract,
+                "fa4_execution": fa4_execution,
                 "max_generations": generations,
                 "local_timeout_sec": local_timeout,
                 "campaign": campaign,
@@ -326,6 +340,10 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             help="Optional Google Drive folder ID to automatically archive statistical benchmark artifacts.",
         ),
         replay_contract: Path | None = typer.Option(None, "--replay-contract", exists=True),
+        fa4_execution: Path | None = typer.Option(
+            None, "--fa4-execution", exists=True, dir_okay=False,
+            help="Require a fresh FA4 GPU challenge using this trusted JSON entrypoint and key count.",
+        ),
     ) -> None:
         """Submit a unified diff directly through Evolith's full Coordinator gates, screen, and 3-round verify."""
         from evolith.xengine.archive import XEngineArchive
@@ -342,6 +360,7 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             propose_only=propose_only,
             extra_fields={
                 "agent_replay_contract": replay_contract,
+                "fa4_execution": fa4_execution,
                 "max_generations": 1,
                 "local_timeout_sec": local_timeout,
                 "campaign": campaign,
@@ -508,6 +527,10 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             help="Run fast container GPU smoke tests when resuming pre-screen candidates.",
         ),
         replay_contract: Path | None = typer.Option(None, "--replay-contract", exists=True),
+        fa4_execution: Path | None = typer.Option(
+            None, "--fa4-execution", exists=True, dir_okay=False,
+            help="Require a fresh FA4 GPU challenge using this trusted JSON entrypoint and key count.",
+        ),
     ) -> None:
         """Resume an interrupted xengine candidate from frozen source archives and round checkpoints."""
         from evolith.xengine.archive import XEngineArchive
@@ -521,7 +544,11 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             rustup_root=rustup_root,
             baseline_sha=baseline_sha,
             propose_only=False,
-            extra_fields={"agent_replay_contract": replay_contract, "enable_gpu_smoke": gpu_smoke},
+            extra_fields={
+                "agent_replay_contract": replay_contract,
+                "fa4_execution": fa4_execution,
+                "enable_gpu_smoke": gpu_smoke,
+            },
         )
         with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
             try:
