@@ -905,6 +905,19 @@ cd {shlex.quote(source_dir)}
             raise RemoteInfraError("Invalid FA4 stage")
         try:
             driver = Path(__file__).with_name("fa4_probe.py")
+            model_mount = ""
+            if request.get("model_check") is not None:
+                model_dir = self.task.model_dir
+                if not re.fullmatch(r"/[A-Za-z0-9_./-]+", model_dir) or ".." in Path(model_dir).parts:
+                    raise RemotePreflightError("Expected absolute model directory")
+                model_mount = "".join(
+                    f"--mount type=bind,src={model_dir}/{name},dst=/model/{name},readonly "
+                    for name in ("config.json", "model.safetensors")
+                )
+                self._require_success(
+                    self._scp(str(driver.with_name("fa4_model.py")), f"{self.destination}:{stage}/fa4_model.py"),
+                    "upload model driver",
+                )
             with tempfile.TemporaryDirectory() as temp:
                 spec = Path(temp) / "request.json"
                 spec.write_text(json.dumps(request), encoding="utf-8")
@@ -921,7 +934,7 @@ cd {shlex.quote(source_dir)}
                 f'--gpus device={device} --cap-drop ALL --security-opt no-new-privileges '
                 '--user "$(id -u):$(id -g)" --workdir /tmp --pids-limit 512 --memory 12g '
                 '--shm-size 2g -e HOME=/tmp -e USER=evolith -e HF_HUB_OFFLINE=1 '
-                f'-v {stage}:/probe:ro --entrypoint python3 {shlex.quote(self.task.image)} '
+                f'{model_mount}-v {stage}:/probe:ro --entrypoint python3 {shlex.quote(self.task.image)} '
                 '-I -B /probe/fa4_probe.py'
             )
             result = self._ssh(["bash", "-lc", script])

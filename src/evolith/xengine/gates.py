@@ -29,6 +29,7 @@ from evolith.core.register_wall import (
     parse_ptxas_verbose_log,
 )
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
+from evolith.formal.adam import verify_adam_checks
 from evolith.formal.fa4 import verify_fa4_row_checks
 from evolith.xengine.fa4_execution import Probe, check_fa4_execution
 from evolith.formal.ptx_safety import (
@@ -1253,6 +1254,12 @@ def _check_lachesis_contracts_in_payload(
                         "| invalid MoE router check schema | Fix: supply matching numeric arrays and group dimensions."
                     )
 
+    if "adam_checks" in payload:
+        layout = payload.get("reduction_layout_audit")
+        if not isinstance(layout, dict) or layout.get("output_dtype") != "fp32":
+            reasons.append("[Evolith-TL-11] FusedAdam requires FP32 | incompatible storage | Fix: use fp32.")
+        reasons.extend(verify_adam_checks(payload["adam_checks"]).violations)
+
     if "fa4_row_checks" in payload or fa4_inputs_sha256 is not None:
         layout = payload.get("reduction_layout_audit")
         fa4 = verify_fa4_row_checks(
@@ -2070,7 +2077,7 @@ def build_gate_contract(task: XEngineRSITask) -> tuple[dict[str, object], str]:
         ),
     }
     if task.fa4_execution is not None:
-        contract["fa4_execution"] = {**task.fa4_execution.model_dump(exclude_defaults=True), "image": task.image}
+        contract["fa4_execution"] = {**task.fa4_execution.model_dump(mode="json", exclude_defaults=True), "image": task.image}
     if task.fa4_inputs_sha256 is not None:
         contract["fa4_inputs_sha256"] = task.fa4_inputs_sha256
     if task.agent_replay_contract is not None:

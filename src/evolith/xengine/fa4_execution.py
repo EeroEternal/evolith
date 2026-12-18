@@ -10,7 +10,7 @@ import secrets
 import struct
 
 from evolith.formal.fa4 import verify_fa4_row_checks
-from evolith.xengine.fa4_probe import challenge_inputs
+from evolith.xengine.fa4_probe import challenge_inputs, output_digest
 from evolith.xengine.task import XEngineRSITask
 
 Probe = Callable[[dict[str, object]], dict[str, object]]
@@ -32,7 +32,7 @@ def check_fa4_execution(
         seed=seed,
         source_hash=source_hash,
         image=task.image,
-        **spec.model_dump(),
+        **spec.model_dump(mode="json"),
     )
     receipt = dict(
         request=request,
@@ -44,7 +44,13 @@ def check_fa4_execution(
             Path(__file__).with_name("fa4_probe.py").read_bytes()
         ).hexdigest(),
     )
+    if spec.model_check is not None:
+        request["max_logit_drift"] = task.max_cross_mode_logit_drift
+        receipt["model_driver_sha256"] = hashlib.sha256(
+            Path(__file__).with_name("fa4_model.py").read_bytes()
+        ).hexdigest()
     errors = []
+    rule = "TL-08"
     try:
         response = probe(request.copy())
         if (
@@ -87,11 +93,21 @@ def check_fa4_execution(
         )
         errors.extend(result.violations)
         receipt.update(inputs_sha256=result.inputs_sha256, peak=result.max_bound_utilization)
+        if result.passed and spec.batch_invariance:
+            rule = "TL-09"
+            expected = dict.fromkeys(("repeat", "first", "last"), output_digest(outputs))
+            if response.get("batch_digests") != expected:
+                raise ValueError("bitwise O/LSE mismatch or missing batch evidence")
+        if result.passed and spec.model_check is not None:
+            from evolith.xengine.fa4_model import validate_dispatch
+
+            rule = "TL-10"
+            validate_dispatch(response.get("model"), request)
         if result.passed:
             receipt["response"] = response
     except ValueError as exc:
         errors.append(
-            f"[Evolith-TL-08] {exc} | FA4 execution unverified | Fix: rerun the frozen candidate."
+            f"[Evolith-{rule}] {exc} | FA4 execution unverified | Fix: rerun the frozen candidate."
         )
     receipt.update(passed=not errors, violations=errors)
     with (evidence / f"fa4-execution-{seed}.json").open("x", encoding="utf-8") as stream:

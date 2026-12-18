@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 import re
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictInt, model_validator
 
 from evolith.core.patch_safety import (
     BANNED_SIMULATION_ENV_KEYS,
@@ -84,17 +84,33 @@ class VerificationDecision(BaseModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class Fa4ModelSpec(BaseModel, frozen=True, extra="forbid"):
+    """Trusted, local single-file Qwen3 checkpoint and unpadded text workload."""
+
+    weights_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    config_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    layers: int = Field(strict=True, ge=1, le=256)
+    prompt_ids: tuple[StrictInt, ...] = Field(min_length=2, max_length=512)
+    steps: int = Field(default=4, strict=True, ge=2, le=64)
+
+
 class Fa4ExecutionSpec(BaseModel, frozen=True, extra="forbid"):
     entrypoint: str = Field(
         pattern=r"^(xengine_worker|evokernels)(\.[a-zA-Z_][a-zA-Z_0-9]*)+:[a-zA-Z_][a-zA-Z_0-9]*$"
     )
     keys: int = Field(strict=True, ge=1, le=65536)
     mode: Literal["fp16", "bf16_causal"] = "fp16"
+    batch_invariance: bool = Field(default=False, strict=True)
+    model_check: Fa4ModelSpec | None = None
     query_heads: int = Field(default=1, strict=True, ge=1, le=128)
     kv_heads: int = Field(default=1, strict=True, ge=1, le=128)
 
     @model_validator(mode="after")
     def validate_heads(self) -> Fa4ExecutionSpec:
+        if self.model_check is not None and min(self.model_check.prompt_ids) < 0:
+            raise ValueError("expected nonnegative token IDs")
+        if self.model_check is not None and self.mode != "bf16_causal":
+            raise ValueError("Qwen3 dispatch requires bf16_causal")
         if self.query_heads % self.kv_heads:
             raise ValueError("query_heads must be a multiple of kv_heads")
         return self

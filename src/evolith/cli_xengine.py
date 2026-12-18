@@ -2010,7 +2010,7 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
         measurements_json: Path | None = typer.Option(
             None,
             "--measurements-json",
-            help="Optional JSON file containing `samples`, `observed_max_abs_drift`, `magnitude_sum`, `fa4_row_checks`, or `sealkv_merge_checks`.",
+            help="Optional JSON file containing `samples`, `observed_max_abs_drift`, `magnitude_sum`, `fa4_row_checks`, `adam_checks`, or `sealkv_merge_checks`.",
         ),
         output_gate_json: Path | None = typer.Option(
             None,
@@ -2050,6 +2050,7 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
         samples = None
         obs_drift = None
         mag_sum = None
+        adam_checks = None
         fa4_checks = None
         sealkv_checks = None
         if measurements_json is not None:
@@ -2067,6 +2068,10 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
                 obs_drift = m_data["observed_max_abs_drift"]
             if m_data.get("magnitude_sum") is not None:
                 mag_sum = m_data["magnitude_sum"]
+            if "adam_checks" in m_data:
+                adam_checks = m_data["adam_checks"]
+                if not isinstance(adam_checks, list):
+                    raise typer.BadParameter("`adam_checks` must be a list")
             if "fa4_row_checks" in m_data:
                 fa4_checks = m_data["fa4_row_checks"]
                 if not isinstance(fa4_checks, list):
@@ -2084,6 +2089,7 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
                 samples=samples,
                 observed_max_abs_drift=obs_drift,
                 magnitude_sum=mag_sum,
+                adam_checks=adam_checks,
                 fa4_row_checks=fa4_checks,
                 sealkv_merge_checks=sealkv_checks,
                 trusted_allowed_output_params=allowed_output_param,

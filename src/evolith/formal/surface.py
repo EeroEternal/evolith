@@ -321,6 +321,42 @@ FORMAL_SURFACE_LEDGER: tuple[FormalSurfaceEntry, ...] = (
         ),
     ),
     FormalSurfaceEntry(
+        rule_id="Evolith-TL-09",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(),
+        citations=("FA4-Invariance.lean:5-14",),
+        premise_or_abstraction=(
+            "Compare O and LSE bit patterns across repeated, paired and reordered CUDA calls."
+        ),
+        capability_boundary=(
+            "One generated workload per execution. BF16, GQA and position changes are empirical extensions."
+        ),
+    ),
+    FormalSurfaceEntry(
+        rule_id="Evolith-TL-10",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(),
+        citations=("FA4Clc-Theorem.lean:95-110",),
+        premise_or_abstraction=(
+            "Verify Qwen3 prefill and cached decode with per-layer CUDA events and greedy token parity."
+        ),
+        capability_boundary=(
+            "One offline prompt in a trusted process. No throughput or service deployment claim."
+        ),
+    ),
+    FormalSurfaceEntry(
+        rule_id="Evolith-TL-11",
+        direction=FormalDepartureDirection.STRICTER,
+        hazard_kinds=(),
+        citations=("AdamW-Output.lean:7-43", "AdamW-Output-Estimate.lean:30-70"),
+        premise_or_abstraction=(
+            "Propagate per-operation FP32 radii for AdamW and coupled L2, checking p, m and v."
+        ),
+        capability_boundary=(
+            "Sampled numerical check for the specified FMA order and host corrections only."
+        ),
+    ),
+    FormalSurfaceEntry(
         rule_id="Evolith-Cert-01..03",
         direction=FormalDepartureDirection.STRICTER,
         hazard_kinds=(),

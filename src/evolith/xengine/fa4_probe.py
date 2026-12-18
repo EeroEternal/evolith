@@ -23,6 +23,68 @@ def challenge_inputs(seed: str, keys: int, query_heads: int = 1, kv_heads: int =
     return rows[:nq], rows[nq : nq + nk], rows[nq + nk :]
 
 
+def invoke(kernel, q, k, v, scale, causal):
+    import torch
+
+    dtype = q.dtype
+    before = [x.clone() for x in (q, k, v)]
+    torch.cuda.synchronize(q.device)
+    out, lse = kernel(q, k, v, softmax_scale=scale, causal=causal, return_lse=True)
+    torch.cuda.synchronize(q.device)
+    if any(
+        x.device != y.device
+        or x.shape != y.shape
+        or x.dtype != y.dtype
+        or not torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+        for x, y in zip((q, k, v), before)
+    ):
+        raise ValueError("candidate changed attention inputs")
+    if (
+        out.device != q.device
+        or lse.device != q.device
+        or out.dtype != dtype
+        or lse.dtype != torch.float32
+        or out.shape != q.shape
+        or lse.shape != (q.shape[0], q.shape[2], q.shape[1])
+    ):
+        raise ValueError("unexpected attention output device, shape or dtype")
+    empty = max(0, q.shape[1] - k.shape[1]) if causal else 0
+    if not torch.isfinite(out).all() or not torch.isfinite(lse[:, :, empty:]).all():
+        raise ValueError("nonfinite attention output")
+    if empty and (
+        torch.count_nonzero(out[:, :empty]) or not torch.isneginf(lse[:, :, :empty]).all()
+    ):
+        raise ValueError("fully masked rows must return zero and negative infinity")
+    return out, lse
+
+
+def output_digest(pairs):
+    """Losslessly widen half/bfloat to FP32, preserving signed zeros."""
+    digest = hashlib.sha256()
+    for vector, lse in pairs:
+        digest.update(struct.pack("<129f", *vector, float(lse)))
+    return digest.hexdigest()
+
+
+def batch_checks(kernel, q, k, v, causal):
+    import torch
+
+    results = {}
+    for name, slot in (("repeat", 0), ("first", 0), ("last", 1)):
+        batch = []
+        for x in (q, k, v):
+            if name == "repeat":
+                batch.append(x.clone())
+            else:
+                parts = [x, -x.flip(1)]
+                batch.append(torch.cat(parts if slot == 0 else parts[::-1]))
+        out, lse = invoke(kernel, *batch, 0.125, causal)
+        vectors = out[slot].reshape(-1, 128).tolist()
+        logs = lse[slot].T.reshape(-1).tolist()
+        results[name] = output_digest(zip(vectors, logs, strict=True))
+    return results
+
+
 def capture_fa4_rows(kernel, q, k, v, scale, indices, *, causal=False):
     """Invoke a single-batch candidate, returning samples ordered by query and head."""
     import torch
@@ -51,34 +113,9 @@ def capture_fa4_rows(kernel, q, k, v, scale, indices, *, causal=False):
         raise ValueError("duplicate query index")
     scale = struct.unpack("f", struct.pack("f", scale))[0]
     scale_log2 = struct.unpack("f", struct.pack("f", scale * math.log2(math.e)))[0]
-    before = [x.clone() for x in (q, k, v)]
-    torch.cuda.synchronize(q.device)
-    out, lse = kernel(q, k, v, softmax_scale=scale, causal=causal, return_lse=True)
-    torch.cuda.synchronize(q.device)
-    if any(
-        x.device != y.device
-        or x.shape != y.shape
-        or x.dtype != y.dtype
-        or not torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
-        for x, y in zip((q, k, v), before)
-    ):
-        raise ValueError("candidate changed attention inputs")
-    if (
-        out.device != q.device
-        or lse.device != q.device
-        or out.dtype != dtype
-        or lse.dtype != torch.float32
-        or out.shape != q.shape
-        or lse.shape != (1, q.shape[2], q.shape[1])
-    ):
-        raise ValueError("unexpected attention output device, shape or dtype")
+    out, lse = invoke(kernel, q, k, v, scale, causal)
     empty = max(0, q.shape[1] - k.shape[1]) if causal else 0
-    if not torch.isfinite(out).all() or not torch.isfinite(lse[:, :, empty:]).all():
-        raise ValueError("nonfinite attention output")
-    if empty and (
-        torch.count_nonzero(out[:, :empty]) or not torch.isneginf(lse[:, :, :empty]).all()
-    ):
-        raise ValueError("fully masked rows must return zero and negative infinity")
+    before = (q, k, v)
     queries, keys, values = (x[0].transpose(0, 1).tolist() for x in before)
     outputs, logs = out[0].tolist(), lse[0].tolist()
     group = q.shape[2] // k.shape[2]
@@ -158,6 +195,13 @@ def main():
             torch=str(torch.__version__),
             outputs=[[row["candidate_output"], row["candidate_lse"]] for row in rows],
         )
+        if request.get("batch_invariance"):
+            result["batch_digests"] = batch_checks(kernel, q, k, v, causal)
+        if request.get("model_check"):
+            import runpy
+
+            verify_model = runpy.run_path(str(stage / "fa4_model.py"))["verify_model"]
+            result["model"] = verify_model(kernel, request, invoke)
         print("EVOLITH_FA4 " + json.dumps(result, allow_nan=False))
 
 
