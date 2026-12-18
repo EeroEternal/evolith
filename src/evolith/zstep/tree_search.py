@@ -62,6 +62,7 @@ _PTX_OR_BOUNDARY_WITNESS_TOKENS: tuple[str, ...] = (
     "[evolith-canary-02]",
     "[evolith-tl-04]",
     "[evolith-tl-05]",
+    "[evolith-tl-06]",
     "[evolith-drift-",
     "[evolith-cert-",
     "[evolith-surf-",

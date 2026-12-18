@@ -28,6 +28,7 @@ boundaries strictly explicit (`AGENTS.md`):
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import hashlib
 import json
@@ -1071,5 +1072,572 @@ def verify_factored_moe_router_contract(
         actual_expert_ids=actual_ids,
         max_sigmoid_envelope_excess=max_sig_excess,
         max_weight_error=max_w_err,
+        violations=tuple(violations),
+    )
+
+
+class SealKvMergeReport(BaseModel):
+    """Split-KV online-softmax / LSE two-stage attention merge verification receipt (`[Evolith-TL-06]`).
+
+    Models `Lachesis/Proofs/SealKV/Theorem.lean` (`narrow_merge`):
+      - Exact real reference over active splits (`w_j = l_j * base^(m_j - m*)`, `O* = sum_j w_j O_j / sum_j w_j`,
+        `0` on all-masked rows, evaluated in 80-digit `Decimal` arithmetic);
+      - Effective split depth `effective_active_splits` computed via `effective_higham_summand_count` over
+        normalized split weights `p_j = w_j / sum_t w_t`, so `-inf` masked chunks, `l_j == 0` zero-weight
+        chunks, and sub-ULP dust chunks (`m_j << m*`) cannot inflate `epsO(k)` (`PR #156` P0-2 hardening);
+      - Per-column condition-scaled magnitude `A_d = sum_j p_j |O_{j,d}|` so large values placed in
+        masked or negligible-weight splits cannot inflate `allowed_bound`;
+      - Hardware error envelope `|cand_d - exact_d| <= epsO(k_eff) * max(A_d, 2^-80) + floorO` where
+        `gamma = (1 + c_step * u_acc)^k_eff - 1`, `epsO = (1 + 2*gamma/(1 - gamma))*(1 + u_acc)^2*(1 + u_out) - 1`,
+        and `floorO = (1 + u_out) * 2^-150 + 2^-134`.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    passed: bool
+    all_masked: bool = False
+    total_splits: int = 0
+    active_unmasked_splits: int = 0
+    effective_active_splits: int = 0
+    exact_output: tuple[float, ...] = ()
+    exact_lse: float = -math.inf
+    max_abs_error: float = 0.0
+    max_allowed_bound: float = 0.0
+    max_bound_utilization: float = 0.0
+    lse_abs_error: float = 0.0
+    lse_allowed_bound: float = 0.0
+    violations: tuple[str, ...] = ()
+
+
+def _is_real_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def verify_sealkv_split_attention_merge(
+    *,
+    split_outputs: Sequence[Sequence[float]],
+    candidate_output: Sequence[float],
+    split_lses: Sequence[float] | None = None,
+    split_maxes: Sequence[float] | None = None,
+    split_sums: Sequence[float] | None = None,
+    candidate_lse: float | None = None,
+    log_base: Literal["exp2", "exp"] = "exp2",
+    output_dtype: Literal["bf16", "fp16", "fp32"] = "bf16",
+    accumulate_dtype: Literal["fp32", "fp16", "bf16"] = "fp32",
+    lse_dtype: Literal["fp32", "bf16", "fp16"] = "fp32",
+    partials_normalized: bool = True,
+    max_lse_spread: float | None = None,
+    context_label: str = "sealkv_split_merge",
+) -> SealKvMergeReport:
+    """Verify a two-stage split-KV attention reduction against Lachesis's `SealKV` numerical contract."""
+    if log_base not in {"exp2", "exp"}:
+        raise ValueError(f"Unsupported `log_base={log_base}`; expected 'exp2' or 'exp'")
+    if output_dtype not in {"bf16", "fp16", "fp32"}:
+        raise ValueError(f"Unsupported `output_dtype={output_dtype}`")
+    if accumulate_dtype not in {"fp32", "fp16", "bf16"}:
+        raise ValueError(f"Unsupported `accumulate_dtype={accumulate_dtype}`")
+    if lse_dtype not in {"fp32", "bf16", "fp16"}:
+        raise ValueError(f"Unsupported `lse_dtype={lse_dtype}`")
+    if not isinstance(partials_normalized, bool):
+        raise ValueError("`partials_normalized` must be a boolean")
+
+    has_lses = split_lses is not None
+    has_max_sum = split_maxes is not None or split_sums is not None
+    if has_lses == has_max_sum or (has_max_sum and (split_maxes is None or split_sums is None)):
+        return SealKvMergeReport(
+            passed=False,
+            violations=(
+                f"[Evolith-TL-06] `{context_label}` must supply either `split_lses` OR both "
+                "`(split_maxes, split_sums)` (not both or neither) "
+                "| ambiguous or incomplete split-KV reduction state "
+                "| Fix: provide `split_lses` (stored LSE mode) or `(split_maxes, split_sums)` (two-scalar online softmax mode).",
+            ),
+        )
+
+    if has_lses and not partials_normalized:
+        return SealKvMergeReport(
+            passed=False,
+            violations=(
+                f"[Evolith-TL-06] `{context_label}` cannot set `partials_normalized=False` with `split_lses` "
+                "| stored LSE scalars combine `m_s` and `log(l_s)` without separating `l_s` for unnormalized partials "
+                "| Fix: supply `(split_maxes, split_sums)` when `partials_normalized=False`, or normalize partials per split.",
+            ),
+        )
+
+    if (
+        isinstance(split_outputs, (str, bytes))
+        or not isinstance(split_outputs, Sequence)
+        or len(split_outputs) == 0
+    ):
+        return SealKvMergeReport(
+            passed=False,
+            violations=(
+                f"[Evolith-TL-06] `{context_label}` requires non-empty `split_outputs` (`num_splits >= 1`) "
+                "| empty split list cannot certify split-KV merge correctness "
+                "| Fix: pass >=1 split partial output vector.",
+            ),
+        )
+    if isinstance(candidate_output, (str, bytes)) or not isinstance(candidate_output, Sequence) or len(candidate_output) == 0:
+        return SealKvMergeReport(
+            passed=False,
+            violations=(
+                f"[Evolith-TL-06] `{context_label}` requires non-empty `candidate_output` (`head_dim >= 1`) "
+                "| empty candidate output vector "
+                "| Fix: pass merged `candidate_output` matching `head_dim`.",
+            ),
+        )
+
+    num_splits = len(split_outputs)
+    head_dim = len(candidate_output)
+
+    if max_lse_spread is not None:
+        if not _is_real_number(max_lse_spread) or not math.isfinite(float(max_lse_spread)) or float(max_lse_spread) < 0.0:
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` received invalid `max_lse_spread={max_lse_spread}` "
+                    "| non-finite, boolean, or negative `max_lse_spread` invalidates LSE spread premise "
+                    "| Fix: supply finite non-negative float `max_lse_spread` (e.g. `32.0`) or `None`.",
+                ),
+            )
+
+    # Validate `candidate_output` & `candidate_lse` types up front (reject bools):
+    cand_floats: list[float] = []
+    for d, raw_c in enumerate(candidate_output):
+        if not _is_real_number(raw_c):
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` `candidate_output[{d}]` is non-numeric (`{raw_c!r}`) "
+                    "| boolean or non-float values cannot satisfy numerical verification "
+                    "| Fix: supply float values in `candidate_output`.",
+                ),
+            )
+        cand_floats.append(float(raw_c))
+
+    cand_lse_f: float | None = None
+    if candidate_lse is not None:
+        if not _is_real_number(candidate_lse):
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` `candidate_lse` is non-numeric (`{candidate_lse!r}`) "
+                    "| boolean or non-float `candidate_lse` "
+                    "| Fix: pass a float `candidate_lse` or omit it.",
+                ),
+            )
+        cand_lse_f = float(candidate_lse)
+
+    # Validate per-split partial outputs (`num_splits x head_dim`, all finite floats):
+    clean_outputs: list[tuple[float, ...]] = []
+    for s_idx, row in enumerate(split_outputs):
+        if isinstance(row, (str, bytes)) or not isinstance(row, Sequence) or len(row) != head_dim:
+            row_len = len(row) if isinstance(row, Sequence) and not isinstance(row, (str, bytes)) else -1
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` `split_outputs[{s_idx}]` has length {row_len} != `head_dim` ({head_dim}) "
+                    "| inconsistent per-split head dimension "
+                    "| Fix: emit one `head_dim`-element vector per KV split.",
+                ),
+            )
+        row_f: list[float] = []
+        for d, raw_v in enumerate(row):
+            if not _is_real_number(raw_v) or not math.isfinite(float(raw_v)):
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` `split_outputs[{s_idx}][{d}]={raw_v!r}` is non-finite or non-numeric "
+                        "| `NaN`/`Inf` partial outputs violate Lachesis `SealKV.NumericInputs` finite-partial premise "
+                        "| Fix: ensure split attention partial outputs contain finite floats (0.0 for masked tiles).",
+                    ),
+                )
+            row_f.append(float(raw_v))
+        clean_outputs.append(tuple(row_f))
+
+    # Parse active `(m_s, l_s)` pairs per split:
+    active_splits: list[tuple[int, float, float]] = []
+    if split_lses is not None:
+        if isinstance(split_lses, (str, bytes)) or len(split_lses) != num_splits:
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` `len(split_lses)` != `len(split_outputs)` ({num_splits}) "
+                    "| mismatched split LSE count | Fix: supply one LSE scalar per split.",
+                ),
+            )
+        for s_idx, raw_lse in enumerate(split_lses):
+            if not _is_real_number(raw_lse):
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` `split_lses[{s_idx}]={raw_lse!r}` is non-numeric "
+                        "| invalid LSE scalar | Fix: supply finite floats or `-inf` for masked splits.",
+                    ),
+                )
+            fv = float(raw_lse)
+            if fv == -math.inf:
+                continue
+            if not math.isfinite(fv):
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` `split_lses[{s_idx}]={fv}` is invalid (`NaN` or `+Inf`) "
+                        "| only `-inf` (`0xff800000`) is a legal masked-piece marker (`SealKV.maskedWord`); `+Inf`/`NaN` corrupt online max subtraction (`+Inf - +Inf = NaN`) "
+                        "| Fix: encode masked splits as `-inf` and unmasked splits as finite floats.",
+                    ),
+                )
+            active_splits.append((s_idx, fv, 1.0))
+    else:
+        assert split_maxes is not None and split_sums is not None
+        if (
+            isinstance(split_maxes, (str, bytes))
+            or isinstance(split_sums, (str, bytes))
+            or len(split_maxes) != num_splits
+            or len(split_sums) != num_splits
+        ):
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` `split_maxes`/`split_sums` lengths must equal `num_splits` ({num_splits}) "
+                    "| mismatched split accumulator lengths | Fix: supply matching `split_maxes` and `split_sums` arrays.",
+                ),
+            )
+        for s_idx, (raw_m, raw_l) in enumerate(zip(split_maxes, split_sums, strict=True)):
+            if not (_is_real_number(raw_m) and _is_real_number(raw_l)):
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` `split_maxes[{s_idx}]`/`split_sums[{s_idx}]` is non-numeric "
+                        "| boolean or non-float split accumulator | Fix: supply float `split_maxes` and `split_sums`.",
+                    ),
+                )
+            fm = float(raw_m)
+            fl = float(raw_l)
+            if not math.isfinite(fl) or fl < 0.0:
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` `split_sums[{s_idx}]={fl}` is negative or non-finite "
+                        "| softmax partition denominators `l_s = sum(exp(...))` must be finite and `>= 0.0` "
+                        "| Fix: initialize partial sum `l_s = 0.0` and accumulate non-negative exponentials in FP32.",
+                    ),
+                )
+            if fl == 0.0:
+                if math.isnan(fm) or fm == math.inf:
+                    return SealKvMergeReport(
+                        passed=False,
+                        total_splits=num_splits,
+                        violations=(
+                            f"[Evolith-TL-06] `{context_label}` masked split {s_idx} (`l_s=0`) has invalid `split_maxes[{s_idx}]={fm}` "
+                            "| `+Inf` or `NaN` in masked `m_s` poisons global `max_s m_s` reduction "
+                            "| Fix: initialize empty/masked split max to `-inf`.",
+                        ),
+                    )
+                continue
+            if not math.isfinite(fm):
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` active split {s_idx} (`l_s={fl} > 0`) has non-finite `split_maxes[{s_idx}]={fm}` "
+                        "| positive softmax denominator with `-inf`/`+inf`/`NaN` max indicates corrupted partial reduction "
+                        "| Fix: ensure every unmasked split records a finite row max `m_s`.",
+                    ),
+                )
+            active_splits.append((s_idx, fm, fl))
+
+    # All-masked row (`SealKV/Theorem.lean` line 21: exact output is 0.0, exact LSE is -inf):
+    if not active_splits:
+        violations_masked: list[str] = []
+        max_masked_err = 0.0
+        for d, cv in enumerate(cand_floats):
+            if not math.isfinite(cv) or cv != 0.0:
+                max_masked_err = math.inf if not math.isfinite(cv) else max(max_masked_err, abs(cv))
+                violations_masked.append(
+                    f"[Evolith-TL-06] `{context_label}` all-masked row emitted `candidate_output[{d}]={cv}` (expected exact `0.0`) "
+                    "| unguarded `-inf - (-inf) = NaN` or `1.0 / 0.0 = Inf` on fully masked KV rows corrupts decode output (`SealKV/Theorem.lean:21`) "
+                    "| Fix: guard `m_global == -inf` / `l_global == 0.0` and write `0.0` (and `LSE = -inf`) on all-masked rows."
+                )
+                break
+        if cand_lse_f is not None and cand_lse_f != -math.inf:
+            violations_masked.append(
+                f"[Evolith-TL-06] `{context_label}` all-masked row emitted `candidate_lse={cand_lse_f}` (expected `-inf`) "
+                "| all-masked row log-sum-exp must remain `-inf` (`0xff800000`) "
+                "| Fix: emit `-inf` for `LSE` when zero active tokens/splits contribute."
+            )
+        return SealKvMergeReport(
+            passed=(len(violations_masked) == 0),
+            all_masked=True,
+            total_splits=num_splits,
+            active_unmasked_splits=0,
+            effective_active_splits=0,
+            exact_output=(0.0,) * head_dim,
+            exact_lse=-math.inf,
+            max_abs_error=max_masked_err,
+            max_allowed_bound=0.0,
+            max_bound_utilization=(0.0 if not violations_masked else math.inf),
+            lse_abs_error=(0.0 if cand_lse_f in {None, -math.inf} else math.inf),
+            lse_allowed_bound=0.0,
+            violations=tuple(violations_masked),
+        )
+
+    # Check optional `max_lse_spread` premise (`SealKV/Theorem.lean:67-68`):
+    m_vals = [m_s for _, m_s, _ in active_splits]
+    m_star = max(m_vals)
+    if max_lse_spread is not None:
+        eff_lses = [
+            m_s + (math.log2(l_s) if log_base == "exp2" else math.log(l_s))
+            for _, m_s, l_s in active_splits
+        ]
+        spread = max(eff_lses) - min(eff_lses)
+        if not (math.isfinite(spread) and spread <= float(max_lse_spread)):
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                active_unmasked_splits=len(active_splits),
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` active split LSE spread `{spread:.6g}` exceeds "
+                    f"`max_lse_spread={float(max_lse_spread):.6g}` "
+                    "| inputs exceed declared `NumericInputs` LSE spread domain (`SealKV/Theorem.lean:67-68`) "
+                    "| Fix: supply inputs within declared `max_lse_spread` or omit `max_lse_spread` for unbounded high-precision verification.",
+                ),
+            )
+
+    # High-precision 80-digit `Decimal` exact merge (`Emax = 999999`, immune to binary64 intermediate overflow/underflow):
+    f64_max_dec = Decimal.from_float(sys.float_info.max)
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ln2_dec = Decimal(2).ln()
+        m_star_dec = Decimal.from_float(m_star)
+
+        alpha_decs: list[Decimal] = []
+        w_decs: list[Decimal] = []
+        num_factor_decs: list[Decimal] = []
+        for _s_idx, m_s, l_s in active_splits:
+            delta_dec = Decimal.from_float(m_s) - m_star_dec
+            exponent_dec = (delta_dec * ln2_dec) if log_base == "exp2" else delta_dec
+            alpha_dec = Decimal(0) if exponent_dec < Decimal(-50000) else exponent_dec.exp()
+            l_dec = Decimal.from_float(l_s)
+            w_dec = l_dec * alpha_dec
+            alpha_decs.append(alpha_dec)
+            w_decs.append(w_dec)
+            num_factor_decs.append(w_dec if partials_normalized else alpha_dec)
+
+        denom_dec = sum(w_decs, Decimal(0))
+        if denom_dec <= Decimal(0):
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                active_unmasked_splits=len(active_splits),
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` scaled partition denominator underflowed to `<= 0` "
+                    "| degenerate split weights cannot normalize merged attention output "
+                    "| Fix: keep active `split_sums > 0` within finite IEEE range.",
+                ),
+            )
+
+        log_denom_dec = (denom_dec.ln() / ln2_dec) if log_base == "exp2" else denom_dec.ln()
+        exact_lse_dec = m_star_dec + log_denom_dec
+        if abs(exact_lse_dec) > f64_max_dec:
+            return SealKvMergeReport(
+                passed=False,
+                total_splits=num_splits,
+                active_unmasked_splits=len(active_splits),
+                violations=(
+                    f"[Evolith-TL-06] `{context_label}` exact merged LSE overflowed IEEE binary64 range "
+                    "| unbounded LSE cannot certify finite outputs | Fix: keep split LSEs within finite FP32/FP64 range.",
+                ),
+            )
+        exact_lse_f = float(exact_lse_dec)
+        min_acc_subnormal = Decimal(2) ** (
+            -149 if accumulate_dtype == "fp32" else (-24 if accumulate_dtype == "fp16" else -133)
+        )
+        norm_probs_f = [
+            float(w_dec / denom_dec) if (w_dec / denom_dec) >= min_acc_subnormal else 0.0
+            for w_dec in w_decs
+        ]
+
+        u_acc = _UNIT_ROUNDOFF[accumulate_dtype]
+        u_out = _UNIT_ROUNDOFF[output_dtype]
+        u_lse = _UNIT_ROUNDOFF[lse_dtype]
+        k_eff = effective_higham_summand_count(
+            norm_probs_f,
+            [1.0] * len(norm_probs_f),
+            unit_roundoff=u_acc,
+        )
+
+        # Lachesis `SealKV/Theorem.lean:23-26`:
+        #   `gamma = (1 + c_step * u_acc)^k_eff - 1` (`c_step = 20` for base-2 `ex2.approx`, `24` for base-e `mul(LOG2E)+ex2.approx`)
+        #   `epsO(k_eff) = (1 + 2*gamma/(1 - gamma)) * (1 + u_acc)^2 * (1 + u_out) - 1`
+        #   `floorO = (1 + u_out) * 2^-150 + 2^-134`
+        step_coeff = Decimal(20 if log_base == "exp2" else 24)
+        u_acc_dec = Decimal.from_float(u_acc)
+        u_out_dec = Decimal.from_float(u_out)
+        gamma_dec = (Decimal(1) + step_coeff * u_acc_dec) ** k_eff - Decimal(1)
+        if gamma_dec >= Decimal("0.5"):
+            eps_o_dec = Decimal(1)
+        else:
+            eps_o_dec = (
+                (Decimal(1) + (Decimal(2) * gamma_dec) / (Decimal(1) - gamma_dec))
+                * ((Decimal(1) + u_acc_dec) ** 2)
+                * (Decimal(1) + u_out_dec)
+                - Decimal(1)
+            )
+        min_mag_dec = Decimal(2) ** (-80)
+        floor_o_dec = (Decimal(1) + u_out_dec) * (Decimal(2) ** (-150)) + (Decimal(2) ** (-134))
+
+        exact_out_floats: list[float] = []
+        violations: list[str] = []
+        max_abs_err = 0.0
+        max_allowed = 0.0
+        max_util = 0.0
+        bad_cols = 0
+
+        for d in range(head_dim):
+            num_d = Decimal(0)
+            mag_num_d = Decimal(0)
+            for idx_a, (s_idx, _m_s, _l_s) in enumerate(active_splits):
+                term_d = num_factor_decs[idx_a] * Decimal.from_float(clean_outputs[s_idx][d])
+                num_d += term_d
+                mag_num_d += abs(term_d)
+
+            exact_d_dec = num_d / denom_dec
+            cond_mag_d_dec = mag_num_d / denom_dec
+            if abs(exact_d_dec) > f64_max_dec or cond_mag_d_dec > f64_max_dec:
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    active_unmasked_splits=len(active_splits),
+                    effective_active_splits=k_eff,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` column {d} reference output or condition magnitude overflowed binary64 "
+                        "| infinite magnitude envelope cannot authorize outputs (`PR #154` P0-2) "
+                        "| Fix: keep partial output magnitudes within bounded contract range.",
+                    ),
+                )
+
+            exact_d_f = float(exact_d_dec)
+            exact_out_floats.append(exact_d_f)
+            scaled_mag_dec = cond_mag_d_dec if cond_mag_d_dec >= min_mag_dec else min_mag_dec
+            allowed_d_dec = eps_o_dec * scaled_mag_dec + floor_o_dec
+            if allowed_d_dec > f64_max_dec:
+                return SealKvMergeReport(
+                    passed=False,
+                    total_splits=num_splits,
+                    active_unmasked_splits=len(active_splits),
+                    effective_active_splits=k_eff,
+                    violations=(
+                        f"[Evolith-TL-06] `{context_label}` column {d} allowed error bound overflowed binary64 "
+                        "| non-finite bound fails closed | Fix: bound split output magnitudes.",
+                    ),
+                )
+            allowed_d_f = float(allowed_d_dec)
+            max_allowed = max(max_allowed, allowed_d_f)
+
+            cand_d = cand_floats[d]
+            if not math.isfinite(cand_d):
+                max_abs_err = math.inf
+                max_util = math.inf
+                bad_cols += 1
+                if len(violations) < 3:
+                    violations.append(
+                        f"[Evolith-TL-06] `{context_label}` emitted non-finite `candidate_output[{d}]={cand_d}` "
+                        f"(exact={exact_d_f:.6g}) "
+                        "| unshifted `exp(m_s)` overflow or unguarded zero-denominator produced `NaN`/`Inf` "
+                        "| Fix: subtract global `m* = max_s m_s` before `ex2.approx` and accumulate denominator in FP32."
+                    )
+                continue
+
+            err_d_dec = abs(Decimal.from_float(cand_d) - exact_d_dec)
+            err_d_f = float(err_d_dec) if err_d_dec <= f64_max_dec else math.inf
+            util_d_f = (
+                float(err_d_dec / allowed_d_dec)
+                if (allowed_d_dec > 0 and err_d_dec <= f64_max_dec)
+                else (0.0 if err_d_dec == 0 else math.inf)
+            )
+            max_abs_err = max(max_abs_err, err_d_f)
+            max_util = max(max_util, util_d_f)
+
+            if not (math.isfinite(err_d_f) and err_d_dec <= allowed_d_dec):
+                bad_cols += 1
+                if len(violations) < 3:
+                    violations.append(
+                        f"[Evolith-TL-06] `{context_label}` column {d} error `|cand - exact| = {err_d_f:.6g}` "
+                        f"exceeded Lachesis `SealKV` bound `{allowed_d_f:.6g}` "
+                        f"(utilization={util_d_f:.2f}x, cand={cand_d:.6g}, exact={exact_d_f:.6g}, "
+                        f"A={float(cond_mag_d_dec):.6g}, k_eff={k_eff}, out={output_dtype}, acc={accumulate_dtype}) "
+                        "| split-KV online softmax merge drifted outside legal `ex2.approx` + FP32 rescaling + output rounding envelope "
+                        "| Fix: rescale partial accumulators by `ex2.approx.f32(m_old - m_new)` in FP32 before final `rcp.rn.f32` and `{output_dtype}` cast."
+                    )
+
+        lse_err_f = 0.0
+        lse_bound_f = 0.0
+        if cand_lse_f is not None:
+            u_lse_dec = Decimal.from_float(u_lse)
+            gamma_clamped = gamma_dec if gamma_dec < Decimal("0.5") else Decimal("0.5")
+            rel_l_dec = gamma_clamped / (Decimal(1) - gamma_clamped)
+            log_drift_dec = (rel_l_dec / ln2_dec) if log_base == "exp2" else rel_l_dec
+            abs_log_denom = abs(log_denom_dec)
+            lg2_scale_dec = abs_log_denom if abs_log_denom >= Decimal(1) else Decimal(1)
+            lse_tol_dec = (
+                log_drift_dec
+                + Decimal(4) * u_acc_dec * lg2_scale_dec
+                + u_acc_dec * (abs(m_star_dec) + abs_log_denom)
+                + u_lse_dec * abs(exact_lse_dec)
+                + (Decimal(2) ** (-125))
+            )
+            lse_bound_f = float(lse_tol_dec)
+            if not math.isfinite(cand_lse_f):
+                lse_err_f = math.inf
+                max_util = math.inf
+                violations.append(
+                    f"[Evolith-TL-06] `{context_label}` emitted non-finite `candidate_lse={cand_lse_f}` "
+                    f"(exact_lse={exact_lse_f:.6g}) "
+                    "| non-finite merged log-sum-exp breaks attention backward/cascade-merge composition "
+                    "| Fix: compute `LSE = m* + lg2.approx.f32(l_sum)` in FP32."
+                )
+            else:
+                lse_err_dec = abs(Decimal.from_float(cand_lse_f) - exact_lse_dec)
+                lse_err_f = float(lse_err_dec) if lse_err_dec <= f64_max_dec else math.inf
+                lse_util = (
+                    float(lse_err_dec / lse_tol_dec)
+                    if (lse_tol_dec > 0 and lse_err_dec <= f64_max_dec)
+                    else math.inf
+                )
+                max_util = max(max_util, lse_util)
+                if not (math.isfinite(lse_err_f) and lse_err_dec <= lse_tol_dec):
+                    violations.append(
+                        f"[Evolith-TL-06] `{context_label}` merged `candidate_lse` error `{lse_err_f:.6g}` "
+                        f"exceeded `lg2.approx` bound `{lse_bound_f:.6g}` "
+                        f"(cand_lse={cand_lse_f:.6g}, exact_lse={exact_lse_f:.6g}, k_eff={k_eff}) "
+                        "| merged log-sum-exp drifted outside legal `m* + log(sum_s l_s * exp(m_s - m*))` envelope "
+                        "| Fix: compute `LSE = m* + lg2.approx.f32(sum_s l_s * ex2.approx.f32(m_s - m*))` in FP32."
+                    )
+
+    return SealKvMergeReport(
+        passed=(bad_cols == 0 and len(violations) == 0),
+        all_masked=False,
+        total_splits=num_splits,
+        active_unmasked_splits=len(active_splits),
+        effective_active_splits=k_eff,
+        exact_output=tuple(exact_out_floats),
+        exact_lse=exact_lse_f,
+        max_abs_error=max_abs_err,
+        max_allowed_bound=max_allowed,
+        max_bound_utilization=max_util,
+        lse_abs_error=lse_err_f,
+        lse_allowed_bound=lse_bound_f,
         violations=tuple(violations),
     )

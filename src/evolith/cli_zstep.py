@@ -1921,6 +1921,142 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         if not overall_ok:
             raise typer.Exit(code=1)
 
+    @app.command("zstep-build-kernel-audit")
+    def zstep_build_kernel_audit_cmd(
+        incumbent_source: Path = typer.Option(
+            ...,
+            "--incumbent-source",
+            help="Path to the frozen incumbent `@triton.jit` Python source file.",
+        ),
+        candidate_source: Path = typer.Option(
+            ...,
+            "--candidate-source",
+            help="Path to the candidate `@triton.jit` Python source file.",
+        ),
+        ptx_path: Path | None = typer.Option(
+            None,
+            "--ptx-path",
+            help="Compiled `.ptx` file or Triton cache directory containing compiled `.ptx` specializations.",
+        ),
+        kernel_name: str | None = typer.Option(
+            None,
+            "--kernel-name",
+            help="Explicit `@triton.jit` entrypoint function name (required when module defines >1 root kernel).",
+        ),
+        trusted_output_arg: list[str] | None = typer.Option(
+            None,
+            "--trusted-output-arg",
+            help="Repeatable writable pointer argument name bound strictly to the frozen incumbent ABI signature.",
+        ),
+        allowed_output_param: list[str] | None = typer.Option(
+            None,
+            "--allowed-output-param",
+            help="Repeatable canonical PTX `.param` (or `param+offset`) write-confinement grant ([Evolith-PTX-13]).",
+        ),
+        output_dtype: str = typer.Option(
+            "bf16",
+            "--output-dtype",
+            help="Target kernel output storage dtype (`bf16`, `fp16`, `fp32`, etc.).",
+        ),
+        max_reduction_depth: int = typer.Option(
+            8192,
+            "--max-reduction-depth",
+            help="Trusted upper bound on reduction summand/split count.",
+        ),
+        measurements_json: Path | None = typer.Option(
+            None,
+            "--measurements-json",
+            help="Optional JSON file containing `samples`, `observed_max_abs_drift`, `magnitude_sum`, or `sealkv_merge_checks`.",
+        ),
+        output_gate_json: Path | None = typer.Option(
+            None,
+            "--output-gate-json",
+            help="Optional fresh output file path to write the sealed `gate_payload` JSON for hot-prescreen / parity.",
+        ),
+        allow_missing_ptx: bool = typer.Option(
+            False,
+            "--allow-missing-ptx",
+            help="Allow AST-only extraction when no compiled `.ptx` exists yet (still fails closed if inline asm is used).",
+        ),
+        fail_closed_unmodeled: bool = typer.Option(
+            False,
+            "--fail-closed-unmodeled",
+            help="Refuse unmodeled PTX opcodes/directives by name ([Evolith-PTX-09]).",
+        ),
+        require_explicit_fp_rounding: bool = typer.Option(
+            False,
+            "--require-explicit-fp-rounding",
+            help="Require explicit FP rounding modifiers and reject constant-folded `.approx` / FP atomics ([Evolith-PTX-10/12]).",
+        ),
+    ) -> None:
+        """Auto-extract Triton reduction layout, cross-validate compiled PTX, and emit a sealed gate payload."""
+        import json
+
+        from evolith.formal.triton_audit import build_triton_evolution_audit_bundle
+
+        if not incumbent_source.is_file():
+            raise typer.BadParameter(f"Incumbent source file not found: {incumbent_source}")
+        if not candidate_source.is_file():
+            raise typer.BadParameter(f"Candidate source file not found: {candidate_source}")
+        if output_gate_json is not None and output_gate_json.exists():
+            raise typer.BadParameter(
+                f"Refusing to overwrite existing gate payload file: {output_gate_json}"
+            )
+
+        samples = None
+        obs_drift = None
+        mag_sum = None
+        sealkv_checks = None
+        if measurements_json is not None:
+            if not measurements_json.is_file():
+                raise typer.BadParameter(f"Measurements JSON file not found: {measurements_json}")
+            try:
+                m_data = json.loads(measurements_json.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise typer.BadParameter(f"Malformed JSON in `--measurements-json`: {exc}") from exc
+            if not isinstance(m_data, dict):
+                raise typer.BadParameter("`--measurements-json` must contain a JSON object")
+            if m_data.get("samples") is not None:
+                samples = m_data["samples"]
+            if m_data.get("observed_max_abs_drift") is not None:
+                obs_drift = m_data["observed_max_abs_drift"]
+            if m_data.get("magnitude_sum") is not None:
+                mag_sum = m_data["magnitude_sum"]
+            if m_data.get("sealkv_merge_checks") is not None:
+                sealkv_checks = m_data["sealkv_merge_checks"]
+
+        try:
+            bundle = build_triton_evolution_audit_bundle(
+                incumbent_triton_source=incumbent_source.read_text(encoding="utf-8"),
+                candidate_triton_source=candidate_source.read_text(encoding="utf-8"),
+                compiled_ptx_path=ptx_path,
+                kernel_name=kernel_name,
+                output_dtype=output_dtype,
+                samples=samples,
+                observed_max_abs_drift=obs_drift,
+                magnitude_sum=mag_sum,
+                sealkv_merge_checks=sealkv_checks,
+                trusted_allowed_output_params=allowed_output_param,
+                trusted_output_arg_names=trusted_output_arg,
+                require_compiled_ptx=(not allow_missing_ptx),
+                fail_closed_unmodeled=fail_closed_unmodeled,
+                require_explicit_fp_rounding=require_explicit_fp_rounding,
+                max_reduction_depth=max_reduction_depth,
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+        console.print_json(bundle.model_dump_json())
+        if not bundle.passed:
+            raise typer.Exit(code=1)
+
+        if output_gate_json is not None:
+            output_gate_json.parent.mkdir(parents=True, exist_ok=True)
+            output_gate_json.write_text(
+                json.dumps(bundle.gate_payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
     @app.command("zstep-sync-engines")
     def zstep_sync_engines_cmd(
         mode: str = typer.Option(
