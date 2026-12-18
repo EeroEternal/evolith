@@ -2,7 +2,7 @@
 
 EvoKernels 0.2.1 hosts the SM120 operator sources from XEngine
 `d25cfd58ebf1122b942fe3ec723d7cb0c1bf741c`. The wheel-enabled XEngine
-revision is `455a710e7416ecedfbda634c6a268584efe4b2af`. SM120 workers
+revision is `c8986c3d3b8a343c614e4dc2797624263cf97c19`. SM120 workers
 import `evokernels.sm120` from the offline wheel. The worker distribution
 excludes the local SM120 sources, which remain available for static checks
 and isolated source evolution.
@@ -34,7 +34,7 @@ use
 
 ```sh
 EVOLITH_EVOKERNELS_REPO="$(realpath ../EvoKernels)" \
-  evolith xengine-evolve --source ../XEngine --baseline-sha 455a710e7416ecedfbda634c6a268584efe4b2af \
+  evolith xengine-evolve --source ../XEngine --baseline-sha c8986c3d3b8a343c614e4dc2797624263cf97c19 \
   --campaign auto --generations 1 --propose-only
 ```
 
@@ -53,7 +53,7 @@ SM120 sources. Include all dependent edits. From Evolith, run
 
 ```sh
 git -C ../EvoKernels-trial diff --full-index HEAD > trial.patch
-evolith xengine-submit --source ../XEngine --baseline-sha 455a710e7416ecedfbda634c6a268584efe4b2af \
+evolith xengine-submit --source ../XEngine --baseline-sha c8986c3d3b8a343c614e4dc2797624263cf97c19 \
   --patch trial.patch --hypothesis "$HYPOTHESIS" --propose-only
 ```
 
