@@ -30,3 +30,27 @@ This optional check covers only supplied rows. Collect complete keys and
 values from the same run as the outputs. The checker cannot detect omitted
 samples or establish launch safety. Causal masks, BF16 kernels and
 split-KV merges have different contracts.
+
+## RTX 6000D validation
+
+Run the following in an offline container with one idle GPU and the repository
+mounted read-only at `/workspace`. The SGLang v0.5.23 image uses its own
+Python environment.
+
+```sh
+/opt/sglang/bin/python /workspace/scripts/check_fa4_gpu.py --seed 731
+```
+
+The [SM120 measurements](benchmarks/fa4-sm120-2026-12-18.json) use
+`flash_attn.cute.flash_attn_func` with unmasked FP16 inputs, 131 query rows,
+one head, width 128 and softmax scale 0.125. Each case checks finiteness of
+all outputs, compares input bytes before and after execution, then validates
+rows 0, 63, 128 and 130 against the decimal reference. The two negative
+controls replace one observed LSE with 99 and one final output element with
+2 after GPU execution. Peak utilization is the largest observed absolute
+error divided by its bound across sampled output elements and LSE values.
+A value above 1 fails.
+
+The SM120 implementation differs from the edited SM103a PTX in Lachesis.
+The measurements cover numerical agreement on generated inputs only.
+They establish neither hardware safety nor model-level performance.

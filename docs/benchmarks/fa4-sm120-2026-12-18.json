@@ -1,0 +1,343 @@
+{
+  "image": "sglang:v0.5.23",
+  "driver": "595.99.02",
+  "kernel": "FlashAttentionForwardSm120",
+  "runs": [
+    {
+      "device": "p1-0",
+      "gpu": "NVIDIA RTX 6000D",
+      "capability": [
+        12,
+        0
+      ],
+      "torch": "2.14.1+cu130",
+      "cuda": "13.0",
+      "flash_attn_4": "4.0.0b37",
+      "verifier_sha256": "ef7108ec75a879483e7530d75a11dceb9c8e0a7ccddd6f0059ddffa3c6a3fc76",
+      "seed": 73,
+      "scale_log2": 0.1803368777036667,
+      "cases": [
+        {
+          "keys": 1,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.00043950772496212614,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 127,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.08391569054242805,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 128,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.08067251858348948,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.0765519861064625,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 255,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.04828183301512505,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 256,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.050405372232290406,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 257,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.055364621745099374,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 1024,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.030907669040965778,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 8192,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.007513353977487189,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 128,
+          "kind": "cancel",
+          "rows": 4,
+          "peak": 0.00010654601834042802,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "subnormal",
+          "rows": 4,
+          "peak": 0.0011388811869888083,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "constant",
+          "rows": 4,
+          "peak": 0.003683849220232604,
+          "violations": [],
+          "rejected": 2
+        }
+      ]
+    },
+    {
+      "device": "p2-0",
+      "gpu": "NVIDIA RTX 6000D",
+      "capability": [
+        12,
+        0
+      ],
+      "torch": "2.14.1+cu130",
+      "cuda": "13.0",
+      "flash_attn_4": "4.0.0b37",
+      "verifier_sha256": "ef7108ec75a879483e7530d75a11dceb9c8e0a7ccddd6f0059ddffa3c6a3fc76",
+      "seed": 731,
+      "scale_log2": 0.1803368777036667,
+      "cases": [
+        {
+          "keys": 1,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.0007655564220466908,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 127,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.06334346113347947,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 128,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.06600971832516454,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.0817182204944036,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 255,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.052158977944695,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 256,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.04885624748096946,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 257,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.042322389293302946,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 1024,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.027210030599557598,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 8192,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.006334183010544093,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 128,
+          "kind": "cancel",
+          "rows": 4,
+          "peak": 0.00010654601834042802,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "subnormal",
+          "rows": 4,
+          "peak": 0.0011388811869888083,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "constant",
+          "rows": 4,
+          "peak": 0.003683849220232604,
+          "violations": [],
+          "rejected": 2
+        }
+      ]
+    },
+    {
+      "device": "p3-3",
+      "gpu": "NVIDIA RTX 6000D",
+      "capability": [
+        12,
+        0
+      ],
+      "torch": "2.14.1+cu130",
+      "cuda": "13.0",
+      "flash_attn_4": "4.0.0b37",
+      "verifier_sha256": "ef7108ec75a879483e7530d75a11dceb9c8e0a7ccddd6f0059ddffa3c6a3fc76",
+      "seed": 31,
+      "scale_log2": 0.1803368777036667,
+      "cases": [
+        {
+          "keys": 1,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.0009327118582917992,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 127,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.08033690220409782,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 128,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.08481588215060651,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.10233601131864059,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 255,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.07646652722134434,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 256,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.05916294098248391,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 257,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.04991016138413504,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 1024,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.040149342945660006,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 8192,
+          "kind": "uniform",
+          "rows": 4,
+          "peak": 0.0063930430880864905,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 128,
+          "kind": "cancel",
+          "rows": 4,
+          "peak": 0.00010654601834042802,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "subnormal",
+          "rows": 4,
+          "peak": 0.0011388811869888083,
+          "violations": [],
+          "rejected": 2
+        },
+        {
+          "keys": 129,
+          "kind": "constant",
+          "rows": 4,
+          "peak": 0.003683849220232604,
+          "violations": [],
+          "rejected": 2
+        }
+      ]
+    }
+  ]
+}
