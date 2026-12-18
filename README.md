@@ -232,6 +232,48 @@ medians, `max_tier_cv <= 0.10`, `prime_squares_table` `128/128` greedy parity at
 See [zstep session lessons](docs/zstep-session-lessons.md) for failure modes and
 postmortems.
 
+### Single-GPU SM120 Qwen4-35B-A3B megakernel evolution
+
+`qwen4-megakernel-evolve` adds an offline-container (`--network=none`) single-GPU
+`SM120` (`RTX 6000D` / `RTX 5090`) policy evolution loop for `Qwen4-35B-A3B`
+(`modelopt_fp4` NVFP4, read-only checkpoint mount) with compositional
+task-permission checking (`evolith.lab.megaverify`):
+
+```bash
+uv run evolith qwen4-megakernel-evolve \
+  --remote user@sm120-server --gpu 0 \
+  --model-dir /mnt/share_hdd_01/Qwen4-35B-A3B \
+  --cycles 2 --evaluations 28 --model-evaluations 4 \
+  --model-pairs 5 --time-budget 3600 --output results
+```
+
+Each cycle profiles pure-decode operator-family shares (`(N-tok - 1-tok)` CUDA
+Graph differential trace) on the current approved incumbent, records unsupported
+bottlenecks (`lm_head_sampling`, `qsa_sparse_attn_indexer`,
+`gdn_recurrence_conv`, `ple_ngram_lookup`, `other_runtime_ops`) as explicit
+`capability_gaps`, verifies persistent megakernel decompositions via fractional
+`give`/`take` permission transfers and monotonic grid-barrier / asymmetric
+`SPLIT_JOIN` contracts before GPU execution, requires fresh-seed (`seed=73`)
+DRAM-cold CUDA-Graph component confirmation, and gates promotion on five
+alternating AB/BA 64-token CUDA-Graph pairs on frozen quantized weights with
+hardware dispatch counters. Multi-generation runs resume from an archived
+winner via `--initial-policy-path` and `--parent-run`.
+
+The [December 17–18 SM120 megakernel lineage](docs/qwen4-sm120-megakernel-2026-12-17.md)
+on one RTX 6000D first promoted Generation-1 (`20261217T121228Z-40e935e89d69`:
+`sm120_megamoe_persistent` + `sm120_hc_fused_persistent`) from `139.32` to
+`173.86 tok/s` (`1.249×`, 99% LB `1.244`), and then promoted Generation-2
+(`20261218T003711Z-7fb1be400f43`, parent `20261217T121228Z-40e935e89d69`:
+152-CTA asymmetric `sm120_megamoe_asymmetric` + 2-barrier
+`sm120_hc_2bar_persistent` + fused `sm120_gated_outproj_v2`) against the
+Generation-1 incumbent (`172.67` $\rightarrow$ `177.94 tok/s`, peak
+`178.14 tok/s`, `1.0306×` vs Gen-1, 99% LB `1.0302`, `64/64` greedy tokens
+identical across all five pairs; cumulative `~1.287×` over stock SGLang), while
+catching and archiving an earlier shared-memory WAR race
+(`20261217T154307Z-b39fecf97e76`) and rejecting `gdn_wide_inproj` /
+`qsa_index_proj` candidates whose fresh-seed 99% lower bounds fell at or below
+`1.0300`.
+
 ### Individual experimental stages
 
 For manual diagnosis or reproduction of one measured stage:
