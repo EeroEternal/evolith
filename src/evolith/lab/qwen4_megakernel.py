@@ -679,7 +679,7 @@ class Qwen4MegakernelEvolution:
         if not self.worker_path.is_file():
             raise FileNotFoundError(f"Missing worker script: {self.worker_path}")
         remote_dir = f"{self.config.remote_root.as_posix()}/{self.run_id}"
-        remote_cache = f"{self.config.remote_root.as_posix()}/jit_cache"
+        remote_cache = f"{self.config.remote_root.as_posix()}/jit_cache_gpu{self.config.gpu}"
         self._remote(
             f"mkdir -p {shlex.quote(remote_dir)} {shlex.quote(remote_cache)} {shlex.quote(remote_cache + '/root_cache')}",
             self.directory / "prepare" / "mkdir",
@@ -734,6 +734,17 @@ class Qwen4MegakernelEvolution:
         )
         out = self._remote(script, self.directory / f"cycle-{cycle:02d}" / "observe", 1500)
         obs = self._extract_json(out)
+        obs_ok, obs_reasons = verify_policy_dispatch_counters(
+            policy,
+            obs.get("dispatch_counters"),
+            label=f"cycle[{cycle}].observe",
+            expected_arm=0,
+            min_decode_steps=max(1, self.config.observe_tokens - 1),
+        )
+        if not obs_ok:
+            raise RuntimeError(
+                f"Observation dispatch verification failed: {'; '.join(obs_reasons)}"
+            )
         write_json(self.directory / f"cycle-{cycle:02d}" / "observation.json", obs)
         return obs
 
