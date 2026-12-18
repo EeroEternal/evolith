@@ -5,18 +5,20 @@
 Run `20261217T121228Z-40e935e89d69` executed two observation-driven evolution
 cycles on a single idle **NVIDIA RTX 6000D** (`SM120` Blackwell GB202, 156 SMs,
 84 GB GDDR7, `p3` GPU 0) inside the offline container
-`harbor.cloud.com/sglang/sglang:v0.5.23` (`--network=none`) with the 33-shard
-`Qwen4-35B-A3B` checkpoint mounted read-only (`:ro`) under SGLang's online
-`modelopt_fp4` (NVFP4) quantization (25.38 GB model weight VRAM footprint,
-compatible with both 84 GB RTX 6000D and 32 GB RTX 5090).
+`harbor.cloud.com/sglang/sglang:v0.5.23` (`--network=none --ipc=private --shm-size=16g`)
+with the 33-shard `Qwen4-35B-A3B` checkpoint mounted read-only (`:ro`) under
+SGLang's online `modelopt_fp4` (NVFP4) quantization (25.38 GB model weight VRAM
+footprint, compatible with both 84 GB RTX 6000D and 32 GB RTX 5090).
 
 Every persistent megakernel candidate was gated first by the compositional
 task-permission checker (`evolith.lab.megaverify`), then by DRAM-cold CUDA-Graph
-paired microbenchmarks (`seed=31` search + mandatory `seed=73` confirmation),
-and finally by five alternating AB/BA full-model 64-token CUDA-Graph decode
-pairs on frozen quantized weights under the unchanged `decide()` gate (`99%`
-one-sided bootstrap lower bound `> 1.03`, `CV <= 0.10`, exact 64-token greedy
-agreement, and non-zero hardware dispatch counters):
+paired microbenchmarks (`seed=31` search + mandatory `seed=73` confirmation with
+magnitude-sensitive relative-L2, max-abs, norm-ratio, and cosine checks against
+both the incumbent and an independent FP64 reference), and finally by five
+alternating AB/BA full-model 64-token CUDA-Graph decode pairs on frozen
+quantized weights under the unchanged `decide()` gate (`99%` one-sided bootstrap
+lower bound `> 1.03`, `CV <= 0.10`, exact 64-token greedy agreement, and
+per-pair incumbent + candidate hardware dispatch counter verification):
 
 - **Promoted policy (`approved-qwen4-megakernel-policy.json`):**
   `{"version": 1, "moe_backend": "sm120_megamoe_persistent", "hc_backend": "sm120_hc_fused_persistent", "wide_gemv_backend": "stock_cublas"}`

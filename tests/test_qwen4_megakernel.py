@@ -1,21 +1,33 @@
 import json
+import os
+import stat
 from pathlib import Path
 
+import numpy as np
 import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from evolith.cli import app
-from evolith.lab.measurement import decide
 from evolith.lab.megaverify import VerificationReport
 from evolith.lab.qwen4_megakernel import (
     Qwen4MegakernelConfig,
     Qwen4MegakernelEvolution,
     Qwen4MegakernelPolicy,
     compose_qwen4_proposals,
+    evaluate_full_model_abba,
+    evaluate_micro_correctness,
+    evaluate_micro_result,
     ordered_qwen4_targets,
     qwen4_family_candidates,
     verify_policy_megakernels,
+)
+from evolith.lab.qwen4_megakernel_worker import (
+    IsolatedWorkerIPC,
+    compute_micro_accuracy_metrics,
+    init_control_shm,
+    read_control_counters,
+    write_control_arm,
 )
 from evolith.lab.store import RunStore
 
@@ -209,15 +221,23 @@ class FakeQwen4Evolution(Qwen4MegakernelEvolution):
 
         inc_us = [inc_v] * self.config.rounds
         cnd_us = [cnd_v] * self.config.rounds
-        timing = decide(inc_us, cnd_us, min_gain=0.03, max_cv=0.10, seed=seed)
-        return {
+        raw = {
             "family": family,
             "seed": seed,
             "correct": True,
+            "immutable_preserved": True,
+            "finite": True,
+            "max_abs_vs_incumbent": 0.0,
+            "rel_l2_vs_incumbent": 0.0,
+            "cos_vs_incumbent": 1.0,
+            "max_abs_vs_fp64": 0.01 if family == "moe_sublayer" else 0.001,
+            "rel_l2_vs_fp64": 0.05 if family == "moe_sublayer" else 0.001,
+            "norm_ratio_vs_fp64": 1.0,
+            "cos_vs_fp64": 0.994 if family == "moe_sublayer" else 0.99999,
             "incumbent_us": inc_us,
             "candidate_us": cnd_us,
-            "timing": timing.model_dump(),
         }
+        return evaluate_micro_result(raw, family, seed=seed)
 
     def verify_full_model(
         self,
@@ -249,7 +269,6 @@ class FakeQwen4Evolution(Qwen4MegakernelEvolution):
         cnd_val = _policy_decode_us(candidate) if self.model_faster else inc_val * 0.99
         inc_us = [inc_val] * self.config.model_pairs
         cnd_us = [cnd_val] * self.config.model_pairs
-        timing = decide(inc_us, cnd_us, min_gain=0.03, max_cv=0.10, seed=0)
 
         changed_fams = sum(
             [
@@ -264,52 +283,44 @@ class FakeQwen4Evolution(Qwen4MegakernelEvolution):
         inc_toks = [42] * self.config.decode_tokens
         cnd_toks = inc_toks if tok_ok else ([42] * 63 + [99])
 
-        cnt = 2520 if self.dispatch_nonzero else 0
-        counts = {
-            "megamoe": cnt if candidate.moe_backend != "stock_cutlass" else 0,
-            "hc_fused": cnt if candidate.hc_backend != "stock_3kernel" else 0,
-            "wide_gemv": cnt if candidate.wide_gemv_backend != "stock_cublas" else 0,
-            "gated_outproj": cnt if candidate.gated_outproj_backend != "stock_separate" else 0,
-            "qsa_index": cnt if candidate.qsa_index_backend != "stock_cublas" else 0,
-        }
-        dispatched = True
-        if candidate.moe_backend != "stock_cutlass":
-            dispatched = dispatched and counts["megamoe"] > 0
-        if candidate.hc_backend != "stock_3kernel":
-            dispatched = dispatched and counts["hc_fused"] > 0
-        if candidate.wide_gemv_backend != "stock_cublas":
-            dispatched = dispatched and counts["wide_gemv"] > 0
-        if candidate.gated_outproj_backend != "stock_separate":
-            dispatched = dispatched and counts["gated_outproj"] > 0
-        if candidate.qsa_index_backend != "stock_cublas":
-            dispatched = dispatched and counts["qsa_index"] > 0
+        def _counters_for(pol: Qwen4MegakernelPolicy, arm: int, *, active: bool = True) -> dict:
+            cnt = 2520 if active else 0
+            return {
+                "arm": arm,
+                "megamoe": cnt if pol.moe_backend != "stock_cutlass" else 0,
+                "hc_fused": cnt if pol.hc_backend != "stock_3kernel" else 0,
+                "wide_gemv": cnt if pol.wide_gemv_backend != "stock_cublas" else 0,
+                "gated_outproj": cnt if pol.gated_outproj_backend != "stock_separate" else 0,
+                "qsa_index": cnt if pol.qsa_index_backend != "stock_cublas" else 0,
+            }
 
-        reasons = list(timing.reasons)
-        if not tok_ok:
-            reasons.append("Generated 64-token greedy outputs differed from incumbent.")
-        if not dispatched:
-            reasons.append("Candidate megakernel dispatch counter was zero.")
-
-        return {
+        inc_counts = _counters_for(incumbent, 0, active=True)
+        cnd_counts = _counters_for(candidate, 1, active=self.dispatch_nonzero)
+        raw = {
             "incumbent_decode_us": inc_us,
             "candidate_decode_us": cnd_us,
             "incumbent_median_tok_s": round(63.0 / (inc_val * 1e-6), 2),
             "candidate_median_tok_s": round(63.0 / (cnd_val * 1e-6), 2),
-            "candidate_dispatch_counts": counts,
-            "timing": timing.model_dump(),
+            "candidate_dispatch_counts": dict(cnd_counts),
             "tokens_identical": tok_ok,
-            "dispatched": dispatched,
-            "approved": timing.accepted and tok_ok and dispatched,
-            "reasons": reasons,
             "pairs": [
                 {
                     "pair": i,
                     "incumbent_token_ids": inc_toks,
                     "candidate_token_ids": cnd_toks,
+                    "incumbent_counters": dict(inc_counts),
+                    "candidate_counters": dict(cnd_counts),
                 }
                 for i in range(self.config.model_pairs)
             ],
         }
+        return evaluate_full_model_abba(
+            raw,
+            incumbent,
+            candidate,
+            model_pairs=self.config.model_pairs,
+            decode_tokens=self.config.decode_tokens,
+        )
 
 
 def test_qwen4_policy_strict_validation_and_cli_help() -> None:
@@ -571,3 +582,195 @@ def test_rejected_candidates_never_replace_incumbent(
     assert rep["approved_incumbent"] == Qwen4MegakernelPolicy().model_dump()
     if kwargs.get("confirm_seed73") is False:
         assert evo.model_calls == []
+
+
+def test_p0_full_model_gate_rejects_missing_incumbent_or_partial_candidate_dispatches() -> None:
+    inc = Qwen4MegakernelPolicy(
+        moe_backend="sm120_megamoe_persistent",
+        hc_backend="sm120_hc_fused_persistent",
+    )
+    cand = Qwen4MegakernelPolicy(
+        moe_backend="sm120_megamoe_asymmetric",
+        hc_backend="sm120_hc_2bar_persistent",
+        gated_outproj_backend="sm120_gated_outproj_v2",
+    )
+    toks = [198] * 64
+    good_inc_c = {
+        "arm": 0,
+        "megamoe": 2520,
+        "hc_fused": 5103,
+        "wide_gemv": 0,
+        "gated_outproj": 0,
+        "qsa_index": 0,
+    }
+    good_cnd_c = {
+        "arm": 1,
+        "megamoe": 2520,
+        "hc_fused": 5103,
+        "wide_gemv": 0,
+        "gated_outproj": 2520,
+        "qsa_index": 0,
+    }
+    base_raw = {
+        "incumbent_decode_us": [365_000.0] * 5,
+        "candidate_decode_us": [350_000.0] * 5,
+        "incumbent_median_tok_s": 172.60,
+        "candidate_median_tok_s": 180.00,
+        "tokens_identical": True,
+        "candidate_dispatch_counts": dict(good_cnd_c),
+        "pairs": [
+            {
+                "pair": i,
+                "incumbent_token_ids": list(toks),
+                "candidate_token_ids": list(toks),
+                "incumbent_counters": dict(good_inc_c),
+                "candidate_counters": dict(good_cnd_c),
+            }
+            for i in range(5)
+        ],
+    }
+
+    ok_res = evaluate_full_model_abba(
+        base_raw, inc, cand, model_pairs=5, decode_tokens=64
+    )
+    assert ok_res["approved"] is True
+    assert ok_res["dispatched"] is True
+
+    # Attack 1 (P0 reproduction): zero incumbent dispatches while final candidate dispatches
+    zero_inc_raw = json.loads(json.dumps(base_raw))
+    for p in zero_inc_raw["pairs"]:
+        p["incumbent_counters"]["megamoe"] = 0
+        p["incumbent_counters"]["hc_fused"] = 0
+    res1 = evaluate_full_model_abba(
+        zero_inc_raw, inc, cand, model_pairs=5, decode_tokens=64
+    )
+    assert res1["approved"] is False
+    assert res1["dispatched"] is False
+    assert any("pair[0].incumbent" in r for r in res1["reasons"])
+
+    # Attack 2 (P0 reproduction): 4 of 5 candidate runs have 0 dispatches; only final run > 0
+    partial_cnd_raw = json.loads(json.dumps(base_raw))
+    for p in partial_cnd_raw["pairs"][:4]:
+        p["candidate_counters"]["gated_outproj"] = 0
+    res2 = evaluate_full_model_abba(
+        partial_cnd_raw, inc, cand, model_pairs=5, decode_tokens=64
+    )
+    assert res2["approved"] is False
+    assert res2["dispatched"] is False
+    assert any("pair[3].candidate" in r for r in res2["reasons"])
+
+    # Attack 3: stock backend unexpectedly executes megakernel (arm leak / wrong arm)
+    leaked_stock_raw = json.loads(json.dumps(base_raw))
+    leaked_stock_raw["pairs"][2]["incumbent_counters"]["gated_outproj"] = 2520
+    res3 = evaluate_full_model_abba(
+        leaked_stock_raw, inc, cand, model_pairs=5, decode_tokens=64
+    )
+    assert res3["approved"] is False
+    assert res3["dispatched"] is False
+    assert any("stock gated_outproj_backend" in r for r in res3["reasons"])
+
+    # Attack 4: truncated pairs list
+    truncated_raw = json.loads(json.dumps(base_raw))
+    truncated_raw["pairs"] = truncated_raw["pairs"][:4]
+    with pytest.raises(ValueError, match="requires exactly 5 pairs"):
+        evaluate_full_model_abba(
+            truncated_raw, inc, cand, model_pairs=5, decode_tokens=64
+        )
+
+
+def test_p1_moe_and_micro_correctness_gate_rejects_wrong_magnitude_and_fp64_drift() -> None:
+    rng = np.random.default_rng(20261218)
+    ref64 = rng.normal(0.0, 0.4, size=(2048,))
+    # Realistic NVFP4 4-bit quantized incumbent & candidate (small quantization error vs FP64)
+    inc = ref64 + rng.normal(0.0, 0.025, size=(2048,))
+    cnd_good = inc + rng.normal(0.0, 0.001, size=(2048,))
+
+    good_metrics = compute_micro_accuracy_metrics(
+        cnd_good,
+        inc,
+        ref64,
+        family="moe_sublayer",
+        immutable_ok=True,
+        finite_ok=True,
+    )
+    assert good_metrics["correct"] is True
+    ctrl_ok, ctrl_reasons = evaluate_micro_correctness(good_metrics, "moe_sublayer")
+    assert ctrl_ok is True and ctrl_reasons == []
+
+    # Attack 1 (P1 reproduction): candidate scales output by 1.08x (cosine == 1.0 vs incumbent!)
+    cnd_scaled = inc * 1.08
+    scaled_metrics = compute_micro_accuracy_metrics(
+        cnd_scaled,
+        inc,
+        ref64,
+        family="moe_sublayer",
+        immutable_ok=True,
+        finite_ok=True,
+    )
+    assert float(scaled_metrics["cos_vs_incumbent"]) > 0.999999
+    assert scaled_metrics["correct"] is False
+    ctrl_scaled_ok, ctrl_scaled_reasons = evaluate_micro_correctness(
+        scaled_metrics, "moe_sublayer"
+    )
+    assert ctrl_scaled_ok is False
+    assert any("rel_l2_vs_incumbent" in r or "max_abs_vs_incumbent" in r for r in ctrl_scaled_reasons)
+
+    # Attack 2: both incumbent and candidate share a 2.0x scale bug vs independent FP64 ref
+    both_bad = ref64 * 2.0
+    fp64_drift_metrics = compute_micro_accuracy_metrics(
+        both_bad,
+        both_bad,
+        ref64,
+        family="moe_sublayer",
+        immutable_ok=True,
+        finite_ok=True,
+    )
+    assert float(fp64_drift_metrics["max_abs_vs_incumbent"]) == 0.0
+    assert fp64_drift_metrics["correct"] is False
+    ctrl_fp64_ok, ctrl_fp64_reasons = evaluate_micro_correctness(
+        fp64_drift_metrics, "moe_sublayer"
+    )
+    assert ctrl_fp64_ok is False
+    assert any("norm_ratio_vs_fp64" in r or "rel_l2_vs_fp64" in r for r in ctrl_fp64_reasons)
+
+
+def test_p1_container_and_shm_ipc_isolation(tmp_path: Path) -> None:
+    evo = Qwen4MegakernelEvolution(make_qwen4_cfg(tmp_path))
+    docker_cmd = evo._docker_run_script(
+        cname="evolith-test-container",
+        remote_dir="/tmp/evolith-qwen4-sm120/run1",
+        remote_cache="/tmp/evolith-qwen4-sm120/jit_cache",
+        worker_args="abba --pairs 5",
+    )
+    assert "--network=none" in docker_cmd
+    assert "--ipc=private" in docker_cmd
+    assert "--shm-size=16g" in docker_cmd
+    assert "--ipc=host" not in docker_cmd
+    assert f"EVOLITH_QWEN4_RUN_ID={evo.run_id}" in docker_cmd
+
+    shm_root = tmp_path / "shm"
+    work_root = tmp_path / "work"
+    shm_root.mkdir()
+    work_root.mkdir()
+
+    with (
+        IsolatedWorkerIPC("abba", shm_base=str(shm_root), tmp_base=str(work_root)) as ipc_a,
+        IsolatedWorkerIPC("abba", shm_base=str(shm_root), tmp_base=str(work_root)) as ipc_b,
+    ):
+        assert ipc_a.shm_path != ipc_b.shm_path
+        assert ipc_a.site_dir != ipc_b.site_dir
+        assert stat.S_IMODE(os.stat(ipc_a.shm_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(ipc_a.shm_path).st_mode) == 0o600
+
+        # Exclusive creation must refuse overwriting an existing SHM control file
+        with pytest.raises(FileExistsError):
+            init_control_shm(ipc_a.shm_path)
+
+        write_control_arm(ipc_a.shm_path, 1, reset_counters=True)
+        write_control_arm(ipc_b.shm_path, 0, reset_counters=True)
+        assert read_control_counters(ipc_a.shm_path)["arm"] == 1
+        assert read_control_counters(ipc_b.shm_path)["arm"] == 0
+        dir_a, dir_b = ipc_a.shm_dir, ipc_b.shm_dir
+
+    assert not os.path.exists(dir_a)
+    assert not os.path.exists(dir_b)

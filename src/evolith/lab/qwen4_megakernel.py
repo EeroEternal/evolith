@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shlex
 import signal
@@ -263,6 +264,277 @@ def compose_qwen4_proposals(
     return out
 
 
+_MICRO_BOUNDS: dict[str, dict[str, float]] = {
+    "moe_sublayer": {
+        "max_abs_vs_incumbent": 0.05,
+        "rel_l2_vs_incumbent": 0.02,
+        "min_cos_vs_incumbent": 0.9995,
+        "max_abs_vs_fp64": 0.75,
+        "rel_l2_vs_fp64": 0.25,
+        "min_norm_ratio_vs_fp64": 0.85,
+        "max_norm_ratio_vs_fp64": 1.15,
+        "min_cos_vs_fp64": 0.985,
+    },
+    "default_bf16": {
+        "max_abs_vs_incumbent": 0.05,
+        "rel_l2_vs_incumbent": 0.02,
+        "min_cos_vs_incumbent": 0.9995,
+        "max_abs_vs_fp64": 0.05,
+        "rel_l2_vs_fp64": 0.02,
+        "min_norm_ratio_vs_fp64": 0.98,
+        "max_norm_ratio_vs_fp64": 1.02,
+        "min_cos_vs_fp64": 0.9995,
+    },
+}
+
+_POLICY_DISPATCH_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("moe_backend", "stock_cutlass", "megamoe"),
+    ("hc_backend", "stock_3kernel", "hc_fused"),
+    ("wide_gemv_backend", "stock_cublas", "wide_gemv"),
+    ("gated_outproj_backend", "stock_separate", "gated_outproj"),
+    ("qsa_index_backend", "stock_cublas", "qsa_index"),
+)
+
+
+def _finite_float(mapping: dict, key: str) -> float | None:
+    val = mapping.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _strict_int(mapping: dict, key: str) -> int | None:
+    val = mapping.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
+def evaluate_micro_correctness(raw: dict, family: str) -> tuple[bool, list[str]]:
+    """Independently verify component accuracy, magnitude preservation, and FP64 bounds."""
+    reasons: list[str] = []
+    if not isinstance(raw, dict):
+        return False, ["Microbenchmark payload is not a dict."]
+    if raw.get("immutable_preserved") is not True:
+        reasons.append("Microbenchmark input immutability check failed or missing.")
+    if raw.get("finite") is not True:
+        reasons.append("Microbenchmark output finiteness check failed or missing.")
+    if raw.get("correct") is not True:
+        reasons.append("Worker reported microbenchmark correctness failure.")
+
+    bounds = _MICRO_BOUNDS.get(family, _MICRO_BOUNDS["default_bf16"])
+    max_abs_inc = _finite_float(raw, "max_abs_vs_incumbent")
+    rel_l2_inc = _finite_float(raw, "rel_l2_vs_incumbent")
+    cos_inc = _finite_float(raw, "cos_vs_incumbent")
+    max_abs_ref = _finite_float(raw, "max_abs_vs_fp64")
+    rel_l2_ref = _finite_float(raw, "rel_l2_vs_fp64")
+    norm_ratio_ref = _finite_float(raw, "norm_ratio_vs_fp64")
+    cos_ref = _finite_float(raw, "cos_vs_fp64")
+
+    if max_abs_inc is None or max_abs_inc > bounds["max_abs_vs_incumbent"]:
+        reasons.append(
+            f"max_abs_vs_incumbent={max_abs_inc} exceeds {bounds['max_abs_vs_incumbent']}"
+        )
+    if rel_l2_inc is None or rel_l2_inc > bounds["rel_l2_vs_incumbent"]:
+        reasons.append(
+            f"rel_l2_vs_incumbent={rel_l2_inc} exceeds {bounds['rel_l2_vs_incumbent']}"
+        )
+    if cos_inc is None or cos_inc < bounds["min_cos_vs_incumbent"]:
+        reasons.append(
+            f"cos_vs_incumbent={cos_inc} below {bounds['min_cos_vs_incumbent']}"
+        )
+    if max_abs_ref is None or max_abs_ref > bounds["max_abs_vs_fp64"]:
+        reasons.append(
+            f"max_abs_vs_fp64={max_abs_ref} exceeds {bounds['max_abs_vs_fp64']}"
+        )
+    if rel_l2_ref is None or rel_l2_ref > bounds["rel_l2_vs_fp64"]:
+        reasons.append(
+            f"rel_l2_vs_fp64={rel_l2_ref} exceeds {bounds['rel_l2_vs_fp64']}"
+        )
+    if (
+        norm_ratio_ref is None
+        or norm_ratio_ref < bounds["min_norm_ratio_vs_fp64"]
+        or norm_ratio_ref > bounds["max_norm_ratio_vs_fp64"]
+    ):
+        reasons.append(
+            f"norm_ratio_vs_fp64={norm_ratio_ref} outside "
+            f"[{bounds['min_norm_ratio_vs_fp64']}, {bounds['max_norm_ratio_vs_fp64']}]"
+        )
+    if cos_ref is None or cos_ref < bounds["min_cos_vs_fp64"]:
+        reasons.append(f"cos_vs_fp64={cos_ref} below {bounds['min_cos_vs_fp64']}")
+
+    return len(reasons) == 0, reasons
+
+
+def evaluate_micro_result(raw: dict, family: str, *, seed: int) -> dict:
+    """Trusted controller evaluation of a component microbenchmark trial."""
+    correct_ok, corr_reasons = evaluate_micro_correctness(raw, family)
+    timing = decide(
+        raw["incumbent_us"],
+        raw["candidate_us"],
+        min_gain=0.03,
+        max_cv=0.10,
+        seed=seed,
+    )
+    return raw | {
+        "correct": correct_ok,
+        "correctness_reasons": corr_reasons,
+        "timing": timing.model_dump(),
+    }
+
+
+def verify_policy_dispatch_counters(
+    policy: Qwen4MegakernelPolicy,
+    counters: object,
+    *,
+    label: str,
+    expected_arm: int | None = None,
+    min_decode_steps: int = 1,
+) -> tuple[bool, list[str]]:
+    """Verify hardware dispatch counters for one arm of a full-model run (both active and stock)."""
+    if not isinstance(counters, dict):
+        return False, [f"{label}: missing dispatch counter dictionary."]
+    reasons: list[str] = []
+    if expected_arm is not None:
+        arm_val = _strict_int(counters, "arm")
+        if arm_val != expected_arm:
+            reasons.append(
+                f"{label}: expected arm={expected_arm}, observed arm={counters.get('arm')!r}."
+            )
+    for field_name, stock_backend, counter_key in _POLICY_DISPATCH_SPECS:
+        backend = getattr(policy, field_name)
+        if backend != stock_backend:
+            cnt = _strict_int(counters, counter_key)
+            if cnt is None or cnt < min_decode_steps:
+                reasons.append(
+                    f"{label}: {field_name}={backend} requires {counter_key} >= {min_decode_steps}, "
+                    f"observed {counters.get(counter_key)!r}."
+                )
+        elif counter_key in counters:
+            cnt = _strict_int(counters, counter_key)
+            if cnt != 0:
+                reasons.append(
+                    f"{label}: stock {field_name}={backend} requires {counter_key} == 0, "
+                    f"observed {counters.get(counter_key)!r}."
+                )
+    return len(reasons) == 0, reasons
+
+
+def evaluate_full_model_abba(
+    raw: dict,
+    incumbent: Qwen4MegakernelPolicy,
+    candidate: Qwen4MegakernelPolicy,
+    *,
+    model_pairs: int,
+    decode_tokens: int,
+) -> dict:
+    """Trusted controller gate verifying timing, 64-token greedy parity, and EVERY pair's
+    incumbent + candidate hardware dispatch counters."""
+    inc_us = raw.get("incumbent_decode_us")
+    cnd_us = raw.get("candidate_decode_us")
+    pairs = raw.get("pairs")
+
+    reasons: list[str] = []
+    counts_valid = (
+        isinstance(inc_us, list)
+        and isinstance(cnd_us, list)
+        and isinstance(pairs, list)
+        and len(inc_us) == model_pairs
+        and len(cnd_us) == model_pairs
+        and len(pairs) == model_pairs
+        and model_pairs > 0
+    )
+    if not counts_valid:
+        raise ValueError(
+            f"Full-model AB/BA requires exactly {model_pairs} pairs and timing samples; "
+            f"got inc_us={len(inc_us) if isinstance(inc_us, list) else None}, "
+            f"cnd_us={len(cnd_us) if isinstance(cnd_us, list) else None}, "
+            f"pairs={len(pairs) if isinstance(pairs, list) else None}."
+        )
+
+    timing = decide(
+        inc_us,
+        cnd_us,
+        min_gain=0.03,
+        max_cv=0.10,
+        seed=0,
+    )
+    reasons.extend(timing.reasons)
+
+    first_inc_ids = pairs[0].get("incumbent_token_ids") if isinstance(pairs[0], dict) else None
+    valid_baseline_tokens = (
+        isinstance(first_inc_ids, list)
+        and len(first_inc_ids) == decode_tokens
+        and all(isinstance(tok, int) and not isinstance(tok, bool) for tok in first_inc_ids)
+    )
+    tokens_identical = (
+        bool(raw.get("tokens_identical"))
+        and valid_baseline_tokens
+        and all(
+            isinstance(p, dict)
+            and p.get("incumbent_token_ids") == first_inc_ids
+            and p.get("candidate_token_ids") == first_inc_ids
+            for p in pairs
+        )
+    )
+    if not tokens_identical:
+        reasons.append("Generated 64-token greedy outputs differed from incumbent.")
+
+    min_steps = max(1, decode_tokens - 1)
+    dispatch_reasons: list[str] = []
+    for idx, pair_entry in enumerate(pairs):
+        if not isinstance(pair_entry, dict):
+            dispatch_reasons.append(f"pair[{idx}]: entry is not a dict.")
+            continue
+        inc_ok, inc_r = verify_policy_dispatch_counters(
+            incumbent,
+            pair_entry.get("incumbent_counters"),
+            label=f"pair[{idx}].incumbent",
+            expected_arm=0,
+            min_decode_steps=min_steps,
+        )
+        cnd_ok, cnd_r = verify_policy_dispatch_counters(
+            candidate,
+            pair_entry.get("candidate_counters"),
+            label=f"pair[{idx}].candidate",
+            expected_arm=1,
+            min_decode_steps=min_steps,
+        )
+        if not inc_ok:
+            dispatch_reasons.extend(inc_r)
+        if not cnd_ok:
+            dispatch_reasons.extend(cnd_r)
+
+    summary_cnd = raw.get("candidate_dispatch_counts")
+    sum_ok, sum_r = verify_policy_dispatch_counters(
+        candidate,
+        summary_cnd,
+        label="summary.candidate",
+        expected_arm=1,
+        min_decode_steps=min_steps,
+    )
+    if not sum_ok:
+        dispatch_reasons.extend(sum_r)
+    elif isinstance(pairs[-1], dict) and summary_cnd != pairs[-1].get("candidate_counters"):
+        dispatch_reasons.append(
+            "summary.candidate: candidate_dispatch_counts does not match final pair candidate_counters."
+        )
+
+    dispatched = len(dispatch_reasons) == 0
+    if not dispatched:
+        reasons.extend(dispatch_reasons)
+
+    approved = timing.accepted and tokens_identical and dispatched
+    return raw | {
+        "timing": timing.model_dump(),
+        "tokens_identical": tokens_identical,
+        "dispatched": dispatched,
+        "approved": approved,
+        "reasons": reasons,
+    }
+
+
 class Qwen4MegakernelEvolution:
     """Trusted measurement-first single-GPU SM120 megakernel evolution controller."""
 
@@ -368,6 +640,41 @@ class Qwen4MegakernelEvolution:
             digest.update(path.read_bytes())
         return digest.hexdigest()
 
+    def _docker_run_script(
+        self,
+        *,
+        cname: str,
+        remote_dir: str,
+        remote_cache: str,
+        worker_args: str,
+        precheck_config: bool = False,
+    ) -> str:
+        gpu_arg = shlex.quote(f'"device={self.config.gpu}"')
+        precheck = (
+            f"test -f {shlex.quote(str(self.config.model_dir / 'config.json'))}\n"
+            if precheck_config
+            else ""
+        )
+        return (
+            f"set -euo pipefail\n"
+            f"sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true\n"
+            f"trap 'sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true' EXIT TERM INT\n"
+            f"apps=$(nvidia-smi -i {self.config.gpu} --query-compute-apps=pid --format=csv,noheader | tr -d '[:space:]')\n"
+            f"if [ -n \"$apps\" ]; then echo \"Active GPU processes on device {self.config.gpu}: $apps\" >&2; exit 2; fi\n"
+            f"{precheck}"
+            f"sudo -n docker run --rm --name {shlex.quote(cname)} "
+            f"--network=none --ipc=private --shm-size=16g "
+            f"--gpus {gpu_arg} "
+            f"-v {shlex.quote(str(self.config.model_dir))}:/model:ro "
+            f"-v {shlex.quote(remote_dir)}:/work:ro "
+            f"-v {shlex.quote(remote_cache)}:/jit_cache "
+            f"-v {shlex.quote(remote_cache + '/root_cache')}:/root/.cache "
+            f"-e TORCH_EXTENSIONS_DIR=/jit_cache "
+            f"-e EVOLITH_QWEN4_RUN_ID={shlex.quote(self.run_id)} "
+            f"{shlex.quote(self.config.container_image)} "
+            f"python3 /work/qwen4_megakernel_worker.py {worker_args}"
+        )
+
     def prepare(self) -> dict:
         if not self.worker_path.is_file():
             raise FileNotFoundError(f"Missing worker script: {self.worker_path}")
@@ -392,23 +699,14 @@ class Qwen4MegakernelEvolution:
             60,
         )
         cname = f"evolith-qwen4-{self.run_id}-prep"
-        gpu_arg = shlex.quote(f'"device={self.config.gpu}"')
         prep_out = self._remote(
-            f"set -euo pipefail\n"
-            f"sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true\n"
-            f"trap 'sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true' EXIT TERM INT\n"
-            f"apps=$(nvidia-smi -i {self.config.gpu} --query-compute-apps=pid --format=csv,noheader | tr -d '[:space:]')\n"
-            f"if [ -n \"$apps\" ]; then echo \"Active GPU processes on device {self.config.gpu}: $apps\" >&2; exit 2; fi\n"
-            f"test -f {shlex.quote(str(self.config.model_dir / 'config.json'))}\n"
-            f"sudo -n docker run --rm --name {shlex.quote(cname)} --network=none --ipc=host "
-            f"--gpus {gpu_arg} "
-            f"-v {shlex.quote(str(self.config.model_dir))}:/model:ro "
-            f"-v {shlex.quote(remote_dir)}:/work:ro "
-            f"-v {shlex.quote(remote_cache)}:/jit_cache "
-            f"-v {shlex.quote(remote_cache + '/root_cache')}:/root/.cache "
-            f"-e TORCH_EXTENSIONS_DIR=/jit_cache "
-            f"{shlex.quote(self.config.container_image)} "
-            f"python3 /work/qwen4_megakernel_worker.py prepare",
+            self._docker_run_script(
+                cname=cname,
+                remote_dir=remote_dir,
+                remote_cache=remote_cache,
+                worker_args="prepare",
+                precheck_config=True,
+            ),
             self.directory / "prepare" / "compile",
             300,
         )
@@ -422,25 +720,17 @@ class Qwen4MegakernelEvolution:
 
     def observe(self, policy: Qwen4MegakernelPolicy, cycle: int, meta: dict) -> dict:
         cname = f"evolith-qwen4-{self.run_id}-obs-{cycle:02d}"
-        gpu_arg = shlex.quote(f'"device={self.config.gpu}"')
-        script = (
-            f"set -euo pipefail\n"
-            f"sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true\n"
-            f"trap 'sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true' EXIT TERM INT\n"
-            f"apps=$(nvidia-smi -i {self.config.gpu} --query-compute-apps=pid --format=csv,noheader | tr -d '[:space:]')\n"
-            f"if [ -n \"$apps\" ]; then echo \"Active GPU processes: $apps\" >&2; exit 2; fi\n"
-            f"sudo -n docker run --rm --name {shlex.quote(cname)} --network=none --ipc=host "
-            f"--gpus {gpu_arg} "
-            f"-v {shlex.quote(str(self.config.model_dir))}:/model:ro "
-            f"-v {shlex.quote(meta['remote_dir'])}:/work:ro "
-            f"-v {shlex.quote(meta['remote_cache'])}:/jit_cache "
-            f"-v {shlex.quote(meta['remote_cache'] + '/root_cache')}:/root/.cache "
-            f"-e TORCH_EXTENSIONS_DIR=/jit_cache "
-            f"{shlex.quote(self.config.container_image)} "
-            f"python3 /work/qwen4_megakernel_worker.py observe "
+        worker_args = (
+            f"observe "
             f"--policy-json {shlex.quote(policy.model_dump_json())} "
             f"--prompt {shlex.quote(self.config.prompt)} "
             f"--observe-tokens {self.config.observe_tokens}"
+        )
+        script = self._docker_run_script(
+            cname=cname,
+            remote_dir=meta["remote_dir"],
+            remote_cache=meta["remote_cache"],
+            worker_args=worker_args,
         )
         out = self._remote(script, self.directory / f"cycle-{cycle:02d}" / "observe", 1500)
         obs = self._extract_json(out)
@@ -458,22 +748,8 @@ class Qwen4MegakernelEvolution:
         meta: dict,
     ) -> dict:
         cname = f"evolith-qwen4-{self.run_id}-mic-{stage_dir.name}"[:60]
-        gpu_arg = shlex.quote(f'"device={self.config.gpu}"')
-        script = (
-            f"set -euo pipefail\n"
-            f"sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true\n"
-            f"trap 'sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true' EXIT TERM INT\n"
-            f"apps=$(nvidia-smi -i {self.config.gpu} --query-compute-apps=pid --format=csv,noheader | tr -d '[:space:]')\n"
-            f"if [ -n \"$apps\" ]; then echo \"Active GPU processes: $apps\" >&2; exit 2; fi\n"
-            f"sudo -n docker run --rm --name {shlex.quote(cname)} --network=none --ipc=host "
-            f"--gpus {gpu_arg} "
-            f"-v {shlex.quote(str(self.config.model_dir))}:/model:ro "
-            f"-v {shlex.quote(meta['remote_dir'])}:/work:ro "
-            f"-v {shlex.quote(meta['remote_cache'])}:/jit_cache "
-            f"-v {shlex.quote(meta['remote_cache'] + '/root_cache')}:/root/.cache "
-            f"-e TORCH_EXTENSIONS_DIR=/jit_cache "
-            f"{shlex.quote(self.config.container_image)} "
-            f"python3 /work/qwen4_megakernel_worker.py micro "
+        worker_args = (
+            f"micro "
             f"--family {shlex.quote(family)} "
             f"--incumbent-json {shlex.quote(incumbent.model_dump_json())} "
             f"--candidate-json {shlex.quote(candidate.model_dump_json())} "
@@ -481,16 +757,15 @@ class Qwen4MegakernelEvolution:
             f"--iterations {self.config.iterations} "
             f"--seed {seed}"
         )
+        script = self._docker_run_script(
+            cname=cname,
+            remote_dir=meta["remote_dir"],
+            remote_cache=meta["remote_cache"],
+            worker_args=worker_args,
+        )
         out = self._remote(script, stage_dir, 420)
         raw = self._extract_json(out)
-        timing = decide(
-            raw["incumbent_us"],
-            raw["candidate_us"],
-            min_gain=0.03,
-            max_cv=0.10,
-            seed=seed,
-        )
-        result = raw | {"timing": timing.model_dump()}
+        result = evaluate_micro_result(raw, family, seed=seed)
         write_json(stage_dir / "micro.json", result)
         return result
 
@@ -503,70 +778,29 @@ class Qwen4MegakernelEvolution:
         meta: dict,
     ) -> dict:
         cname = f"evolith-qwen4-{self.run_id}-abba-{stage_dir.name}"[:60]
-        gpu_arg = shlex.quote(f'"device={self.config.gpu}"')
-        script = (
-            f"set -euo pipefail\n"
-            f"sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true\n"
-            f"trap 'sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true' EXIT TERM INT\n"
-            f"apps=$(nvidia-smi -i {self.config.gpu} --query-compute-apps=pid --format=csv,noheader | tr -d '[:space:]')\n"
-            f"if [ -n \"$apps\" ]; then echo \"Active GPU processes: $apps\" >&2; exit 2; fi\n"
-            f"sudo -n docker run --rm --name {shlex.quote(cname)} --network=none --ipc=host "
-            f"--gpus {gpu_arg} "
-            f"-v {shlex.quote(str(self.config.model_dir))}:/model:ro "
-            f"-v {shlex.quote(meta['remote_dir'])}:/work:ro "
-            f"-v {shlex.quote(meta['remote_cache'])}:/jit_cache "
-            f"-v {shlex.quote(meta['remote_cache'] + '/root_cache')}:/root/.cache "
-            f"-e TORCH_EXTENSIONS_DIR=/jit_cache "
-            f"{shlex.quote(self.config.container_image)} "
-            f"python3 /work/qwen4_megakernel_worker.py abba "
+        worker_args = (
+            f"abba "
             f"--incumbent-json {shlex.quote(incumbent.model_dump_json())} "
             f"--candidate-json {shlex.quote(candidate.model_dump_json())} "
             f"--prompt {shlex.quote(self.config.prompt)} "
             f"--decode-tokens {self.config.decode_tokens} "
             f"--pairs {self.config.model_pairs}"
         )
+        script = self._docker_run_script(
+            cname=cname,
+            remote_dir=meta["remote_dir"],
+            remote_cache=meta["remote_cache"],
+            worker_args=worker_args,
+        )
         out = self._remote(script, stage_dir, 1500)
         raw = self._extract_json(out)
-        # Recompute fixed timing gate independently in the trusted controller!
-        timing = decide(
-            raw["incumbent_decode_us"],
-            raw["candidate_decode_us"],
-            min_gain=0.03,
-            max_cv=0.10,
-            seed=0,
+        result = evaluate_full_model_abba(
+            raw,
+            incumbent,
+            candidate,
+            model_pairs=self.config.model_pairs,
+            decode_tokens=self.config.decode_tokens,
         )
-        tokens_identical = bool(raw.get("tokens_identical")) and all(
-            p["incumbent_token_ids"] == p["candidate_token_ids"]
-            and len(p["candidate_token_ids"]) == self.config.decode_tokens
-            for p in raw.get("pairs", [])
-        )
-        dispatched = True
-        c_counts = raw.get("candidate_dispatch_counts", {})
-        if candidate.moe_backend != "stock_cutlass":
-            dispatched = dispatched and int(c_counts.get("megamoe", 0)) > 0
-        if candidate.hc_backend != "stock_3kernel":
-            dispatched = dispatched and int(c_counts.get("hc_fused", 0)) > 0
-        if candidate.wide_gemv_backend != "stock_cublas":
-            dispatched = dispatched and int(c_counts.get("wide_gemv", 0)) > 0
-        if candidate.gated_outproj_backend != "stock_separate":
-            dispatched = dispatched and int(c_counts.get("gated_outproj", 0)) > 0
-        if candidate.qsa_index_backend != "stock_cublas":
-            dispatched = dispatched and int(c_counts.get("qsa_index", 0)) > 0
-
-        reasons = list(timing.reasons)
-        if not tokens_identical:
-            reasons.append("Generated 64-token greedy outputs differed from incumbent.")
-        if not dispatched:
-            reasons.append("Candidate megakernel dispatch counter was zero.")
-
-        approved = timing.accepted and tokens_identical and dispatched
-        result = raw | {
-            "timing": timing.model_dump(),
-            "tokens_identical": tokens_identical,
-            "dispatched": dispatched,
-            "approved": approved,
-            "reasons": reasons,
-        }
         write_json(stage_dir / "full_model_abba.json", result)
         return result
 
@@ -693,7 +927,8 @@ class Qwen4MegakernelEvolution:
                     m31 = self.microbenchmark(
                         incumbent, cand, fam, seed=31, stage_dir=s_dir, meta=meta
                     )
-                    correct31 = bool(m31.get("correct"))
+                    corr31_ok, _ = evaluate_micro_correctness(m31, fam)
+                    correct31 = bool(m31.get("correct")) and corr31_ok
                     accepted31 = correct31 and bool(m31["timing"]["accepted"])
                     cycle_record["micro_trials"].append(
                         {
@@ -719,7 +954,8 @@ class Qwen4MegakernelEvolution:
                     m73 = self.microbenchmark(
                         incumbent, cand, fam, seed=73, stage_dir=c_dir, meta=meta
                     )
-                    correct73 = bool(m73.get("correct"))
+                    corr73_ok, _ = evaluate_micro_correctness(m73, fam)
+                    correct73 = bool(m73.get("correct")) and corr73_ok
                     accepted73 = correct73 and bool(m73["timing"]["accepted"])
                     cycle_record["micro_trials"].append(
                         {

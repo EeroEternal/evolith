@@ -1,7 +1,7 @@
 """Offline-container SM120 GPU worker for single-GPU Qwen4-35B-A3B megakernel evolution.
 
-Runs inside `harbor.cloud.com/sglang/sglang:v0.5.23` with `--network=none` and a single
-visible SM120 GPU (`RTX 6000D` / `RTX 5090`). Implements four isolated subcommands:
+Runs inside `harbor.cloud.com/sglang/sglang:v0.5.23` with `--network=none --ipc=private`
+and a single visible SM120 GPU (`RTX 6000D` / `RTX 5090`). Implements four isolated subcommands:
   - `prepare`: verify SM120 capability, read-only checkpoint, and precompile SM120 CUDA `.so`
   - `observe`: profile steady-state CUDA kernels under the given policy and attribute family shares
   - `micro`: run DRAM-cold rotating-weight paired AB/BA CUDA-Graph microbenchmarks + accuracy gate
@@ -15,11 +15,16 @@ from collections import defaultdict
 import glob
 import gzip
 import json
+import math
 import mmap
 import os
 from pathlib import Path
+import shutil
 import struct
+import tempfile
 import time
+
+import numpy as np
 
 CUDA_EXTENSION_NAME = "evolith_sm120_qwen4_ext_v9"
 
@@ -1688,15 +1693,20 @@ def get_sm120_ext():
     return _EXT_CACHE
 
 
-def prepare_ro_model_view(src: str = "/model", dst: str = "/tmp/qwen4_ro_view") -> str:
-    os.makedirs(dst, exist_ok=True)
+def prepare_ro_model_view(src: str = "/model", dst: str | None = None) -> str:
+    if dst is None:
+        dst = tempfile.mkdtemp(prefix=f"evolith_qwen4_ro_view_{os.getpid()}_")
+        os.chmod(dst, 0o700)
+    else:
+        os.makedirs(dst, mode=0o700, exist_ok=True)
     for name in os.listdir(src):
         if name == "config.json":
             continue
         target = os.path.join(dst, name)
-        if not os.path.exists(target):
+        if not os.path.lexists(target):
             os.symlink(os.path.join(src, name), target)
-    cfg = json.load(open(os.path.join(src, "config.json")))
+    with open(os.path.join(src, "config.json")) as f_cfg:
+        cfg = json.load(f_cfg)
     cfg["architectures"] = ["Qwen4ExpForConditionalGeneration"]
     cfg["model_type"] = "qwen4_exp"
     if "text_config" in cfg:
@@ -1722,8 +1732,187 @@ SHM_STRUCT = struct.Struct("<iiiiiiiii")
 
 
 def init_control_shm(path: str) -> None:
-    with open(path, "wb") as f:
-        f.write(b"\x00" * 64)
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.write(fd, b"\x00" * 64)
+    finally:
+        os.close(fd)
+
+
+class IsolatedWorkerIPC:
+    """Per-invocation private 0o700 SHM and scratch workspace preventing cross-run interference."""
+
+    def __init__(
+        self,
+        tag: str,
+        *,
+        shm_base: str | None = None,
+        tmp_base: str | None = None,
+    ) -> None:
+        self.tag = "".join(ch for ch in tag if ch.isalnum() or ch in ("-", "_")) or "run"
+        if shm_base is not None:
+            self._shm_base: str | None = shm_base
+        elif os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+            self._shm_base = "/dev/shm"
+        else:
+            self._shm_base = None
+        self._tmp_base = tmp_base
+        self.shm_dir: str = ""
+        self.work_dir: str = ""
+        self.shm_path: str = ""
+        self.site_dir: str = ""
+        self.prof_dir: str = ""
+        self.model_view_dir: str = ""
+
+    def __enter__(self) -> IsolatedWorkerIPC:
+        run_tok = os.environ.get("EVOLITH_QWEN4_RUN_ID", "local")
+        safe_tok = (
+            "".join(ch for ch in run_tok if ch.isalnum() or ch in ("-", "_"))[:32]
+            or "local"
+        )
+        prefix = f"evolith_qwen4_{safe_tok}_{self.tag}_{os.getpid()}_"
+        self.shm_dir = tempfile.mkdtemp(prefix=prefix, dir=self._shm_base)
+        os.chmod(self.shm_dir, 0o700)
+        self.work_dir = tempfile.mkdtemp(prefix=prefix, dir=self._tmp_base)
+        os.chmod(self.work_dir, 0o700)
+        self.shm_path = os.path.join(self.shm_dir, "ctrl.shm")
+        self.site_dir = os.path.join(self.work_dir, "site")
+        self.prof_dir = os.path.join(self.work_dir, "prof")
+        self.model_view_dir = os.path.join(self.work_dir, "ro_model_view")
+        os.makedirs(self.site_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.prof_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.model_view_dir, mode=0o700, exist_ok=True)
+        init_control_shm(self.shm_path)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.shm_dir:
+            shutil.rmtree(self.shm_dir, ignore_errors=True)
+        if self.work_dir:
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+
+
+MICRO_ACCURACY_BOUNDS: dict[str, dict[str, float]] = {
+    "moe_sublayer": {
+        "max_abs_vs_incumbent": 0.05,
+        "rel_l2_vs_incumbent": 0.02,
+        "min_cos_vs_incumbent": 0.9995,
+        "max_abs_vs_fp64": 0.75,
+        "rel_l2_vs_fp64": 0.25,
+        "min_norm_ratio_vs_fp64": 0.85,
+        "max_norm_ratio_vs_fp64": 1.15,
+        "min_cos_vs_fp64": 0.985,
+    },
+    "default_bf16": {
+        "max_abs_vs_incumbent": 0.05,
+        "rel_l2_vs_incumbent": 0.02,
+        "min_cos_vs_incumbent": 0.9995,
+        "max_abs_vs_fp64": 0.05,
+        "rel_l2_vs_fp64": 0.02,
+        "min_norm_ratio_vs_fp64": 0.98,
+        "max_norm_ratio_vs_fp64": 1.02,
+        "min_cos_vs_fp64": 0.9995,
+    },
+}
+
+
+def compute_micro_accuracy_metrics(
+    candidate_vals: object,
+    incumbent_vals: object,
+    ref64_vals: object,
+    *,
+    family: str,
+    immutable_ok: bool,
+    finite_ok: bool,
+) -> dict[str, object]:
+    """Compute magnitude-sensitive + directional errors against both incumbent and FP64 reference."""
+    cnd = np.asarray(candidate_vals, dtype=np.float64).reshape(-1)
+    inc = np.asarray(incumbent_vals, dtype=np.float64).reshape(-1)
+    ref = np.asarray(ref64_vals, dtype=np.float64).reshape(-1)
+    if cnd.shape != inc.shape or cnd.shape != ref.shape or cnd.size == 0:
+        raise ValueError(
+            f"Mismatched accuracy tensor shapes: cnd={cnd.shape}, inc={inc.shape}, ref={ref.shape}"
+        )
+
+    all_finite = bool(
+        finite_ok
+        and np.isfinite(cnd).all()
+        and np.isfinite(inc).all()
+        and np.isfinite(ref).all()
+    )
+    if not all_finite:
+        return {
+            "correct": False,
+            "immutable_preserved": bool(immutable_ok),
+            "finite": False,
+            "max_abs_vs_incumbent": float("inf"),
+            "rel_l2_vs_incumbent": float("inf"),
+            "cos_vs_incumbent": 0.0,
+            "max_abs_vs_fp64": float("inf"),
+            "rel_l2_vs_fp64": float("inf"),
+            "norm_ratio_vs_fp64": 0.0,
+            "cos_vs_fp64": 0.0,
+        }
+
+    cnd_norm = float(np.linalg.norm(cnd))
+    inc_norm = float(np.linalg.norm(inc))
+    ref_norm = float(np.linalg.norm(ref))
+
+    diff_inc = cnd - inc
+    diff_ref = cnd - ref
+    max_abs_vs_inc = float(np.max(np.abs(diff_inc)))
+    max_abs_vs_fp64 = float(np.max(np.abs(diff_ref)))
+
+    if inc_norm > 1e-12:
+        rel_l2_vs_inc = float(np.linalg.norm(diff_inc) / inc_norm)
+        cos_vs_inc = (
+            float(np.dot(cnd, inc) / (cnd_norm * inc_norm)) if cnd_norm > 1e-12 else 0.0
+        )
+    else:
+        rel_l2_vs_inc = max_abs_vs_inc
+        cos_vs_inc = 1.0 if cnd_norm <= 1e-12 else 0.0
+
+    if ref_norm > 1e-12:
+        rel_l2_vs_fp64 = float(np.linalg.norm(diff_ref) / ref_norm)
+        norm_ratio_vs_fp64 = float(cnd_norm / ref_norm)
+        cos_vs_fp64 = (
+            float(np.dot(cnd, ref) / (cnd_norm * ref_norm)) if cnd_norm > 1e-12 else 0.0
+        )
+    else:
+        rel_l2_vs_fp64 = max_abs_vs_fp64
+        norm_ratio_vs_fp64 = 1.0 if cnd_norm <= 1e-12 else float("inf")
+        cos_vs_fp64 = 1.0 if cnd_norm <= 1e-12 else 0.0
+
+    bounds = MICRO_ACCURACY_BOUNDS.get(family, MICRO_ACCURACY_BOUNDS["default_bf16"])
+    correct = bool(
+        immutable_ok
+        and all_finite
+        and math.isfinite(rel_l2_vs_inc)
+        and math.isfinite(rel_l2_vs_fp64)
+        and math.isfinite(norm_ratio_vs_fp64)
+        and max_abs_vs_inc <= bounds["max_abs_vs_incumbent"]
+        and rel_l2_vs_inc <= bounds["rel_l2_vs_incumbent"]
+        and cos_vs_inc >= bounds["min_cos_vs_incumbent"]
+        and max_abs_vs_fp64 <= bounds["max_abs_vs_fp64"]
+        and rel_l2_vs_fp64 <= bounds["rel_l2_vs_fp64"]
+        and bounds["min_norm_ratio_vs_fp64"]
+        <= norm_ratio_vs_fp64
+        <= bounds["max_norm_ratio_vs_fp64"]
+        and cos_vs_fp64 >= bounds["min_cos_vs_fp64"]
+    )
+    return {
+        "correct": correct,
+        "immutable_preserved": bool(immutable_ok),
+        "finite": True,
+        "max_abs_vs_incumbent": round(max_abs_vs_inc, 6),
+        "rel_l2_vs_incumbent": round(rel_l2_vs_inc, 6),
+        "cos_vs_incumbent": round(cos_vs_inc, 7),
+        "max_abs_vs_fp64": round(max_abs_vs_fp64, 6),
+        "rel_l2_vs_fp64": round(rel_l2_vs_fp64, 6),
+        "norm_ratio_vs_fp64": round(norm_ratio_vs_fp64, 6),
+        "cos_vs_fp64": round(cos_vs_fp64, 7),
+    }
 
 
 def write_control_arm(path: str, arm: int, reset_counters: bool = True) -> None:
@@ -2471,9 +2660,14 @@ def install_scheduler_hooks() -> None:
     mr_mod.ModelRunner._forward_raw = patched_forward_raw
 
 
-def setup_sitecustomize_env(arm0_policy: dict, arm1_policy: dict, shm_path: str) -> None:
-    site_dir = "/tmp/evolith_site"
-    os.makedirs(site_dir, exist_ok=True)
+def setup_sitecustomize_env(
+    arm0_policy: dict,
+    arm1_policy: dict,
+    shm_path: str,
+    *,
+    site_dir: str,
+) -> None:
+    os.makedirs(site_dir, mode=0o700, exist_ok=True)
     worker_dir = str(Path(__file__).resolve().parent)
     site_code = (
         "import os, sys\n"
@@ -2494,8 +2688,8 @@ def setup_sitecustomize_env(arm0_policy: dict, arm1_policy: dict, shm_path: str)
     with open(os.path.join(site_dir, "sitecustomize.py"), "w") as f:
         f.write(site_code)
     cur_pp = os.environ.get("PYTHONPATH", "")
-    parts = [site_dir, worker_dir] + ([cur_pp] if cur_pp else [])
-    os.environ["PYTHONPATH"] = ":".join(parts)
+    existing = [p for p in cur_pp.split(":") if p and p not in (site_dir, worker_dir)]
+    os.environ["PYTHONPATH"] = ":".join([site_dir, worker_dir, *existing])
     os.environ["EVOLITH_QWEN4_HOOK_CONFIG"] = json.dumps(
         {"arm0_policy": arm0_policy, "arm1_policy": arm1_policy, "shm_path": shm_path}
     )
@@ -2581,73 +2775,72 @@ def cmd_observe(args: argparse.Namespace) -> None:
     import sglang as sgl
 
     policy = json.loads(args.policy_json)
-    shm_path = "/dev/shm/evolith_qwen4_obs.shm"
-    init_control_shm(shm_path)
-    write_control_arm(shm_path, 0, reset_counters=True)
-    prof_dir = "/tmp/evolith_qwen4_prof"
-    os.makedirs(prof_dir, exist_ok=True)
-    for old in glob.glob(f"{prof_dir}/*"):
-        os.remove(old)
-    os.environ["SGLANG_TORCH_PROFILER_DIR"] = prof_dir
-    setup_sitecustomize_env(policy, policy, shm_path)
-    model_view = prepare_ro_model_view()
+    with IsolatedWorkerIPC("obs") as ipc:
+        shm_path = ipc.shm_path
+        prof_dir = ipc.prof_dir
+        write_control_arm(shm_path, 0, reset_counters=True)
+        os.environ["SGLANG_TORCH_PROFILER_DIR"] = prof_dir
+        setup_sitecustomize_env(policy, policy, shm_path, site_dir=ipc.site_dir)
+        model_view = prepare_ro_model_view(dst=ipc.model_view_dir)
 
-    llm = sgl.Engine(
-        model_path=model_view,
-        quantization="modelopt_fp4",
-        tp_size=1,
-        mem_fraction_static=0.84,
-        disable_radix_cache=True,
-        disable_prefill_cuda_graph=True,
-        cuda_graph_bs_decode=[1, 2],
-        trust_remote_code=True,
-        log_level="error",
-    )
-    try:
-        for _ in range(3):
-            llm.flush_cache()
-            llm.generate(args.prompt, {"temperature": 0.0, "max_new_tokens": 8})
-
-        llm.flush_cache()
-        for old in glob.glob(f"{prof_dir}/*"):
-            os.remove(old)
-        llm.start_profile()
-        t1 = time.perf_counter()
-        llm.generate(args.prompt, {"temperature": 0.0, "max_new_tokens": 1})
-        dt1 = time.perf_counter() - t1
-        llm.stop_profile()
-        time.sleep(1.5)
-        traces_1 = sorted(
-            glob.glob(f"{prof_dir}/*.trace.json.gz") + glob.glob(f"{prof_dir}/*.json")
+        llm = sgl.Engine(
+            model_path=model_view,
+            quantization="modelopt_fp4",
+            tp_size=1,
+            mem_fraction_static=0.84,
+            disable_radix_cache=True,
+            disable_prefill_cuda_graph=True,
+            cuda_graph_bs_decode=[1, 2],
+            trust_remote_code=True,
+            log_level="error",
         )
-        data_1 = None
-        if traces_1:
-            op1 = gzip.open if traces_1[0].endswith(".gz") else open
-            data_1 = json.load(op1(traces_1[0], "rt"))
+        try:
+            for _ in range(3):
+                llm.flush_cache()
+                llm.generate(args.prompt, {"temperature": 0.0, "max_new_tokens": 8})
+
+            llm.flush_cache()
             for old in glob.glob(f"{prof_dir}/*"):
                 os.remove(old)
+            llm.start_profile()
+            t1 = time.perf_counter()
+            llm.generate(args.prompt, {"temperature": 0.0, "max_new_tokens": 1})
+            dt1 = time.perf_counter() - t1
+            llm.stop_profile()
+            time.sleep(1.5)
+            traces_1 = sorted(
+                glob.glob(f"{prof_dir}/*.trace.json.gz") + glob.glob(f"{prof_dir}/*.json")
+            )
+            data_1 = None
+            if traces_1:
+                op1 = gzip.open if traces_1[0].endswith(".gz") else open
+                with op1(traces_1[0], "rt") as f1:
+                    data_1 = json.load(f1)
+                for old in glob.glob(f"{prof_dir}/*"):
+                    os.remove(old)
 
-        llm.flush_cache()
-        write_control_arm(shm_path, 0, reset_counters=True)
-        llm.start_profile()
-        t_obs = time.perf_counter()
-        out = llm.generate(
-            args.prompt, {"temperature": 0.0, "max_new_tokens": args.observe_tokens}
+            llm.flush_cache()
+            write_control_arm(shm_path, 0, reset_counters=True)
+            llm.start_profile()
+            t_obs = time.perf_counter()
+            out = llm.generate(
+                args.prompt, {"temperature": 0.0, "max_new_tokens": args.observe_tokens}
+            )
+            dt_obs = time.perf_counter() - t_obs
+            llm.stop_profile()
+            time.sleep(2.0)
+            counters = sync_and_read_counters(shm_path, llm, args.prompt)
+        finally:
+            llm.shutdown()
+
+        traces = sorted(
+            glob.glob(f"{prof_dir}/*.trace.json.gz") + glob.glob(f"{prof_dir}/*.json")
         )
-        dt_obs = time.perf_counter() - t_obs
-        llm.stop_profile()
-        time.sleep(2.0)
-        counters = sync_and_read_counters(shm_path, llm, args.prompt)
-    finally:
-        llm.shutdown()
-
-    traces = sorted(
-        glob.glob(f"{prof_dir}/*.trace.json.gz") + glob.glob(f"{prof_dir}/*.json")
-    )
-    if not traces:
-        raise RuntimeError("Profiler produced no trace JSON.")
-    opener = gzip.open if traces[0].endswith(".gz") else open
-    data = json.load(opener(traces[0], "rt"))
+        if not traces:
+            raise RuntimeError("Profiler produced no trace JSON.")
+        opener = gzip.open if traces[0].endswith(".gz") else open
+        with opener(traces[0], "rt") as fn:
+            data = json.load(fn)
 
     moe_is_stock = policy.get("moe_backend", "stock_cutlass") == "stock_cutlass"
 
@@ -2826,10 +3019,14 @@ def cmd_micro(args: argparse.Namespace) -> None:
             and normed_res.view(torch.uint8).cpu().numpy().tobytes() == snap[2]
         )
         finite_ok = bool(torch.isfinite(out_cnd).all().item())
-        max_abs_vs_fp64 = float((out_cnd.double().reshape(-1) - ref64).abs().max().item())
-        max_abs_vs_inc = float((out_cnd.float() - out_inc.float()).abs().max().item())
-        cos_vs_fp64 = float(F.cosine_similarity(out_cnd.double().reshape(1, -1), ref64.reshape(1, -1)).item())
-        correct = immutable_ok and finite_ok and max_abs_vs_fp64 < 0.05 and cos_vs_fp64 > 0.9995
+        acc_metrics = compute_micro_accuracy_metrics(
+            out_cnd.double().reshape(-1).cpu().numpy(),
+            out_inc.double().reshape(-1).cpu().numpy(),
+            ref64.double().reshape(-1).cpu().numpy(),
+            family=args.family,
+            immutable_ok=immutable_ok,
+            finite_ok=finite_ok,
+        )
 
     elif args.family == "moe_sublayer":
         nlayers = 16  # 16 * 450 MB = 7.2 GB > L2 cache (matches 40-layer DRAM-cold decode!)
@@ -2948,11 +3145,14 @@ def cmd_micro(args: argparse.Namespace) -> None:
 
         immutable_ok = xm.view(torch.uint8).cpu().numpy().tobytes() == snap_x
         finite_ok = bool(torch.isfinite(out_cnd).all().item())
-        max_abs_vs_inc = float((out_cnd.float() - out_inc.float()).abs().max().item())
-        max_abs_vs_fp64 = float((out_cnd.double().reshape(-1) - ref64).abs().max().item())
-        cos_vs_inc = float(F.cosine_similarity(out_cnd.float(), out_inc.float()).item())
-        cos_vs_fp64 = float(F.cosine_similarity(out_cnd.double().reshape(1, -1), ref64.reshape(1, -1)).item())
-        correct = immutable_ok and finite_ok and cos_vs_inc > 0.9995
+        acc_metrics = compute_micro_accuracy_metrics(
+            out_cnd.double().reshape(-1).cpu().numpy(),
+            out_inc.double().reshape(-1).cpu().numpy(),
+            ref64.double().reshape(-1).cpu().numpy(),
+            family=args.family,
+            immutable_ok=immutable_ok,
+            finite_ok=finite_ok,
+        )
 
     elif args.family == "gdn_wide_inproj":
         nlayers = 16  # 16 * 50.6 MB = 809 MB > L2 cache (DRAM-cold!)
@@ -2976,10 +3176,14 @@ def cmd_micro(args: argparse.Namespace) -> None:
         ref64 = wg_list[0].double() @ xg.double().reshape(2048)
         immutable_ok = xg.view(torch.uint8).cpu().numpy().tobytes() == snap_xg
         finite_ok = bool(torch.isfinite(out_cnd).all().item())
-        max_abs_vs_inc = float((out_cnd.float() - out_inc.float()).abs().max().item())
-        max_abs_vs_fp64 = float((out_cnd.double().reshape(-1) - ref64).abs().max().item())
-        cos_vs_fp64 = float(F.cosine_similarity(out_cnd.double().reshape(1, -1), ref64.reshape(1, -1)).item())
-        correct = immutable_ok and finite_ok and max_abs_vs_fp64 < 0.05 and cos_vs_fp64 > 0.9995
+        acc_metrics = compute_micro_accuracy_metrics(
+            out_cnd.double().reshape(-1).cpu().numpy(),
+            out_inc.double().reshape(-1).cpu().numpy(),
+            ref64.double().reshape(-1).cpu().numpy(),
+            family=args.family,
+            immutable_ok=immutable_ok,
+            finite_ok=finite_ok,
+        )
 
     elif args.family == "attn_gated_outproj":
         from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
@@ -3047,19 +3251,38 @@ def cmd_micro(args: argparse.Namespace) -> None:
             and z_qsa.view(torch.uint8).cpu().numpy().tobytes() == snap_go[3]
         )
         finite_ok = bool(torch.isfinite(out_cnd_gdn).all().item() and torch.isfinite(out_cnd_qsa).all().item())
-        max_abs_vs_inc = max(
-            float((out_cnd_gdn.float() - out_inc_gdn.float()).abs().max().item()),
-            float((out_cnd_qsa.float() - out_inc_qsa.float()).abs().max().item()),
+        acc_gdn = compute_micro_accuracy_metrics(
+            out_cnd_gdn.double().reshape(-1).cpu().numpy(),
+            out_inc_gdn.double().reshape(-1).cpu().numpy(),
+            ref_gdn64.double().reshape(-1).cpu().numpy(),
+            family=args.family,
+            immutable_ok=immutable_ok,
+            finite_ok=finite_ok,
         )
-        max_abs_vs_fp64 = max(
-            float((out_cnd_gdn.double().reshape(-1) - ref_gdn64).abs().max().item()),
-            float((out_cnd_qsa.double().reshape(-1) - ref_qsa64).abs().max().item()),
+        acc_qsa = compute_micro_accuracy_metrics(
+            out_cnd_qsa.double().reshape(-1).cpu().numpy(),
+            out_inc_qsa.double().reshape(-1).cpu().numpy(),
+            ref_qsa64.double().reshape(-1).cpu().numpy(),
+            family=args.family,
+            immutable_ok=immutable_ok,
+            finite_ok=finite_ok,
         )
-        cos_vs_fp64 = min(
-            float(F.cosine_similarity(out_cnd_gdn.double().reshape(1, -1), ref_gdn64.reshape(1, -1)).item()),
-            float(F.cosine_similarity(out_cnd_qsa.double().reshape(1, -1), ref_qsa64.reshape(1, -1)).item()),
-        )
-        correct = immutable_ok and finite_ok and max_abs_vs_fp64 < 0.05 and cos_vs_fp64 > 0.9995
+        # Keep worst-case error / norm deviation across both GDN and QSA sub-contracts
+        r_gdn = float(acc_gdn["norm_ratio_vs_fp64"])
+        r_qsa = float(acc_qsa["norm_ratio_vs_fp64"])
+        worst_norm_ratio = r_gdn if abs(r_gdn - 1.0) >= abs(r_qsa - 1.0) else r_qsa
+        acc_metrics = {
+            "correct": bool(acc_gdn["correct"]) and bool(acc_qsa["correct"]),
+            "immutable_preserved": bool(immutable_ok),
+            "finite": bool(acc_gdn["finite"]) and bool(acc_qsa["finite"]),
+            "max_abs_vs_incumbent": max(float(acc_gdn["max_abs_vs_incumbent"]), float(acc_qsa["max_abs_vs_incumbent"])),
+            "rel_l2_vs_incumbent": max(float(acc_gdn["rel_l2_vs_incumbent"]), float(acc_qsa["rel_l2_vs_incumbent"])),
+            "cos_vs_incumbent": min(float(acc_gdn["cos_vs_incumbent"]), float(acc_qsa["cos_vs_incumbent"])),
+            "max_abs_vs_fp64": max(float(acc_gdn["max_abs_vs_fp64"]), float(acc_qsa["max_abs_vs_fp64"])),
+            "rel_l2_vs_fp64": max(float(acc_gdn["rel_l2_vs_fp64"]), float(acc_qsa["rel_l2_vs_fp64"])),
+            "norm_ratio_vs_fp64": worst_norm_ratio,
+            "cos_vs_fp64": min(float(acc_gdn["cos_vs_fp64"]), float(acc_qsa["cos_vs_fp64"])),
+        }
 
     elif args.family == "qsa_index_proj":
         nlayers = 64  # 64 * 2.62 MB = 168 MB > L2 cache (DRAM-cold!)
@@ -3080,10 +3303,14 @@ def cmd_micro(args: argparse.Namespace) -> None:
         ref64 = wq_list[0].double() @ xi.double().reshape(2048)
         immutable_ok = xi.view(torch.uint8).cpu().numpy().tobytes() == snap_xi
         finite_ok = bool(torch.isfinite(out_cnd).all().item())
-        max_abs_vs_inc = float((out_cnd.float() - out_inc.float()).abs().max().item())
-        max_abs_vs_fp64 = float((out_cnd.double().reshape(-1) - ref64).abs().max().item())
-        cos_vs_fp64 = float(F.cosine_similarity(out_cnd.double().reshape(1, -1), ref64.reshape(1, -1)).item())
-        correct = immutable_ok and finite_ok and max_abs_vs_fp64 < 0.05 and cos_vs_fp64 > 0.9995
+        acc_metrics = compute_micro_accuracy_metrics(
+            out_cnd.double().reshape(-1).cpu().numpy(),
+            out_inc.double().reshape(-1).cpu().numpy(),
+            ref64.double().reshape(-1).cpu().numpy(),
+            family=args.family,
+            immutable_ok=immutable_ok,
+            finite_ok=finite_ok,
+        )
     else:
         raise ValueError(f"Unsupported microbenchmark family: {args.family}")
 
@@ -3144,12 +3371,7 @@ def cmd_micro(args: argparse.Namespace) -> None:
         {
             "family": args.family,
             "seed": args.seed,
-            "correct": correct,
-            "immutable_preserved": immutable_ok,
-            "finite": finite_ok,
-            "max_abs_vs_incumbent": round(max_abs_vs_inc, 6),
-            "max_abs_vs_fp64": round(max_abs_vs_fp64, 6),
-            "cos_vs_fp64": round(cos_vs_fp64, 7),
+            **acc_metrics,
             "incumbent_us": [round(v, 4) for v in inc_samples],
             "candidate_us": [round(v, 4) for v in cnd_samples],
         }
@@ -3162,103 +3384,103 @@ def cmd_abba(args: argparse.Namespace) -> None:
 
     inc = json.loads(args.incumbent_json)
     cand = json.loads(args.candidate_json)
-    shm_path = "/dev/shm/evolith_qwen4_abba.shm"
-    init_control_shm(shm_path)
-    write_control_arm(shm_path, 0, reset_counters=True)
-    setup_sitecustomize_env(inc, cand, shm_path)
-    model_view = prepare_ro_model_view()
+    with IsolatedWorkerIPC("abba") as ipc:
+        shm_path = ipc.shm_path
+        write_control_arm(shm_path, 0, reset_counters=True)
+        setup_sitecustomize_env(inc, cand, shm_path, site_dir=ipc.site_dir)
+        model_view = prepare_ro_model_view(dst=ipc.model_view_dir)
 
-    llm = sgl.Engine(
-        model_path=model_view,
-        quantization="modelopt_fp4",
-        tp_size=1,
-        mem_fraction_static=0.84,
-        disable_radix_cache=True,
-        disable_prefill_cuda_graph=True,
-        cuda_graph_bs_decode=[1],
-        trust_remote_code=True,
-        log_level="error",
-    )
-    tokenizer = llm.tokenizer_manager.tokenizer
-    prompt_ids = tokenizer.encode(args.prompt)
-
-    def run_one_arm(arm: int) -> dict:
-        # 1. Switch arm & trigger untimed decode CUDA Graph recapture on frozen weights
-        write_control_arm(shm_path, arm, reset_counters=True)
-        llm.flush_cache()
-        _ = llm.generate(input_ids=prompt_ids, sampling_params={"temperature": 0.0, "max_new_tokens": 4})
-
-        # 2. Measure 1-token prefill latency
-        llm.flush_cache()
-        t0 = time.perf_counter()
-        _ = llm.generate(input_ids=prompt_ids, sampling_params={"temperature": 0.0, "max_new_tokens": 1})
-        t_prefill = time.perf_counter() - t0
-
-        # 3. Measure full N-token deterministic greedy generation & record dispatch counts
-        write_control_arm(shm_path, arm, reset_counters=True)
-        llm.flush_cache()
-        t1 = time.perf_counter()
-        out = llm.generate(
-            input_ids=prompt_ids,
-            sampling_params={"temperature": 0.0, "max_new_tokens": args.decode_tokens},
+        llm = sgl.Engine(
+            model_path=model_view,
+            quantization="modelopt_fp4",
+            tp_size=1,
+            mem_fraction_static=0.84,
+            disable_radix_cache=True,
+            disable_prefill_cuda_graph=True,
+            cuda_graph_bs_decode=[1],
+            trust_remote_code=True,
+            log_level="error",
         )
-        t_full = time.perf_counter() - t1
-        counters = sync_and_read_counters(shm_path, llm, prompt_ids)
-        out_ids = out.get("output_ids")
-        if not out_ids:
-            out_ids = tokenizer.encode(out.get("text", ""), add_special_tokens=False)
-        decode_s = max(1e-6, t_full - t_prefill)
-        return {
-            "prefill_s": round(t_prefill, 6),
-            "total_s": round(t_full, 6),
-            "decode_s": round(decode_s, 6),
-            "decode_us": round(decode_s * 1e6, 2),
-            "decode_tok_s": round((args.decode_tokens - 1) / decode_s, 2),
-            "token_ids": list(out_ids),
-            "text": out.get("text", ""),
-            "counters": counters,
-        }
+        tokenizer = llm.tokenizer_manager.tokenizer
+        prompt_ids = tokenizer.encode(args.prompt)
 
-    pairs_log: list[dict] = []
-    inc_us: list[float] = []
-    cnd_us: list[float] = []
-    inc_tok_s: list[float] = []
-    cnd_tok_s: list[float] = []
-    last_cnd_counters: dict = {}
+        def run_one_arm(arm: int) -> dict:
+            # 1. Switch arm & trigger untimed decode CUDA Graph recapture on frozen weights
+            write_control_arm(shm_path, arm, reset_counters=True)
+            llm.flush_cache()
+            _ = llm.generate(input_ids=prompt_ids, sampling_params={"temperature": 0.0, "max_new_tokens": 4})
 
-    try:
-        for pair_idx in range(args.pairs):
-            order = "AB" if pair_idx % 2 == 0 else "BA"
-            if order == "AB":
-                res_inc = run_one_arm(0)
-                res_cnd = run_one_arm(1)
-            else:
-                res_cnd = run_one_arm(1)
-                res_inc = run_one_arm(0)
-            inc_us.append(res_inc["decode_us"])
-            cnd_us.append(res_cnd["decode_us"])
-            inc_tok_s.append(res_inc["decode_tok_s"])
-            cnd_tok_s.append(res_cnd["decode_tok_s"])
-            last_cnd_counters = res_cnd["counters"]
-            pairs_log.append(
-                {
-                    "pair": pair_idx,
-                    "order": order,
-                    "incumbent_decode_s": res_inc["decode_s"],
-                    "candidate_decode_s": res_cnd["decode_s"],
-                    "incumbent_tok_s": res_inc["decode_tok_s"],
-                    "candidate_tok_s": res_cnd["decode_tok_s"],
-                    "tokens_match": res_inc["token_ids"] == res_cnd["token_ids"],
-                    "incumbent_token_ids": res_inc["token_ids"],
-                    "candidate_token_ids": res_cnd["token_ids"],
-                    "incumbent_counters": res_inc["counters"],
-                    "candidate_counters": res_cnd["counters"],
-                    "incumbent_text": res_inc["text"],
-                    "candidate_text": res_cnd["text"],
-                }
+            # 2. Measure 1-token prefill latency
+            llm.flush_cache()
+            t0 = time.perf_counter()
+            _ = llm.generate(input_ids=prompt_ids, sampling_params={"temperature": 0.0, "max_new_tokens": 1})
+            t_prefill = time.perf_counter() - t0
+
+            # 3. Measure full N-token deterministic greedy generation & record dispatch counts
+            write_control_arm(shm_path, arm, reset_counters=True)
+            llm.flush_cache()
+            t1 = time.perf_counter()
+            out = llm.generate(
+                input_ids=prompt_ids,
+                sampling_params={"temperature": 0.0, "max_new_tokens": args.decode_tokens},
             )
-    finally:
-        llm.shutdown()
+            t_full = time.perf_counter() - t1
+            counters = sync_and_read_counters(shm_path, llm, prompt_ids)
+            out_ids = out.get("output_ids")
+            if not out_ids:
+                out_ids = tokenizer.encode(out.get("text", ""), add_special_tokens=False)
+            decode_s = max(1e-6, t_full - t_prefill)
+            return {
+                "prefill_s": round(t_prefill, 6),
+                "total_s": round(t_full, 6),
+                "decode_s": round(decode_s, 6),
+                "decode_us": round(decode_s * 1e6, 2),
+                "decode_tok_s": round((args.decode_tokens - 1) / decode_s, 2),
+                "token_ids": list(out_ids),
+                "text": out.get("text", ""),
+                "counters": counters,
+            }
+
+        pairs_log: list[dict] = []
+        inc_us: list[float] = []
+        cnd_us: list[float] = []
+        inc_tok_s: list[float] = []
+        cnd_tok_s: list[float] = []
+        last_cnd_counters: dict = {}
+
+        try:
+            for pair_idx in range(args.pairs):
+                order = "AB" if pair_idx % 2 == 0 else "BA"
+                if order == "AB":
+                    res_inc = run_one_arm(0)
+                    res_cnd = run_one_arm(1)
+                else:
+                    res_cnd = run_one_arm(1)
+                    res_inc = run_one_arm(0)
+                inc_us.append(res_inc["decode_us"])
+                cnd_us.append(res_cnd["decode_us"])
+                inc_tok_s.append(res_inc["decode_tok_s"])
+                cnd_tok_s.append(res_cnd["decode_tok_s"])
+                last_cnd_counters = res_cnd["counters"]
+                pairs_log.append(
+                    {
+                        "pair": pair_idx,
+                        "order": order,
+                        "incumbent_decode_s": res_inc["decode_s"],
+                        "candidate_decode_s": res_cnd["decode_s"],
+                        "incumbent_tok_s": res_inc["decode_tok_s"],
+                        "candidate_tok_s": res_cnd["decode_tok_s"],
+                        "tokens_match": res_inc["token_ids"] == res_cnd["token_ids"],
+                        "incumbent_token_ids": res_inc["token_ids"],
+                        "candidate_token_ids": res_cnd["token_ids"],
+                        "incumbent_counters": res_inc["counters"],
+                        "candidate_counters": res_cnd["counters"],
+                        "incumbent_text": res_inc["text"],
+                        "candidate_text": res_cnd["text"],
+                    }
+                )
+        finally:
+            llm.shutdown()
 
     baseline_ids = pairs_log[0]["incumbent_token_ids"]
     all_identical = all(
