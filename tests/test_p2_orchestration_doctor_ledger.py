@@ -183,10 +183,10 @@ def test_scoped_experience_ledger_prevents_cross_hardware_negative_transfer(
 ) -> None:
     ledger = ScopedExperienceLedger(tmp_path / "scoped_experience.jsonl")
     scope_6000d = ExperienceScopeKey(
-        engine="zstep", model="Qwen4-35B-A3B", hardware="sm120-6000d", tp_size=1
+        engine="xengine", model="Qwen4-35B-A3B", hardware="sm120-6000d", tp_size=1
     )
     scope_910c = ExperienceScopeKey(
-        engine="zstep", model="Qwen4-35B-A3B", hardware="ascend-910c", tp_size=8
+        engine="xengine", model="Qwen4-35B-A3B", hardware="ascend-910c", tp_size=8
     )
 
     ledger.record(
@@ -195,7 +195,7 @@ def test_scoped_experience_ledger_prevents_cross_hardware_negative_transfer(
         outcome="rejected",
         failure_category="hccl_deadlock",
         summary="AIV HCCL overlap deadlocked on 910C 40-AIV chip",
-        symbols_or_files=("worker/zstep_worker/models/qwen4_ascend.py",),
+        symbols_or_files=("worker/xengine_worker/models/qwen4_ascend.py",),
     )
     ledger.record(
         scope_910c,
@@ -226,6 +226,6 @@ def test_scoped_experience_ledger_prevents_cross_hardware_negative_transfer(
     assert "host-device synchronization" in xfer[0].transferable_mechanism
 
     assert ledger.scope_counts() == {
-        "zstep|qwen4-35b-a3b|ascend-910c|tp8": 2,
-        "zstep|qwen4-35b-a3b|sm120-6000d|tp1": 1,
+        "xengine|qwen4-35b-a3b|ascend-910c|tp8": 2,
+        "xengine|qwen4-35b-a3b|sm120-6000d|tp1": 1,
     }

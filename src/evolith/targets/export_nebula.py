@@ -6,14 +6,14 @@ from pathlib import Path
 import re
 from typing import Any
 
-from evolith.targets.zstep.ascend import Ascend910CPolicy, Ascend950PRPolicy
-from evolith.targets.zstep.dcu import DcuBW1000Policy
-from evolith.targets.zstep.sail import SailPolicy
+from evolith.targets.xengine.ascend import Ascend910CPolicy, Ascend950PRPolicy
+from evolith.targets.xengine.dcu import DcuBW1000Policy
+from evolith.targets.xengine.sail import SailPolicy
 from evolith.targets.registry import EvolutionProfile, load_profile
-from evolith.targets.zstep.sm120 import Sm120Policy
+from evolith.targets.xengine.sm120 import Sm120Policy
 
 _RAW_ENV_KEY_RE = re.compile(
-    r"^(?:ZSTEP|FLASHINFER|PRIMS|HCCL|ASCEND|PYTORCH_NPU|PYTORCH_CUDA|HSA|NCCL|TASK_QUEUE)_[A-Z0-9_]+$"
+    r"^(?:XENGINE|FLASHINFER|PRIMS|HCCL|ASCEND|PYTORCH_NPU|PYTORCH_CUDA|HSA|NCCL|TASK_QUEUE)_[A-Z0-9_]+$"
 )
 _BACKEND_BY_DOCKER: dict[str, str] = {
     "sail": "sail",
@@ -22,11 +22,11 @@ _BACKEND_BY_DOCKER: dict[str, str] = {
 }
 _FALSY_OR_UNSET_ENV_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 _LOSSLESS_FORBIDDEN_BOOL_ENV_KEYS: tuple[str, ...] = (
-    "ZSTEP_ASCEND_KV_FP8",
-    "ZSTEP_ASCEND_KV_C8_QUANT",
-    "ZSTEP_ASCEND_KV_TURBOQUANT_4BIT",
-    "ZSTEP_KV_TURBOQUANT_4BIT",
-    "ZSTEP_SM120_NVFP4_ATTENTION_ENABLED",
+    "XENGINE_ASCEND_KV_FP8",
+    "XENGINE_ASCEND_KV_C8_QUANT",
+    "XENGINE_ASCEND_KV_TURBOQUANT_4BIT",
+    "XENGINE_KV_TURBOQUANT_4BIT",
+    "XENGINE_SM120_NVFP4_ATTENTION_ENABLED",
     "FLASHINFER_NVFP4_ATTN_ENABLED",
 )
 _LOSSLESS_ALLOWED_KV_CACHE_DTYPES: frozenset[str] = frozenset(
@@ -48,8 +48,8 @@ def _enforce_lossless_and_target_env_invariants(
 ) -> None:
     if profile.target.policy_schema == "Ascend910CPolicy":
         for shared_key in (
-            "ZSTEP_ASCEND_MEGA_SHARED_FUSION",
-            "ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION",
+            "XENGINE_ASCEND_MEGA_SHARED_FUSION",
+            "XENGINE_ASCEND_MEGAMOE_SHARED_FUSION",
         ):
             if _is_worker_truthy_env_flag(env_map.get(shared_key, "")):
                 raise ValueError(
@@ -69,18 +69,18 @@ def _enforce_lossless_and_target_env_invariants(
                 "raw policy overrides must not bypass lossless KV/attention precision gates | "
                 "Fix: use an explicit `precision_track='calibrated_lossy'` profile with quality gates."
             )
-    kv_dtype = env_map.get("ZSTEP_KV_CACHE_DTYPE", "").strip().lower()
+    kv_dtype = env_map.get("XENGINE_KV_CACHE_DTYPE", "").strip().lower()
     if kv_dtype not in _LOSSLESS_ALLOWED_KV_CACHE_DTYPES:
         raise ValueError(
-            f"[Evolith-Precision-01] Lossy `ZSTEP_KV_CACHE_DTYPE={kv_dtype!r}` ({policy_file}) "
+            f"[Evolith-Precision-01] Lossy `XENGINE_KV_CACHE_DTYPE={kv_dtype!r}` ({policy_file}) "
             f"is forbidden under lossless profile {profile.name!r} | "
             "quantized KV cache dtypes require calibrated_lossy drift verification | "
             "Fix: use `auto`/`bf16` on lossless profiles or switch to a `calibrated_lossy` profile."
         )
-    kv_codec = env_map.get("ZSTEP_KV_DRAM_CODEC", "").strip().lower()
+    kv_codec = env_map.get("XENGINE_KV_DRAM_CODEC", "").strip().lower()
     if any(tok in kv_codec for tok in ("fp8", "int8", "c8", "4bit", "lossy")):
         raise ValueError(
-            f"[Evolith-Precision-01] Lossy `ZSTEP_KV_DRAM_CODEC={kv_codec!r}` ({policy_file}) "
+            f"[Evolith-Precision-01] Lossy `XENGINE_KV_DRAM_CODEC={kv_codec!r}` ({policy_file}) "
             f"is forbidden under lossless profile {profile.name!r} | "
             "lossy KV codecs require calibrated_lossy drift verification | "
             "Fix: use a lossless codec or switch to a `calibrated_lossy` profile."
@@ -110,7 +110,7 @@ def export_profile_for_nebula(
         )
 
     env_map: dict[str, str] = {
-        "ZSTEP_BACKEND": _BACKEND_BY_DOCKER.get(profile.docker_backend, "cuda"),
+        "XENGINE_BACKEND": _BACKEND_BY_DOCKER.get(profile.docker_backend, "cuda"),
     }
     if profile.docker_backend == "dcu":
         env_map["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:False"
@@ -133,7 +133,7 @@ def export_profile_for_nebula(
         if profile.docker_backend == "sail":
             policy = SailPolicy.model_validate(raw_policy)
             for key, val in policy.to_worker_policy_dict().items():
-                env_map[f"ZSTEP_SAIL_{key.upper()}"] = str(val)
+                env_map[f"XENGINE_SAIL_{key.upper()}"] = str(val)
         elif (
             profile.docker_backend == "ascend"
             and raw_policy
@@ -206,33 +206,33 @@ def export_profile_for_nebula(
                         f"Unknown or malformed policy override key {key!r} in {policy_file}"
                     )
                 env_map[key] = str(val)
-            if "ZSTEP_NUM_SPEC_TOKENS" in env_map:
-                parsed_spec = int(env_map["ZSTEP_NUM_SPEC_TOKENS"])
+            if "XENGINE_NUM_SPEC_TOKENS" in env_map:
+                parsed_spec = int(env_map["XENGINE_NUM_SPEC_TOKENS"])
                 if not 0 <= parsed_spec <= 7:
-                    raise ValueError(f"ZSTEP_NUM_SPEC_TOKENS must be in 0..=7, got {parsed_spec}")
+                    raise ValueError(f"XENGINE_NUM_SPEC_TOKENS must be in 0..=7, got {parsed_spec}")
                 policy_num_spec_tokens = parsed_spec
-            if "ZSTEP_MAX_SPEC_BATCH_SIZE" in env_map:
-                parsed_batch = int(env_map["ZSTEP_MAX_SPEC_BATCH_SIZE"])
+            if "XENGINE_MAX_SPEC_BATCH_SIZE" in env_map:
+                parsed_batch = int(env_map["XENGINE_MAX_SPEC_BATCH_SIZE"])
                 if parsed_batch < 0:
-                    raise ValueError(f"ZSTEP_MAX_SPEC_BATCH_SIZE must be >= 0, got {parsed_batch}")
+                    raise ValueError(f"XENGINE_MAX_SPEC_BATCH_SIZE must be >= 0, got {parsed_batch}")
                 policy_max_spec_batch_size = parsed_batch
-            if "ZSTEP_MAX_PREFILL_CHUNK" in env_map:
-                parsed_chunk = int(env_map["ZSTEP_MAX_PREFILL_CHUNK"])
+            if "XENGINE_MAX_PREFILL_CHUNK" in env_map:
+                parsed_chunk = int(env_map["XENGINE_MAX_PREFILL_CHUNK"])
                 if parsed_chunk <= 0:
-                    raise ValueError(f"ZSTEP_MAX_PREFILL_CHUNK must be > 0, got {parsed_chunk}")
+                    raise ValueError(f"XENGINE_MAX_PREFILL_CHUNK must be > 0, got {parsed_chunk}")
                 policy_max_prefill_chunk = parsed_chunk
-            if "ZSTEP_SPEC_HIGH_BATCH_THRESHOLD" in env_map:
-                parsed_thr = int(env_map["ZSTEP_SPEC_HIGH_BATCH_THRESHOLD"])
+            if "XENGINE_SPEC_HIGH_BATCH_THRESHOLD" in env_map:
+                parsed_thr = int(env_map["XENGINE_SPEC_HIGH_BATCH_THRESHOLD"])
                 if parsed_thr < 0:
                     raise ValueError(
-                        f"ZSTEP_SPEC_HIGH_BATCH_THRESHOLD must be >= 0, got {parsed_thr}"
+                        f"XENGINE_SPEC_HIGH_BATCH_THRESHOLD must be >= 0, got {parsed_thr}"
                     )
                 policy_spec_high_batch_threshold = parsed_thr
-            if "ZSTEP_SPEC_HIGH_BATCH_TOKENS" in env_map:
-                parsed_hbt = int(env_map["ZSTEP_SPEC_HIGH_BATCH_TOKENS"])
+            if "XENGINE_SPEC_HIGH_BATCH_TOKENS" in env_map:
+                parsed_hbt = int(env_map["XENGINE_SPEC_HIGH_BATCH_TOKENS"])
                 if not 0 <= parsed_hbt <= 7:
                     raise ValueError(
-                        f"ZSTEP_SPEC_HIGH_BATCH_TOKENS must be in 0..=7, got {parsed_hbt}"
+                        f"XENGINE_SPEC_HIGH_BATCH_TOKENS must be in 0..=7, got {parsed_hbt}"
                     )
                 policy_spec_high_batch_tokens = parsed_hbt
 
@@ -285,7 +285,7 @@ def export_profile_for_nebula(
     effective_spec_method = (
         dcu_policy.spec_method if dcu_policy is not None else profile.nebula_speculative_method
     )
-    if env_map.get("ZSTEP_SPEC_METHOD", "").strip().lower() == "none":
+    if env_map.get("XENGINE_SPEC_METHOD", "").strip().lower() == "none":
         effective_spec_method = "none"
     effective_num_spec_tokens = (
         policy_num_spec_tokens

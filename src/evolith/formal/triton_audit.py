@@ -1579,7 +1579,7 @@ def discover_compiled_ptx_artifact(
 
     # Disambiguate duplicate `.entry <name>(` headers across multiple autotune specialization `.ptx` files
     # WITHOUT renaming `.param` identifiers (since `_extract_ptx_kernels` scopes `.param` names per `.entry`,
-    # preserving exact compatibility with `ZStepRSITask.allowed_output_params`, `PR #158` Finding #8):
+    # preserving exact compatibility with `XEngineRSITask.allowed_output_params`, `PR #158` Finding #8):
     disambiguated_chunks: list[str] = []
     seen_entry_counts: dict[str, int] = {}
     hasher = hashlib.sha256()

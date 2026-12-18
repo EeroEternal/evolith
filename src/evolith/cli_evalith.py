@@ -22,8 +22,8 @@ from evolith.core.trajectory import (
     summarize_recent_failures_for_harness,
 )
 from evolith.models import EvolutionPlane
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.evalith_bridge import ingest_evalith_receipt_into_archive
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.evalith_bridge import ingest_evalith_receipt_into_archive
 
 
 def _read_optional_text(path: Path | None) -> str:
@@ -39,9 +39,9 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
             ..., help="Path to candidate `evalith.receipt.v1` JSON."
         ),
         archive_db: Path = typer.Option(
-            Path("memory/zstep_archive.sqlite"),
+            Path("memory/xengine_archive.sqlite"),
             "--archive-db",
-            help="Evolith ZStepArchive SQLite DB path.",
+            help="Evolith XEngineArchive SQLite DB path.",
         ),
         evidence_root: Path = typer.Option(
             Path("memory/evalith_evidence"),
@@ -83,7 +83,6 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
         auto_sync_engines: bool | None = typer.Option(
             None, "--auto-sync-engines/--no-auto-sync-engines"
         ),
-        zstep_repo: Path | None = typer.Option(None, "--zstep-repo"),
         xengine_repo: Path | None = typer.Option(None, "--xengine-repo"),
         sync_gdrive: bool = typer.Option(
             False,
@@ -109,7 +108,7 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
         )
 
         archive_db.parent.mkdir(parents=True, exist_ok=True)
-        with ZStepArchive(archive_db) as archive:
+        with XEngineArchive(archive_db) as archive:
             res = ingest_evalith_receipt_into_archive(
                 archive,
                 cand,
@@ -127,7 +126,6 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
                 upstream_sha=upstream_sha,
                 plane=plane,
                 auto_sync_engines=auto_sync_engines,
-                zstep_repo=zstep_repo,
                 xengine_repo=xengine_repo,
                 sync_gdrive=sync_gdrive,
                 gdrive_folder_id=gdrive_folder_id,
@@ -142,11 +140,11 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
         endpoint: str = typer.Option(..., "--endpoint", help="Live OpenAI-compatible base URL."),
         model: str = typer.Option(..., "--model", help="Served model name."),
         suite: str = typer.Option("qwen4_plan1_plan2", "--suite"),
-        engine: str = typer.Option("zstep", "--engine"),
+        engine: str = typer.Option("xengine", "--engine"),
         version: str = typer.Option("candidate", "--version"),
         hardware: str = typer.Option("unknown", "--hardware"),
         tp_size: int = typer.Option(1, "--tp-size", min=1),
-        archive_db: Path = typer.Option(Path("memory/zstep_archive.sqlite"), "--archive-db"),
+        archive_db: Path = typer.Option(Path("memory/xengine_archive.sqlite"), "--archive-db"),
         evidence_root: Path = typer.Option(Path("memory/evalith_evidence"), "--evidence-root"),
         incumbent_receipt: Path | None = typer.Option(None, "--incumbent"),
         competitor_receipt: Path | None = typer.Option(None, "--competitor"),
@@ -159,7 +157,6 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
         auto_sync_engines: bool | None = typer.Option(
             None, "--auto-sync-engines/--no-auto-sync-engines"
         ),
-        zstep_repo: Path | None = typer.Option(None, "--zstep-repo"),
         xengine_repo: Path | None = typer.Option(None, "--xengine-repo"),
         sync_gdrive: bool = typer.Option(False, "--sync-gdrive"),
         gdrive_folder_id: str | None = typer.Option(
@@ -203,7 +200,7 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
         comp = load_evalith_receipt(competitor_receipt) if competitor_receipt is not None else None
         patch_bytes = patch_file.read_bytes() if patch_file is not None else b""
         archive_db.parent.mkdir(parents=True, exist_ok=True)
-        with ZStepArchive(archive_db) as archive:
+        with XEngineArchive(archive_db) as archive:
             res = ingest_evalith_receipt_into_archive(
                 archive,
                 receipt,
@@ -216,7 +213,6 @@ def register_evalith(app: typer.Typer, console: Console) -> None:
                 bottleneck_summary=_read_optional_text(bottleneck_file),
                 parent_candidate_id=parent_candidate_id,
                 auto_sync_engines=auto_sync_engines,
-                zstep_repo=zstep_repo,
                 xengine_repo=xengine_repo,
                 sync_gdrive=sync_gdrive,
                 gdrive_folder_id=gdrive_folder_id,

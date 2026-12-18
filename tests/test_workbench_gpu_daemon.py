@@ -27,8 +27,8 @@ from evolith.workbench.gpu_daemon import (
     SUPERBLOCK_RESULT_OFFSETS_OFFSET,
     SUPERBLOCK_RESULT_STRIDE_OFFSET,
     SUPERBLOCK_TOTAL_BYTES_OFFSET,
-    ZSTEP_PROTOCOL_VERSION,
-    ZSTEP_SHM_MAGIC,
+    XENGINE_PROTOCOL_VERSION,
+    XENGINE_SHM_MAGIC,
 )
 
 
@@ -72,8 +72,8 @@ def test_posix_shm_step_publisher_wire_layout_and_plans(tmp_path: Path) -> None:
     try:
         raw_sb = bytes(pub._mapping[:256])
         vals = struct.unpack_from("<Q9I", raw_sb, 0)
-        assert vals[0] == ZSTEP_SHM_MAGIC
-        assert vals[1] == ZSTEP_PROTOCOL_VERSION
+        assert vals[0] == XENGINE_SHM_MAGIC
+        assert vals[1] == XENGINE_PROTOCOL_VERSION
         assert vals[2] == 8
         assert vals[3] == 32
         assert struct.unpack_from("<Q", raw_sb, SUPERBLOCK_TOTAL_BYTES_OFFSET)[0] == pub.total_shm_bytes
@@ -170,7 +170,7 @@ def test_multiprocess_workbench_daemon_rpc_hotswap_shadow_sleep_and_reattach(
         res_fast = client.call(
             "hot_apply",
             candidate_id="cand-fast",
-            changed_files=["worker/zstep_worker/kernels_sm120/b12x_dsv41.py"],
+            changed_files=["worker/xengine_worker/kernels_sm120/dsv41_native_ops.py"],
             hook_code=fast_hook,
             recapture_buckets=[1, 16, 32],
             shadow_check=True,
@@ -199,7 +199,7 @@ def test_multiprocess_workbench_daemon_rpc_hotswap_shadow_sleep_and_reattach(
         res_drift = client.call(
             "hot_apply",
             candidate_id="cand-drift",
-            changed_files=["worker/zstep_worker/kernels_sm120/b12x_dsv41.py"],
+            changed_files=["worker/xengine_worker/kernels_sm120/dsv41_native_ops.py"],
             hook_code=buggy_hook,
             recapture_buckets=[1, 16, 32],
             shadow_check=True,
@@ -218,11 +218,11 @@ def test_multiprocess_workbench_daemon_rpc_hotswap_shadow_sleep_and_reattach(
         )
         assert scr_after_rb["buckets"][0]["sample_tokens"] == scr_fast["buckets"][1]["sample_tokens"]
 
-        # 5. Pinned contract boundary (`crates/zs-wire/src/lib.rs`) rejected into EnvelopeFailureLog
+        # 5. Pinned contract boundary (`crates/xe-wire/src/lib.rs`) rejected into EnvelopeFailureLog
         res_gap = client.call(
             "hot_apply",
             candidate_id="cand-pinned",
-            changed_files=["crates/zs-wire/src/lib.rs"],
+            changed_files=["crates/xe-wire/src/lib.rs"],
             shadow_check=False,
         )
         assert not res_gap["committed"]
@@ -318,7 +318,7 @@ def test_native_op_abi_and_multiprocess_daemon_so_hotswap(tmp_path: Path) -> Non
         res_crash = client.call(
             "hot_apply",
             candidate_id="native-crash",
-            changed_files=["worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"],
+            changed_files=["worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"],
             native_op={
                 "op_name": "bad_op",
                 "symbol_name": "evo_bad_op",
@@ -336,7 +336,7 @@ def test_native_op_abi_and_multiprocess_daemon_so_hotswap(tmp_path: Path) -> Non
         res_ok = client.call(
             "hot_apply",
             candidate_id="native-fast",
-            changed_files=["worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"],
+            changed_files=["worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"],
             native_op={
                 "op_name": "lat_pct",
                 "symbol_name": "evo_lat_pct",
@@ -368,7 +368,7 @@ def test_native_op_abi_and_multiprocess_daemon_so_hotswap(tmp_path: Path) -> Non
         res_drift = client.call(
             "hot_apply",
             candidate_id="native-drift",
-            changed_files=["worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"],
+            changed_files=["worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu"],
             native_op={
                 "op_name": "tok_bias",
                 "symbol_name": "evo_tok_bias",

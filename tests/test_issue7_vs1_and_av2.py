@@ -1,4 +1,4 @@
-"""Issue #7 vertical slice tests: VS-1 global ZsLedger pin & AV-2 Scout->Patch hardening."""
+"""Issue #7 vertical slice tests: VS-1 global XeLedger pin & AV-2 Scout->Patch hardening."""
 
 from __future__ import annotations
 
@@ -7,17 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from evolith.zstep.composer import (
+from evolith.xengine.composer import (
     execute_stage1_scout_probe,
     extract_and_validate_scout_probe,
 )
-from evolith.zstep.task import ZStepRSITask
+from evolith.xengine.task import XEngineRSITask
 
 
-def test_vs1_zs_ledger_is_globally_pinned_by_default(tmp_path: Path) -> None:
-    """VS-1: `crates/zs-kv/src/ledger.rs` must be SHA-256 pinned in default task config."""
-    task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
-    assert "crates/zs-kv/src/ledger.rs" in task.pinned_spec_files
+def test_vs1_xe_ledger_is_globally_pinned_by_default(tmp_path: Path) -> None:
+    """VS-1: `crates/xe-kv/src/ledger.rs` must be SHA-256 pinned in default task config."""
+    task = XEngineRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
+    assert "crates/xe-kv/src/ledger.rs" in task.pinned_spec_files
 
 
 @pytest.mark.parametrize(
@@ -150,9 +150,9 @@ def test_openai_proposer_reasoning_budget_and_stage1_scout_passthrough(
     """Ratchet from 6000D live run: reasoning max_tokens, effort, and Stage-1-only scout passthrough."""
     import httpx
 
-    from evolith.zstep.proposer import OpenAICompatibleProposer
+    from evolith.xengine.proposer import OpenAICompatibleProposer
 
-    task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
+    task = XEngineRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
     monkeypatch.setenv("EVOLITH_PROPOSER_REASONING_EFFORT", "low")
     monkeypatch.setenv("EVOLITH_PROPOSER_MAX_TOKENS", "65536")
 
@@ -202,9 +202,9 @@ def test_openai_proposer_reasoning_budget_and_stage1_scout_passthrough(
 
 def test_t26_qwen4_campaign_sets_qwen4_moe_model_type(tmp_path: Path) -> None:
     """T2-6 Qwen4 SM120 campaign must switch task.model_type to qwen4_moe."""
-    from evolith.zstep.campaigns import apply_campaign_to_task, resolve_campaign
+    from evolith.xengine.campaigns import apply_campaign_to_task, resolve_campaign
 
-    base = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
+    base = XEngineRSITask(project_root=tmp_path, source_repo=tmp_path / "src")
     assert base.model_type == "deepseek_v41"
     applied = apply_campaign_to_task(base, resolve_campaign("t2-6"))
     assert applied.model_type == "qwen4_moe"

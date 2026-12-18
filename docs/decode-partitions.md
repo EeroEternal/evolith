@@ -1,6 +1,6 @@
 # Screen decode row partitions
 
-Use `evolith zstep-decode-partitions --measurements samples.json --output plan.json` to
+Use `evolith xengine-decode-partitions --measurements samples.json --output plan.json` to
 propose ways to split a row-independent operator. The command writes a new file
 and refuses to replace a previous report.
 

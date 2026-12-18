@@ -6,14 +6,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from evolith.core.regime import RegimeOperatorShare
-from evolith.zstep.campaigns import resolve_campaign, select_campaign
-from evolith.zstep.formal_verifier import ClauseResult
-from evolith.zstep.policy_pipeline import (
+from evolith.xengine.campaigns import resolve_campaign, select_campaign
+from evolith.xengine.formal_verifier import ClauseResult
+from evolith.xengine.policy_pipeline import (
     SAIL_810E_ANTI_PATTERNS,
-    audit_zstep_execution_path,
+    audit_xengine_execution_path,
     diagnose_whole_engine_capability_gaps,
 )
-from evolith.zstep.sail_guards import (
+from evolith.xengine.sail_guards import (
     scan_sampler_unconditional_full_sort,
     verify_sampler_unconditional_full_sort,
 )
@@ -82,7 +82,7 @@ def test_diagnose_whole_engine_capability_gaps_orders_and_attaches_810e_antipatt
 
 def test_sampling_graph_fallback_selects_t2_5_qwen4_sail_campaign() -> None:
     audit_payload = {
-        "schema_version": "zstep.exec_audit.v1",
+        "schema_version": "xengine.exec_audit.v1",
         "device_name": "PPU-ZW810E",
         "world_size": 8,
         "interconnect": "icn_p2p",
@@ -94,7 +94,7 @@ def test_sampling_graph_fallback_selects_t2_5_qwen4_sail_campaign() -> None:
             "eager_fallback_reasons": {"decode_sampling_or_bucket_miss": 90},
         },
     }
-    summary, observations = audit_zstep_execution_path(audit_payload)
+    summary, observations = audit_xengine_execution_path(audit_payload)
     assert "stochastic_sampling" in summary.derived_bottleneck_keys
     assert any(obs.bottleneck_key == "stochastic_sampling" for obs in observations)
 
@@ -105,8 +105,8 @@ def test_sampling_graph_fallback_selects_t2_5_qwen4_sail_campaign() -> None:
     sm120_spec = resolve_campaign("qwen4-sm120")
     assert sm120_spec is not None
     assert sm120_spec.campaign_id == "t2-6-qwen4-sm120-mtp-qsa"
-    assert "worker/zstep_worker/models/qwen4_sm120.py" in sm120_spec.allowed_roots
-    assert "worker/zstep_worker/models/qwen4_mtp.py" in sm120_spec.allowed_roots
+    assert "worker/xengine_worker/models/qwen4_sm120.py" in sm120_spec.allowed_roots
+    assert "worker/xengine_worker/models/qwen4_mtp.py" in sm120_spec.allowed_roots
 
 
 def test_sampler_unconditional_full_sort_ast_guard(tmp_path: Path) -> None:
@@ -117,7 +117,7 @@ def sample_tp8_logits(logits, temperatures, top_p, top_k):
     sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
     return sorted_indices[:, 0]
 """
-    hits = scan_sampler_unconditional_full_sort(bad_src, "worker/zstep_worker/sampler.py")
+    hits = scan_sampler_unconditional_full_sort(bad_src, "worker/xengine_worker/sampler.py")
     assert len(hits) == 1
     assert "no_truncation_hint" in hits[0][1]
 
@@ -131,9 +131,9 @@ def sample_tp8_logits(logits, temperatures, top_p, top_k, no_truncation_hint=Fal
         sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
         return sorted_indices[:, 0]
 """
-    assert scan_sampler_unconditional_full_sort(good_src, "worker/zstep_worker/sampler.py") == []
+    assert scan_sampler_unconditional_full_sort(good_src, "worker/xengine_worker/sampler.py") == []
 
-    from evolith.zstep.formal_verifier import (
+    from evolith.xengine.formal_verifier import (
         MAX_SAFE_PP1_TOTAL_PXB_BYTES,
         MAX_SAFE_PP2_TOTAL_PXB_BYTES,
         MAX_SAFE_PXB_HBM_BYTES,
@@ -144,9 +144,9 @@ def sample_tp8_logits(logits, temperatures, top_p, top_k, no_truncation_hint=Fal
         max_single_pxb_bytes=MAX_SAFE_PXB_HBM_BYTES,
         max_pp1_pxb_bytes=MAX_SAFE_PP1_TOTAL_PXB_BYTES,
         max_pp2_pxb_bytes=MAX_SAFE_PP2_TOTAL_PXB_BYTES,
-        shm_rel_dir="worker/zstep_worker/kernels_sm120",
+        shm_rel_dir="worker/xengine_worker/kernels_sm120",
     )
-    sampler_file = tmp_path / "worker/zstep_worker/sampler.py"
+    sampler_file = tmp_path / "worker/xengine_worker/sampler.py"
     sampler_file.parent.mkdir(parents=True)
     sampler_file.write_text(bad_src, encoding="utf-8")
     _, bad_tree_sha = _compute_formal_hashes(tmp_path, **hash_kw)
@@ -161,9 +161,9 @@ def sample_tp8_logits(logits, temperatures, top_p, top_k, no_truncation_hint=Fal
     assert clause_good.verdict == "PASS"
     assert clause_good.passed
 
-    # Verify against the sibling zstep repo if present in the parent workspace.
-    zstep_root = Path(__file__).resolve().parents[2] / "zstep"
-    if (zstep_root / "worker/zstep_worker/sampler.py").is_file():
-        live_clause = verify_sampler_unconditional_full_sort(zstep_root, clause_cls=ClauseResult)
+    # Verify against the sibling xengine repo if present in the parent workspace.
+    xengine_root = Path(__file__).resolve().parents[2] / "xengine"
+    if (xengine_root / "worker/xengine_worker/sampler.py").is_file():
+        live_clause = verify_sampler_unconditional_full_sort(xengine_root, clause_cls=ClauseResult)
         assert live_clause.verdict == "PASS"
         assert live_clause.passed

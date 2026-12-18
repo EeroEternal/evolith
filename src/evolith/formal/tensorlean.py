@@ -116,7 +116,7 @@ class TensorLeanFiveTupleSpec(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     spec_id: str
-    namespace: str = "Evolith.ZStep"
+    namespace: str = "Evolith.XEngine"
     symbolic_dims: tuple[str, ...] = ()
     in_type_decl: str
     out_type_decl: str = "Unit"

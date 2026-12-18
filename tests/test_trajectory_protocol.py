@@ -31,21 +31,21 @@ from evolith.core.trajectory import (
     load_trajectories,
     summarize_recent_failures_for_harness,
 )
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.evalith_bridge import ingest_evalith_receipt_into_archive
-from evolith.zstep.gdrive_sync import GDriveBenchmarkSync
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.evalith_bridge import ingest_evalith_receipt_into_archive
+from evolith.xengine.gdrive_sync import GDriveBenchmarkSync
 
-_BAD_PATCH = b"""diff --git a/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py b/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
---- a/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
-+++ b/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
+_BAD_PATCH = b"""diff --git a/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py b/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py
+--- a/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py
++++ b/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py
 @@ -1,2 +1,2 @@
 -USE_WY_INV = True
 +USE_WY_INV = False
 """
 
-_GOOD_PATCH = b"""diff --git a/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py b/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
---- a/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
-+++ b/worker/zstep_worker/kernels_sail/qwen4_exp_ops.py
+_GOOD_PATCH = b"""diff --git a/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py b/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py
+--- a/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py
++++ b/worker/xengine_worker/kernels_sail/qwen4_exp_ops.py
 @@ -1,2 +1,2 @@
 -BLOCK_V = 64
 +BLOCK_V = 16
@@ -69,7 +69,7 @@ def _mk_receipt(
         created_at_utc="2026-12-11T02:00:00+00:00",
         suite_id="qwen4_plan1_plan2",
         fingerprint=EvalithEngineFingerprint(
-            engine="zstep",
+            engine="xengine",
             version=version,
             model="Qwen/Qwen4-35B-A3B",
             hardware="ppu-zw810e",
@@ -236,7 +236,7 @@ def test_end_to_end_trajectory_binding_repair_chain_gdrive_and_exports(tmp_path:
     ev_root = tmp_path / "evidence"
     db_path = tmp_path / "archive.sqlite"
 
-    with ZStepArchive(db_path) as archive:
+    with XEngineArchive(db_path) as archive:
         r1 = ingest_evalith_receipt_into_archive(
             archive,
             failed_cand,
@@ -247,16 +247,16 @@ def test_end_to_end_trajectory_binding_repair_chain_gdrive_and_exports(tmp_path:
             hypothesis="Replace WY triangular solve with Neumann approximation",
             reasoning_trace="Attempting faster linear attention recurrence on SAIL.",
             bottleneck_summary="p1_32k_0pct_c16 lagging competitor by -18% TPS.",
-            file_contexts={"worker/zstep_worker/kernels_sail/qwen4_exp_ops.py": "USE_WY_INV = True\n"},
+            file_contexts={"worker/xengine_worker/kernels_sail/qwen4_exp_ops.py": "USE_WY_INV = True\n"},
             auto_sync_engines=False,
             gdrive_syncer=syncer,
         )
         assert r1.verdict.status == EvalithVerdictStatus.REJECTED
         assert r1.scalar_reward == -0.5
         assert Path(r1.trajectory_path).is_file()
-        assert (Path(r1.evidence_dir) / "attempted.zstep.patch").is_file()
+        assert (Path(r1.evidence_dir) / "attempted.xengine.patch").is_file()
         assert "trajectory.v1.json" in fake_drv.uploaded_names
-        assert "attempted.zstep.patch" in fake_drv.uploaded_names
+        assert "attempted.xengine.patch" in fake_drv.uploaded_names
         assert "trajectories.jsonl" in fake_drv.uploaded_names
 
         r2 = ingest_evalith_receipt_into_archive(
@@ -332,7 +332,7 @@ def test_trajectory_rejects_private_ip_leak(tmp_path: Path) -> None:
     inc = _mk_receipt(run_id="inc_p", version="v1.6.4", tps=300.0, ttft=15000.0, tpot=20.0)
     cand = _mk_receipt(run_id="cand_p", version="v1.6.5", tps=360.0, ttft=12000.0, tpot=18.0)
     ip = ".".join(["10", "255", "0", "99"])
-    with ZStepArchive(tmp_path / "p.sqlite") as archive:
+    with XEngineArchive(tmp_path / "p.sqlite") as archive:
         with pytest.raises(ValueError, match="Evolith-Traj-Priv-01"):
             ingest_evalith_receipt_into_archive(
                 archive,

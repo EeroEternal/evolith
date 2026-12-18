@@ -21,8 +21,8 @@ from evolith.formal import (
     extract_triton_kernel_reduction_spec,
     verify_sealkv_split_attention_merge,
 )
-from evolith.zstep.gates import diagnose_parity_report, evaluate_hot_prescreen
-from evolith.zstep.tree_search import SurgicalRepairCategory, classify_surgical_repair_reason
+from evolith.xengine.gates import diagnose_parity_report, evaluate_hot_prescreen
+from evolith.xengine.tree_search import SurgicalRepairCategory, classify_surgical_repair_reason
 
 
 def _round_to_bf16(x: float) -> float:
@@ -736,7 +736,7 @@ def matmul_reduce_kernel(
     )
     assert dec_ok.passed, dec_ok.reasons
 
-    # 2. CLI `evolith zstep-build-kernel-audit` end-to-end test:
+    # 2. CLI `evolith xengine-build-kernel-audit` end-to-end test:
     inc_file = tmp_path / "incumbent.py"
     cand_file = tmp_path / "candidate.py"
     meas_file = tmp_path / "meas.json"
@@ -751,7 +751,7 @@ def matmul_reduce_kernel(
     res_cli = runner.invoke(
         app,
         [
-            "zstep-build-kernel-audit",
+            "xengine-build-kernel-audit",
             "--incumbent-source",
             str(inc_file),
             "--candidate-source",
@@ -775,7 +775,7 @@ def matmul_reduce_kernel(
     res_overwrite = runner.invoke(
         app,
         [
-            "zstep-build-kernel-audit",
+            "xengine-build-kernel-audit",
             "--incumbent-source",
             str(inc_file),
             "--candidate-source",
@@ -941,7 +941,7 @@ def harmless_decoy(out_ptr):
 def test_adversarial_pr158_review_round_all_10_counterexamples(tmp_path: Path) -> None:
     """Permanent regression coverage for all 10 adversarial findings discovered on PR #158."""
     # --- Finding #1: Failed `build_triton_evolution_audit_bundle` seals `gate_payload` so downstream
-    # gates reject it, and CLI `zstep-build-kernel-audit` refuses to write `--output-gate-json` on failure ---
+    # gates reject it, and CLI `xengine-build-kernel-audit` refuses to write `--output-gate-json` on failure ---
     inc_simple = """
 import triton
 import triton.language as tl
@@ -1001,7 +1001,7 @@ def merge_k(in_ptr, out_ptr):
     res_fail_cli = runner.invoke(
         app,
         [
-            "zstep-build-kernel-audit",
+            "xengine-build-kernel-audit",
             "--incumbent-source",
             str(inc_p),
             "--candidate-source",

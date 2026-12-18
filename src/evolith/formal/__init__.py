@@ -26,7 +26,7 @@ from evolith.formal.primitives import (
     PrimitiveHandshakeReport,
     get_primitive_algebra,
     list_specializations_for_primitive,
-    verify_zstep_primitive_handshake,
+    verify_xengine_primitive_handshake,
 )
 from evolith.formal.ptx_safety import (
     PtxHazardKind,
@@ -160,5 +160,5 @@ __all__ = [
     "verify_z3_hy4_dfly2_kv_index_share",
     "verify_z3_hy4_dual_pool_swa_conservation",
     "verify_z3_hy4_spec_indexer_rollback_freedom",
-    "verify_zstep_primitive_handshake",
+    "verify_xengine_primitive_handshake",
 ]

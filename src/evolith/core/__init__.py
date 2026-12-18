@@ -125,7 +125,7 @@ from evolith.core.surface import (
     UnitDecl,
     analyze_changeset_blast_radius,
     are_patches_closure_orthogonal,
-    default_zstep_surface,
+    default_xengine_surface,
 )
 from evolith.core.patch_safety import (
     SEVEN_BOUNDARY_CATEGORIES,
@@ -225,7 +225,7 @@ __all__ = [
     "canonical_guard_registry_sha256",
     "compute_fact_id",
     "compute_system_identity",
-    "default_zstep_surface",
+    "default_xengine_surface",
     "diff_identities",
     "distill_fact_from_regime_seesaw",
     "distill_facts_from_scout_telemetry",

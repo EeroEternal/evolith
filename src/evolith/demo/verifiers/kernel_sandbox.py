@@ -369,7 +369,7 @@ class HardenedKernelVerifier:
       Stage 4: Analytic Roofline Cost-Model Classification & Reflection Card Generation
 
     Note: Stage 4 uses an analytic byte/FLOP cost model for GPU-free demonstrations;
-    real GPU CUDA-Event / hardware-counter verification lives in `evolith.zstep`.
+    real GPU CUDA-Event / hardware-counter verification lives in `evolith.xengine`.
     """
 
     ALLOWED_MODULES: frozenset[str] = frozenset({"numpy", "math"})

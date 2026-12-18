@@ -84,8 +84,8 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
             r7_sha,
             "round7-scout",
             (
-                "worker/zstep_worker/kernels_sm120",
-                "worker/zstep_worker/models/deepseek_v41.py",
+                "worker/xengine_worker/kernels_sm120",
+                "worker/xengine_worker/models/deepseek_v41_sm120.py",
             ),
             ("deepseek_v41",),
             ("attn.mla_absorbed_latent",),
@@ -95,8 +95,8 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
             r8_scout_sha,
             "round8-scout",
             (
-                "worker/zstep_worker/kernels_sm120",
-                "worker/zstep_worker/models/deepseek_v41.py",
+                "worker/xengine_worker/kernels_sm120",
+                "worker/xengine_worker/models/deepseek_v41_sm120.py",
             ),
             ("deepseek_v41",),
             (),
@@ -106,9 +106,9 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
             qwen4_scout_sha,
             "qwen4-shared-primitives-scout",
             (
-                "worker/zstep_worker/kernels_sm120",
-                "worker/zstep_worker/models/qwen4_sm120.py",
-                "worker/zstep_worker/models/qwen4_mtp.py",
+                "worker/xengine_worker/kernels_sm120",
+                "worker/xengine_worker/models/qwen4_sm120.py",
+                "worker/xengine_worker/models/qwen4_mtp.py",
             ),
             ("qwen4_moe",),
             ("norm.rmsnorm_gemma_unit_offset", "hc4.widen_streams_4x"),
@@ -134,31 +134,31 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
             )
 
     ar_roots = (
-        "worker/zstep_worker/kernels_sm120/shm_allreduce.py",
-        "worker/zstep_worker/p2p_probe.py",
-        "worker/zstep_worker/models/deepseek_v41.py",
+        "worker/xengine_worker/kernels_sm120/shm_allreduce.py",
+        "worker/xengine_worker/p2p_probe.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
     )
     moe_roots = (
-        "worker/zstep_worker/kernels_sm120/b12x_dsv41.py",
-        "worker/zstep_worker/kernels_sm120/moe_router.py",
-        "worker/zstep_worker/kernels_sm120/norm_quant.py",
-        "worker/zstep_worker/models/deepseek_v41.py",
+        "worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",
+        "worker/xengine_worker/kernels_sm120/moe_router.py",
+        "worker/xengine_worker/kernels_sm120/norm_quant.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
     )
     sched_mla_roots = (
-        "worker/zstep_worker/models/deepseek_v41.py",
-        "crates/zs-scheduler/src",
-        "crates/zs-kv/src",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
+        "crates/xe-scheduler/src",
+        "crates/xe-kv/src",
     )
     tbo_roots = (
-        "worker/zstep_worker/models/deepseek_v41.py",
-        "worker/zstep_worker/models/deepseek_v41_dspark.py",
-        "worker/zstep_worker/kernels_sm120/b12x_dsv41.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120_dspark.py",
+        "worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",
     )
     pp2_roots = (
-        "worker/zstep_worker/models/deepseek_v41.py",
-        "worker/zstep_worker/models/deepseek_v41_dspark.py",
-        "worker/zstep_worker/kernels_sm120/shm_allreduce.py",
-        "worker/zstep_worker/runtime_loop.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120_dspark.py",
+        "worker/xengine_worker/kernels_sm120/shm_allreduce.py",
+        "worker/xengine_worker/runtime_loop.py",
     )
 
     # 2. Curated empirical capsules migrated 1:1 from legacy `memory/facts/*.md`
@@ -349,7 +349,7 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
         DistilledFact(
             kind=FactKind.RESOURCE_CEILING,
             evidence_kind=CausalEvidenceKind.MULTI_REGIME_SEESAW,
-            subject_key="zs_scheduler.mixed_step_token_budget_3072",
+            subject_key="xe_scheduler.mixed_step_token_budget_3072",
             scope_roots=sched_mla_roots,
             summary=(
                 "Allowing mixed-step budget to spike to 4096 tokens when `decode_active_count == 0` crosses "
@@ -449,7 +449,7 @@ def build_sm120_facts(repo_root: Path) -> list[DistilledFact]:
             ),
             actionable_rule=(
                 "Enable `world_size=4` `shm_v5` BFP7 within each NUMA socket under `PP=2 x TP=4` and disable "
-                "`ZSTEP_ENABLE_SM120_DSA_DECODE` on >16K long-context runs."
+                "`XENGINE_ENABLE_SM120_DSA_DECODE` on >16K long-context runs."
             ),
             evidence_sha256=r8_abba_sha,
             source_candidate_ids=("pr75",),
@@ -494,7 +494,7 @@ def build_common_guards() -> list[DeclarativeGuardSpec]:
         DeclarativeGuardSpec(
             rule_id="DG-PYTORCH-INT64-IDX-01",
             category="indices_offsets",
-            file_globs=("worker/zstep_worker/**/*.py",),
+            file_globs=("worker/xengine_worker/**/*.py",),
             scope="added_lines",
             matcher_kind="stripped_regex",
             forbidden_pattern=r"\.(?:index_copy_|index_select|index_add_)\s*\([^#\n]*\b(?:slot_ids_gpu|out_tokens_gpu|comp_bt_gpu)\b",
@@ -502,7 +502,7 @@ def build_common_guards() -> list[DeclarativeGuardSpec]:
             violated_invariant="PyTorch index operation called with uncast int32 GPU index tensor",
             why_it_fails="CUDA `index_copy_`/`index_select`/`index_add_` require `torch.int64` indices and abort at runtime",
             canonical_fix="Cast the index tensor explicitly with `.to(torch.int64)` before indexing",
-            positive_bad_file="worker/zstep_worker/models/deepseek_v41.py",
+            positive_bad_file="worker/xengine_worker/models/deepseek_v41_sm120.py",
             positive_bad_snippet="self.buf.index_copy_(0, self.slot_ids_gpu[:n], src)",
             negative_good_snippet="self.buf.index_copy_(0, self.slot_ids_gpu[:n].to(torch.int64), src)",
             source_failure_ids=("g0004",),
@@ -511,14 +511,14 @@ def build_common_guards() -> list[DeclarativeGuardSpec]:
         DeclarativeGuardSpec(
             rule_id="DG-PYTORCH-WHERE-OUT-01",
             category="value_ranges",
-            file_globs=("worker/zstep_worker/**/*.py",),
+            file_globs=("worker/xengine_worker/**/*.py",),
             scope="added_lines",
             matcher_kind="stripped_regex",
             forbidden_pattern=r"\btorch\.where\s*\([^;\n]*,\s*-?\d+(?:\.\d+)?\s*,\s*out\s*=",
             violated_invariant="`torch.where(..., scalar, out=...)` called with a Python numeric literal",
             why_it_fails="PyTorch's `where(..., out=)` C++ overload requires Tensor operands and raises TypeError on scalars",
             canonical_fix="Pass a pre-allocated zero/constant GPU Tensor operand when using `out=`",
-            positive_bad_file="worker/zstep_worker/models/deepseek_v41.py",
+            positive_bad_file="worker/xengine_worker/models/deepseek_v41_sm120.py",
             positive_bad_snippet="torch.where(mask, x, 0, out=buf)",
             negative_good_snippet="torch.where(mask, x, self.zero_scalar_gpu, out=buf)",
             source_failure_ids=("g0011",),
@@ -533,7 +533,7 @@ def build_sm120_guards() -> list[DeclarativeGuardSpec]:
             rule_id="DG-SM120-GREEN-COOP-01",
             category="execution_context",
             gpu_arch="sm120",
-            file_globs=("worker/zstep_worker/**/*.py",),
+            file_globs=("worker/xengine_worker/**/*.py",),
             scope="added_lines",
             matcher_kind="stripped_regex",
             forbidden_pattern=r"\b(?:cuGreenCtxCreate|cuDevSmResourceSplitByCount|green_split_\d+_\d+)\b",
@@ -544,7 +544,7 @@ def build_sm120_guards() -> list[DeclarativeGuardSpec]:
                 "CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE (720) on reduced-SM Green Contexts"
             ),
             canonical_fix="Use single-stream CUDA PDL overlap on the full-SM primary context instead of SM partitioning",
-            positive_bad_file="worker/zstep_worker/models/deepseek_v41.py",
+            positive_bad_file="worker/xengine_worker/models/deepseek_v41_sm120.py",
             positive_bad_snippet="ctx = cuGreenCtxCreate(sm_resource, flags=0)",
             negative_good_snippet="stream = torch.cuda.Stream(priority=-1)",
             source_failure_ids=("r7-green-ctx",),
@@ -559,7 +559,7 @@ def build_sm120_guards() -> list[DeclarativeGuardSpec]:
             rule_id="DG-SM120-UNALIGNED-BT-01",
             category="indices_offsets",
             gpu_arch="sm120",
-            file_globs=("worker/zstep_worker/**/*.py",),
+            file_globs=("worker/xengine_worker/**/*.py",),
             scope="added_lines",
             matcher_kind="stripped_regex",
             forbidden_pattern=r"\bself\.comp_bt_gpu\s*\[\s*[A-Za-z_][A-Za-z0-9_]*\s*:",
@@ -570,7 +570,7 @@ def build_sm120_guards() -> list[DeclarativeGuardSpec]:
                 "runtime Triton JIT recompilations (`TRITON_RECOMPILATIONS > 0`)"
             ),
             canonical_fix="Use pre-allocated 16-byte-aligned `self._tbo_comp_bt_gpu[u][:u_reqs]` or enforce `start % 4 == 0`",
-            positive_bad_file="worker/zstep_worker/models/deepseek_v41.py",
+            positive_bad_file="worker/xengine_worker/models/deepseek_v41_sm120.py",
             positive_bad_snippet="sub_bt = self.comp_bt_gpu[r_start:r_end]",
             negative_good_snippet="sub_bt = self._tbo_comp_bt_gpu[u][:u_reqs]",
             source_failure_ids=("g0003",),
@@ -590,7 +590,7 @@ def build_sail_ppu_facts(repo_root: Path) -> list[DistilledFact]:
         topology_key="pp1_tp8",
         runtime_tags={"backend": "sail"},
     )
-    sail_roots = ("worker/zstep_worker",)
+    sail_roots = ("worker/xengine_worker",)
     return [
         DistilledFact(
             kind=FactKind.CROSSOVER_THRESHOLD,

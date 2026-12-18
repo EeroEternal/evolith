@@ -783,14 +783,14 @@ def run_protocol_verification_suite() -> ProtocolSuiteReport:
 
 
 # ============================================================================
-# Phase 3 (Issue #38 / VS-1): Candidate-Anchored Rust ZsLedger Trace Validator
+# Phase 3 (Issue #38 / VS-1): Candidate-Anchored Rust XeLedger Trace Validator
 # ============================================================================
 
-ZS_LEDGER_TRACE_PREFIX = "ZS_LEDGER_TRACE_JSON:"
+XE_LEDGER_TRACE_PREFIX = "XE_LEDGER_TRACE_JSON:"
 
 
-class ZsLedgerTraceValidationResult(BaseModel):
-    """Result of replaying real Rust `ZsLedger` traces against independent VS-1 invariants."""
+class XeLedgerTraceValidationResult(BaseModel):
+    """Result of replaying real Rust `XeLedger` traces against independent VS-1 invariants."""
 
     passed: bool
     verdict: str  # "CLOSED_TRACE" | "VIOLATION" | "INCONCLUSIVE_VACUOUS_TRACE" | "INCONCLUSIVE_PARSE_ERROR"
@@ -801,12 +801,12 @@ class ZsLedgerTraceValidationResult(BaseModel):
     witness_coverage: dict[str, int] = Field(default_factory=dict)
 
 
-def validate_zs_ledger_traces(
+def validate_xe_ledger_traces(
     raw_lines: list[str],
     *,
     require_witness_coverage: bool = True,
-) -> ZsLedgerTraceValidationResult:
-    """Validate structured `ZS_LEDGER_TRACE_JSON:{...}` lines emitted by candidate `zs-kv`.
+) -> XeLedgerTraceValidationResult:
+    """Validate structured `XE_LEDGER_TRACE_JSON:{...}` lines emitted by candidate `xe-kv`.
 
     Independently replays every event through a Python shadow ledger and checks
     six VS-1 safety invariants plus mandatory anti-vacuity witness coverage:
@@ -824,20 +824,20 @@ def validate_zs_ledger_traces(
     """
     grouped: dict[str, list[dict[str, Any]]] = {}
     for line in raw_lines:
-        idx = line.find(ZS_LEDGER_TRACE_PREFIX)
+        idx = line.find(XE_LEDGER_TRACE_PREFIX)
         if idx < 0:
             continue
-        payload_str = line[idx + len(ZS_LEDGER_TRACE_PREFIX) :].strip()
+        payload_str = line[idx + len(XE_LEDGER_TRACE_PREFIX) :].strip()
         try:
             ev = json.loads(payload_str)
         except json.JSONDecodeError as exc:
-            return ZsLedgerTraceValidationResult(
+            return XeLedgerTraceValidationResult(
                 passed=False,
                 verdict="INCONCLUSIVE_PARSE_ERROR",
-                counterexample=f"Malformed ZsLedger trace JSON: {exc}",
+                counterexample=f"Malformed XeLedger trace JSON: {exc}",
             )
         if not isinstance(ev, dict) or "trace_id" not in ev or "action" not in ev:
-            return ZsLedgerTraceValidationResult(
+            return XeLedgerTraceValidationResult(
                 passed=False,
                 verdict="INCONCLUSIVE_PARSE_ERROR",
                 counterexample=f"Missing required trace fields in event: {ev!r}",
@@ -845,10 +845,10 @@ def validate_zs_ledger_traces(
         grouped.setdefault(str(ev["trace_id"]), []).append(ev)
 
     if not grouped:
-        return ZsLedgerTraceValidationResult(
+        return XeLedgerTraceValidationResult(
             passed=False,
             verdict="INCONCLUSIVE_VACUOUS_TRACE",
-            counterexample="Candidate emitted zero ZS_LEDGER_TRACE_JSON records (vacuous trace)",
+            counterexample="Candidate emitted zero XE_LEDGER_TRACE_JSON records (vacuous trace)",
         )
 
     coverage: dict[str, int] = {
@@ -873,7 +873,7 @@ def validate_zs_ledger_traces(
             total_events += 1
             seq = int(ev.get("seq", -1))
             if seq != expected_seq:
-                return ZsLedgerTraceValidationResult(
+                return XeLedgerTraceValidationResult(
                     passed=False,
                     verdict="INCONCLUSIVE_PARSE_ERROR",
                     traces_checked=len(grouped),
@@ -905,7 +905,7 @@ def validate_zs_ledger_traces(
                 min(free_c, priv_c, sh_c, drain_c, quar_c) < 0
                 or free_c + priv_c + sh_c + drain_c + quar_c != cap
             ):
-                return ZsLedgerTraceValidationResult(
+                return XeLedgerTraceValidationResult(
                     passed=False,
                     verdict="VIOLATION",
                     traces_checked=len(grouped),
@@ -921,7 +921,7 @@ def validate_zs_ledger_traces(
 
             # Invariant 6: Zero-init SHM restore-slot sentinel isolation
             if not apc_on and raw_slot >= 0:
-                return ZsLedgerTraceValidationResult(
+                return XeLedgerTraceValidationResult(
                     passed=False,
                     verdict="VIOLATION",
                     traces_checked=len(grouped),
@@ -936,7 +936,7 @@ def validate_zs_ledger_traces(
 
             # Invariant 5: Double-buffer slot bounds & generation monotonicity
             if inflight_slots < 0 or inflight_slots > num_slots:
-                return ZsLedgerTraceValidationResult(
+                return XeLedgerTraceValidationResult(
                     passed=False,
                     verdict="VIOLATION",
                     traces_checked=len(grouped),
@@ -950,7 +950,7 @@ def validate_zs_ledger_traces(
                 )
 
             if prev_counts is not None and quar_c < prev_counts["quarantined"]:
-                return ZsLedgerTraceValidationResult(
+                return XeLedgerTraceValidationResult(
                     passed=False,
                     verdict="VIOLATION",
                     traces_checked=len(grouped),
@@ -968,7 +968,7 @@ def validate_zs_ledger_traces(
                 s_int, g_int = int(slot), int(gen)
                 prev_st = slot_states.get(s_int)
                 if prev_st is not None and (prev_st[0] != "free" or g_int <= prev_st[1]):
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -986,7 +986,7 @@ def validate_zs_ledger_traces(
                 s_int, g_int = int(slot), int(gen)
                 prev_st = slot_states.get(s_int)
                 if prev_st != ("inflight", g_int):
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1004,7 +1004,7 @@ def validate_zs_ledger_traces(
                 s_int, g_int = int(slot), int(gen)
                 prev_st = slot_states.get(s_int)
                 if prev_st != ("await_finish", g_int):
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1026,7 +1026,7 @@ def validate_zs_ledger_traces(
             elif action == "allocate_private" and pid is not None and req_id is not None:
                 p_int, r_int = int(pid), int(req_id)
                 if p_int in draining_pages:
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1039,7 +1039,7 @@ def validate_zs_ledger_traces(
                         witness_coverage=coverage,
                     )
                 if p_int in quarantined_pages:
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1052,7 +1052,7 @@ def validate_zs_ledger_traces(
                         witness_coverage=coverage,
                     )
                 if p_int in private_owners:
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1072,7 +1072,7 @@ def validate_zs_ledger_traces(
             elif action == "cancel_quiescent" and pid is not None:
                 p_int = int(pid)
                 if p_int in private_fences:
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1091,7 +1091,7 @@ def validate_zs_ledger_traces(
                 if prev_counts is not None and (
                     free_c > prev_counts["free"] or drain_c <= prev_counts["draining"]
                 ):
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1116,7 +1116,7 @@ def validate_zs_ledger_traces(
             elif action == "promote_shared" and pid is not None:
                 p_int = int(pid)
                 if p_int in private_fences:
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1140,7 +1140,7 @@ def validate_zs_ledger_traces(
             elif action == "drained_to_free" and pid is not None:
                 p_int = int(pid)
                 if p_int in quarantined_pages:
-                    return ZsLedgerTraceValidationResult(
+                    return XeLedgerTraceValidationResult(
                         passed=False,
                         verdict="VIOLATION",
                         traces_checked=len(grouped),
@@ -1164,7 +1164,7 @@ def validate_zs_ledger_traces(
     if require_witness_coverage:
         missing = [k for k, v in coverage.items() if v < 1]
         if missing:
-            return ZsLedgerTraceValidationResult(
+            return XeLedgerTraceValidationResult(
                 passed=False,
                 verdict="INCONCLUSIVE_VACUOUS_TRACE",
                 traces_checked=len(grouped),
@@ -1176,7 +1176,7 @@ def validate_zs_ledger_traces(
                 witness_coverage=coverage,
             )
 
-    return ZsLedgerTraceValidationResult(
+    return XeLedgerTraceValidationResult(
         passed=True,
         verdict="CLOSED_TRACE",
         traces_checked=len(grouped),

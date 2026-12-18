@@ -200,7 +200,7 @@ def test_lossy_quality_gate_spec_and_declarative_surface_portability() -> None:
     ok_bad, reasons_bad = gate.evaluate(measured_kl=0.03, measured_ppl_delta=0.02)
     assert not ok_bad and "KL divergence" in reasons_bad[0]
 
-    # Verify a non-zstep ROCm target surface works with custom declarative resource patterns
+    # Verify a non-xengine ROCm target surface works with custom declarative resource patterns
     rocm_surface = TargetSurface(
         target_name="rocm_engine",
         allowed_roots=("kernels_hip", "runner"),
@@ -228,10 +228,10 @@ def test_lossy_quality_gate_spec_and_declarative_surface_portability() -> None:
 
 
 def test_regime_benchmark_profiles_env_overrides_and_security(tmp_path: Path) -> None:
-    from evolith.zstep.remote import ZStepRemoteRunner
-    from evolith.zstep.task import ZStepRSITask
+    from evolith.xengine.remote import XEngineRemoteRunner
+    from evolith.xengine.task import XEngineRSITask
 
-    t_long = ZStepRSITask(
+    t_long = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-host",
@@ -239,32 +239,32 @@ def test_regime_benchmark_profiles_env_overrides_and_security(tmp_path: Path) ->
     )
     assert t_long.max_pages_per_seq == 264
     assert t_long.num_kv_pages == 2560
-    assert t_long.worker_env_overrides == {"ZSTEP_MAX_MODEL_LEN": "33792"}
+    assert t_long.worker_env_overrides == {"XENGINE_MAX_MODEL_LEN": "33792"}
 
-    t_spec = ZStepRSITask(
+    t_spec = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-host",
         benchmark_profile="spec-dspark",
     )
     assert t_spec.worker_env_overrides == {
-        "ZSTEP_SPEC_METHOD": "dspark",
-        "ZSTEP_NUM_SPEC_TOKENS": "5",
+        "XENGINE_SPEC_METHOD": "dspark",
+        "XENGINE_NUM_SPEC_TOKENS": "5",
     }
-    script = ZStepRemoteRunner(t_spec).benchmark_script(
+    script = XEngineRemoteRunner(t_spec).benchmark_script(
         "runs/g0001/screen/src",
         "runs/g0001/screen/metrics.json",
         t_spec.screen_tiers,
         1,
         None,
     )
-    assert "ZSTEP_SPEC_METHOD=dspark" in script
-    assert "ZSTEP_NUM_SPEC_TOKENS=5" in script
+    assert "XENGINE_SPEC_METHOD=dspark" in script
+    assert "XENGINE_NUM_SPEC_TOKENS=5" in script
     assert "$HOME/evolith-rsi/container-cache:/root/.cache" in script
     assert "peak_vram_used_mib" in script
 
     with pytest.raises(ValueError, match="Forbidden"):
-        ZStepRSITask(
+        XEngineRSITask(
             project_root=tmp_path,
             source_repo=tmp_path / "src",
             worker_env_overrides={"LD_PRELOAD": "/tmp/evil.so"},
@@ -275,10 +275,10 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
-    from evolith.zstep.archive import ZStepArchive
-    from evolith.zstep.gates import evaluate_screen
-    from evolith.zstep.loop import ZStepRSILoop
-    from evolith.zstep.task import CandidateStatus, ZStepRSITask
+    from evolith.xengine.archive import XEngineArchive
+    from evolith.xengine.gates import evaluate_screen
+    from evolith.xengine.loop import XEngineRSILoop
+    from evolith.xengine.task import CandidateStatus, XEngineRSITask
 
     base_file = tmp_path / "base.json"
     cand_file = tmp_path / "cand.json"
@@ -300,7 +300,7 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
             ),
             encoding="utf-8",
         )
-    task_with_floor = ZStepRSITask(
+    task_with_floor = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         min_screen_gain=0.005,
@@ -310,12 +310,12 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     assert any("min_screen_gain" in r for r in dec.reasons)
 
     # Now test 20s hot_prescreen_script fast-rejecting before screen/verify
-    monkeypatch.setattr("evolith.zstep.loop.run_local_gates", lambda *args: None)
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *args: None)
     probe_py = tmp_path / "hot_probe.py"
     probe_py.write_text("print('probe')\n", encoding="utf-8")
 
     class _Ws:
-        def __init__(self, t: ZStepRSITask) -> None:
+        def __init__(self, t: XEngineRSITask) -> None:
             self.task = t
 
         def create_candidate(self, cid: str, patches: list[bytes]) -> Path:
@@ -343,7 +343,7 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
             self.sec_cand_tp = sec_cand_tp
             self.screen_calls = 0
             self.verify_calls = 0
-            self.task: ZStepRSITask | None = None
+            self.task: XEngineRSITask | None = None
 
         def preflight(self) -> None:
             pass
@@ -473,7 +473,7 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
             )
             return ev / "candidate.json", ev / "baseline.json", par
 
-    t_slow = ZStepRSITask(
+    t_slow = XEngineRSITask(
         project_root=tmp_path / "r1",
         source_repo=tmp_path / "src",
         benchmark_profile="longctx-tp8",
@@ -483,10 +483,10 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     )
     rem_slow = _Rem(speedup=0.99)
     rem_slow.task = t_slow
-    loop_slow = ZStepRSILoop(
+    loop_slow = XEngineRSILoop(
         t_slow,
         workspace=_Ws(t_slow),
-        archive=ZStepArchive(t_slow.state_dir / "archive.sqlite3"),
+        archive=XEngineArchive(t_slow.state_dir / "archive.sqlite3"),
         proposer=_Prop(),
         remote=rem_slow,
     )
@@ -495,7 +495,7 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     assert rem_slow.verify_calls == 0
 
     # Fast candidate passes hot_prescreen (1.20x), passes longctx-tp8 (+10%), AND passes neutral short-throughput (+0.2%)
-    t_good = ZStepRSITask(
+    t_good = XEngineRSITask(
         project_root=tmp_path / "r2",
         source_repo=tmp_path / "src",
         benchmark_profile="longctx-tp8",
@@ -505,10 +505,10 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     )
     rem_good = _Rem(speedup=1.20, sec_cand_tp=100.2)
     rem_good.task = t_good
-    loop_good = ZStepRSILoop(
+    loop_good = XEngineRSILoop(
         t_good,
         workspace=_Ws(t_good),
-        archive=ZStepArchive(t_good.state_dir / "archive.sqlite3"),
+        archive=XEngineArchive(t_good.state_dir / "archive.sqlite3"),
         proposer=_Prop(),
         remote=rem_good,
     )
@@ -517,7 +517,7 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     assert rem_good.verify_calls == 1
 
     # Candidate that wins on longctx (+10%) but regresses short-throughput (-5%) is rejected by secondary guard!
-    t_reg = ZStepRSITask(
+    t_reg = XEngineRSITask(
         project_root=tmp_path / "r3",
         source_repo=tmp_path / "src",
         benchmark_profile="longctx-tp8",
@@ -527,10 +527,10 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     )
     rem_reg = _Rem(speedup=1.20, sec_cand_tp=95.0)
     rem_reg.task = t_reg
-    loop_reg = ZStepRSILoop(
+    loop_reg = XEngineRSILoop(
         t_reg,
         workspace=_Ws(t_reg),
-        archive=ZStepArchive(t_reg.state_dir / "archive.sqlite3"),
+        archive=XEngineArchive(t_reg.state_dir / "archive.sqlite3"),
         proposer=_Prop(),
         remote=rem_reg,
     )
@@ -539,8 +539,8 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
 
 def test_pareto_vram_tail_latency_guards_and_speculative_regime_rows(tmp_path: Path) -> None:
     import json
-    from evolith.zstep.gates import evaluate_candidate, evaluate_screen, load_benchmark
-    from evolith.zstep.task import ZStepRSITask
+    from evolith.xengine.gates import evaluate_candidate, evaluate_screen, load_benchmark
+    from evolith.xengine.task import XEngineRSITask
 
     # 1. Speculative WorkloadRegime physical row modeling (P < B * W under adaptive confidence pruning)
     reg_full = WorkloadRegime(
@@ -614,8 +614,8 @@ def test_pareto_vram_tail_latency_guards_and_speculative_regime_rows(tmp_path: P
     assert any("vram_budget_exceeded" in r for r in plan.rejected_candidates)
     assert any("p99_itl_exceeded" in r for r in plan.rejected_candidates)
 
-    # 3. cold-prefill preset & ZStepRSITask / gates Pareto VRAM + p99_itl_ms enforcement
-    t_cold = ZStepRSITask(
+    # 3. cold-prefill preset & XEngineRSITask / gates Pareto VRAM + p99_itl_ms enforcement
+    t_cold = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         benchmark_profile="cold-prefill",
@@ -678,9 +678,9 @@ def test_pareto_vram_tail_latency_guards_and_speculative_regime_rows(tmp_path: P
 
 def test_green_context_topology_and_cold_prefill_step_tokens_and_ttft_gates(tmp_path: Path) -> None:
     import json
-    from evolith.zstep.gates import evaluate_candidate, evaluate_screen, load_benchmark
-    from evolith.zstep.remote import ZStepRemoteRunner
-    from evolith.zstep.task import ZStepRSITask
+    from evolith.xengine.gates import evaluate_candidate, evaluate_screen, load_benchmark
+    from evolith.xengine.remote import XEngineRemoteRunner
+    from evolith.xengine.task import XEngineRSITask
 
     topo = HardwareTopologySnapshot(
         vendor="nvidia",
@@ -745,7 +745,7 @@ def test_green_context_topology_and_cold_prefill_step_tokens_and_ttft_gates(tmp_
     assert plan.resolve(phase="prefill", batch_tokens=4096, seq_len=16384) == "b12x_mg_prefill"
     assert any("ttft_exceeded" in r for r in plan.rejected_candidates)
 
-    t_cold = ZStepRSITask(
+    t_cold = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-host",
@@ -753,7 +753,7 @@ def test_green_context_topology_and_cold_prefill_step_tokens_and_ttft_gates(tmp_
         max_ttft_ms=1200.0,
     )
     assert t_cold.max_step_tokens == 8192
-    script = ZStepRemoteRunner(t_cold).benchmark_script(
+    script = XEngineRemoteRunner(t_cold).benchmark_script(
         "runs/g0001/screen/src",
         "runs/g0001/screen/metrics.json",
         t_cold.screen_tiers,
@@ -814,10 +814,10 @@ def test_green_context_topology_and_cold_prefill_step_tokens_and_ttft_gates(tmp_
 def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path: Path) -> None:
     import json
     from evolith.core.topology import LosslessKvCodecGateSpec, LossyQualityGateSpec
-    from evolith.zstep.gates import evaluate_candidate, evaluate_screen, load_benchmark
-    from evolith.zstep.hardware import resolve_benchmark_profile, resolve_hardware_profile
-    from evolith.zstep.remote import ZStepRemoteRunner
-    from evolith.zstep.task import ZStepRSITask
+    from evolith.xengine.gates import evaluate_candidate, evaluate_screen, load_benchmark
+    from evolith.xengine.hardware import resolve_benchmark_profile, resolve_hardware_profile
+    from evolith.xengine.remote import XEngineRemoteRunner
+    from evolith.xengine.task import XEngineRSITask
 
     # 1. VMM peer arena topology guidance & LosslessKvCodecGateSpec 0-ULP enforcement
     topo = HardwareTopologySnapshot(
@@ -892,7 +892,7 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
     assert plan_lossy.resolve(phase="prefill", batch_tokens=4096, seq_len=8192) == "calibrated_nvfp4_w4a8"
     assert any("lossy_quality_gate_failed" in r for r in plan_lossy.rejected_candidates)
 
-    # 3. sm120-8x6000d-dp2tp4 & nvfp4-dp2tp4 profile + ZStepRSITask / gates track isolation
+    # 3. sm120-8x6000d-dp2tp4 & nvfp4-dp2tp4 profile + XEngineRSITask / gates track isolation
     hw_dp2 = resolve_hardware_profile("sm120-8x6000d-dp2tp4")
     assert (hw_dp2.world_size, hw_dp2.dp_size, hw_dp2.tp_size) == (8, 2, 4)
     bp_nvfp4 = resolve_benchmark_profile("nvfp4-dp2tp4")
@@ -923,7 +923,7 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
     )
 
     # Lossy candidate on LOSSLESS track must be mechanically rejected!
-    t_lossless = ZStepRSITask(
+    t_lossless = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-host",
@@ -933,7 +933,7 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
     )
 
     # CALIBRATED_LOSSY task fails without lossy-quality.json, then passes once calibrated metrics pass!
-    t_lossy = ZStepRSITask(
+    t_lossy = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-host",
@@ -963,7 +963,7 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
         )
     dec_blocked = evaluate_candidate(load_benchmark(base_f), load_benchmark(cand_f), par_f, t_lossless)
     assert not dec_blocked.accepted and any("PrecisionTrack.LOSSLESS" in r for r in dec_blocked.reasons)
-    script_dp2 = ZStepRemoteRunner(t_lossy).benchmark_script(
+    script_dp2 = XEngineRemoteRunner(t_lossy).benchmark_script(
         "runs/g0001/screen/src", "runs/g0001/screen/metrics.json", t_lossy.screen_tiers, 1, None
     )
     assert "--world-size 4 " in script_dp2
@@ -998,8 +998,8 @@ def test_sm120_register_wall_audit_spill_gate_and_n64_recycling_target(tmp_path:
     )
     from evolith.demo.planes.l1_kernels import L1_KERNEL_TARGETS
     from evolith.demo.verifiers.kernel_sandbox import audit_sandboxed_python
-    from evolith.zstep.gates import evaluate_hot_prescreen
-    from evolith.zstep.profiling import build_sm120_reflection_card
+    from evolith.xengine.gates import evaluate_hot_prescreen
+    from evolith.xengine.profiling import build_sm120_reflection_card
 
     assert len(SM120_REGISTER_RECYCLING_PRIORS) == 6
 

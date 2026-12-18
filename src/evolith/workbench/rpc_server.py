@@ -17,7 +17,7 @@ from typing import Any
 
 from evolith.core.cuda_slot import CudaSlotLease, cuda_init_slot
 from evolith.core.hot_screen_rpc import HotScreenRpcClient
-from evolith.core.surface import analyze_changeset_blast_radius, default_zstep_surface
+from evolith.core.surface import analyze_changeset_blast_radius, default_xengine_surface
 from evolith.models import EvolutionPlane
 from evolith.workbench.callsite import StepBottleneckLedger, StepOperatorSample, StepProfileReport
 from evolith.workbench.native_hotswap import ExternCOpLoader, NativeOpPreflightError
@@ -205,7 +205,7 @@ class WorkbenchGpuDaemon:
         before_replays = int(status_before[0]["graph_telemetry"]["graph_replay_steps"])
         before_recomp = sum(int(r.get("triton_recompilations", 0)) for r in status_before)
 
-        # Publish & execute 1-seq prefill steps matching zstep's `num_reqs=1` piecewise graphs
+        # Publish & execute 1-seq prefill steps matching xengine's `num_reqs=1` piecewise graphs
         seqs_per_chunk = 1
         for start_s in range(0, max_b, seqs_per_chunk):
             chunk_slots = list(range(start_s, min(max_b, start_s + seqs_per_chunk)))
@@ -703,36 +703,36 @@ class WorkbenchGpuDaemon:
         finally:
             rank_profiles = self._broadcast_and_collect({"op": "end_profile_mode"})
 
-        surface = default_zstep_surface()
+        surface = default_xengine_surface()
         unit_by_id = {u.unit_id: u for u in surface.units}
         stage_unit_map: dict[str, tuple[str, str]] = {
             "dsv4.b12x_moe_ffn": (
                 "kernels.b12x_sm120",
-                "worker/zstep_worker/kernels_sm120/b12x_dsv41.py",
+                "worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",
             ),
             "dsv4.mla_dsa_attn": (
                 "kernels.b12x_sm120",
-                "worker/zstep_worker/kernels_sm120/b12x_dsv41.py",
+                "worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",
             ),
             "dsv4.mhc_allreduce": (
                 "kernels.shm_allreduce_csrc",
-                "worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",
+                "worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",
             ),
             "dsv4.shm_top2_argmax": (
                 "kernels.shm_allreduce_csrc",
-                "worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",
+                "worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",
             ),
             "dsv4.lm_head_logits": (
                 "models.runner",
-                "worker/zstep_worker/models/deepseek_v41.py",
+                "worker/xengine_worker/models/deepseek_v41_sm120.py",
             ),
             "dsv4.engram_lookup": (
                 "models.runner",
-                "worker/zstep_worker/models/deepseek_v41.py",
+                "worker/xengine_worker/models/deepseek_v41_sm120.py",
             ),
             "dsv4.attn_meta_prep": (
                 "models.runner",
-                "worker/zstep_worker/models/deepseek_v41.py",
+                "worker/xengine_worker/models/deepseek_v41_sm120.py",
             ),
         }
 
@@ -754,7 +754,7 @@ class WorkbenchGpuDaemon:
                 {},
             )
             uid, rep_file = stage_unit_map.get(
-                sk, ("models.runner", "worker/zstep_worker/models/deepseek_v41.py")
+                sk, ("models.runner", "worker/xengine_worker/models/deepseek_v41_sm120.py")
             )
             blast = analyze_changeset_blast_radius(surface, changed_files=(rep_file,))
             udecl = unit_by_id.get(uid)

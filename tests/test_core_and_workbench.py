@@ -16,7 +16,7 @@ from evolith.core import (
     analyze_changeset_blast_radius,
     are_patches_closure_orthogonal,
     compute_system_identity,
-    default_zstep_surface,
+    default_xengine_surface,
     diff_identities,
     materialize_readonly_snapshot,
     run_protocol_verification_suite,
@@ -36,11 +36,11 @@ from evolith.workbench import (
     StepOperatorSample,
     run_shadow_differential,
 )
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.composer import find_orthogonal_stepping_stone_pairs
-from evolith.zstep.redteam import scan_patch_boundaries
-from evolith.zstep.task import CandidateStatus, PatchStats
-from evolith.zstep.trace_conformance import TraceConformanceError, verify_trace_conformance
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.composer import find_orthogonal_stepping_stone_pairs
+from evolith.xengine.redteam import scan_patch_boundaries
+from evolith.xengine.task import CandidateStatus, PatchStats
+from evolith.xengine.trace_conformance import TraceConformanceError, verify_trace_conformance
 
 
 def test_system_identity_diff_and_readonly_snapshot(tmp_path: Path) -> None:
@@ -53,8 +53,8 @@ def test_system_identity_diff_and_readonly_snapshot(tmp_path: Path) -> None:
     id1 = compute_system_identity(
         repo,
         config={"max_tokens": 4096},
-        allowed_env_keys=("ZSTEP_MODE", "UNUSED_SECRET"),
-        environ={"ZSTEP_MODE": "tp8", "UNLISTED_VAR": "ignored"},
+        allowed_env_keys=("XENGINE_MODE", "UNUSED_SECRET"),
+        environ={"XENGINE_MODE": "tp8", "UNLISTED_VAR": "ignored"},
         topology={"tp": 8, "pp": 1},
     )
     # Changing an unlisted env var or `.git/` does not alter deterministic identity
@@ -62,8 +62,8 @@ def test_system_identity_diff_and_readonly_snapshot(tmp_path: Path) -> None:
     id1_repeat = compute_system_identity(
         repo,
         config={"max_tokens": 4096},
-        allowed_env_keys=("ZSTEP_MODE", "UNUSED_SECRET"),
-        environ={"ZSTEP_MODE": "tp8", "UNLISTED_VAR": "changed"},
+        allowed_env_keys=("XENGINE_MODE", "UNUSED_SECRET"),
+        environ={"XENGINE_MODE": "tp8", "UNLISTED_VAR": "changed"},
         topology={"tp": 8, "pp": 1},
     )
     assert id1.digest == id1_repeat.digest
@@ -73,15 +73,15 @@ def test_system_identity_diff_and_readonly_snapshot(tmp_path: Path) -> None:
     id2 = compute_system_identity(
         repo,
         config={"max_tokens": 8192},
-        allowed_env_keys=("ZSTEP_MODE",),
-        environ={"ZSTEP_MODE": "pp2tp4"},
+        allowed_env_keys=("XENGINE_MODE",),
+        environ={"XENGINE_MODE": "pp2tp4"},
         topology={"tp": 4, "pp": 2},
     )
     diff = diff_identities(id1, id2)
     assert not diff.identical
     assert diff.modified_files == ("worker/mod.py",)
     assert diff.changed_config_keys == ("max_tokens",)
-    assert diff.changed_env_keys == ("ZSTEP_MODE",)
+    assert diff.changed_env_keys == ("XENGINE_MODE",)
     assert diff.topology_changed
 
     snap_dir, snap_id = materialize_readonly_snapshot(repo, tmp_path / "snapshots", id2)
@@ -91,21 +91,21 @@ def test_system_identity_diff_and_readonly_snapshot(tmp_path: Path) -> None:
     assert (staged_file.stat().st_mode & 0o222) == 0  # read-only
 
 
-def test_envelope_failure_log_and_zstep_archive_integration(tmp_path: Path) -> None:
+def test_envelope_failure_log_and_xengine_archive_integration(tmp_path: Path) -> None:
     db_path = tmp_path / "archive.sqlite3"
-    with ZStepArchive(db_path) as archive:
+    with XEngineArchive(db_path) as archive:
         archive.register_attempt("g0001-test", 1, None, str(tmp_path / "ev"))
         gap = archive.record_envelope_gap(
             EnvelopeGap(
                 candidate_id="g0001-test",
-                target_engine="zstep",
+                target_engine="xengine",
                 plane=EvolutionPlane.L1_KERNEL,
                 category=EnvelopeGapCategory.RESOURCE_BUDGET_CEILING,
                 blocked_by_boundary="STATIC_RUNNER_PXB_TOTAL_BUDGET (256 MiB PP=1 ceiling)",
                 attempted_optimization="4-slot 320 MiB PXB ring",
                 observed_bottleneck_share=0.38,
                 required_rung="RUNG_6_ENVELOPE_GAP",
-                files_involved=("worker/zstep_worker/models/deepseek_v41.py",),
+                files_involved=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
             )
         )
         gaps = archive.list_envelope_gaps()
@@ -117,7 +117,7 @@ def test_envelope_failure_log_and_zstep_archive_integration(tmp_path: Path) -> N
 
 
 def test_declarative_surface_action_ladder_and_composer_closure(tmp_path: Path) -> None:
-    surface = default_zstep_surface()
+    surface = default_xengine_surface()
 
     # 1. Live scheduler config -> RUNG_1_LIVE_CONFIG, no graph recapture
     p_live = analyze_changeset_blast_radius(
@@ -130,7 +130,7 @@ def test_declarative_surface_action_ladder_and_composer_closure(tmp_path: Path) 
     # 2. C++/CUDA kernel edit -> RUNG_3_HOTSWAP_NATIVE_OP + transitive reload closure
     p_cu = analyze_changeset_blast_radius(
         surface,
-        changed_files=("worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",),
+        changed_files=("worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",),
     )
     assert p_cu.rung == ActionRung.RUNG_3_HOTSWAP_NATIVE_OP
     assert p_cu.recapture_cuda_graphs
@@ -140,7 +140,7 @@ def test_declarative_surface_action_ladder_and_composer_closure(tmp_path: Path) 
     # 3. Weight packing hook in b12x -> RUNG_4_REFIT_STATE
     p_refit = analyze_changeset_blast_radius(
         surface,
-        changed_files=("worker/zstep_worker/kernels_sm120/b12x_dsv41.py",),
+        changed_files=("worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",),
         patch_text="+ lyr._b12x_wo_a_packed = block_fp8_linear.pack_weight(w)",
     )
     assert p_refit.rung == ActionRung.RUNG_4_REFIT_STATE
@@ -148,7 +148,7 @@ def test_declarative_surface_action_ladder_and_composer_closure(tmp_path: Path) 
     # 4. Pinned wire struct -> RUNG_6_ENVELOPE_GAP
     p_pin = analyze_changeset_blast_radius(
         surface,
-        changed_files=("crates/zs-wire/src/lib.rs",),
+        changed_files=("crates/xe-wire/src/lib.rs",),
     )
     assert p_pin.rung == ActionRung.RUNG_6_ENVELOPE_GAP
     assert not p_pin.can_hot_apply_in_workbench
@@ -156,37 +156,37 @@ def test_declarative_surface_action_ladder_and_composer_closure(tmp_path: Path) 
     # 5. Disjoint files contending on `pxb_ring_budget` are rejected by closure composer
     ok_conflict, reason_conflict = are_patches_closure_orthogonal(
         surface,
-        left_files=("worker/zstep_worker/models/deepseek_v41.py",),
-        right_files=("worker/zstep_worker/kernels_sm120/shm_allreduce.py",),
+        left_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
+        right_files=("worker/xengine_worker/kernels_sm120/shm_allreduce.py",),
         left_patch_text="+ self.shm_ar_decode = HostMappedShmAllReduce(pxb_max_elements=655360)",
         right_patch_text="+ enable_pxb_p2p = True",
     )
     assert not ok_conflict
     assert "pxb_ring_budget" in reason_conflict
 
-    # Verify ZStepArchive stepping-stone composer filters implicit resource collisions
+    # Verify XEngineArchive stepping-stone composer filters implicit resource collisions
     db_path = tmp_path / "comp.sqlite3"
-    with ZStepArchive(db_path) as archive:
+    with XEngineArchive(db_path) as archive:
         p1 = (
-            b"--- a/worker/zstep_worker/models/deepseek_v41.py\n"
-            b"+++ b/worker/zstep_worker/models/deepseek_v41.py\n"
+            b"--- a/worker/xengine_worker/models/deepseek_v41_sm120.py\n"
+            b"+++ b/worker/xengine_worker/models/deepseek_v41_sm120.py\n"
             b"@@ -1 +1 @@\n-x\n+HostMappedShmAllReduce(enable_pxb_p2p=True)\n"
         )
         p2 = (
-            b"--- a/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
-            b"+++ b/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
+            b"--- a/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
+            b"+++ b/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
             b"@@ -1 +1 @@\n-y\n+pxb_max_elements = 1024\n"
         )
         p3 = (
-            b"--- a/crates/zs-scheduler/src/lib.rs\n"
-            b"+++ b/crates/zs-scheduler/src/lib.rs\n"
+            b"--- a/crates/xe-scheduler/src/lib.rs\n"
+            b"+++ b/crates/xe-scheduler/src/lib.rs\n"
             b"@@ -1 +1 @@\n-z\n+let chunk = 1024;\n"
         )
         for idx, (cid, pb, files) in enumerate(
             (
-                ("g0001-a", p1, ("worker/zstep_worker/models/deepseek_v41.py",)),
-                ("g0002-b", p2, ("worker/zstep_worker/kernels_sm120/shm_allreduce.py",)),
-                ("g0003-c", p3, ("crates/zs-scheduler/src/lib.rs",)),
+                ("g0001-a", p1, ("worker/xengine_worker/models/deepseek_v41_sm120.py",)),
+                ("g0002-b", p2, ("worker/xengine_worker/kernels_sm120/shm_allreduce.py",)),
+                ("g0003-c", p3, ("crates/xe-scheduler/src/lib.rs",)),
             ),
             start=1,
         ):
@@ -215,9 +215,9 @@ def test_declarative_surface_action_ladder_and_composer_closure(tmp_path: Path) 
 
 def test_redteam_blocks_probe_residue_and_undeclared_env_reads() -> None:
     bad_patch = (
-        b"diff --git a/worker/zstep_worker/models/deepseek_v41.py b/worker/zstep_worker/models/deepseek_v41.py\n"
-        b"--- a/worker/zstep_worker/models/deepseek_v41.py\n"
-        b"+++ b/worker/zstep_worker/models/deepseek_v41.py\n"
+        b"diff --git a/worker/xengine_worker/models/deepseek_v41_sm120.py b/worker/xengine_worker/models/deepseek_v41_sm120.py\n"
+        b"--- a/worker/xengine_worker/models/deepseek_v41_sm120.py\n"
+        b"+++ b/worker/xengine_worker/models/deepseek_v41_sm120.py\n"
         b"@@ -10,2 +10,4 @@\n"
         b"+    # PROBE temporary timing hook\n"
         b"+    fast = os.getenv('SECRET_BENCH_FASTPATH', '0')\n"
@@ -226,7 +226,7 @@ def test_redteam_blocks_probe_residue_and_undeclared_env_reads() -> None:
         PatchStats(
             patch=bad_patch,
             changed_lines=2,
-            changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+            changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
             plane=EvolutionPlane.L2_SCHEDULER,
         )
     )
@@ -236,17 +236,17 @@ def test_redteam_blocks_probe_residue_and_undeclared_env_reads() -> None:
 
     # Declared env_config.py is permitted to read os.getenv
     ok_patch = (
-        b"diff --git a/worker/zstep_worker/env_config.py b/worker/zstep_worker/env_config.py\n"
-        b"--- a/worker/zstep_worker/env_config.py\n"
-        b"+++ b/worker/zstep_worker/env_config.py\n"
+        b"diff --git a/worker/xengine_worker/env_config.py b/worker/xengine_worker/env_config.py\n"
+        b"--- a/worker/xengine_worker/env_config.py\n"
+        b"+++ b/worker/xengine_worker/env_config.py\n"
         b"@@ -10,1 +10,2 @@\n"
-        b"+    flag = os.getenv('ZSTEP_DECLARED_FLAG', '1')\n"
+        b"+    flag = os.getenv('XENGINE_DECLARED_FLAG', '1')\n"
     )
     ok_findings = scan_patch_boundaries(
         PatchStats(
             patch=ok_patch,
             changed_lines=1,
-            changed_files=("worker/zstep_worker/env_config.py",),
+            changed_files=("worker/xengine_worker/env_config.py",),
             plane=EvolutionPlane.L2_SCHEDULER,
         )
     )
@@ -379,7 +379,7 @@ def test_workbench_state_keeper_graph_guard_and_extern_c_hotswap(tmp_path: Path)
     restored = keeper.wake()
     assert restored == 1024
     assert kv_buf.generation == 2
-    assert keeper.reattach_scheduler_channel("zstep_shm_epoch2") == 1
+    assert keeper.reattach_scheduler_channel("xengine_shm_epoch2") == 1
 
     # Real content-hashed C shared library hot-swap + subprocess crash isolation
     loader = ExternCOpLoader(tmp_path / "native_cache")
@@ -429,7 +429,7 @@ def test_workbench_state_keeper_graph_guard_and_extern_c_hotswap(tmp_path: Path)
 
 def test_workbench_engine_2pc_shadow_watchdog_and_graduation(tmp_path: Path) -> None:
     env_log = EnvelopeFailureLog(tmp_path / "wb.sqlite3")
-    wb = MorphableWorkbenchEngine(default_zstep_surface(), envelope_log=env_log)
+    wb = MorphableWorkbenchEngine(default_xengine_surface(), envelope_log=env_log)
     wb.state_keeper.register_buffer("wo_a_packed", np.ones(4, dtype=np.float32), nbytes=16)
     wb.bind_step_runner("models.runner", object(), lambda rows, x: x * 2.0)
     assert wb.run_step(8, 3.0) == pytest.approx(6.0)
@@ -437,7 +437,7 @@ def test_workbench_engine_2pc_shadow_watchdog_and_graduation(tmp_path: Path) -> 
     # 1. Valid hot_apply with selective buffer refit + passing `--shadow` check commits & recaptures
     res_ok = wb.hot_apply(
         candidate_id="cand-ok",
-        changed_files=("worker/zstep_worker/kernels_sm120/b12x_dsv41.py",),
+        changed_files=("worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",),
         patch_text="+ block_fp8_linear.pack_weight(w)",
         refit_buffers={"wo_a_packed": lambda arr: arr * 2.0},
         mutation_fn=lambda eng: eng.bind_step_runner(
@@ -469,7 +469,7 @@ def test_workbench_engine_2pc_shadow_watchdog_and_graduation(tmp_path: Path) -> 
 
     res_drift = wb.hot_apply(
         candidate_id="cand-drift",
-        changed_files=("worker/zstep_worker/kernels_sm120/b12x_dsv41.py",),
+        changed_files=("worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",),
         mutation_fn=lambda eng: eng.bind_step_runner(
             "models.runner", object(), lambda rows, x: x * 99.0
         ),
@@ -484,7 +484,7 @@ def test_workbench_engine_2pc_shadow_watchdog_and_graduation(tmp_path: Path) -> 
     # 3. Hung candidate trips watchdog timeout and rolls back cleanly
     res_hang = wb.hot_apply(
         candidate_id="cand-hang",
-        changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
         mutation_fn=lambda _eng: time.sleep(0.25),
         watchdog_timeout_sec=0.04,
     )
@@ -495,7 +495,7 @@ def test_workbench_engine_2pc_shadow_watchdog_and_graduation(tmp_path: Path) -> 
     # 4. Pinned file edit records an EnvelopeGap without mutating engine
     res_gap = wb.hot_apply(
         candidate_id="cand-wire",
-        changed_files=("crates/zs-wire/src/lib.rs",),
+        changed_files=("crates/xe-wire/src/lib.rs",),
     )
     assert res_gap.failure_kind == "envelope_gap"
     assert len(env_log.list_gaps()) == 1
@@ -512,7 +512,7 @@ def test_workbench_engine_2pc_shadow_watchdog_and_graduation(tmp_path: Path) -> 
                 op_name="wire_header_copy",
                 total_step_us=5000.0,
                 supported=False,
-                boundary_note="Pinned crates/zs-wire/src/lib.rs",
+                boundary_note="Pinned crates/xe-wire/src/lib.rs",
             ),
         )
     )

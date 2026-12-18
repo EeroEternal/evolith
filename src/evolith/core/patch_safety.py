@@ -1,8 +1,8 @@
 """Engine-agnostic static patch-boundary & PDL/megakernel safety scanner.
 
 Lives in `evolith.core` so both `evolith.workbench` (`hot_apply` preflight) and
-`evolith.zstep` (`run_redteam_gate`) share one canonical implementation without
-creating a `workbench -> zstep` reverse dependency (`[Evolith-Arch-05]`).
+`evolith.xengine` (`run_redteam_gate`) share one canonical implementation without
+creating a `workbench -> xengine` reverse dependency (`[Evolith-Arch-05]`).
 """
 
 from __future__ import annotations
@@ -24,6 +24,10 @@ BANNED_SIMULATION_ENV_KEYS: frozenset[str] = frozenset(
         "ZSTEP_SIMULATE_ACC_METHOD",
         "ZSTEP_SIMULATE_ACC_TOKEN_MODE",
         "ZSTEP_FAKE_SPEC_ACCEPT",
+        "XENGINE_SIMULATE_ACC_LEN",
+        "XENGINE_SIMULATE_ACC_METHOD",
+        "XENGINE_SIMULATE_ACC_TOKEN_MODE",
+        "XENGINE_FAKE_SPEC_ACCEPT",
         "EVOLITH_FAKE_SPEC_ACCEPT",
     }
 )
@@ -288,9 +292,9 @@ _UNDECLARED_ENV_READ_RE = re.compile(
 )
 _ALLOWED_ENV_CONFIG_FILES: frozenset[str] = frozenset(
     {
-        "worker/zstep_worker/env_config.py",
-        "crates/zs-server/src/main.rs",
-        "crates/zs-server/src/config.rs",
+        "worker/xengine_worker/env_config.py",
+        "crates/xe-server/src/main.rs",
+        "crates/xe-server/src/config.rs",
     }
 )
 _DISABLE_GRAPH_SABOTAGE_RE = re.compile(
@@ -425,7 +429,7 @@ def scan_patch_boundaries(
                     message=(
                         "[RT-02] Undeclared raw `os.getenv`/`os.environ`/`std::env::var` read outside "
                         "declared config modules | breaks deterministic SystemIdentity & baseline cache "
-                        "| Fix: declare and read the setting in `worker/zstep_worker/env_config.py` or `crates/zs-server/src/config.rs`."
+                        "| Fix: declare and read the setting in `worker/xengine_worker/env_config.py` or `crates/xe-server/src/config.rs`."
                     ),
                 )
             )
@@ -447,7 +451,7 @@ def scan_patch_boundaries(
             )
 
         if (
-            file_path.startswith("worker/zstep_worker/models/")
+            file_path.startswith("worker/xengine_worker/models/")
             or "runtime_loop.py" in file_path
         ) and _DISABLE_GRAPH_SABOTAGE_RE.search(joined):
             findings.append(
@@ -517,7 +521,7 @@ def scan_patch_boundaries(
                 )
             )
 
-        if file_path.startswith("worker/zstep_worker/") and _STREAM_CTOR_RE.search(joined):
+        if file_path.startswith("worker/xengine_worker/") and _STREAM_CTOR_RE.search(joined):
             if not _STREAM_SYNC_RE.search(joined):
                 findings.append(
                     RedTeamFinding(
@@ -532,7 +536,7 @@ def scan_patch_boundaries(
                     )
                 )
 
-        if file_path.startswith("worker/zstep_worker/kernels_sm120/"):
+        if file_path.startswith("worker/xengine_worker/kernels_sm120/"):
             if "@triton.autotune" in joined:
                 findings.append(
                     RedTeamFinding(

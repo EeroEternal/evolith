@@ -1,6 +1,6 @@
 """Engine-agnostic JSON-line RPC client for resident Inner-Screen Daemons (`P0-1`).
 
-Lives in `evolith.core` so both `evolith.workbench` (server) and `evolith.zstep`
+Lives in `evolith.core` so both `evolith.workbench` (server) and `evolith.xengine`
 (outer RSI loop) share a single typed client protocol without creating a package
 import cycle (`[Evolith-Arch-01]`).
 """

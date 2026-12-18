@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify P0 joint piecewise policy execution + 3 negative controls on real 8-rank audits.
 
-Runs on the host (or inside any Python env with evolith + zstep_worker on PYTHONPATH)
+Runs on the host (or inside any Python env with evolith + xengine_worker on PYTHONPATH)
 after collecting:
   1. ``--policy-audit``    base path of ``exec_audit.json`` from the policy-ON 100K run
   2. ``--zero-req-audit``  base path of ``exec_audit.json`` from the policy-ON short-only run
@@ -19,7 +19,7 @@ from pathlib import Path
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--zstep-worker", required=True)
+    ap.add_argument("--xengine-worker", required=True)
     ap.add_argument("--evolith-src", required=True)
     ap.add_argument("--policy-audit", required=True)
     ap.add_argument("--zero-req-audit", required=True)
@@ -31,15 +31,15 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    sys.path.insert(0, args.zstep_worker)
+    sys.path.insert(0, args.xengine_worker)
     sys.path.insert(0, args.evolith_src)
 
-    from zstep_worker.exec_audit import (
+    from xengine_worker.exec_audit import (
         RankCoverageError,
         load_and_merge_rank_audit_reports,
         merge_rank_audit_reports,
     )
-    from evolith.zstep.execution_evidence import (
+    from evolith.xengine.execution_evidence import (
         ExpectedRegimeHit,
         NEGATIVE_CONTROL_BASELINE_ONLY,
         NEGATIVE_CONTROL_MISSING_RANK,

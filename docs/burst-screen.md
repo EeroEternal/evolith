@@ -1,6 +1,6 @@
 # Screen idle prefill windows
 
-Run `evolith zstep-screen-bursts --observations trace.json --output screen.json`
+Run `evolith xengine-screen-bursts --observations trace.json --output screen.json`
 on an isolated single-replica run with mixed steps disabled. Supply the SHA-256
 of the original evidence as `experiment_sha256`, the scheduler's hard wait
 limit as `max_wait_us`, and an explicit `single_request_budget_us` for added

@@ -8,7 +8,7 @@ from evolith.targets.registry import (
     load_profile,
     register_target,
 )
-from evolith.targets.zstep.ascend import (
+from evolith.targets.xengine.ascend import (
     ASCEND_910C_DSV41_TARGET,
     ASCEND_910C_QWEN38_FLASH_NEXT_TARGET,
     ASCEND_950PR_DSV41_TARGET,
@@ -18,13 +18,13 @@ from evolith.targets.zstep.ascend import (
     AscendDieCpuBinding,
     build_ascend_a3_cpu_binding_plan,
 )
-from evolith.targets.zstep.dcu import (
+from evolith.targets.xengine.dcu import (
     DCU_BW1000_QWEN35_TARGET,
     DCU_BW1000_QWEN4_TARGET,
     DcuBW1000Policy,
 )
-from evolith.targets.zstep.sail import SAIL_DSV41_TARGET, SailPolicy
-from evolith.targets.zstep.sm120 import (
+from evolith.targets.xengine.sail import SAIL_DSV41_TARGET, SailPolicy
+from evolith.targets.xengine.sm120 import (
     SM120_DSV41_TARGET,
     SM120_QWEN35_TARGET,
     SM120_QWEN4_TARGET,

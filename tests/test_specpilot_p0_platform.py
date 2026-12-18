@@ -2,8 +2,8 @@
 
 Covers:
 1. Track 1A: Machine-wide CUDA-init anti-deadlock semaphore (`evolith.core.cuda_slot`)
-   and remote flock wiring in `ZStepRemoteRunner`.
-2. Track 1B: 3-Factor Roofline Ceiling Cost Model (`evolith.zstep.profiling`),
+   and remote flock wiring in `XEngineRemoteRunner`.
+2. Track 1B: 3-Factor Roofline Ceiling Cost Model (`evolith.xengine.profiling`),
    ceiling-guided orthogonal fanout, and hardware reflection card integration.
 3. Track 1C: Ring-0 `ForcedReplay` drift & T1-S audit, monotonic gate contract
    enforcement, 3-layer banned-simulation-env redline (`[Evolith-Env-01]`), and
@@ -35,24 +35,24 @@ from evolith.core.cuda_slot import (
 from evolith.core.guard_dsl import evaluate_guard_on_patch, verify_guard_self_test
 from evolith.core.knowledge_packs import load_knowledge_pack_guards
 from evolith.core.patch_safety import BANNED_SIMULATION_ENV_KEYS, scan_banned_runtime_env
-from evolith.zstep.execution_evidence import (
+from evolith.xengine.execution_evidence import (
     MERGED_AUDIT_SCHEMAS,
     NEGATIVE_CONTROL_BANNED_ENV,
     evaluate_policy_execution_evidence,
 )
-from evolith.zstep.forced_replay import (
+from evolith.xengine.forced_replay import (
     ForcedReplayDivergence,
     ForcedReplayGateSpec,
     ForcedReplayRequestAudit,
     evaluate_forced_replay_audit,
     load_forced_replay_audits,
 )
-from evolith.zstep.gates import (
+from evolith.xengine.gates import (
     build_gate_contract,
     evaluate_candidate,
     validate_monotonic_gate_contract,
 )
-from evolith.zstep.profiling import (
+from evolith.xengine.profiling import (
     PhaseSlice,
     PhaseWorkloadSpec,
     StepPhaseMap,
@@ -60,11 +60,11 @@ from evolith.zstep.profiling import (
     compute_step_ceiling_model,
     format_ceiling_model_card,
 )
-from evolith.zstep.remote import ZStepRemoteRunner
-from evolith.zstep.task import TierMetric, ZStepRSITask
+from evolith.xengine.remote import XEngineRemoteRunner
+from evolith.xengine.task import TierMetric, XEngineRSITask
 
 
-def _make_task(tmp_path: Path, **overrides: Any) -> ZStepRSITask:
+def _make_task(tmp_path: Path, **overrides: Any) -> XEngineRSITask:
     params: dict[str, Any] = {
         "project_root": tmp_path,
         "source_repo": tmp_path / "source",
@@ -75,7 +75,7 @@ def _make_task(tmp_path: Path, **overrides: Any) -> ZStepRSITask:
         "min_geomean_gain": 0.01,
     }
     params.update(overrides)
-    return ZStepRSITask(**params)
+    return XEngineRSITask(**params)
 
 
 def _make_diff(rel_path: str, added_lines: list[str]) -> str:
@@ -240,7 +240,7 @@ def test_cuda_slot_timeout_cleans_waiter_and_remote_flock_snippet_wiring(tmp_pat
     assert "EVOLITH_SLOT_STAGGER=12" in snippet
 
     task_off = _make_task(tmp_path, enable_cuda_init_slot=False)
-    script_off = ZStepRemoteRunner(task_off).benchmark_script(
+    script_off = XEngineRemoteRunner(task_off).benchmark_script(
         "src", "metrics.json", task_off.screen_tiers, 1, None
     )
     assert "flock -x 9" not in script_off
@@ -251,7 +251,7 @@ def test_cuda_slot_timeout_cleans_waiter_and_remote_flock_snippet_wiring(tmp_pat
         cuda_init_slot_dir="/tmp/custom_slot",
         cuda_init_slot_stagger_s=7.0,
     )
-    script_on = ZStepRemoteRunner(task_on).benchmark_script(
+    script_on = XEngineRemoteRunner(task_on).benchmark_script(
         "src", "metrics.json", task_on.screen_tiers, 1, None
     )
     assert "flock -x 9" in script_on
@@ -276,21 +276,21 @@ def test_three_factor_roofline_ceiling_model_exact_math_and_regimes() -> None:
                 duration_ms=5.0,
                 cost_share=0.50,
                 niche_key="(plane=l1_kernel,focus=phase_moe_gemm)",
-                suggested_roots=("worker/zstep_worker/kernels_sm120/moe_kernels.py",),
+                suggested_roots=("worker/xengine_worker/kernels_sm120/moe_kernels.py",),
             ),
             PhaseSlice(
                 phase_id="mla_swa_attn",
                 duration_ms=3.0,
                 cost_share=0.30,
                 niche_key="(plane=l1_kernel,focus=phase_mla_swa_attn)",
-                suggested_roots=("worker/zstep_worker/models/deepseek_v41.py",),
+                suggested_roots=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
             ),
             PhaseSlice(
                 phase_id="launch_gap",
                 duration_ms=2.0,
                 cost_share=0.20,
                 niche_key="(plane=l2_scheduler,focus=phase_launch_gap)",
-                suggested_roots=("crates/zs-scheduler/src",),
+                suggested_roots=("crates/xe-scheduler/src",),
             ),
         ),
     )
@@ -323,9 +323,9 @@ def test_three_factor_roofline_ceiling_model_exact_math_and_regimes() -> None:
     picked = enriched.select_orthogonal_fanout_phases(
         fanout=1,
         allowed_roots=(
-            "worker/zstep_worker/kernels_sm120/moe_kernels.py",
-            "worker/zstep_worker/models/deepseek_v41.py",
-            "crates/zs-scheduler/src",
+            "worker/xengine_worker/kernels_sm120/moe_kernels.py",
+            "worker/xengine_worker/models/deepseek_v41_sm120.py",
+            "crates/xe-scheduler/src",
         ),
     )
     assert [p.phase_id for p in picked] == ["mla_swa_attn"]
@@ -586,32 +586,32 @@ def test_forced_replay_spec_monotonic_gate_contract(tmp_path: Path) -> None:
 
 def test_banned_simulation_env_redline_across_all_three_layers(tmp_path: Path) -> None:
     # Core scanner
-    assert "ZSTEP_SIMULATE_ACC_LEN" in BANNED_SIMULATION_ENV_KEYS
-    assert scan_banned_runtime_env({"ZSTEP_SIMULATE_ACC_LEN": "0"}, reject_any_presence=False) == []
+    assert "XENGINE_SIMULATE_ACC_LEN" in BANNED_SIMULATION_ENV_KEYS
+    assert scan_banned_runtime_env({"XENGINE_SIMULATE_ACC_LEN": "0"}, reject_any_presence=False) == []
     assert scan_banned_runtime_env(
-        {"ZSTEP_SIMULATE_ACC_LEN": "0"}, reject_any_presence=True
-    ) == ["ZSTEP_SIMULATE_ACC_LEN"]
+        {"XENGINE_SIMULATE_ACC_LEN": "0"}, reject_any_presence=True
+    ) == ["XENGINE_SIMULATE_ACC_LEN"]
     assert scan_banned_runtime_env(
         {"SGLANG_SIMULATE_ACC_LEN": "8"}, reject_any_presence=False
     ) == ["SGLANG_SIMULATE_ACC_LEN"]
 
-    # Layer 1: ZStepRSITask blocks any banned simulation env key
+    # Layer 1: XEngineRSITask blocks any banned simulation env key
     with pytest.raises(ValueError, match=r"\[Evolith-Env-01\]"):
-        _make_task(tmp_path, worker_env_overrides={"ZSTEP_SIMULATE_ACC_LEN": "6"})
+        _make_task(tmp_path, worker_env_overrides={"XENGINE_SIMULATE_ACC_LEN": "6"})
 
     with pytest.raises(ValueError, match=r"\[Evolith-Env-01\]"):
         _make_task(tmp_path, worker_env_overrides={"SGLANG_SIMULATE_ACC_METHOD": "fixed"})
 
     # Layer 2: Policy execution evidence fails closed on active banned runtime_env
     clean_verdict = evaluate_policy_execution_evidence(
-        _valid_merged_audit({"runtime_env": {"ZSTEP_NUM_SPEC_TOKENS": "4"}}),
+        _valid_merged_audit({"runtime_env": {"XENGINE_NUM_SPEC_TOKENS": "4"}}),
         expected_world_size=2,
         target_ops=("moe_gemm",),
     )
     assert clean_verdict.promotable is True
 
     poisoned_verdict = evaluate_policy_execution_evidence(
-        _valid_merged_audit({"runtime_env": {"ZSTEP_FAKE_SPEC_ACCEPT": "1"}}),
+        _valid_merged_audit({"runtime_env": {"XENGINE_FAKE_SPEC_ACCEPT": "1"}}),
         expected_world_size=2,
         target_ops=("moe_gemm",),
     )
@@ -630,13 +630,13 @@ def test_banned_simulation_env_redline_across_all_three_layers(tmp_path: Path) -
         assert ok is True, f"{rule_id}: {msg}"
 
     bad_env_diff = _make_diff(
-        "worker/zstep_worker/spec_decode.py",
+        "worker/xengine_worker/spec_decode.py",
         ["if os.environ.get('SGLANG_SIMULATE_ACC_LEN'): return 8"],
     )
     assert len(evaluate_guard_on_patch(by_id["DG-SPEC-BANNED-SIM-ENV-01"], bad_env_diff)) == 1
 
     bad_gdn_diff = _make_diff(
-        "worker/zstep_worker/kernels_sm120/gdn_chunk.py",
+        "worker/xengine_worker/kernels_sm120/gdn_chunk.py",
         ["y, h = chunk_gated_delta_rule(q, k, v, g, tail_pad=True)"],
     )
     assert len(evaluate_guard_on_patch(by_id["DG-SM120-GDN-NO-TAILPAD-01"], bad_gdn_diff)) == 1

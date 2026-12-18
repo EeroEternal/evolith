@@ -9,7 +9,7 @@ from evolith.cli_knowledge import register_knowledge
 from evolith.cli_ops import register_ops
 from evolith.cli_targets import register_targets
 from evolith.cli_workbench import register_workbench
-from evolith.cli_zstep import register_zstep
+from evolith.cli_xengine import register_xengine
 from evolith.lab.cli import register
 
 app = typer.Typer(
@@ -24,7 +24,7 @@ register_evalith(app, console)
 register_knowledge(app, console)
 register_ops(app, console)
 register_targets(app)
-register_zstep(app, console)
+register_xengine(app, console)
 register_workbench(app, console)
 register(app)
 

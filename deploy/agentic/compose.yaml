@@ -1,0 +1,72 @@
+services:
+  xengine:
+    image: ${XENGINE_IMAGE:?Set XENGINE_IMAGE to the full SM120 runtime}
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --model-dir
+      - /weights
+      - --served-model-name
+      - ${MODEL_UID:?Set MODEL_UID}
+      - --world-size
+      - "${WORLD_SIZE:?Set WORLD_SIZE to the GPU count}"
+      - --max-model-len
+      - "${MAX_MODEL_LEN:-32768}"
+      - --enable-prefix-caching
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${WORLD_SIZE:?Set WORLD_SIZE}
+              capabilities: [gpu]
+    shm_size: ${SHM_SIZE:-32gb}
+    stop_grace_period: 45s
+    volumes:
+      - type: bind
+        source: ${MODEL_DIR:?Set MODEL_DIR to the local weights directory}
+        target: /weights
+        read_only: true
+        bind:
+          create_host_path: false
+      - runtime-cache:/model/.cache
+    networks: [inference]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 30m
+
+  nebula:
+    image: ${NEBULA_IMAGE:?Set NEBULA_IMAGE to an XEngine-compatible Nebula CLI image}
+    depends_on:
+      xengine:
+        condition: service_healthy
+    command: ["up", "--xengine-url", "http://xengine:8000", "--xengine-model", "${MODEL_UID:?Set MODEL_UID}"]
+    environment:
+      NEBULA_SESSION_ID_HEADERS: x-agent-session-id
+      NEBULA_TOOL_PAUSE_TTL_MS: "${TOOL_PAUSE_TTL_MS:-60000}"
+      NEBULA_AUTH_TOKENS: "${NEBULA_TOKEN:?Set a random hex NEBULA_TOKEN}:viewer"
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8081}:8081"
+    networks: [inference, default]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS -H "Authorization: Bearer $${NEBULA_AUTH_TOKENS%:viewer}"
+          http://127.0.0.1:8081/v1/models | grep -q '"id":'
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+networks:
+  inference:
+    internal: true
+
+volumes:
+  runtime-cache:

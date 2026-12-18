@@ -19,8 +19,8 @@ from evolith.core.notify import (
     format_candidate_accepted_email,
     format_release_published_email,
 )
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.ops_workflow import (
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.ops_workflow import (
     MobileStatusSnapshot,
     RepoStatusSummary,
     collect_mobile_status,
@@ -28,7 +28,7 @@ from evolith.zstep.ops_workflow import (
     run_promote_workflow,
     run_publish_workflow,
 )
-from evolith.zstep.task import CandidateStatus
+from evolith.xengine.task import CandidateStatus
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -113,9 +113,8 @@ def test_cloudflare_email_notifier_sends_official_rest_payload_and_handles_error
             output_tps=1948.9,
             tpot_ms=12.23,
             ttft_ms=414.8,
-            zstep_branch="evolith/accepted-cand-007",
             xengine_branch="evolith/accepted-cand-007",
-            pr_urls=["https://github.com/EeroEternal/zstep/pull/999"],
+            pr_urls=["https://github.com/EeroEternal/XEngine/pull/999"],
         )
         receipt = notifier.send(msg)
         assert receipt.delivered is True
@@ -134,10 +133,10 @@ def test_cloudflare_email_notifier_sends_official_rest_payload_and_handles_error
         mode["body"] = {"success": False, "errors": [{"code": 10000, "message": "Auth error"}]}
         fail_receipt = notifier.send(
             format_release_published_email(
-                engine="zstep",
+                engine="unsupported",
                 backend="sm120",
                 tag="v1.6.2",
-                image_ref="ghcr.io/example/zstep:v1.6.2-sm120",
+                image_ref="ghcr.io/example/xengine:v1.6.2-sm120",
                 mirror_ref="",
                 git_sha="abcdef1234567890",
                 status="PUBLISHED",
@@ -152,8 +151,8 @@ def test_cloudflare_email_notifier_sends_official_rest_payload_and_handles_error
 
 
 def test_mobile_status_renderer_respects_phone_width_and_reads_archive(tmp_path: Path) -> None:
-    db_path = tmp_path / "zstep_archive.db"
-    arch = ZStepArchive(db_path)
+    db_path = tmp_path / "xengine_archive.db"
+    arch = XEngineArchive(db_path)
     arch._conn.execute(
         """
         INSERT INTO candidates (candidate_id, generation, parent_id, patch, source_hash, status, geomean_gain)
@@ -165,7 +164,6 @@ def test_mobile_status_renderer_respects_phone_width_and_reads_archive(tmp_path:
 
     snap = collect_mobile_status(
         evolith_repo=REPO_ROOT,
-        zstep_repo=tmp_path / "missing_zstep",
         xengine_repo=None,
         archive_path=tmp_path,
         env={},
@@ -186,8 +184,8 @@ def test_mobile_status_renderer_respects_phone_width_and_reads_archive(tmp_path:
         generated_at_utc="2026-12-09 07:00Z",
         repos=[
             RepoStatusSummary(
-                name="zstep",
-                path="/opt/zstep",
+                name="xengine",
+                path="/opt/xengine",
                 exists=True,
                 branch="feat/super-extremely-long-branch-name-for-mobile-truncation-test",
                 head_sha="1234567",
@@ -210,17 +208,16 @@ def test_promote_and_publish_workflows_fail_closed_and_dispatch_email(tmp_path: 
     res_missing = run_promote_workflow(
         archive_path=tmp_path / "nope.db",
         candidate_id="c1",
-        zstep_repo=tmp_path,
         xengine_repo=tmp_path,
         evidence_dir=tmp_path / "ev",
         dry_run=True,
     )
     assert "not found" in res_missing.error
 
-    # 2. Publish wrapper rejects `zstep` (public Docker images must target XEngine).
+    # 2. Publish wrapper rejects `xengine` (public Docker images must target XEngine).
     bad_engine = run_publish_workflow(
         repo_root=tmp_path,
-        engine="zstep",
+        engine="unsupported",
         backend="sail-overlay",
         tag="v1.6.2",
         registry="ghcr.io/ex",

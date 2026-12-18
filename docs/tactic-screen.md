@@ -1,6 +1,6 @@
 # Screening paired GEMM tactics
 
-Run `evolith zstep-screen-tactics --measurements trials.json --output screen.json`.
+Run `evolith xengine-screen-tactics --measurements trials.json --output screen.json`.
 Use a fresh output file. This command only proposes candidates for further testing.
 
 Supply a single JSON object with an `experiment_sha256` digest and a `shapes` array.

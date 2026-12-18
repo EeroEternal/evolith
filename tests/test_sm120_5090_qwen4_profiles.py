@@ -5,16 +5,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from evolith.zstep.campaigns import resolve_campaign
-from evolith.zstep.hardware import (
+from evolith.xengine.campaigns import resolve_campaign
+from evolith.xengine.hardware import (
     BUILTIN_BENCHMARK_PROFILES,
     BUILTIN_HARDWARE_PROFILES,
     infer_hardware_profile_from_probe,
     resolve_benchmark_profile,
     resolve_hardware_profile,
 )
-from evolith.zstep.remote import ZStepRemoteRunner
-from evolith.zstep.task import ZStepRSITask
+from evolith.xengine.remote import XEngineRemoteRunner
+from evolith.xengine.task import XEngineRSITask
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,24 +48,24 @@ def test_rtx_5090_qwen4_benchmark_profiles_and_campaign_alias() -> None:
     for pid in ("qwen4-5090-tp1", "qwen4-5090-multi"):
         assert pid in BUILTIN_BENCHMARK_PROFILES
     tp1 = resolve_benchmark_profile("qwen4-5090-tp1")
-    assert tp1.env_overrides["ZSTEP_SPEC_METHOD"] == "mtp"
-    assert tp1.env_overrides["ZSTEP_NUM_SPEC_TOKENS"] == "3"
-    assert tp1.env_overrides["ZSTEP_QWEN4_PLE_OFFLOAD"] == "on"
+    assert tp1.env_overrides["XENGINE_SPEC_METHOD"] == "mtp"
+    assert tp1.env_overrides["XENGINE_NUM_SPEC_TOKENS"] == "3"
+    assert tp1.env_overrides["XENGINE_QWEN4_PLE_OFFLOAD"] == "on"
     assert tp1.num_kv_pages == 512
 
     multi = resolve_benchmark_profile("qwen4-5090-multi")
-    assert multi.env_overrides["ZSTEP_SPEC_METHOD"] == "mtp"
-    assert multi.env_overrides["ZSTEP_NUM_SPEC_TOKENS"] == "3"
+    assert multi.env_overrides["XENGINE_SPEC_METHOD"] == "mtp"
+    assert multi.env_overrides["XENGINE_NUM_SPEC_TOKENS"] == "3"
     assert multi.num_kv_pages == 1536
 
     campaign = resolve_campaign("qwen4-5090")
     assert campaign.campaign_id == "t2-6-qwen4-sm120-mtp-qsa"
     assert campaign.model_type == "qwen4_moe"
 
-    profile_path = REPO_ROOT / "profiles" / "sm120_5090_qwen4_zstep.json"
+    profile_path = REPO_ROOT / "profiles" / "sm120_5090_qwen4_xengine.json"
     assert profile_path.is_file()
     data = json.loads(profile_path.read_text(encoding="utf-8"))
-    assert data["name"] == "sm120_5090_qwen4_zstep"
+    assert data["name"] == "sm120_5090_qwen4_xengine"
     assert data["hardware"] == "nvidia_sm120"
     assert data["model_family"] == "qwen4_moe"
     assert data["nebula"]["speculative_method"] == "mtp"
@@ -98,58 +98,58 @@ def test_infer_hardware_profile_from_probe_rtx_5090_single_and_8gpu() -> None:
 
 
 def test_remote_runner_gpu_slicing_for_5090_single_and_multi_gpu(tmp_path: Path) -> None:
-    tp1_task = ZStepRSITask(
+    tp1_task = XEngineRSITask(
         project_root=tmp_path,
-        source_repo=tmp_path / "zstep",
+        source_repo=tmp_path / "xengine",
         remote_host="192.0.2.50",
         remote_user="bench-user",
         hardware_profile="sm120-1x5090-tp1",
         benchmark_profile="qwen4-5090-tp1",
     )
-    tp1_runner = ZStepRemoteRunner(tp1_task)
+    tp1_runner = XEngineRemoteRunner(tp1_task)
     assert tp1_runner._expected_gpu_ids() == ["0"]
     assert tp1_runner._docker_gpus_spec() == "'\"device=0\"'"
     tp1_script = tp1_runner.benchmark_script("/tmp/src", "/tmp/out.json", tp1_task.screen_tiers, 1, None)
     assert "--world-size 1 " in tp1_script
     assert "--heartbeat-timeout-ms 120000" in tp1_script
-    assert "ZSTEP_QWEN4_PLE_OFFLOAD=on" in tp1_script
+    assert "XENGINE_QWEN4_PLE_OFFLOAD=on" in tp1_script
 
-    explicit_gpu_task = ZStepRSITask(
+    explicit_gpu_task = XEngineRSITask(
         project_root=tmp_path,
-        source_repo=tmp_path / "zstep",
+        source_repo=tmp_path / "xengine",
         remote_host="192.0.2.50",
         remote_user="bench-user",
         hardware_profile="sm120-1x5090-tp1",
         benchmark_profile="qwen4-5090-tp1",
         gpu_devices="5",
     )
-    explicit_runner = ZStepRemoteRunner(explicit_gpu_task)
+    explicit_runner = XEngineRemoteRunner(explicit_gpu_task)
     assert explicit_runner._expected_gpu_ids() == ["5"]
     assert explicit_runner._docker_gpus_spec() == "'\"device=5\"'"
 
-    tp4_task = ZStepRSITask(
+    tp4_task = XEngineRSITask(
         project_root=tmp_path,
-        source_repo=tmp_path / "zstep",
+        source_repo=tmp_path / "xengine",
         remote_host="192.0.2.50",
         remote_user="bench-user",
         hardware_profile="sm120-4x5090-tp4",
         benchmark_profile="qwen4-5090-multi",
     )
-    tp4_runner = ZStepRemoteRunner(tp4_task)
+    tp4_runner = XEngineRemoteRunner(tp4_task)
     assert tp4_runner._expected_gpu_ids() == ["0", "1", "2", "3"]
     assert tp4_runner._docker_gpus_spec() == "'\"device=0,1,2,3\"'"
     tp4_script = tp4_runner.benchmark_script("/tmp/src", "/tmp/out.json", tp4_task.screen_tiers, 1, None)
     assert "--world-size 4 " in tp4_script
 
-    dp2tp4_task = ZStepRSITask(
+    dp2tp4_task = XEngineRSITask(
         project_root=tmp_path,
-        source_repo=tmp_path / "zstep",
+        source_repo=tmp_path / "xengine",
         remote_host="192.0.2.50",
         remote_user="bench-user",
         hardware_profile="sm120-8x5090-dp2tp4",
         benchmark_profile="qwen4-5090-multi",
     )
-    dp2tp4_runner = ZStepRemoteRunner(dp2tp4_task)
+    dp2tp4_runner = XEngineRemoteRunner(dp2tp4_task)
     assert dp2tp4_runner._expected_gpu_ids() == ["0", "1", "2", "3", "4", "5", "6", "7"]
     dp2tp4_script = dp2tp4_runner.benchmark_script(
         "/tmp/src", "/tmp/out.json", dp2tp4_task.screen_tiers, 1, None
@@ -159,7 +159,7 @@ def test_remote_runner_gpu_slicing_for_5090_single_and_multi_gpu(tmp_path: Path)
     assert "--world-size 4 " in dp2tp4_script
 
 
-def test_zstep_task_image_honors_env_override(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("EVOLITH_ZSTEP_IMAGE", "vllm/vllm-openai:v0.33.0")
-    task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path / "zstep")
+def test_xengine_task_image_honors_env_override(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("EVOLITH_XENGINE_IMAGE", "vllm/vllm-openai:v0.33.0")
+    task = XEngineRSITask(project_root=tmp_path, source_repo=tmp_path / "xengine")
     assert task.image == "vllm/vllm-openai:v0.33.0"

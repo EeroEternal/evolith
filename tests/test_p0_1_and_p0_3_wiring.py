@@ -1,12 +1,12 @@
 """Integration & adversarial tests for Issue #73 P0-1 & P0-3.
 
 Covers:
-1. `P0-1`: `ZStepRSILoop` <-> resident `WorkbenchGpuDaemon` RPC Tier-0 bridge,
+1. `P0-1`: `XEngineRSILoop` <-> resident `WorkbenchGpuDaemon` RPC Tier-0 bridge,
    `sleep`/`wake` VRAM lending around cold verification, Rust/non-worker cold
    bypass, and `HotScreenAgreementLedger` fail-closed circuit breaker.
 2. `P0-3`: First-class wiring of `stall_gate.py`, `execution_evidence.py`,
    `agent_replay.py`, `shadow_calibration.py`, and `perf_model.py` into
-   `gates.py`, `task.py`, `loop.py`, and `cli_zstep.py`.
+   `gates.py`, `task.py`, `loop.py`, and `cli_xengine.py`.
 """
 
 from __future__ import annotations
@@ -19,15 +19,15 @@ import pytest
 from typer.testing import CliRunner
 
 from evolith.cli import app
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.gates import (
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.gates import (
     build_gate_contract,
     evaluate_candidate,
     validate_monotonic_gate_contract,
 )
-from evolith.zstep.loop import ZStepRSILoop
-from evolith.zstep.task import CandidateStatus, TierMetric, ZStepRSITask
-from evolith.zstep.tier0_prescreen import (
+from evolith.xengine.loop import XEngineRSILoop
+from evolith.xengine.task import CandidateStatus, TierMetric, XEngineRSITask
+from evolith.xengine.tier0_prescreen import (
     HotScreenAgreementEntry,
     HotScreenAgreementLedger,
 )
@@ -93,7 +93,7 @@ class _MockHotScreenDaemonClient:
 
 
 class _Tier0Workspace:
-    def __init__(self, task: ZStepRSITask, file_seq: list[str]) -> None:
+    def __init__(self, task: XEngineRSITask, file_seq: list[str]) -> None:
         self.task = task
         self._files = list(file_seq)
 
@@ -112,7 +112,7 @@ class _Tier0Workspace:
         return _ctx()
 
     def capture_patch_stats(self, sandbox_dir: Path):
-        from evolith.zstep.task import PatchStats
+        from evolith.xengine.task import PatchStats
 
         rel = self._files.pop(0)
         return PatchStats(
@@ -126,12 +126,12 @@ class _Tier0Workspace:
 
     def freeze_source(self, source_dir: Path, destination: Path) -> Path:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        from evolith.zstep.workspace import ZStepWorkspace
+        from evolith.xengine.workspace import XEngineWorkspace
 
-        module = source_dir / "worker/zstep_worker/models/deepseek_v41.py"
+        module = source_dir / "worker/xengine_worker/models/deepseek_v41_sm120.py"
         module.parent.mkdir(parents=True, exist_ok=True)
         module.write_text(f"revision = {destination.name!r}")
-        return ZStepWorkspace(self.task).freeze_source(source_dir, destination)
+        return XEngineWorkspace(self.task).freeze_source(source_dir, destination)
 
 
 class _SimpleProposer:
@@ -289,11 +289,11 @@ class _CountingColdRemote:
 def test_p0_1_workbench_tier0_prunes_loser_verifies_winner_and_honors_circuit_breaker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("evolith.zstep.loop.run_local_gates", lambda *args: None)
-    monkeypatch.setattr("evolith.zstep.loop.run_dispatch_verification", lambda *args: None)
-    monkeypatch.setattr("evolith.zstep.loop.run_formal_verification", lambda *args, **kw: None)
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *args: None)
+    monkeypatch.setattr("evolith.xengine.loop.run_dispatch_verification", lambda *args: None)
+    monkeypatch.setattr("evolith.xengine.loop.run_formal_verification", lambda *args, **kw: None)
 
-    task = ZStepRSITask(
+    task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "source",
         max_generations=3,
@@ -309,13 +309,13 @@ def test_p0_1_workbench_tier0_prunes_loser_verifies_winner_and_honors_circuit_br
     ws = _Tier0Workspace(
         task,
         [
-            "worker/zstep_worker/models/deepseek_v41.py",
-            "worker/zstep_worker/models/deepseek_v41.py",
-            "crates/zs-scheduler/src/serving.rs",
+            "worker/xengine_worker/models/deepseek_v41_sm120.py",
+            "worker/xengine_worker/models/deepseek_v41_sm120.py",
+            "crates/xe-scheduler/src/serving.rs",
         ],
     )
-    archive = ZStepArchive(task.state_dir / "archive.sqlite3")
-    loop = ZStepRSILoop(
+    archive = XEngineArchive(task.state_dir / "archive.sqlite3")
+    loop = XEngineRSILoop(
         task,
         workspace=ws,
         archive=archive,
@@ -356,9 +356,9 @@ def test_p0_1_workbench_tier0_prunes_loser_verifies_winner_and_honors_circuit_br
 
 def test_p0_3_extended_gates_shadow_calibration_and_topology_cli(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    contract_path = repo_root / "src/evolith/zstep/contracts/issue51_preregistered_gates.json"
+    contract_path = repo_root / "src/evolith/xengine/contracts/issue51_preregistered_gates.json"
 
-    # 1. Shadow traffic JSONL dynamically synthesizes 32K-128K `verify_tiers` on ZStepRSITask
+    # 1. Shadow traffic JSONL dynamically synthesizes 32K-128K `verify_tiers` on XEngineRSITask
     shadow_file = tmp_path / "shadow.jsonl"
     shadow_rows = [
         {"cached_len": 32000, "uncached_len": 4096, "output_len": 256, "concurrency": 4 + (i % 4)}
@@ -367,7 +367,7 @@ def test_p0_3_extended_gates_shadow_calibration_and_topology_cli(tmp_path: Path)
     shadow_file.write_text(
         "\n".join(json.dumps(r) for r in shadow_rows) + "\n", encoding="utf-8"
     )
-    dyn_task = ZStepRSITask(
+    dyn_task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "source",
         shadow_traffic_jsonl=shadow_file,
@@ -376,7 +376,7 @@ def test_p0_3_extended_gates_shadow_calibration_and_topology_cli(tmp_path: Path)
     assert "agent_p95:" in dyn_task.verify_tiers
 
     # 2. Monotonic gate lock protects `stall_gate_contract_sha256` and `require_policy_execution_evidence`
-    strict_task = ZStepRSITask(
+    strict_task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "source",
         repeats=2,
@@ -385,7 +385,7 @@ def test_p0_3_extended_gates_shadow_calibration_and_topology_cli(tmp_path: Path)
         require_policy_execution_evidence=True,
         policy_target_ops=("sm120_candidate_mqa",),
     )
-    relaxed_task = ZStepRSITask(
+    relaxed_task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "source",
         repeats=2,
@@ -452,18 +452,18 @@ def test_p0_3_extended_gates_shadow_calibration_and_topology_cli(tmp_path: Path)
     assert any("[StallGate]" in r for r in dec_missing.reasons)
     assert any("[ExecEvidence]" in r for r in dec_missing.reasons)
 
-    # 4. CLI checks for `zstep-calibrate-shadow` and `zstep-rank-topologies`
+    # 4. CLI checks for `xengine-calibrate-shadow` and `xengine-rank-topologies`
     runner = CliRunner()
     res_cal = runner.invoke(
         app,
         [
-            "zstep-calibrate-shadow",
+            "xengine-calibrate-shadow",
             "--shadow-jsonl",
             str(shadow_file),
             "--backport-kernel",
             "sm120_mhc_sinkhorn",
             "--source-relpath",
-            "worker/zstep_worker/kernels_sm120/mhc.cu",
+            "worker/xengine_worker/kernels_sm120/mhc.cu",
             "--verified-speedup-pct",
             "10.77",
         ],
@@ -474,7 +474,7 @@ def test_p0_3_extended_gates_shadow_calibration_and_topology_cli(tmp_path: Path)
 
     res_topo = runner.invoke(
         app,
-        ["zstep-rank-topologies", "--phase", "prefill", "--batch-tokens", "8192"],
+        ["xengine-rank-topologies", "--phase", "prefill", "--batch-tokens", "8192"],
     )
     assert res_topo.exit_code == 0, res_topo.stdout
     topo_json = json.loads(res_topo.stdout)

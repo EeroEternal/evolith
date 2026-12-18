@@ -13,20 +13,20 @@ from evolith.hardware import (
     list_skill_packs,
     resolve_skill_pack,
 )
-from evolith.zstep.campaigns import (
+from evolith.xengine.campaigns import (
     WorkloadBottleneckObservation,
     resolve_campaign,
     select_campaign,
 )
-from evolith.zstep.megakernel import (
+from evolith.xengine.megakernel import (
     assess_megakernel_eligibility,
     evaluate_launch_budget,
     scan_pdl_and_megakernel_safety,
 )
-from evolith.zstep.memory_ring import load_memory_ring
-from evolith.zstep.profiling import parse_kineto_phase_profile
-from evolith.zstep.redteam import RedTeamRejectedError, run_redteam_gate
-from evolith.zstep.task import PatchStats, ZStepRSITask
+from evolith.xengine.memory_ring import load_memory_ring
+from evolith.xengine.profiling import parse_kineto_phase_profile
+from evolith.xengine.redteam import RedTeamRejectedError, run_redteam_gate
+from evolith.xengine.task import PatchStats, XEngineRSITask
 
 
 def test_megakernel_eligibility_boundaries_and_antipatterns() -> None:
@@ -112,14 +112,14 @@ void launch_dependent(cudaStream_t stream) {
 }
 """
     findings = scan_pdl_and_megakernel_safety(
-        "worker/zstep_worker/kernels_sm120/csrc/pdl.cu", bad_pdl_code
+        "worker/xengine_worker/kernels_sm120/csrc/pdl.cu", bad_pdl_code
     )
     assert any(f.category == "async_lifetime" and "gdc_wait" in f.message for f in findings)
 
     # 1b. Commented-out `// gdc_wait` must NOT spoof the PDL memory-visibility guard
     spoofed_pdl_code = bad_pdl_code + "\n// TODO: add gdc_wait / cudaGridDependencySynchronize()\n"
     spoof_findings = scan_pdl_and_megakernel_safety(
-        "worker/zstep_worker/kernels_sm120/csrc/pdl.cu",
+        "worker/xengine_worker/kernels_sm120/csrc/pdl.cu",
         spoofed_pdl_code,
         full_file_text=spoofed_pdl_code,
     )
@@ -133,7 +133,7 @@ __global__ void shm_producer(uint64_t* rank_shm_ptrs) {
 }
 """
     prod_findings = scan_pdl_and_megakernel_safety(
-        "worker/zstep_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",
+        "worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu",
         bad_producer_code,
     )
     assert any(f.category == "overwrite_war" and "fence" in f.message for f in prod_findings)
@@ -145,7 +145,7 @@ __global__ void mega_kernel() {
 }
 """
     coop_findings = scan_pdl_and_megakernel_safety(
-        "worker/zstep_worker/kernels_sm120/csrc/mega.cu", bad_coop_code
+        "worker/xengine_worker/kernels_sm120/csrc/mega.cu", bad_coop_code
     )
     assert any(f.category == "execution_context" and "deadlock" in f.message for f in coop_findings)
 
@@ -168,13 +168,13 @@ void launch_pair(cudaStream_t stream) {
 }
 """
     clean_findings = scan_pdl_and_megakernel_safety(
-        "worker/zstep_worker/kernels_sm120/csrc/pdl_clean.cu", clean_pdl_code
+        "worker/xengine_worker/kernels_sm120/csrc/pdl_clean.cu", clean_pdl_code
     )
     assert clean_findings == []
 
     # 5. End-to-end through run_redteam_gate rejects unguarded PDL patch
     cand_dir = tmp_path / "cand"
-    cu_rel = "worker/zstep_worker/kernels_sm120/csrc/pdl_bad.cu"
+    cu_rel = "worker/xengine_worker/kernels_sm120/csrc/pdl_bad.cu"
     (cand_dir / cu_rel).parent.mkdir(parents=True, exist_ok=True)
     (cand_dir / cu_rel).write_text(bad_pdl_code, encoding="utf-8")
     patch = (
@@ -185,7 +185,7 @@ void launch_pair(cudaStream_t stream) {
         + "\n".join(f"+{line}" for line in bad_pdl_code.strip().splitlines())
         + "\n"
     ).encode("utf-8")
-    task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path)
+    task = XEngineRSITask(project_root=tmp_path, source_repo=tmp_path)
     with pytest.raises(RedTeamRejectedError, match="gdc_wait"):
         run_redteam_gate(
             cand_dir,
@@ -255,7 +255,7 @@ def test_p2_hardware_skill_packs_dropin_and_multi_vendor_kineto(tmp_path: Path) 
                 "display_name": "AWS Trainium2 (NeuronCore-v3 / NKI)",
                 "vendor": "aws",
                 "arch_aliases": ["trainium2", "trn2", "nki"],
-                "kernel_backend_dir": "worker/zstep_worker/kernels_nki",
+                "kernel_backend_dir": "worker/xengine_worker/kernels_nki",
                 "profiler_tools": ["neuron-profile"],
                 "alignment_sweet_spots": ["128-partition SBUF tiling"],
                 "phase_kernel_patterns": {
@@ -292,7 +292,7 @@ def test_p2_hardware_skill_packs_dropin_and_multi_vendor_kineto(tmp_path: Path) 
     assert rocm_pm is not None
     r_by_id = {s.phase_id: s for s in rocm_pm.phases}
     assert set(r_by_id) >= {"collectives", "moe_gemm", "mla_swa_attn"}
-    assert "worker/zstep_worker/kernels_rocm/b12x_dsv41.py" in r_by_id["moe_gemm"].suggested_roots
+    assert "worker/xengine_worker/kernels_rocm/dsv41_native_ops.py" in r_by_id["moe_gemm"].suggested_roots
 
     metal_pm = parse_kineto_phase_profile(
         {
@@ -323,7 +323,7 @@ def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> No
                 kind=FactKind.RESOURCE_CEILING,
                 evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
                 subject_key="sm120.pxb_ring",
-                scope_roots=("worker/zstep_worker",),
+                scope_roots=("worker/xengine_worker",),
                 summary="SM120-ONLY-FACT: PXB ring 256 MiB",
                 actionable_rule="Keep PXB ring <= 256 MiB",
                 evidence_sha256="a" * 64,
@@ -338,7 +338,7 @@ def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> No
                 kind=FactKind.CONSTRUCTIVE_RECIPE,
                 evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
                 subject_key="sail.ozaki",
-                scope_roots=("worker/zstep_worker",),
+                scope_roots=("worker/xengine_worker",),
                 summary="PPU-SAIL-FACT: Ozaki BF16",
                 actionable_rule="Use Ozaki BF16 accumulation",
                 evidence_sha256="b" * 64,
@@ -353,7 +353,7 @@ def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> No
                 kind=FactKind.CONSTRUCTIVE_RECIPE,
                 evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
                 subject_key="generic.recomp",
-                scope_roots=("worker/zstep_worker",),
+                scope_roots=("worker/xengine_worker",),
                 summary="GENERIC-FACT: zero recompilations",
                 actionable_rule="Maintain triton_recompilations == 0",
                 evidence_sha256="c" * 64,
@@ -364,7 +364,7 @@ def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> No
     )
 
     sail_ring = load_memory_ring(
-        tmp_path, allowed_roots=("worker/zstep_worker",), hardware_arch="ppu_zw810e"
+        tmp_path, allowed_roots=("worker/xengine_worker",), hardware_arch="ppu_zw810e"
     )
     assert "Hardware Skill Pack: thead_ppu_zw810e" in sail_ring
     assert "PPU-SAIL-FACT" in sail_ring
@@ -372,7 +372,7 @@ def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> No
     assert "SM120-ONLY-FACT" not in sail_ring
 
     sm120_ring = load_memory_ring(
-        tmp_path, allowed_roots=("worker/zstep_worker",), hardware_arch="sm120"
+        tmp_path, allowed_roots=("worker/xengine_worker",), hardware_arch="sm120"
     )
     assert "Hardware Skill Pack: nvidia_sm120" in sm120_ring
     assert "SM120-ONLY-FACT" in sm120_ring
@@ -380,14 +380,14 @@ def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> No
     assert "PPU-SAIL-FACT" not in sm120_ring
 
     runner = CliRunner()
-    res_list = runner.invoke(app, ["zstep-skill-packs"])
+    res_list = runner.invoke(app, ["xengine-skill-packs"])
     assert res_list.exit_code == 0
     assert "nvidia_sm120" in res_list.stdout
     assert "thead_ppu_zw810e" in res_list.stdout
     assert "amd_rocm" in res_list.stdout
     assert "apple_metal" in res_list.stdout
 
-    res_show = runner.invoke(app, ["zstep-skill-packs", "--show", "sm120"])
+    res_show = runner.invoke(app, ["xengine-skill-packs", "--show", "sm120"])
     assert res_show.exit_code == 0
     assert "pdl_gdc_wait" in res_show.stdout
 
@@ -395,14 +395,14 @@ def test_p2_memory_ring_arch_filtering_and_cli_skill_packs(tmp_path: Path) -> No
 def test_ascend_910c_16die_profile_skill_pack_and_explicit_capability_gaps(
     tmp_path: Path,
 ) -> None:
-    from evolith.zstep.hardware import resolve_hardware_profile
+    from evolith.xengine.hardware import resolve_hardware_profile
 
     assert get_accelerator("huawei_ascend_910c").default_world_size == 16
     hw = resolve_hardware_profile("ascend-16x910c-tp16")
     assert hw.world_size == 16
     assert hw.tp_size == 16
     assert hw.interconnect == "hccs_16die"
-    assert hw.kernel_backend_dir == "worker/zstep_worker/kernels_ascend"
+    assert hw.kernel_backend_dir == "worker/xengine_worker/kernels_ascend"
 
     pack = resolve_skill_pack("910c")
     assert pack is not None
@@ -468,7 +468,7 @@ def test_ascend_910c_16die_profile_skill_pack_and_explicit_capability_gaps(
     assert "Explicit Capability Gaps" in ring
 
     runner = CliRunner()
-    res = runner.invoke(app, ["zstep-skill-packs", "--show", "910c"])
+    res = runner.invoke(app, ["xengine-skill-packs", "--show", "910c"])
     assert res.exit_code == 0
     assert "ascend_910c" in res.stdout
     assert "GAP:" in res.stdout
@@ -476,7 +476,7 @@ def test_ascend_910c_16die_profile_skill_pack_and_explicit_capability_gaps(
 
 def test_four_arm_ablation_planner_and_anti_masking_verdict(tmp_path: Path) -> None:
     import subprocess
-    from evolith.zstep.composer import (
+    from evolith.xengine.composer import (
         AblationArmMeasurement,
         build_four_arm_ablation_plan,
         evaluate_four_arm_ablation,
@@ -492,10 +492,10 @@ def test_four_arm_ablation_planner_and_anti_masking_verdict(tmp_path: Path) -> N
         "GIT_COMMITTER_EMAIL": "t@local.invalid",
     }
     repo = tmp_path / "repo"
-    (repo / "worker/zstep_worker/kernels_sm120").mkdir(parents=True)
-    (repo / "crates/zs-scheduler/src").mkdir(parents=True)
-    f_a = repo / "worker/zstep_worker/kernels_sm120/b12x_dsv41.py"
-    f_b = repo / "crates/zs-scheduler/src/serving.rs"
+    (repo / "worker/xengine_worker/kernels_sm120").mkdir(parents=True)
+    (repo / "crates/xe-scheduler/src").mkdir(parents=True)
+    f_a = repo / "worker/xengine_worker/kernels_sm120/dsv41_native_ops.py"
+    f_b = repo / "crates/xe-scheduler/src/serving.rs"
     f_a.write_text("TILE = 64\n", encoding="utf-8")
     f_b.write_text("pub const BUDGET: usize = 3072;\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
@@ -567,6 +567,6 @@ def test_four_arm_ablation_planner_and_anti_masking_verdict(tmp_path: Path) -> N
     assert v_unsafe.recommended_arm == "arm_a"
 
     runner = CliRunner()
-    res_help = runner.invoke(app, ["zstep-compose", "--help"])
+    res_help = runner.invoke(app, ["xengine-compose", "--help"])
     assert res_help.exit_code == 0
     assert "--ablation-dir" in res_help.stdout

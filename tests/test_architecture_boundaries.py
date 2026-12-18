@@ -3,13 +3,13 @@
 Enforces deterministic package-level dependency invariants across `src/evolith/`:
 1. `[Evolith-Arch-01]` Zero package-level import cycles across `src/evolith/`.
 2. `[Evolith-Arch-02]` Real-measurement / production packages (`core`, `hardware`,
-   `model_families`, `lab`, `targets`, `workbench`, `zstep`) MUST NOT import
+   `model_families`, `lab`, `targets`, `workbench`, `xengine`) MUST NOT import
    synthetic-demo packages (`demo`, `cli_demo`).
 3. `[Evolith-Arch-03]` `evolith.lab` MUST NOT import `evolith.targets`
    (unidirectional layering: `core -> {hardware, model_families} -> lab -> targets -> cli`).
 4. `[Evolith-Arch-04]` Legacy top-level synthetic demo directories (`controller`,
    `planes`, `verifiers`) MUST remain consolidated under `src/evolith/demo/`.
-5. `[Evolith-Arch-05]` `evolith.workbench` MUST NOT import `evolith.zstep`
+5. `[Evolith-Arch-05]` `evolith.workbench` MUST NOT import `evolith.xengine`
    (shared patch-boundary & RPC contracts belong in `evolith.core` / `evolith.formal`).
 """
 
@@ -28,7 +28,7 @@ FORBIDDEN_TOP_LEVEL_DEMO_DIRS: frozenset[str] = frozenset(
     {"controller", "planes", "verifiers"}
 )
 PRODUCTION_PACKAGES: frozenset[str] = frozenset(
-    {"core", "formal", "hardware", "model_families", "lab", "targets", "workbench", "zstep"}
+    {"core", "formal", "hardware", "model_families", "lab", "targets", "workbench", "xengine"}
 )
 
 
@@ -78,10 +78,10 @@ def scan_package_boundaries(
                     "| creates a bidirectional cycle with `evolith.targets -> evolith.lab` "
                     "| Fix: route target-level CLI commands through `evolith.cli_targets` or move shared types into `evolith.core`."
                 )
-            if src_pkg == "workbench" and dst_pkg == "zstep":
+            if src_pkg == "workbench" and dst_pkg == "xengine":
                 violations.append(
-                    f"[Evolith-Arch-05] {rel_path}:{lineno}: `evolith.workbench` imports `evolith.zstep` "
-                    "| couples resident execution substrate back to outer-loop `zstep` coordinator "
+                    f"[Evolith-Arch-05] {rel_path}:{lineno}: `evolith.workbench` imports `evolith.xengine` "
+                    "| couples resident execution substrate back to outer-loop `xengine` coordinator "
                     "| Fix: move shared patch-safety or RPC contracts into `evolith.core` or `evolith.formal`."
                 )
 
@@ -143,7 +143,7 @@ def test_evolith_package_boundaries_are_acyclic_and_isolated() -> None:
 
 def test_architecture_boundary_scanner_catches_synthetic_violations() -> None:
     demo_leak = {
-        "zstep/gates.py": "from evolith.demo.controller.engine import EvolithRSIEngine\n",
+        "xengine/gates.py": "from evolith.demo.controller.engine import EvolithRSIEngine\n",
     }
     hits = scan_package_boundaries(demo_leak)
     assert any("[Evolith-Arch-02]" in h for h in hits)
@@ -157,14 +157,14 @@ def test_architecture_boundary_scanner_catches_synthetic_violations() -> None:
     assert any("[Evolith-Arch-01]" in h for h in hits_cycle)
 
     wb_reverse = {
-        "workbench/worker_pool.py": "from evolith.zstep.redteam import scan_patch_boundaries\n",
+        "workbench/worker_pool.py": "from evolith.xengine.redteam import scan_patch_boundaries\n",
     }
     hits_wb = scan_package_boundaries(wb_reverse)
     assert any("[Evolith-Arch-05]" in h for h in hits_wb)
 
     clean = {
         "core/occam.py": "def occams_razor_gate(): pass\n",
-        "zstep/gates.py": "from evolith.core.occam import occams_razor_gate\n",
+        "xengine/gates.py": "from evolith.core.occam import occams_razor_gate\n",
     }
     assert scan_package_boundaries(clean) == []
 

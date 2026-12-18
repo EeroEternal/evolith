@@ -25,7 +25,7 @@ from evolith.core.knowledge_packs import (
     render_knowledge_packs_with_ids,
     verify_repository_knowledge_packs,
 )
-from evolith.zstep.archive import ZStepArchive
+from evolith.xengine.archive import XEngineArchive
 
 
 def _sha(tag: str) -> str:
@@ -118,7 +118,7 @@ def test_p1_model_primitive_scoping_and_deterministic_priority_ranking(tmp_path:
         kind=FactKind.CONSTRUCTIVE_RECIPE,
         evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
         subject_key="dsv41.engram_only",
-        scope_roots=("worker/zstep_worker/kernels_sm120",),
+        scope_roots=("worker/xengine_worker/kernels_sm120",),
         model_families=("deepseek_v41",),
         summary="DeepSeek-V4.1 Engram-only recipe",
         actionable_rule="Keep Engram async prefetch on DeepSeek-V4.1.",
@@ -129,7 +129,7 @@ def test_p1_model_primitive_scoping_and_deterministic_priority_ranking(tmp_path:
         kind=FactKind.CONSTRUCTIVE_RECIPE,
         evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
         subject_key="qwen4.rmsnorm_warps4",
-        scope_roots=("worker/zstep_worker/kernels_sm120",),
+        scope_roots=("worker/xengine_worker/kernels_sm120",),
         model_families=("qwen4_moe",),
         primitive_ids=("norm.rmsnorm_gemma_unit_offset",),
         summary="Qwen4 grouped Gemma RMSNorm warps=4 win",
@@ -141,7 +141,7 @@ def test_p1_model_primitive_scoping_and_deterministic_priority_ranking(tmp_path:
         kind=FactKind.RESOURCE_CEILING,
         evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
         subject_key="sm120.hbm_ceiling",
-        scope_roots=("worker/zstep_worker/kernels_sm120",),
+        scope_roots=("worker/xengine_worker/kernels_sm120",),
         summary="SM120 HBM ceiling 83 GiB",
         actionable_rule="Reserve >= 150 MiB free HBM.",
         evidence_sha256=_sha("hbm"),
@@ -151,7 +151,7 @@ def test_p1_model_primitive_scoping_and_deterministic_priority_ranking(tmp_path:
         kind=FactKind.FALSIFIED_MECHANISM,
         evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
         subject_key="sm120.aaa_low_prio_falsified",
-        scope_roots=("worker/zstep_worker/kernels_sm120",),
+        scope_roots=("worker/xengine_worker/kernels_sm120",),
         summary="Low-priority falsified micro tweak " + ("x" * 160),
         actionable_rule="Skip micro tweak.",
         evidence_sha256=_sha("falsified"),
@@ -166,7 +166,7 @@ def test_p1_model_primitive_scoping_and_deterministic_priority_ranking(tmp_path:
     # while `dsv_only` is filtered out for `qwen4_moe`.
     text1, ids1 = render_knowledge_packs_with_ids(
         tmp_path,
-        allowed_roots=("worker/zstep_worker/kernels_sm120",),
+        allowed_roots=("worker/xengine_worker/kernels_sm120",),
         hardware_arch="sm120",
         model_family="qwen4_moe",
         primitive_ids=("norm.rmsnorm_gemma_unit_offset",),
@@ -174,7 +174,7 @@ def test_p1_model_primitive_scoping_and_deterministic_priority_ranking(tmp_path:
     )
     text2, ids2 = render_knowledge_packs_with_ids(
         tmp_path,
-        allowed_roots=("worker/zstep_worker/kernels_sm120",),
+        allowed_roots=("worker/xengine_worker/kernels_sm120",),
         hardware_arch="sm120",
         model_family="qwen4_moe",
         primitive_ids=("norm.rmsnorm_gemma_unit_offset",),
@@ -200,7 +200,7 @@ def test_p2_accepted_recipe_distiller_and_knowledge_roi_telemetry(tmp_path: Path
         hypothesis="Use 4 warps on grouped Gemma RMSNorm (no leak from /fast2/tmp/run.py)",
         metric_delta="in512_c32:+3.10%, in2048_c8:+5.97%",
         geomean_gain=0.045,
-        changed_files=["worker/zstep_worker/kernels_sm120/primitives/rmsnorm.py"],
+        changed_files=["worker/xengine_worker/kernels_sm120/primitives/rmsnorm.py"],
         evidence_sha256=_sha("g0042"),
         fingerprint=fp,
         model_family="qwen4_moe",
@@ -225,7 +225,7 @@ def test_p2_accepted_recipe_distiller_and_knowledge_roi_telemetry(tmp_path: Path
         hypothesis="4-leg interleaved AB/BA RMSNorm warp schedule",
         metric_delta="in512_c32:+4.20%",
         geomean_gain=0.042,
-        changed_files=["worker/zstep_worker/kernels_sm120/primitives/rmsnorm.py"],
+        changed_files=["worker/xengine_worker/kernels_sm120/primitives/rmsnorm.py"],
         evidence_sha256=_sha("g0043"),
         fingerprint=fp,
         abba_run_ids=("run_a1", "run_b1", "run_b2", "run_a2"),
@@ -245,13 +245,13 @@ def test_p2_accepted_recipe_distiller_and_knowledge_roi_telemetry(tmp_path: Path
             hypothesis="Missing 4-leg AB/BA run IDs",
             metric_delta="in512_c32:+1.00%",
             geomean_gain=0.01,
-            changed_files=["worker/zstep_worker/kernels_sm120/primitives/rmsnorm.py"],
+            changed_files=["worker/xengine_worker/kernels_sm120/primitives/rmsnorm.py"],
             evidence_sha256=_sha("g0044"),
             fingerprint=fp,
             evidence_kind=CausalEvidenceKind.VERIFIED_ABBA_WINNER,
         )
 
-    with ZStepArchive(tmp_path / "archive.sqlite3") as archive:
+    with XEngineArchive(tmp_path / "archive.sqlite3") as archive:
         archive.record_fact_injections(["fact-live", "fact-dead"])
         archive.record_fact_injections(["fact-dead"])
         archive.record_fact_accepted_outcomes(["fact-live"])
@@ -270,8 +270,8 @@ def test_p2_accepted_recipe_distiller_and_knowledge_roi_telemetry(tmp_path: Path
 
 def test_glob_subtractive_gc_prunes_green_split_and_runtime_tags_infer_staleness() -> None:
     from evolith.core.knowledge import FactFreshness, evaluate_fact_freshness
-    from evolith.zstep.memory_ring import (
-        build_zstep_invalidation_fingerprint,
+    from evolith.xengine.memory_ring import (
+        build_xengine_invalidation_fingerprint,
         infer_runtime_tags_from_task,
     )
 
@@ -281,7 +281,7 @@ def test_glob_subtractive_gc_prunes_green_split_and_runtime_tags_infer_staleness
 
     tags = infer_runtime_tags_from_task("vllm/vllm-openai:v0.32.0", gpu_arch="sm120")
     assert tags == {"vllm": "0.32.0"}
-    active_fp = build_zstep_invalidation_fingerprint(None, gpu_arch="sm120", runtime_tags=tags)
+    active_fp = build_xengine_invalidation_fingerprint(None, gpu_arch="sm120", runtime_tags=tags)
     sample_fact = sm120_facts[0]
     freshness, why = evaluate_fact_freshness(sample_fact, active_fp)
     assert freshness == FactFreshness.STALE_NEEDS_REPROBE

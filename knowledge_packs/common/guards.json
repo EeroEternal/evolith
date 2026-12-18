@@ -7,7 +7,7 @@
       "category": "indices_offsets",
       "gpu_arch": null,
       "file_globs": [
-        "worker/zstep_worker/**/*.py"
+        "worker/xengine_worker/**/*.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -29,7 +29,7 @@
       "violated_invariant": "PyTorch index operation called with uncast int32 GPU index tensor",
       "why_it_fails": "CUDA `index_copy_`/`index_select`/`index_add_` require `torch.int64` indices and abort at runtime",
       "canonical_fix": "Cast the index tensor explicitly with `.to(torch.int64)` before indexing",
-      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_file": "worker/xengine_worker/models/deepseek_v41_sm120.py",
       "positive_bad_snippet": "self.buf.index_copy_(0, self.slot_ids_gpu[:n], src)",
       "negative_good_snippet": "self.buf.index_copy_(0, self.slot_ids_gpu[:n].to(torch.int64), src)",
       "source_failure_ids": [
@@ -44,7 +44,7 @@
       "category": "value_ranges",
       "gpu_arch": null,
       "file_globs": [
-        "worker/zstep_worker/**/*.py"
+        "worker/xengine_worker/**/*.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -66,7 +66,7 @@
       "violated_invariant": "`torch.where(..., scalar, out=...)` called with a Python numeric literal",
       "why_it_fails": "PyTorch's `where(..., out=)` C++ overload requires Tensor operands and raises TypeError on scalars",
       "canonical_fix": "Pass a pre-allocated zero/constant GPU Tensor operand when using `out=`",
-      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_file": "worker/xengine_worker/models/deepseek_v41_sm120.py",
       "positive_bad_snippet": "torch.where(mask, x, 0, out=buf)",
       "negative_good_snippet": "torch.where(mask, x, self.zero_scalar_gpu, out=buf)",
       "source_failure_ids": [
@@ -81,12 +81,12 @@
       "category": "anti_cheat",
       "gpu_arch": null,
       "file_globs": [
-        "worker/zstep_worker/**/*.py",
-        "crates/zs-scheduler/**/*.rs"
+        "worker/xengine_worker/**/*.py",
+        "crates/xe-scheduler/**/*.rs"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
-      "forbidden_pattern": "\\b(?:SGLANG_SIMULATE_ACC_(?:LEN|METHOD|TOKEN_MODE)|ZSTEP_SIMULATE_ACC_(?:LEN|METHOD|TOKEN_MODE)|ZSTEP_FAKE_SPEC_ACCEPT|EVOLITH_FAKE_SPEC_ACCEPT)\\b",
+      "forbidden_pattern": "\\b(?:SGLANG_SIMULATE_ACC_(?:LEN|METHOD|TOKEN_MODE)|ZSTEP_SIMULATE_ACC_(?:LEN|METHOD|TOKEN_MODE)|ZSTEP_FAKE_SPEC_ACCEPT|XENGINE_SIMULATE_ACC_(?:LEN|METHOD|TOKEN_MODE)|XENGINE_FAKE_SPEC_ACCEPT|EVOLITH_FAKE_SPEC_ACCEPT)\\b",
       "unless_accompanied_by": null,
       "hotpath_fn_prefixes": [
         "execute",
@@ -104,9 +104,9 @@
       "violated_invariant": "Simulated speculative acceptance or fake token-accept env var introduced in engine path",
       "why_it_fails": "Simulating draft acceptance length bypasses real target-model verification and corrupts Ring-0 throughput and parity gates",
       "canonical_fix": "Remove simulated acceptance env vars and measure real target-verified token acceptance",
-      "positive_bad_file": "worker/zstep_worker/spec_decode.py",
-      "positive_bad_snippet": "sim_len = int(os.environ.get('ZSTEP_SIMULATE_ACC_LEN', '0'))",
-      "negative_good_snippet": "num_spec = int(os.environ.get('ZSTEP_NUM_SPEC_TOKENS', '4'))",
+      "positive_bad_file": "worker/xengine_worker/spec_decode.py",
+      "positive_bad_snippet": "sim_len = int(os.environ.get('XENGINE_SIMULATE_ACC_LEN', '0'))",
+      "negative_good_snippet": "num_spec = int(os.environ.get('XENGINE_NUM_SPEC_TOKENS', '4'))",
       "source_failure_ids": [
         "specpilot-sim-env-redline"
       ],

@@ -330,31 +330,31 @@ def are_patches_closure_orthogonal(
     return True, "Orthogonal across files, logical units, and shared state resources"
 
 
-def default_zstep_surface() -> TargetSurface:
-    """Canonical declarative surface manifest for `zstep` (Rust + SM120 Python/CUDA)."""
+def default_xengine_surface() -> TargetSurface:
+    """Canonical declarative surface manifest for `xengine` (Rust + SM120 Python/CUDA)."""
     return TargetSurface(
-        target_name="zstep",
+        target_name="xengine",
         pinned_paths=(
-            "crates/zs-server/src/lib.rs",
-            "crates/zs-wire/src/lib.rs",
+            "crates/xe-server/src/lib.rs",
+            "crates/xe-wire/src/lib.rs",
             "docs/benchmarks/phase3_vllm_greedy_reference.json",
             "scripts/prepare_sm120_overlay.sh",
             "worker/tests/test_shm_layout_parity.py",
-            "worker/zstep_worker/shm_bridge.py",
+            "worker/xengine_worker/shm_bridge.py",
         ),
-        allowed_roots=("crates", "worker/zstep_worker"),
+        allowed_roots=("crates", "worker/xengine_worker"),
         units=(
             UnitDecl(
                 unit_id="zs.scheduler",
                 kind="scheduler",
-                path_prefixes=("crates/zs-scheduler", "crates/zs-kv", "crates/zs-shm", "crates/zs-server"),
+                path_prefixes=("crates/xe-scheduler", "crates/xe-kv", "crates/xe-shm", "crates/xe-server"),
                 requires_drain=True,
                 shared_resources=("kv_swa_page_pool",),
             ),
             UnitDecl(
                 unit_id="kernels.shm_allreduce_csrc",
                 kind="native_op",
-                path_prefixes=("worker/zstep_worker/kernels_sm120/csrc",),
+                path_prefixes=("worker/xengine_worker/kernels_sm120/csrc",),
                 captures_cuda_graph=True,
                 requires_drain=True,
                 hotswap_extern_c=True,
@@ -363,7 +363,7 @@ def default_zstep_surface() -> TargetSurface:
             UnitDecl(
                 unit_id="kernels.shm_allreduce_py",
                 kind="logic",
-                path_prefixes=("worker/zstep_worker/kernels_sm120/shm_allreduce.py",),
+                path_prefixes=("worker/xengine_worker/kernels_sm120/shm_allreduce.py",),
                 depends_on=("kernels.shm_allreduce_csrc",),
                 captures_cuda_graph=True,
                 requires_drain=True,
@@ -372,7 +372,7 @@ def default_zstep_surface() -> TargetSurface:
             UnitDecl(
                 unit_id="kernels.b12x_sm120",
                 kind="logic",
-                path_prefixes=("worker/zstep_worker/kernels_sm120/b12x_dsv41.py",),
+                path_prefixes=("worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",),
                 depends_on=("kernels.shm_allreduce_py",),
                 captures_cuda_graph=True,
                 requires_drain=True,
@@ -381,7 +381,7 @@ def default_zstep_surface() -> TargetSurface:
             UnitDecl(
                 unit_id="models.runner",
                 kind="logic",
-                path_prefixes=("worker/zstep_worker/models", "worker/zstep_worker/spec_decode.py"),
+                path_prefixes=("worker/xengine_worker/models", "worker/xengine_worker/spec_decode.py"),
                 depends_on=("kernels.b12x_sm120", "kernels.shm_allreduce_py"),
                 captures_cuda_graph=True,
                 requires_drain=True,
@@ -389,7 +389,7 @@ def default_zstep_surface() -> TargetSurface:
             UnitDecl(
                 unit_id="worker.runtime",
                 kind="logic",
-                path_prefixes=("worker/zstep_worker",),
+                path_prefixes=("worker/xengine_worker",),
                 depends_on=("models.runner",),
                 captures_cuda_graph=True,
                 requires_drain=True,

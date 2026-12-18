@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from evolith.zstep.burst_screen import screen_bursts
+from evolith.xengine.burst_screen import screen_bursts
 
 
 def batch(key, times, steps=2):

@@ -7,8 +7,8 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/kernels_dcu/**/*.py",
-        "worker/zstep_worker/models/*_dcu.py"
+        "worker/xengine_worker/kernels_dcu/**/*.py",
+        "worker/xengine_worker/models/*_dcu.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -23,7 +23,7 @@
       "violated_invariant": "Passing aliased tensor and its self-transpose into torch.bmm(x, x.transpose(...)) on BW1000_H DTK rocBLAS/hipblasLt",
       "why_it_fails": "Verified on BW1000_H (gfx936, DTK 26.04, torch 2.10.0+hip6.3): torch.bmm(k, k.transpose(1, 2)) with identical data_ptr() silently produces corrupted non-symmetric output (max_diff=193.32 vs FP32), whereas distinct buffers produce exact BF16 parity (max_diff=0.50)",
       "canonical_fix": "Copy into a pre-allocated distinct buffer (`k2.copy_(k)`) before calling `torch.bmm(k, k2.transpose(1, 2))`",
-      "positive_bad_file": "worker/zstep_worker/models/qwen35_dense_dcu.py",
+      "positive_bad_file": "worker/xengine_worker/models/qwen35_dense_dcu.py",
       "positive_bad_snippet": "def _run_wy(k_c):\n    return torch.bmm(k_c, k_c.transpose(1, 2))",
       "negative_good_snippet": "def _run_wy(k_c, k_c2):\n    k_c2.copy_(k_c)\n    return torch.bmm(k_c, k_c2.transpose(1, 2))",
       "source_failure_ids": [
@@ -38,8 +38,8 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/models/*_dcu.py",
-        "worker/zstep_worker/kernels_dcu/**/*.py"
+        "worker/xengine_worker/models/*_dcu.py",
+        "worker/xengine_worker/kernels_dcu/**/*.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -49,7 +49,7 @@
       "violated_invariant": "Enabling PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True on BW1000_H with DTK 26.10 / PyTorch 2.11 HIP 7.2",
       "why_it_fails": "Verified on 8x BW1000_H (DTK 26.10, PyTorch 2.11.0+hip7.2): expandable_segments:True is active on HIP 7.2 and breaks HIPGraph capture and HIP IPC handle export with hipErrorOutOfMemory even with >40 GiB free HBM",
       "canonical_fix": "Force PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False on DCU backend and warm up HIPGraph buckets on a dedicated capture stream with a shared graph_pool_handle()",
-      "positive_bad_file": "worker/zstep_worker/models/qwen4_dcu.py",
+      "positive_bad_file": "worker/xengine_worker/models/qwen4_dcu.py",
       "positive_bad_snippet": "os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'",
       "negative_good_snippet": "os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:False'",
       "source_failure_ids": [
@@ -64,8 +64,8 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/kernels_dcu/csrc/**/*.hip",
-        "worker/zstep_worker/kernels_dcu/csrc/**/*.cpp"
+        "worker/xengine_worker/kernels_dcu/csrc/**/*.hip",
+        "worker/xengine_worker/kernels_dcu/csrc/**/*.cpp"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -75,7 +75,7 @@
       "violated_invariant": "Including <hip/hip_bf16.h> without __hip_bfloat16 when using hip_bfloat16 in DTK 26.10",
       "why_it_fails": "In DTK 26.10, <hip/hip_bf16.h> declares __hip_bfloat16 rather than hip_bfloat16, failing standalone hipcc compilation unless <hip/hip_bfloat16.h> is included",
       "canonical_fix": "Include <hip/hip_bfloat16.h> when using hip_bfloat16 in DCU HIP translation units",
-      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/bad.hip",
+      "positive_bad_file": "worker/xengine_worker/kernels_dcu/csrc/bad.hip",
       "positive_bad_snippet": "#include <hip/hip_bf16.h>\nhip_bfloat16 x;",
       "negative_good_snippet": "#include <hip/hip_bfloat16.h>\nhip_bfloat16 x;",
       "source_failure_ids": [
@@ -90,21 +90,21 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/kernels_dcu/csrc/**/*.hip",
-        "worker/zstep_worker/kernels_dcu/csrc/**/*.cpp"
+        "worker/xengine_worker/kernels_dcu/csrc/**/*.hip",
+        "worker/xengine_worker/kernels_dcu/csrc/**/*.cpp"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
       "forbidden_pattern": "\\bhipblasGemmBatchedEx\\b",
       "unless_accompanied_by": "hipblasGemmStridedBatchedEx",
       "hotpath_fn_prefixes": [
-        "zstep_dcu_",
+        "xengine_dcu_",
         "dcu_"
       ],
       "violated_invariant": "Using pointer-array hipblasGemmBatchedEx for grouped MoE on BW1000_H DTK hipBLAS",
       "why_it_fails": "Verified on BW1000_H (gfx936, DTK): pointer-array hipblasGemmBatchedEx dispatches per-batch serial kernels (5962.7 us at M=32, B=288), 25x slower than 3D strided torch.bmm (241.9 us at M=64) and 6.5x slower than native torch._grouped_mm (2402.1 us at M=4096)",
       "canonical_fix": "Use Wave64 uint4 decode GEMV for M<=16, 3D strided torch.bmm for 16<M<=128 (HIPGraph decode), and native torch._grouped_mm (PyTorch 2.11 / DTK 26.10) for M>128 prefill",
-      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/bad.hip",
+      "positive_bad_file": "worker/xengine_worker/kernels_dcu/csrc/bad.hip",
       "positive_bad_snippet": "void dcu_bad_moe() {\n    hipblasGemmBatchedEx(h, opT, opN, m, n, k, &a, A, dt, lda, B, dt, ldb, &b, C, dt, ldc, bc, ct, algo);\n}",
       "negative_good_snippet": "void dcu_good_moe() {\n    hipblasGemmStridedBatchedEx(h, opT, opN, m, n, k, &a, A, dt, lda, sa, B, dt, ldb, sb, &b, C, dt, ldc, sc, bc, ct, algo);\n}",
       "source_failure_ids": [
@@ -119,7 +119,7 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip"
+        "worker/xengine_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -131,7 +131,7 @@
       "violated_invariant": "Indexing peer staging buffers across different blockIdx.x slices after a per-block hsw_block_barrier in 2-shot HSW AllReduce",
       "why_it_fails": "Verified on 8x BW1000_H: hsw_block_barrier synchronizes only matching blockIdx.x across peer ranks; when global rank*chunk is not aligned to gridDim.x*blockDim.x (e.g. rows=19, chunk=608), Phase 2/3 read indices written by unsynchronized peer blocks, causing non-deterministic output corruption",
       "canonical_fix": "Partition [0, n_vec8) into disjoint contiguous per-block slices [blk_start, blk_end) first, then split blk_len across world_size ranks inside each block so every phase stays strictly within blockIdx.x",
-      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip",
+      "positive_bad_file": "worker/xengine_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip",
       "positive_bad_snippet": "void hsw_allreduce_2shot_bad(int rank, int chunk) {\n  const int start = rank * chunk;\n}",
       "negative_good_snippet": "void hsw_allreduce_2shot_good(int rank, int blk_start, int r_chunk) {\n  const int r_start = blk_start + rank * r_chunk;\n}",
       "source_failure_ids": [
@@ -146,7 +146,7 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/models/*_dcu.py"
+        "worker/xengine_worker/models/*_dcu.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -160,7 +160,7 @@
       "violated_invariant": "Calling NT torch.mm(h, lm_head_w.t()) on tall-skinny sharded vocab weights (e.g. N=31040, K=2048) on BW1000_H DTK rocBLAS",
       "why_it_fails": "Verified on BW1000_H (gfx936, DTK): NT torch.mm(x, lm_head_w.t()) for N=31040, K=2048 takes 1334.2 us at M=32 and 2660.2 us at M=64, whereas contiguous NN torch.mm(x, lm_head_w_t_contig) takes 144.2 us at M=32 (9.25x faster) and 132.6 us at M=64 (20.06x faster)",
       "canonical_fix": "Pre-transpose `self.lm_head_w_t_contig = self.lm_head_w.t().contiguous()` at load time and call `torch.mm(h_sel, self.lm_head_w_t_contig, out=...)` for M >= 2 (keep Wave64 skinny GEMV for M == 1)",
-      "positive_bad_file": "worker/zstep_worker/models/qwen4_dcu.py",
+      "positive_bad_file": "worker/xengine_worker/models/qwen4_dcu.py",
       "positive_bad_snippet": "def _sample_rows(h, lm_head_w, out):\n    torch.mm(h, lm_head_w.t(), out=out)",
       "negative_good_snippet": "def _sample_rows(h, lm_head_w_t_contig, out):\n    torch.mm(h, lm_head_w_t_contig, out=out)",
       "source_failure_ids": [
@@ -175,7 +175,7 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/kernels_dcu/csrc/**/*.hip"
+        "worker/xengine_worker/kernels_dcu/csrc/**/*.hip"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_block_regex",
@@ -187,7 +187,7 @@
       "violated_invariant": "Seeding MMAC MoE K-phase or swizzle group from atomicAdd-assigned tile_id",
       "why_it_fails": "Verified on 8x BW1000_H (batch=18 real-weight TP4/TP8 parity): align_tiles assigns tokens to tiles via wave-order atomicAdd, so seeding K-reduction order or swizzle group from tile_id makes BF16 reduction non-deterministic across runs and breaks multi-request greedy parity",
       "canonical_fix": "Swizzle output N-blocks or H-groups strictly as a pure function of expert id `eid` and `blockIdx.y` (e.g., `(blockIdx.y + eid) % n_blocks` or `(blockIdx.y + eid * 3) & 7`) while keeping canonical `K = 0..K_max` reduction order",
-      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip",
+      "positive_bad_file": "worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip",
       "positive_bad_snippet": "void dcu_qwen4_moe_fc2_mmac_bad(int eid, int tile_id, int k_steps) {\n  const int k_phase = (eid + tile_id) % k_steps;\n}",
       "negative_good_snippet": "void dcu_qwen4_moe_fc2_mmac_good(int eid, int blk_y) {\n  const int h_group = (blk_y + eid * 3) & 7;\n}",
       "source_failure_ids": [
@@ -202,22 +202,22 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/kernels_dcu/csrc/**/*.hip",
-        "worker/zstep_worker/kernels_dcu/csrc/**/*.cpp"
+        "worker/xengine_worker/kernels_dcu/csrc/**/*.hip",
+        "worker/xengine_worker/kernels_dcu/csrc/**/*.cpp"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
       "forbidden_pattern": "^\\s*#\\s*(?:if|ifdef)\\b(?!.*__HIP_DEVICE_COMPILE__).*__gfx9(?:36|28)__",
       "unless_accompanied_by": null,
       "hotpath_fn_prefixes": [
-        "zstep_dcu_"
+        "xengine_dcu_"
       ],
       "violated_invariant": "Guarding preprocessor branches on bare __gfx936__/__gfx928__ without __HIP_DEVICE_COMPILE__ (or gating host hipLaunchKernelGGL on device-only macros)",
       "why_it_fails": "hipcc defines __gfx936__/__gfx928__ only during the device compilation pass, not the host pass; bare defined(__gfx936__) silently compiles out host extern C launchers and falls back to slow scalar kernels (7x regression on BW1000_H)",
-      "canonical_fix": "Pass an explicit host+device compile macro (e.g. -DZSTEP_DCU_HAS_MMAC=1) from hip_runtime.py for host launchers, and pair any __device__ intrinsic check with defined(__HIP_DEVICE_COMPILE__) on the same #if line",
-      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/bad.hip",
-      "positive_bad_snippet": "hipError_t zstep_dcu_bad_launch() {\n#if defined(__gfx936__)\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
-      "negative_good_snippet": "hipError_t zstep_dcu_good_launch() {\n#if defined(ZSTEP_DCU_HAS_MMAC) && ZSTEP_DCU_HAS_MMAC\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
+      "canonical_fix": "Pass an explicit host+device compile macro (e.g. -DXENGINE_DCU_HAS_MMAC=1) from hip_runtime.py for host launchers, and pair any __device__ intrinsic check with defined(__HIP_DEVICE_COMPILE__) on the same #if line",
+      "positive_bad_file": "worker/xengine_worker/kernels_dcu/csrc/bad.hip",
+      "positive_bad_snippet": "hipError_t xengine_dcu_bad_launch() {\n#if defined(__gfx936__)\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
+      "negative_good_snippet": "hipError_t xengine_dcu_good_launch() {\n#if defined(XENGINE_DCU_HAS_MMAC) && XENGINE_DCU_HAS_MMAC\n  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n#endif\n  return hipSuccess;\n}",
       "source_failure_ids": [
         "bw1000-hipcc-host-pass-gfx936-macro-silent-fallback"
       ],
@@ -230,9 +230,9 @@
       "category": "execution_context",
       "gpu_arch": "gfx936",
       "file_globs": [
-        "worker/zstep_worker/kernels_dcu/**/*.hip",
-        "worker/zstep_worker/kernels_dcu/**/*.cpp",
-        "worker/zstep_worker/kernels_dcu/**/*.py"
+        "worker/xengine_worker/kernels_dcu/**/*.hip",
+        "worker/xengine_worker/kernels_dcu/**/*.cpp",
+        "worker/xengine_worker/kernels_dcu/**/*.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -240,14 +240,14 @@
       "unless_accompanied_by": "\\bgfx946\\b|\\bbw1100\\b",
       "hotpath_fn_prefixes": [
         "dcu_",
-        "zstep_dcu_",
+        "xengine_dcu_",
         "launch",
         "forward"
       ],
       "violated_invariant": "Dispatching native FP8 hipblasLt matrix layouts on Hygon BW1000_H (gfx936)",
       "why_it_fails": "Verified on BW1000_H (DTK 26.10): hipblasLtMatmulAlgoGetHeuristic returns HIPBLAS_STATUS_NOT_SUPPORTED for both HIP_R_8F_E4M3 and HIP_R_8F_E4M3_FNUZ on gfx936",
-      "canonical_fix": "Use zstep_dcu_skinny_gemv_fp8_b128 (1 KB LDS LUT) for M<=8 and zstep_dcu_dequant_fp8_b128_to_bf16 + BF16 hipblasLt for M>8",
-      "positive_bad_file": "worker/zstep_worker/kernels_dcu/csrc/bad.hip",
+      "canonical_fix": "Use xengine_dcu_skinny_gemv_fp8_b128 (1 KB LDS LUT) for M<=8 and xengine_dcu_dequant_fp8_b128_to_bf16 + BF16 hipblasLt for M>8",
+      "positive_bad_file": "worker/xengine_worker/kernels_dcu/csrc/bad.hip",
       "positive_bad_snippet": "void dcu_bad_gemm() {\n    auto dt = HIP_R_8F_E4M3_FNUZ;\n}",
       "negative_good_snippet": "void dcu_good_gemm() {\n    auto dt = HIP_R_16BF;\n}",
       "source_failure_ids": [

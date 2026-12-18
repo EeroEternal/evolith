@@ -1,0 +1,1912 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import time
+from typing import Any
+import uuid
+
+from evolith.core.envelope import (
+    EnvelopeGap,
+    EnvelopeGapCategory,
+    save_capability_unlock_rfcs,
+    synthesize_capability_unlock_rfcs,
+)
+from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
+from evolith.core.xengine_hot_reload import (
+    DeadSymbolBlacklist,
+    XEngineHotReloadClient,
+    XEngineHotReloadClientProtocol,
+    classify_xengine_patch_from_archive,
+    run_resident_hot_reload_screen,
+)
+from evolith.core.knowledge import (
+    FactLedger,
+    InvalidationFingerprint,
+    distill_fact_from_regime_seesaw,
+    distill_facts_from_scout_telemetry,
+    distill_facts_from_two_strike_niches,
+    distill_recipe_from_accepted_candidate,
+)
+from evolith.hardware import resolve_skill_pack
+from evolith.model_families import get_model_family
+from evolith.models import EvolutionPlane
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.campaigns import (
+    CampaignSpec,
+    apply_campaign_to_task,
+    extract_workload_observations,
+    find_campaign_for_niche,
+    resolve_campaign,
+    select_campaign,
+    summarize_archive_outcomes,
+)
+from evolith.xengine.composer import execute_stage1_scout_probe
+from evolith.xengine.dispatch_verifier import run_dispatch_verification
+from evolith.xengine.divide_conquer import (
+    JudgeCallback,
+    ProposerFactory,
+    run_divide_and_conquer_round,
+)
+from evolith.xengine.formal_verifier import (
+    FormalInconclusiveError,
+    run_formal_verification,
+)
+from evolith.xengine.promotion import (
+    export_patch,
+    promote_patch,
+)
+from evolith.xengine.gate_promoter import run_evening_gate_promotion
+from evolith.xengine.gates import (
+    build_gate_contract,
+    evaluate_candidate,
+    evaluate_hot_prescreen,
+    evaluate_screen,
+    evaluate_secondary_guard,
+    load_benchmark,
+    run_local_gates,
+    validate_monotonic_gate_contract,
+    verify_gate_contract,
+    write_gate_contract,
+)
+from evolith.xengine.memory_ring import (
+    build_xengine_invalidation_fingerprint,
+    infer_runtime_tags_from_task,
+    load_memory_ring_with_ids,
+    load_session_knowledge_delta,
+)
+from evolith.xengine.policy_pipeline import (
+    audit_xengine_execution_path,
+    rank_multi_regime_workload,
+)
+from evolith.xengine.profiling import (
+    StepPhaseMap,
+    build_hardware_reflection_card,
+    build_step_phase_map,
+)
+from evolith.xengine.proposer import build_proposer, parse_proposal_metadata
+from evolith.xengine.redteam import (
+    PremiseStrikeError,
+    RedTeamRejectedError,
+    compute_spec_pins,
+    run_redteam_gate,
+)
+from evolith.xengine.remote import (
+    RemoteInfraError,
+    RemotePreflightError,
+    XEngineRemoteRunner,
+)
+from evolith.xengine.shadow_calibration import evaluate_self_hosting_flywheel
+from evolith.xengine.stage_costs import StageCostLedger
+from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, XEngineRSITask
+from evolith.xengine.tier0_prescreen import (
+    HotScreenAgreementEntry,
+    HotScreenAgreementLedger,
+    Tier0MiniStackSpec,
+    evaluate_tier0_eligibility,
+    run_workbench_tier0_prescreen,
+)
+from evolith.xengine.trace_conformance import verify_trace_conformance
+from evolith.xengine.tree_search import (
+    TreeBranchKind,
+    TreeBranchPlan,
+    build_surgical_repair_prompt_section,
+    compute_patch_stats_from_diff,
+    compute_working_tree_digest,
+    select_next_tree_branch,
+)
+from evolith.xengine.workspace import XEngineWorkspace
+
+
+class ScreenRejectedError(RuntimeError):
+    pass
+
+
+class MonotonicGateViolation(RuntimeError):
+    pass
+
+
+class XEngineRSILoop:
+    def __init__(
+        self,
+        task: XEngineRSITask,
+        *,
+        workspace: Any | None = None,
+        archive: XEngineArchive | None = None,
+        proposer: Any | None = None,
+        remote: Any | None = None,
+        proposer_factory: ProposerFactory | None = None,
+        judge_callback: JudgeCallback | None = None,
+        hot_screen_client: HotScreenClientProtocol | None = None,
+        hot_reload_client: XEngineHotReloadClientProtocol | None = None,
+        hot_reload_probe_fn: Callable[[], tuple[bool, str]] | None = None,
+        hot_reload_bench_fn: Callable[[], tuple[bool, dict[str, Any], str]] | None = None,
+    ) -> None:
+        self.task = task
+        self.workspace = workspace or XEngineWorkspace(task)
+        self.archive = archive or XEngineArchive(task.state_dir / "archive.sqlite3")
+        self._proposer_explicit = proposer is not None
+        self.proposer = proposer or build_proposer(task)
+        self.remote = remote or XEngineRemoteRunner(task)
+        self.proposer_factory = proposer_factory
+        self.judge_callback = judge_callback
+        self.hot_screen_client = hot_screen_client
+        self.hot_reload_client = hot_reload_client
+        self.hot_reload_probe_fn = hot_reload_probe_fn
+        self.hot_reload_bench_fn = hot_reload_bench_fn
+
+    def _resolve_hot_screen_client(
+        self, active_task: XEngineRSITask
+    ) -> HotScreenClientProtocol | None:
+        if self.hot_screen_client is not None:
+            return self.hot_screen_client
+        if active_task.workbench_rpc_endpoint.strip():
+            return HotScreenRpcClient.from_endpoint(active_task.workbench_rpc_endpoint)
+        return None
+
+    def _resolve_hot_reload_client(
+        self, active_task: XEngineRSITask
+    ) -> XEngineHotReloadClientProtocol | None:
+        if self.hot_reload_client is not None:
+            return self.hot_reload_client
+        if active_task.xengine_hot_reload_admin_url.strip():
+            return XEngineHotReloadClient(
+                active_task.xengine_hot_reload_admin_url,
+                api_key=active_task.xengine_hot_reload_api_key,
+            )
+        return None
+
+    def _dead_symbol_blacklist(self, active_task: XEngineRSITask) -> DeadSymbolBlacklist:
+        hw_id = active_task.resolved_hardware_profile().profile_id
+        scenario_key = f"{hw_id}|{active_task.benchmark_profile}"
+        return DeadSymbolBlacklist(active_task.dead_symbols_path, scenario_key=scenario_key)
+
+    def _run_resident_hot_reload_gate(
+        self,
+        candidate_id: str,
+        patch_stats: PatchStats,
+        baseline_archive: Path,
+        candidate_dir: Path,
+        evidence_dir: Path,
+        active_task: XEngineRSITask,
+    ) -> None:
+        if not active_task.enable_xengine_hot_reload and self.hot_reload_client is None:
+            return
+        plan = classify_xengine_patch_from_archive(
+            patch_stats.changed_files, baseline_archive, candidate_dir
+        )
+        (evidence_dir / "hot-reload-plan.json").write_text(
+            json.dumps(
+                {
+                    "tier": plan.tier.value,
+                    "recapture_graphs": plan.recapture_graphs,
+                    "modules": [m.module_name for m in plan.modules],
+                    "changed_symbol_tags": list(plan.changed_symbol_tags),
+                    "cold_reasons": list(plan.cold_reasons),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        blacklist = self._dead_symbol_blacklist(active_task)
+        blocked_syms = blacklist.check_plan(plan)
+        if blocked_syms:
+            self.archive.update_stage(
+                candidate_id,
+                "screen",
+                metric_delta="hot_reload[dead_symbol_blocked]",
+            )
+            raise ScreenRejectedError(
+                f"[Evolith-DeadSym-01] All edited symbols {list(blocked_syms)} are in the "
+                "dead-symbol blacklist (0 runtime/graph calls) | "
+                "Fix: target an active profiled hotpath symbol."
+            )
+        client = self._resolve_hot_reload_client(active_task)
+        if client is None or not plan.is_hot_eligible:
+            return
+        result = run_resident_hot_reload_screen(
+            candidate_id,
+            plan,
+            client=client,
+            blacklist=blacklist,
+            probe_fn=self.hot_reload_probe_fn,
+            bench_fn=self.hot_reload_bench_fn,
+        )
+        (evidence_dir / "hot-reload-screen.json").write_text(
+            result.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if not result.passed and not result.fallback_to_cold:
+            tag = (
+                "dead_edit"
+                if result.dead_edit_detected
+                else ("dead_blocked" if result.dead_symbol_blocked else "rejected")
+            )
+            self.archive.update_stage(
+                candidate_id,
+                "screen",
+                metric_delta=f"hot_reload[{tag}]",
+            )
+            raise ScreenRejectedError("; ".join(result.reasons))
+
+    def _make_worker_proposer(self, worker_task: XEngineRSITask) -> Any:
+        if self.proposer_factory is not None:
+            return self.proposer_factory(worker_task)
+        if not self._proposer_explicit:
+            return build_proposer(worker_task)
+        return self.proposer
+
+    def _run_local_gate_stack(
+        self,
+        target_dir: Path,
+        patch_stats: PatchStats,
+        active_task: XEngineRSITask,
+        evidence_dir: Path,
+        *,
+        spec_pins: dict[str, str],
+        had_shm_allreduce: bool,
+        active_campaign: CampaignSpec | None,
+    ) -> None:
+        hw = active_task.resolved_hardware_profile()
+        run_redteam_gate(
+            target_dir,
+            patch_stats,
+            active_task,
+            evidence_dir,
+            expected_pins=spec_pins,
+        )
+        run_dispatch_verification(target_dir, evidence_dir)
+        has_shm_now = (target_dir / f"{hw.kernel_backend_dir}/shm_allreduce.py").is_file()
+        enforce_vs1_ledger = bool(
+            active_campaign is not None
+            and active_campaign.campaign_id
+            in {"xe-ledger-locked", "t2-1-step-overlap", "t2-4-agent-adaptive-kv-sched"}
+            and (target_dir / "crates/xe-kv/src/ledger.rs").is_file()
+        ) or (active_campaign is not None and active_campaign.campaign_id == "xe-ledger-locked")
+        run_formal_verification(
+            target_dir,
+            evidence_dir,
+            require_z3=(had_shm_allreduce or has_shm_now),
+            expect_shm_allreduce=had_shm_allreduce,
+            enforce_protocol_models=enforce_vs1_ledger,
+            max_single_pxb_bytes=hw.max_single_pxb_bytes,
+            max_pp1_pxb_bytes=hw.max_pp1_pxb_bytes,
+            max_pp2_pxb_bytes=hw.max_pp2_pxb_bytes,
+            shm_rel_dir=hw.kernel_backend_dir,
+        )
+        run_local_gates(target_dir, active_task, evidence_dir)
+
+    def _upstream_sha(self) -> str:
+        if hasattr(self.workspace, "upstream_head_sha"):
+            return str(self.workspace.upstream_head_sha())
+        return ""
+
+    def _maybe_sync_gdrive(
+        self,
+        candidate_id: str,
+        evidence_dir: Path,
+        active_task: XEngineRSITask | None = None,
+    ) -> None:
+        task = active_task or self.task
+        folder_id = task.gdrive_folder_id.strip()
+        if not folder_id or not evidence_dir.is_dir():
+            return
+        from evolith.xengine.gdrive_sync import GDriveBenchmarkSync
+
+        hw = task.resolved_hardware_profile()
+        campaign_folder = f"{hw.profile_id}_{task.benchmark_profile}"
+        patch_path = task.state_dir / "patches" / f"{candidate_id}.patch"
+        try:
+            syncer = GDriveBenchmarkSync(folder_id)
+            report = syncer.sync_candidate_evidence(
+                candidate_id,
+                evidence_dir,
+                campaign_folder_name=campaign_folder,
+                patch_path=patch_path if patch_path.is_file() else None,
+                archive_rows=self.archive.list_candidates(),
+            )
+            (evidence_dir / "gdrive-sync.json").write_text(
+                json.dumps(report.to_dict(), indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            (evidence_dir / "gdrive-sync.json").write_text(
+                json.dumps(
+                    {
+                        "root_folder_id": folder_id,
+                        "synced": False,
+                        "error": str(exc),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+    def _find_cached_baseline_screen(self, baseline_hash: str | None = None) -> Path | None:
+        if baseline_hash:
+            exact = self.task.baseline_cache_dir / f"{baseline_hash[:16]}-screen-metrics.json"
+            if exact.is_file():
+                return exact
+        return None
+
+    def _find_latest_candidate_screen(self, parent_id: str | None) -> Path | None:
+        for row in reversed(self.archive.list_candidates()):
+            if (row.get("parent_id") or None) != parent_id:
+                continue
+            evidence_raw = str(row.get("evidence_dir") or "").strip()
+            cid = str(row.get("candidate_id") or "").strip()
+            evidence_dir = (
+                Path(evidence_raw)
+                if evidence_raw
+                else (self.task.state_dir / "evidence" / cid if cid else None)
+            )
+            if evidence_dir is None:
+                continue
+            screen_file = evidence_dir / "screen-metrics.json"
+            if screen_file.is_file():
+                return screen_file
+        return None
+
+    def _prompt(
+        self,
+        parent_id: str | None,
+        candidate_dir: Path,
+        baseline_hash: str | None = None,
+        blocked_niches: dict[str, list[str]] | None = None,
+        active_task: XEngineRSITask | None = None,
+        active_campaign: CampaignSpec | None = None,
+        scout_telemetry: str | None = None,
+        allow_scout_probe: bool = False,
+        exclude_candidate_id: str | None = None,
+        phase_map: StepPhaseMap | None = None,
+        surgical_repair_section: str = "",
+    ) -> str:
+        task = active_task or self.task
+        hw = task.resolved_hardware_profile()
+        topo_desc = (
+            f"PP={hw.pp_size}×TP={hw.tp_size}, {hw.gpu_arch.upper()}, {hw.world_size}×{hw.gpu_name}"
+            if hw.pp_size > 1
+            else f"TP={hw.tp_size}, {hw.gpu_arch.upper()}, {hw.world_size}×{hw.gpu_name}"
+        )
+        hidden_labels = {item.split(":", 1)[0] for item in task.verify_tiers.split(";") if item}
+        compressed_history = self.archive.compressed_lineage_memory(
+            limit=8,
+            hidden_tier_labels=hidden_labels,
+            exclude_candidate_id=exclude_candidate_id,
+        )
+        allowed_list = "\n".join(f"  - {root}" for root in task.allowed_roots)
+        reflection_card = build_hardware_reflection_card(
+            candidate_dir,
+            self._find_cached_baseline_screen(baseline_hash),
+            blocked_niches=blocked_niches,
+            candidate_screen_metrics=self._find_latest_candidate_screen(parent_id),
+            hardware_profile=hw,
+            model_type=task.model_type,
+            precision_track=task.precision_track,
+            phase_map=phase_map,
+            baseline_cache_dir=task.baseline_cache_dir,
+        )
+        campaign_section = f"\n{active_campaign.blueprint}\n" if active_campaign is not None else ""
+        active_fp = build_xengine_invalidation_fingerprint(
+            candidate_dir,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+            topology_key=hw.canonical_topology_key(),
+            watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
+            runtime_tags=infer_runtime_tags_from_task(task.image, gpu_arch=hw.gpu_arch),
+        )
+        try:
+            mf_prims = get_model_family(task.model_type).primitive_ids
+        except KeyError:
+            mf_prims = ()
+        memory_ring, injected_fact_ids = load_memory_ring_with_ids(
+            task.project_root,
+            allowed_roots=task.allowed_roots,
+            hardware_arch=hw.gpu_arch,
+            knowledge_dir=task.knowledge_dir if task.enable_second_order_distillation else None,
+            active_fingerprint=active_fp,
+            model_family=task.model_type,
+            model=task.model_id,
+            primitive_ids=mf_prims,
+        )
+        self._last_injected_fact_ids: tuple[str, ...] = injected_fact_ids
+        if injected_fact_ids:
+            self.archive.record_fact_injections(injected_fact_ids)
+        memory_section = f"\n{memory_ring}\n" if memory_ring else ""
+        delta_text = (
+            load_session_knowledge_delta(
+                task.knowledge_dir,
+                allowed_roots=task.allowed_roots,
+                active_fingerprint=active_fp,
+                model_family=task.model_type,
+                primitive_ids=mf_prims,
+            )
+            if task.enable_second_order_distillation
+            else ""
+        )
+        delta_section = f"\n{delta_text}\n" if delta_text else ""
+        scout_section = ""
+        if scout_telemetry is not None:
+            scout_section = (
+                "\nMeasured Stage-1 8-GPU Scout Probe Telemetry (use these real measurements to write your final patch):\n"
+                f"{scout_telemetry}\n"
+            )
+        elif allow_scout_probe and task.enable_scout_probe and not task.propose_only:
+            scout_section = (
+                "\nOptional Stage-1 Scout Probe Protocol:\n"
+                "- Before editing source files, you MAY emit a read-only GPU microbenchmark script wrapped in "
+                "`EVOLITH_SCOUT_PROBE_BEGIN` ... `EVOLITH_SCOUT_PROBE_END` (accepting `--output <path>` and writing JSON) "
+                "with zero file modifications; Evolith will run it on the isolated GPU container (~35s) and return the "
+                "measured JSON for Stage-2 patch synthesis.\n"
+            )
+        niche_example = (
+            active_campaign.primary_niche_key
+            if active_campaign is not None
+            else "(plane=<l1_kernel|l2_scheduler>,focus=<short_tag>)"
+        )
+        return f"""Parent: {parent_id or "frozen-xengine-baseline"}
+Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
+
+Strict Modification Contract:
+- Edit ONLY these allowlisted xengine source paths:
+{allowed_list}
+- Maximum changed lines (added + deleted): {task.max_changed_lines} LOC.
+- Occam's Razor Complexity Gate: patches exceeding {task.complexity_free_lines} LOC incur a net-gain penalty of {task.complexity_penalty_weight:.4f} per extra line; keep mutations surgical and high-leverage.
+- Attack the Premise (2-Strike Circuit Breaker): any explicit `niche_key` rejected {task.premise_strike_limit} consecutive times under the same parent is mechanically blocked; choose an unblocked bottleneck/niche.
+- Red-Team Boundary Safety: never introduce auxiliary CUDA streams without Event/wait_stream sync, transient pageable tensors with `non_blocking=True`, unguarded `@triton.autotune`, or unchecked Rust indexing.
+- Target acceptance bar: >= {task.min_geomean_gain:.1%} geomean output throughput gain, <= {task.max_tier_throughput_regression:.1%} per-tier throughput regression, <= {task.max_tpot_regression:.1%} latency regression, 0 Triton recompilations, 100% prime_squares_table exact greedy parity across single/batched/chunked modes.
+- Do not modify benchmark semantics, dependency manifests, model files, or verifier rules.
+- Do not access remote hosts, credentials, other workspaces, or hidden verification cases.
+- Run relevant local checks. The public screen tiers are {task.screen_tiers}.
+{scout_section}{campaign_section}{surgical_repair_section}
+{reflection_card}
+{memory_section}{delta_section}
+AIDE^2 Compressed Lineage Memory (Previous Candidates — Do NOT Repeat Rejected Hypotheses):
+{compressed_history}
+
+At the end of your final response, include one single-line structured summary:
+EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields >=3% gain>", "niche_key": "{niche_example}", "patch_summary": "<concise summary of code change>"}}
+"""
+
+    def _write_failure(self, evidence_dir: Path, error: Exception) -> None:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / "failure.json").write_text(
+            json.dumps({"type": type(error).__name__, "error": str(error)}, indent=2),
+            encoding="utf-8",
+        )
+
+    def _propose_and_capture(
+        self,
+        candidate_dir: Path,
+        prompt: str,
+        evidence_dir: Path,
+        active_task: XEngineRSITask | None = None,
+        seed_patch: bytes | None = None,
+    ) -> tuple[str, PatchStats]:
+        task_override = active_task or self.task
+        has_prop_task = hasattr(self.proposer, "task")
+        prev_prop_task = getattr(self.proposer, "task", None) if has_prop_task else None
+        if has_prop_task:
+            self.proposer.task = task_override
+        try:
+            if (
+                hasattr(self.workspace, "isolated_proposer_sandbox")
+                and hasattr(self.workspace, "capture_patch_stats")
+                and hasattr(self.workspace, "apply_patch")
+            ):
+                prev_ws_task = getattr(self.workspace, "task", None)
+                if prev_ws_task is not None:
+                    self.workspace.task = task_override
+                try:
+                    with self.workspace.isolated_proposer_sandbox(candidate_dir) as sandbox_dir:
+                        pre_digest = ""
+                        if seed_patch is not None:
+                            self.workspace.apply_patch(sandbox_dir, seed_patch)
+                            pre_digest = compute_working_tree_digest(
+                                sandbox_dir, allowed_roots=task_override.allowed_roots
+                            )
+                        proposer_out = self.proposer.propose(sandbox_dir, prompt, evidence_dir)
+                        if seed_patch is not None:
+                            post_digest = compute_working_tree_digest(
+                                sandbox_dir, allowed_roots=task_override.allowed_roots
+                            )
+                            if post_digest == pre_digest:
+                                raise ValueError(
+                                    "[Evolith-Tree-01] Surgical repair proposer produced zero changes over pre-seeded repair target "
+                                    "| Re-evaluating an identical rejected diff wastes GPU hours "
+                                    "| Fix: modify at least one allowlisted file in the pre-populated sandbox to resolve the failure boundary."
+                                )
+                        patch_stats = self.workspace.capture_patch_stats(sandbox_dir)
+                    self.workspace.apply_patch(candidate_dir, patch_stats.patch)
+                    return proposer_out, patch_stats
+                finally:
+                    if prev_ws_task is not None:
+                        self.workspace.task = prev_ws_task
+
+            if seed_patch is not None and hasattr(self.workspace, "apply_patch"):
+                self.workspace.apply_patch(candidate_dir, seed_patch)
+            proposer_out = self.proposer.propose(candidate_dir, prompt, evidence_dir)
+            raw_patch = self.workspace.capture_patch(candidate_dir)
+            return proposer_out, PatchStats(
+                patch=raw_patch,
+                changed_lines=len(raw_patch.splitlines()),
+            )
+        finally:
+            if has_prop_task:
+                self.proposer.task = prev_prop_task
+
+    def _run_hot_prescreen_and_gate(
+        self,
+        candidate_id: str,
+        candidate_archive: Path,
+        evidence_dir: Path,
+        active_task: XEngineRSITask,
+    ) -> None:
+        if active_task.hot_prescreen_script is None or not hasattr(self.remote, "run_probe"):
+            return
+        probe_out = evidence_dir / "hot-prescreen.json"
+        self.remote.run_probe(
+            f"{candidate_id}-hotscreen",
+            candidate_archive,
+            active_task.hot_prescreen_script,
+            probe_out,
+        )
+        decision = evaluate_hot_prescreen(
+            probe_out,
+            min_speedup=active_task.min_hot_prescreen_speedup,
+            precision_track=active_task.precision_track,
+            allowed_output_params=active_task.allowed_output_params,
+            fa4_inputs_sha256=active_task.fa4_inputs_sha256,
+            max_reduction_depth=active_task.max_reduction_depth,
+        )
+        (evidence_dir / "hot-prescreen-decision.json").write_text(
+            decision.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        if not decision.passed:
+            self.archive.update_stage(
+                candidate_id,
+                "screen",
+                screen_gain=decision.gain,
+                metric_delta=decision.metric_delta,
+            )
+            raise ScreenRejectedError("; ".join(decision.reasons))
+
+    def _run_secondary_profile_guards(
+        self,
+        candidate_id: str,
+        baseline_archive: Path,
+        candidate_archive: Path,
+        baseline_hash: str,
+        evidence_dir: Path,
+        eff_task: XEngineRSITask,
+    ) -> list[str]:
+        from evolith.xengine.hardware import resolve_benchmark_profile
+
+        guard_reasons: list[str] = []
+        for prof_key in eff_task.secondary_benchmark_profiles:
+            preset = resolve_benchmark_profile(prof_key)
+            guard_task = eff_task.model_copy(
+                update={
+                    "benchmark_profile": preset.profile_id,
+                    "screen_tiers": preset.screen_tiers,
+                    "verify_tiers": preset.verify_tiers,
+                    "num_kv_pages": preset.num_kv_pages,
+                    "max_pages_per_seq": preset.max_pages_per_seq,
+                    "max_step_tokens": preset.max_step_tokens,
+                    "worker_env_overrides": dict(preset.env_overrides),
+                }
+            )
+            sec_ev = evidence_dir / f"secondary-{preset.profile_id}"
+            sec_ev.mkdir(parents=True, exist_ok=True)
+            prev_remote_task = getattr(self.remote, "task", None)
+            if prev_remote_task is not None:
+                self.remote.task = guard_task
+            try:
+                base_hash_tag = f"{baseline_hash[:12]}-{preset.profile_id}"
+                base_screen = self.remote.screen_baseline(base_hash_tag, baseline_archive)
+                cand_screen = self.remote.screen(
+                    f"{candidate_id}-{preset.profile_id}", candidate_archive, sec_ev
+                )
+            finally:
+                if prev_remote_task is not None:
+                    self.remote.task = prev_remote_task
+            parity_file = sec_ev / "screen-parity.json"
+            sec_decision = evaluate_secondary_guard(
+                load_benchmark(base_screen),
+                load_benchmark(cand_screen),
+                parity_file if parity_file.is_file() else None,
+                guard_task,
+                profile_id=preset.profile_id,
+            )
+            (evidence_dir / f"secondary-{preset.profile_id}-decision.json").write_text(
+                sec_decision.model_dump_json(indent=2),
+                encoding="utf-8",
+            )
+            if not sec_decision.accepted:
+                guard_reasons.extend(sec_decision.reasons)
+        return guard_reasons
+
+    def _run_screen_and_gate(
+        self,
+        candidate_id: str,
+        baseline_screen: Path | None,
+        candidate_archive: Path,
+        evidence_dir: Path,
+        active_task: XEngineRSITask | None = None,
+    ) -> None:
+        screen_metrics = self.remote.screen(candidate_id, candidate_archive, evidence_dir)
+        screen_parity = evidence_dir / "screen-parity.json"
+        screen_decision = evaluate_screen(
+            screen_metrics,
+            screen_parity if screen_parity.is_file() else None,
+            active_task or self.task,
+            baseline_screen,
+            require_parity=True,
+        )
+        (evidence_dir / "screen-decision.json").write_text(
+            screen_decision.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        self.archive.update_stage(
+            candidate_id,
+            "verify" if screen_decision.passed else "screen",
+            screen_gain=screen_decision.gain,
+            metric_delta=screen_decision.metric_delta,
+        )
+        if not screen_decision.passed:
+            raise ScreenRejectedError("; ".join(screen_decision.reasons))
+
+    def _finalize_verification(
+        self,
+        candidate_id: str,
+        baseline_archive: Path,
+        candidate_archive: Path,
+        source_hash: str,
+        changed_lines: int,
+        evidence_dir: Path,
+        active_task: XEngineRSITask | None = None,
+        expected_baseline_hash: str = "",
+    ) -> CandidateStatus:
+        t0 = time.monotonic()
+        candidate_json, baseline_json, parity_json = self.remote.verify(
+            candidate_id, baseline_archive, candidate_archive, evidence_dir
+        )
+        verify_elapsed_sec = max(0.0, time.monotonic() - t0)
+        if hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash:
+            raise RuntimeError("candidate source hash changed before verification")
+        if (
+            expected_baseline_hash
+            and hashlib.sha256(baseline_archive.read_bytes()).hexdigest() != expected_baseline_hash
+        ):
+            raise RuntimeError("baseline source hash changed before verification")
+        cand_row = self.archive.get_candidate(candidate_id)
+        row_upstream = str(cand_row.get("upstream_sha") or "") or self._upstream_sha()
+        actual_parent = self.archive.current_parent(upstream_sha=row_upstream)
+        if (cand_row.get("parent_id") or None) != actual_parent:
+            raise RuntimeError(
+                f"lineage parent advanced before accepting {candidate_id} "
+                f"(expected {cand_row.get('parent_id')}, got {actual_parent})"
+            )
+        eff_task = active_task or self.task
+        expected_gate_sha = str(cand_row.get("gate_contract_sha256") or "")
+        if expected_gate_sha or (evidence_dir / "gate-contract.json").is_file():
+            verify_gate_contract(eff_task, evidence_dir, expected_sha256=expected_gate_sha)
+        gate_contract, _ = build_gate_contract(eff_task)
+        gate_contract_json = json.dumps(gate_contract, sort_keys=True, separators=(",", ":"))
+        decision = evaluate_candidate(
+            load_benchmark(baseline_json),
+            load_benchmark(candidate_json),
+            parity_json,
+            eff_task,
+            changed_lines=changed_lines,
+            source_hash=source_hash,
+        )
+        if parity_json.is_file():
+            raw_parity = parity_json.read_text(encoding="utf-8", errors="replace")
+            verify_trace_conformance(
+                parity_json,
+                candidate_json,
+                evidence_dir=evidence_dir,
+                max_cross_mode_logit_drift=eff_task.max_cross_mode_logit_drift,
+                require_schedule_exposure=("chunked_schedule" in raw_parity),
+                raise_on_failure=False,
+            )
+        if decision.accepted and eff_task.secondary_benchmark_profiles:
+            primary_win_gain = decision.geomean_gain
+            sec_reasons = self._run_secondary_profile_guards(
+                candidate_id,
+                baseline_archive,
+                candidate_archive,
+                expected_baseline_hash or hashlib.sha256(baseline_archive.read_bytes()).hexdigest(),
+                evidence_dir,
+                eff_task,
+            )
+            if sec_reasons:
+                decision = decision.model_copy(
+                    update={
+                        "accepted": False,
+                        "reasons": [*decision.reasons, *sec_reasons],
+                    }
+                )
+                if eff_task.enable_second_order_distillation:
+                    self._maybe_distill_regime_seesaw(
+                        candidate_id=candidate_id,
+                        cand_row=cand_row,
+                        primary_gain=primary_win_gain,
+                        evidence_dir=evidence_dir,
+                        eff_task=eff_task,
+                    )
+        (evidence_dir / "decision.json").write_text(
+            decision.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        verify_gpu_hours = (verify_elapsed_sec / 3600.0) * float(
+            eff_task.resolved_hardware_profile().world_size
+        )
+        if decision.accepted:
+            self.archive.accept_candidate(
+                candidate_id,
+                str(evidence_dir),
+                decision.geomean_gain,
+                net_gate_ratio=decision.net_gate_ratio,
+                metric_delta=decision.metric_delta,
+                gpu_hours=verify_gpu_hours,
+                gate_contract_json=gate_contract_json,
+            )
+            self.archive.record_fact_accepted_outcomes(getattr(self, "_last_injected_fact_ids", ()))
+            accepted_row = self.archive.get_candidate(candidate_id)
+            accepted_patch_raw = accepted_row.get("patch")
+            if isinstance(accepted_patch_raw, (bytes, bytearray, memoryview)):
+                accepted_patch_bytes = bytes(accepted_patch_raw)
+            elif isinstance(accepted_patch_raw, str):
+                accepted_patch_bytes = accepted_patch_raw.encode("utf-8")
+            else:
+                accepted_patch_bytes = b""
+            if accepted_patch_bytes.strip():
+                export_patch(
+                    candidate_id=candidate_id,
+                    patch=accepted_patch_bytes,
+                    evidence_dir=evidence_dir,
+                )
+                if eff_task.auto_sync_accepted_branches:
+                    promote_patch(
+                        archive=self.archive,
+                        candidate_id=candidate_id,
+                        patch=accepted_patch_bytes,
+                        xengine_repo=eff_task.source_repo,
+                        evidence_dir=evidence_dir,
+                        branch_prefix=eff_task.auto_sync_branch_prefix,
+                    )
+            if eff_task.enable_second_order_distillation:
+                cand_row = accepted_row
+                hw = eff_task.resolved_hardware_profile()
+                dec_bytes = (evidence_dir / "decision.json").read_bytes()
+                raw_files = cand_row.get("changed_files")
+                if isinstance(raw_files, str):
+                    try:
+                        parsed_files = json.loads(raw_files)
+                        changed_files = (
+                            [str(x) for x in parsed_files] if isinstance(parsed_files, list) else []
+                        )
+                    except ValueError:
+                        changed_files = []
+                elif isinstance(raw_files, (list, tuple)):
+                    changed_files = [str(x) for x in raw_files]
+                else:
+                    changed_files = []
+                recipe = distill_recipe_from_accepted_candidate(
+                    candidate_id=candidate_id,
+                    hypothesis=str(
+                        cand_row.get("hypothesis") or cand_row.get("patch_summary") or ""
+                    ),
+                    metric_delta=decision.metric_delta,
+                    geomean_gain=decision.geomean_gain,
+                    changed_files=changed_files,
+                    evidence_sha256=hashlib.sha256(dec_bytes).hexdigest(),
+                    fingerprint=InvalidationFingerprint(
+                        gpu_arch=hw.gpu_arch,
+                        interconnect=hw.interconnect,
+                        topology_key=hw.canonical_topology_key(),
+                        runtime_tags=infer_runtime_tags_from_task(
+                            eff_task.image, gpu_arch=hw.gpu_arch
+                        ),
+                    ),
+                    model_family=eff_task.model_type,
+                    primitive_id=str(cand_row.get("primitive_id") or "") or None,
+                    niche_key=str(cand_row.get("niche_key") or ""),
+                )
+                added_recipes = FactLedger(eff_task.knowledge_dir).append_session_facts([recipe])
+                if added_recipes:
+                    (evidence_dir / "distilled-accepted-recipe.json").write_text(
+                        added_recipes[0].model_dump_json(indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+            return CandidateStatus.ACCEPTED
+
+        reason = "; ".join(decision.reasons)
+        self.archive.finish_candidate(
+            candidate_id,
+            CandidateStatus.VERIFY_REJECTED,
+            str(evidence_dir),
+            reason,
+            geomean_gain=decision.geomean_gain,
+            net_gate_ratio=decision.net_gate_ratio,
+            metric_delta=decision.metric_delta,
+            gpu_hours=verify_gpu_hours,
+        )
+        return CandidateStatus.VERIFY_REJECTED
+
+    def run(self) -> list[CandidateStatus]:
+        statuses: list[CandidateStatus] = []
+        for _ in range(self.task.max_generations):
+            generation = self.archive.next_generation()
+            candidate_id = f"g{generation:04d}-{uuid.uuid4().hex[:8]}"
+            upstream_sha = self._upstream_sha()
+            lineage_ok, lineage_msg = self.archive.verify_baseline_lineage(upstream_sha)
+            if not lineage_ok:
+                raise RuntimeError(lineage_msg)
+            parent_id = self.archive.current_parent(upstream_sha=upstream_sha)
+            candidate_dir = self.workspace.create_candidate(
+                candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
+            )
+            evidence_dir = self.task.state_dir / "evidence" / candidate_id
+            evidence_dir.mkdir(parents=True, exist_ok=False)
+            self.archive.register_attempt(candidate_id, generation, parent_id, str(evidence_dir))
+            stage = "propose"
+            try:
+                _ws = int(self.task.resolved_hardware_profile().world_size)
+            except Exception:
+                _ws = 1
+            costs = StageCostLedger(evidence_dir, candidate_id, _ws)
+            costs.begin("propose")
+            try:
+                blocked = self.archive.blocked_niches(
+                    strike_limit=self.task.premise_strike_limit,
+                    parent_id=parent_id,
+                    exclude_candidate_id=candidate_id,
+                )
+                cached_screen_files = (
+                    sorted(
+                        self.task.baseline_cache_dir.glob("*-screen-metrics.json"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if self.task.baseline_cache_dir.is_dir()
+                    else []
+                )
+                latest_baseline_screen = cached_screen_files[0] if cached_screen_files else None
+                workload_obs = extract_workload_observations(
+                    candidate_dir=candidate_dir,
+                    baseline_screen_metrics=latest_baseline_screen,
+                )
+                regime_audit_meta: dict[str, object] = {}
+                if self.task.baseline_cache_dir.is_dir():
+                    audit_files = sorted(
+                        self.task.baseline_cache_dir.glob("*exec-audit*.json"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if audit_files:
+                        try:
+                            raw_audit = json.loads(audit_files[0].read_text(encoding="utf-8"))
+                            if isinstance(raw_audit, dict):
+                                audit_summary, audit_obs = audit_xengine_execution_path(raw_audit)
+                                workload_obs = [*audit_obs, *workload_obs]
+                                regime_audit_meta["exec_audit"] = audit_summary.model_dump(
+                                    mode="json"
+                                )
+                        except Exception:
+                            pass
+                    regime_file = self.task.baseline_cache_dir / "multi-regime-profile.json"
+                    if regime_file.is_file():
+                        try:
+                            from evolith.core.regime import (
+                                RegimeOperatorShare,
+                                WorkloadRegime,
+                            )
+
+                            raw_reg = json.loads(regime_file.read_text(encoding="utf-8"))
+                            if isinstance(raw_reg, dict):
+                                regimes = [
+                                    WorkloadRegime.model_validate(r)
+                                    for r in raw_reg.get("regimes", ())
+                                ]
+                                entries = [
+                                    RegimeOperatorShare.model_validate(e)
+                                    for e in raw_reg.get("entries", ())
+                                ]
+                                if regimes and entries:
+                                    mr_summary, mr_obs = rank_multi_regime_workload(
+                                        regimes,
+                                        entries,
+                                        blocked_niches=set(blocked.keys()),
+                                    )
+                                    workload_obs = [*mr_obs, *workload_obs]
+                                    regime_audit_meta["multi_regime"] = mr_summary.model_dump(
+                                        mode="json"
+                                    )
+                        except Exception:
+                            pass
+                if regime_audit_meta:
+                    (evidence_dir / "regime-audit-selection.json").write_text(
+                        json.dumps(regime_audit_meta, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                archive_outcomes = summarize_archive_outcomes(self.archive.list_candidates())
+                falsified_niches: set[str] = set()
+                if self.task.enable_second_order_distillation:
+                    k_ledger = FactLedger(self.task.knowledge_dir)
+                    for f_item in (
+                        *k_ledger.load_frozen_snapshot().facts,
+                        *k_ledger.load_session_deltas(),
+                    ):
+                        if f_item.subject_key.startswith("low_roi_niche."):
+                            falsified_niches.add(f_item.subject_key[len("low_roi_niche.") :])
+
+                campaign_mode = self.task.campaign.strip().lower()
+                explicit_campaign = (
+                    resolve_campaign(self.task.campaign)
+                    if campaign_mode not in ("", "none", "auto")
+                    else None
+                )
+                tree_search_enabled = (
+                    self.task.enable_tree_search
+                    and not self.task.propose_only
+                    and hasattr(self.workspace, "isolated_proposer_sandbox")
+                    and hasattr(self.workspace, "apply_patch")
+                    and hasattr(self.workspace, "capture_patch_stats")
+                )
+                if tree_search_enabled:
+                    tree_plan = select_next_tree_branch(
+                        self.archive,
+                        candidate_dir,
+                        upstream_sha=upstream_sha,
+                        parent_id=parent_id,
+                        blocked_niches=set(blocked.keys()),
+                        max_changed_lines=(
+                            explicit_campaign.max_changed_lines
+                            if explicit_campaign is not None
+                            else self.task.max_changed_lines
+                        ),
+                        max_repairs_per_candidate=self.task.max_repairs_per_candidate,
+                        compose_max_gain=max(0.0151, self.task.min_geomean_gain - 0.0001),
+                        allowed_roots_filter=(
+                            explicit_campaign.allowed_roots
+                            if explicit_campaign is not None
+                            else self.task.allowed_roots
+                        ),
+                        exclude_candidate_id=candidate_id,
+                    )
+                    (evidence_dir / "tree-branch.json").write_text(
+                        json.dumps(tree_plan.to_evidence_dict(), indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
+                        assert tree_plan.compose_target is not None
+                        self.archive.set_tree_lineage(
+                            candidate_id,
+                            origin=TreeBranchKind.AUTO_COMPOSE.value,
+                            composition_key=tree_plan.compose_target.composition_key,
+                            upstream_sha=upstream_sha,
+                        )
+                    elif tree_plan.kind == TreeBranchKind.SURGICAL_REPAIR:
+                        assert tree_plan.repair_target is not None
+                        self.archive.set_tree_lineage(
+                            candidate_id,
+                            origin=TreeBranchKind.SURGICAL_REPAIR.value,
+                            repair_of=tree_plan.repair_target.candidate_id,
+                            upstream_sha=upstream_sha,
+                        )
+                else:
+                    tree_plan = TreeBranchPlan(
+                        kind=TreeBranchKind.EXPLORE,
+                        rationale="tree search inactive",
+                    )
+
+                campaign_decision = None
+                if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
+                    active_campaign = explicit_campaign
+                elif tree_plan.kind == TreeBranchKind.SURGICAL_REPAIR:
+                    assert tree_plan.repair_target is not None
+                    if explicit_campaign is not None:
+                        active_campaign = explicit_campaign
+                    elif campaign_mode == "auto":
+                        matched_camp = find_campaign_for_niche(tree_plan.repair_target.niche_key)
+                        if (
+                            matched_camp is not None
+                            and tree_plan.repair_target.changed_lines
+                            <= matched_camp.max_changed_lines
+                        ):
+                            active_campaign = matched_camp
+                        else:
+                            active_campaign = None
+                    else:
+                        active_campaign = None
+                else:
+                    campaign_decision = select_campaign(
+                        self.task.campaign,
+                        blocked,
+                        observations=workload_obs,
+                        archive_outcomes=archive_outcomes,
+                        falsified_niches=falsified_niches,
+                    )
+                    active_campaign = campaign_decision.selected
+                    if campaign_decision.capability_gap is not None:
+                        gap_dict = campaign_decision.capability_gap
+                        self.archive.record_envelope_gap(
+                            EnvelopeGap(
+                                candidate_id=candidate_id,
+                                target_engine="xengine",
+                                plane=EvolutionPlane.L1_KERNEL,
+                                category=EnvelopeGapCategory.UNSUPPORTED_BOTTLENECK_OP,
+                                blocked_by_boundary=str(
+                                    gap_dict.get("bottleneck_key") or "unknown"
+                                ),
+                                attempted_optimization=str(
+                                    gap_dict.get("reason") or campaign_decision.rationale
+                                ),
+                                observed_bottleneck_share=float(
+                                    gap_dict.get("measured_cost_share") or 0.0
+                                ),
+                                required_rung="add_campaign_surface",
+                            )
+                        )
+                    if campaign_mode == "auto" and active_campaign is None:
+                        if campaign_decision.capability_gap is not None:
+                            (evidence_dir / "capability-gap.json").write_text(
+                                json.dumps(
+                                    {
+                                        "rationale": campaign_decision.rationale,
+                                        "capability_gap": campaign_decision.capability_gap,
+                                        "ranked_candidates": list(
+                                            campaign_decision.ranked_candidates
+                                        ),
+                                    },
+                                    indent=2,
+                                ),
+                                encoding="utf-8",
+                            )
+                            self.archive.finish_candidate(
+                                candidate_id,
+                                CandidateStatus.FAILED,
+                                str(evidence_dir),
+                                campaign_decision.rationale,
+                            )
+                            statuses.append(CandidateStatus.FAILED)
+                        else:
+                            shutil.rmtree(candidate_dir, ignore_errors=True)
+                            shutil.rmtree(evidence_dir, ignore_errors=True)
+                        break
+                active_task = apply_campaign_to_task(self.task, active_campaign)
+                active_gate_contract, gate_contract_sha = build_gate_contract(active_task)
+                active_gate_json = json.dumps(
+                    active_gate_contract, sort_keys=True, separators=(",", ":")
+                )
+                prior_incumbents = [
+                    inc
+                    for inc in self.archive.list_incumbents()
+                    if str(inc.get("event_kind") or "") in ("initial_anchor", "promotion", "rebase")
+                ]
+                if prior_incumbents:
+                    all_violations: list[str] = []
+                    for inc in prior_incumbents:
+                        try:
+                            prev_contract = json.loads(str(inc.get("gate_contract_json") or "{}"))
+                        except ValueError:
+                            prev_contract = {}
+                        if isinstance(prev_contract, dict) and prev_contract:
+                            mono_ok, mono_violations = validate_monotonic_gate_contract(
+                                prev_contract, active_gate_contract
+                            )
+                            if not mono_ok:
+                                for v in mono_violations:
+                                    if v not in all_violations:
+                                        all_violations.append(v)
+                    if all_violations:
+                        raise MonotonicGateViolation(
+                            "Monotonic gate contract violation vs historical incumbent envelope: "
+                            + "; ".join(all_violations)
+                        )
+                else:
+                    self.archive.ensure_initial_anchor(
+                        upstream_sha=upstream_sha,
+                        gate_contract_sha256=gate_contract_sha,
+                        gate_contract_json=active_gate_json,
+                    )
+                write_gate_contract(active_task, evidence_dir)
+                if active_campaign is not None:
+                    (evidence_dir / "campaign.json").write_text(
+                        json.dumps(
+                            {
+                                "campaign_id": active_campaign.campaign_id,
+                                "priority_rank": active_campaign.priority_rank,
+                                "title": active_campaign.title,
+                                "primary_niche_key": active_campaign.primary_niche_key,
+                                "allowed_roots": list(active_campaign.allowed_roots),
+                                "complexity_free_lines": active_campaign.complexity_free_lines,
+                                "max_changed_lines": active_campaign.max_changed_lines,
+                                "selection_rationale": (
+                                    campaign_decision.rationale
+                                    if campaign_decision is not None
+                                    else tree_plan.rationale
+                                ),
+                                "ranked_candidates": (
+                                    list(campaign_decision.ranked_candidates)
+                                    if campaign_decision is not None
+                                    else []
+                                ),
+                                "capability_gap": (
+                                    campaign_decision.capability_gap
+                                    if campaign_decision is not None
+                                    else None
+                                ),
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                hw = active_task.resolved_hardware_profile()
+                had_shm_allreduce = (
+                    candidate_dir / f"{hw.kernel_backend_dir}/shm_allreduce.py"
+                ).is_file()
+                spec_pins = compute_spec_pins(candidate_dir, active_task.pinned_spec_files)
+                baseline_archive = self.workspace.freeze_source(
+                    candidate_dir, evidence_dir / "baseline.tar.gz"
+                )
+                baseline_hash = hashlib.sha256(baseline_archive.read_bytes()).hexdigest()
+                if hasattr(self.proposer, "task"):
+                    self.proposer.task = active_task
+                if hasattr(self.remote, "task"):
+                    self.remote.task = active_task
+                scout_telemetry: str | None = None
+                if (
+                    active_task.enable_scout_probe
+                    and not self.task.propose_only
+                    and tree_plan.kind != TreeBranchKind.AUTO_COMPOSE
+                    and hasattr(self.remote, "run_probe")
+                ):
+                    scout_prompt = self._prompt(
+                        parent_id,
+                        candidate_dir,
+                        baseline_hash,
+                        blocked,
+                        active_task=active_task,
+                        active_campaign=active_campaign,
+                        allow_scout_probe=True,
+                        exclude_candidate_id=candidate_id,
+                    )
+                    scout_out = self.proposer.propose(candidate_dir, scout_prompt, evidence_dir)
+                    scout_outcome = execute_stage1_scout_probe(
+                        candidate_id=candidate_id,
+                        proposer_output=scout_out,
+                        baseline_archive=baseline_archive,
+                        evidence_dir=evidence_dir,
+                        run_probe_fn=self.remote.run_probe,
+                    )
+                    scout_telemetry = scout_outcome.telemetry
+                    if (
+                        active_task.enable_second_order_distillation
+                        and scout_outcome.status == "ok"
+                        and (evidence_dir / "scout-probe.json").is_file()
+                    ):
+                        self._distill_scout_probe_facts(
+                            candidate_id=candidate_id,
+                            scout_json_path=evidence_dir / "scout-probe.json",
+                            candidate_dir=candidate_dir,
+                            evidence_dir=evidence_dir,
+                            active_task=active_task,
+                        )
+                    shutil.rmtree(candidate_dir, ignore_errors=True)
+                    candidate_dir = self.workspace.create_candidate(
+                        candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
+                    )
+                skill_pack = resolve_skill_pack(hw.gpu_arch, project_root=active_task.project_root)
+                step_phase_map = build_step_phase_map(
+                    candidate_dir,
+                    baseline_cache_dir=self.task.baseline_cache_dir,
+                    baseline_screen_metrics=latest_baseline_screen,
+                    allowed_roots=active_task.allowed_roots,
+                    kernel_backend_dir=hw.kernel_backend_dir,
+                    skill_pack=skill_pack,
+                )
+                if step_phase_map is not None:
+                    (evidence_dir / "step-phase-map.json").write_text(
+                        step_phase_map.model_dump_json(indent=2),
+                        encoding="utf-8",
+                    )
+
+                candidate_origin = "proposer"
+                repair_of = ""
+                composition_key = ""
+                if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
+                    assert tree_plan.compose_target is not None
+                    ct = tree_plan.compose_target
+                    self.workspace.apply_patch(candidate_dir, ct.composed_patch)
+                    patch_stats = compute_patch_stats_from_diff(
+                        ct.composed_patch,
+                        allowed_roots=active_task.allowed_roots,
+                        max_changed_lines=active_task.max_changed_lines,
+                        kernel_backend_dir=hw.kernel_backend_dir,
+                    )
+                    candidate_origin = TreeBranchKind.AUTO_COMPOSE.value
+                    composition_key = ct.composition_key
+                    effective_niche_key = f"(plane=composite,pair={ct.composition_key})"
+                    proposal_meta = ProposalMetadata(
+                        hypothesis=ct.hypothesis,
+                        niche_key=effective_niche_key,
+                        patch_summary=f"Auto-composed {ct.composition_key}",
+                    )
+                elif tree_plan.kind == TreeBranchKind.SURGICAL_REPAIR:
+                    assert tree_plan.repair_target is not None
+                    rt = tree_plan.repair_target
+                    repair_section = build_surgical_repair_prompt_section(rt)
+                    proposer_out, patch_stats = self._propose_and_capture(
+                        candidate_dir,
+                        self._prompt(
+                            parent_id,
+                            candidate_dir,
+                            baseline_hash,
+                            blocked,
+                            active_task=active_task,
+                            active_campaign=active_campaign,
+                            scout_telemetry=scout_telemetry,
+                            exclude_candidate_id=candidate_id,
+                            phase_map=step_phase_map,
+                            surgical_repair_section=repair_section,
+                        ),
+                        evidence_dir,
+                        active_task=active_task,
+                        seed_patch=rt.patch_bytes,
+                    )
+                    proposal_meta = parse_proposal_metadata(
+                        proposer_out,
+                        changed_files=patch_stats.changed_files,
+                        changed_lines=patch_stats.changed_lines,
+                    )
+                    candidate_origin = TreeBranchKind.SURGICAL_REPAIR.value
+                    repair_of = rt.candidate_id
+                    effective_niche_key = (
+                        active_campaign.primary_niche_key
+                        if active_campaign is not None
+                        else rt.niche_key
+                    )
+                elif (
+                    active_task.divide_and_conquer
+                    and active_task.fanout > 1
+                    and step_phase_map is not None
+                    and hasattr(self.workspace, "isolated_proposer_sandbox")
+                    and hasattr(self.workspace, "apply_patch")
+                ):
+                    base_prompt = self._prompt(
+                        parent_id,
+                        candidate_dir,
+                        baseline_hash,
+                        blocked,
+                        active_task=active_task,
+                        active_campaign=active_campaign,
+                        scout_telemetry=scout_telemetry,
+                        exclude_candidate_id=candidate_id,
+                        phase_map=step_phase_map,
+                    )
+                    dc_result = run_divide_and_conquer_round(
+                        base_candidate_dir=candidate_dir,
+                        base_prompt=base_prompt,
+                        phase_map=step_phase_map,
+                        active_task=active_task,
+                        workspace=self.workspace,
+                        proposer_factory=self._make_worker_proposer,
+                        local_gate_fn=lambda wdir, pstats, wtask, wev: self._run_local_gate_stack(
+                            wdir,
+                            pstats,
+                            wtask,
+                            wev,
+                            spec_pins=spec_pins,
+                            had_shm_allreduce=had_shm_allreduce,
+                            active_campaign=active_campaign,
+                        ),
+                        evidence_dir=evidence_dir,
+                        blocked_niches=blocked,
+                        judge_callback=self.judge_callback,
+                        event_recorder=lambda ev_type, st, det: self.archive.record_event(
+                            candidate_id,
+                            ev_type,
+                            stage="divide_conquer",
+                            status=st,
+                            detail=det,
+                        ),
+                    )
+                    assert dc_result.combined_stats is not None
+                    self.workspace.apply_patch(candidate_dir, dc_result.combined_patch)
+                    patch_stats = dc_result.combined_stats
+                    proposal_meta = dc_result.combined_metadata
+                    candidate_origin = dc_result.origin
+                    effective_niche_key = proposal_meta.niche_key
+                else:
+                    proposer_out, patch_stats = self._propose_and_capture(
+                        candidate_dir,
+                        self._prompt(
+                            parent_id,
+                            candidate_dir,
+                            baseline_hash,
+                            blocked,
+                            active_task=active_task,
+                            active_campaign=active_campaign,
+                            scout_telemetry=scout_telemetry,
+                            exclude_candidate_id=candidate_id,
+                            phase_map=step_phase_map,
+                        ),
+                        evidence_dir,
+                        active_task=active_task,
+                    )
+                    proposal_meta = parse_proposal_metadata(
+                        proposer_out,
+                        changed_files=patch_stats.changed_files,
+                        changed_lines=patch_stats.changed_lines,
+                    )
+                    effective_niche_key = (
+                        active_campaign.primary_niche_key
+                        if active_campaign is not None
+                        else proposal_meta.niche_key
+                    )
+                patch_path = self.task.state_dir / "patches" / f"{candidate_id}.patch"
+                patch_path.parent.mkdir(parents=True, exist_ok=True)
+                patch_path.write_bytes(patch_stats.patch)
+                candidate_archive = self.workspace.freeze_source(
+                    candidate_dir, evidence_dir / "candidate.tar.gz"
+                )
+                source_hash = hashlib.sha256(candidate_archive.read_bytes()).hexdigest()
+                self.archive.start_candidate(
+                    candidate_id,
+                    generation,
+                    parent_id,
+                    patch_stats.patch,
+                    source_hash,
+                    plane=patch_stats.plane,
+                    niche_key=effective_niche_key,
+                    changed_lines=patch_stats.changed_lines,
+                    changed_files=patch_stats.changed_files,
+                    hypothesis=proposal_meta.hypothesis,
+                    patch_summary=proposal_meta.patch_summary,
+                    evidence_dir=str(evidence_dir),
+                    baseline_hash=baseline_hash,
+                    upstream_sha=upstream_sha,
+                    origin=candidate_origin,
+                    gate_contract_sha256=gate_contract_sha,
+                    repair_of=repair_of,
+                    composition_key=composition_key,
+                )
+
+                stage = "local"
+                costs.begin("build_local_gates")
+                if effective_niche_key in blocked:
+                    prior = blocked[effective_niche_key]
+                    raise PremiseStrikeError(
+                        f"Premise 2-strike circuit breaker tripped on `{effective_niche_key}` "
+                        f"after {len(prior)} consecutive rejections (last: {prior[-1]})"
+                    )
+                self._run_local_gate_stack(
+                    candidate_dir,
+                    patch_stats,
+                    active_task,
+                    evidence_dir,
+                    spec_pins=spec_pins,
+                    had_shm_allreduce=had_shm_allreduce,
+                    active_campaign=active_campaign,
+                )
+                if self.task.propose_only:
+                    self.archive.update_stage(candidate_id, "preflight")
+                    costs.finish(CandidateStatus.PROPOSED.value)
+                    statuses.append(CandidateStatus.PROPOSED)
+                    continue
+                if active_task.enable_xengine_hot_reload or self.hot_reload_client is not None:
+                    stage = "screen"
+                    costs.begin("xengine_hot_reload")
+                    self._run_resident_hot_reload_gate(
+                        candidate_id,
+                        patch_stats,
+                        baseline_archive,
+                        candidate_dir,
+                        evidence_dir,
+                        active_task,
+                    )
+                stage = "preflight"
+                costs.begin("preflight")
+                self.remote.preflight()
+                if active_task.enable_gpu_smoke and hasattr(self.remote, "gpu_smoke"):
+                    stage = "screen"
+                    costs.begin("gpu_smoke")
+                    self.remote.gpu_smoke(candidate_id, candidate_archive)
+                if active_task.hot_prescreen_script is not None and hasattr(
+                    self.remote, "run_probe"
+                ):
+                    stage = "screen"
+                    costs.begin("hot_prescreen")
+                    self._run_hot_prescreen_and_gate(
+                        candidate_id,
+                        candidate_archive,
+                        evidence_dir,
+                        active_task,
+                    )
+                tier0_client = (
+                    self._resolve_hot_screen_client(active_task)
+                    if active_task.enable_tier0_prescreen
+                    else None
+                )
+                tier0_passed_hot = False
+                tier0_hot_parity_ok = True
+                if tier0_client is not None:
+                    agreement_ledger = HotScreenAgreementLedger(
+                        active_task.hot_screen_agreement_path
+                    )
+                    ag_status = agreement_ledger.status()
+                    elig = evaluate_tier0_eligibility(
+                        patch_stats, baseline_root=baseline_archive, source_root=candidate_archive
+                    )
+                    if elig.eligible and not ag_status.circuit_broken:
+                        capabilities = tier0_client.call("ping")
+                        if capabilities.get("verified_patch_rollback") is not True or not capabilities.get("ok"):
+                            elig = elig.model_copy(update={
+                                "eligible": False,
+                                "mode": "cold_container_required",
+                                "reason": "Daemon lacks verified patch execution and rollback",
+                            })
+                    (evidence_dir / "tier0-eligibility.json").write_text(
+                        json.dumps(
+                            {
+                                "eligibility": elig.model_dump(mode="json"),
+                                "agreement_status": ag_status.model_dump(mode="json"),
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    if elig.eligible and not ag_status.circuit_broken:
+                        stage = "screen"
+                        costs.begin("tier0_prescreen")
+                        t0_metrics, t0_decision = run_workbench_tier0_prescreen(
+                            candidate_id,
+                            patch_stats,
+                            rpc_client=tier0_client,
+                            spec=Tier0MiniStackSpec(
+                                min_speedup_ratio=active_task.tier0_min_speedup
+                            ),
+                            evidence_dir=evidence_dir,
+                        )
+                        tier0_hot_parity_ok = t0_metrics.greedy_exact_match_rate >= 1.0
+                        if not t0_decision.passed_prescreen:
+                            self.archive.update_stage(
+                                candidate_id,
+                                "screen",
+                                screen_gain=t0_decision.speedup_ratio - 1.0,
+                                metric_delta=f"tier0[{t0_decision.speedup_ratio:.4f}x]",
+                            )
+                            raise ScreenRejectedError("; ".join(t0_decision.reasons))
+                        tier0_passed_hot = True
+
+                slept_daemon = False
+                if tier0_passed_hot and tier0_client is not None:
+                    try:
+                        sleep_resp = tier0_client.call("sleep")
+                        slept_daemon = bool(sleep_resp.get("ok", False))
+                    except Exception:
+                        slept_daemon = False
+                try:
+                    baseline_screen: Path | None = None
+                    if hasattr(self.remote, "screen_baseline"):
+                        stage = "baseline_screen"
+                        costs.begin("baseline_screen")
+                        baseline_screen = self.remote.screen_baseline(
+                            baseline_hash, baseline_archive
+                        )
+                    stage = "screen"
+                    costs.begin("screen")
+                    self.archive.update_stage(candidate_id, "screen")
+                    self._run_screen_and_gate(
+                        candidate_id,
+                        baseline_screen,
+                        candidate_archive,
+                        evidence_dir,
+                        active_task=active_task,
+                    )
+                    stage = "verify"
+                    costs.begin("cold_verify")
+                    self.archive.update_stage(candidate_id, "verify")
+                    final_status = self._finalize_verification(
+                        candidate_id,
+                        baseline_archive,
+                        candidate_archive,
+                        source_hash,
+                        patch_stats.changed_lines,
+                        evidence_dir,
+                        active_task=active_task,
+                        expected_baseline_hash=baseline_hash,
+                    )
+                finally:
+                    if slept_daemon and tier0_client is not None:
+                        try:
+                            tier0_client.call("wake")
+                        except Exception:
+                            pass
+
+                if tier0_passed_hot:
+                    cold_parity_ok = True
+                    dec_file = evidence_dir / "decision.json"
+                    if dec_file.is_file():
+                        dec_text = dec_file.read_text(encoding="utf-8", errors="replace").lower()
+                        if (
+                            "exact_token_match_rate" in dec_text
+                            or "mismatch" in dec_text
+                            or "logit drift" in dec_text
+                        ):
+                            cold_parity_ok = False
+                    HotScreenAgreementLedger(active_task.hot_screen_agreement_path).record(
+                        HotScreenAgreementEntry(
+                            candidate_id=candidate_id,
+                            hot_screen_winner=True,
+                            cold_validation_winner=(final_status == CandidateStatus.ACCEPTED),
+                            correctness_agreed=(tier0_hot_parity_ok == cold_parity_ok),
+                        )
+                    )
+                if final_status == CandidateStatus.ACCEPTED and (
+                    active_task.enable_xengine_hot_reload or self.hot_reload_client is not None
+                ):
+                    self._dead_symbol_blacklist(active_task).clear_on_incumbent_advance(
+                        candidate_id
+                    )
+                costs.finish(final_status.value)
+                self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
+                statuses.append(final_status)
+            except Exception as error:
+                is_fail_stop = isinstance(
+                    error, (RemotePreflightError, RemoteInfraError, MonotonicGateViolation)
+                )
+                if isinstance(error, FormalInconclusiveError):
+                    status = CandidateStatus.FORMAL_INCONCLUSIVE
+                elif is_fail_stop:
+                    status = CandidateStatus.FAILED
+                else:
+                    status = {
+                        "propose": CandidateStatus.LOCAL_REJECTED,
+                        "local": CandidateStatus.LOCAL_REJECTED,
+                        "screen": CandidateStatus.SCREEN_REJECTED,
+                    }.get(stage, CandidateStatus.FAILED)
+                costs.finish(status.value, error=str(error))
+                if isinstance(error, RedTeamRejectedError):
+                    fired_guards = re.findall(r"\bDG-[A-Z0-9-]+\b", str(error))
+                    if fired_guards:
+                        self.archive.record_guard_blocks(fired_guards)
+                if isinstance(error, RedTeamRejectedError) and (
+                    "Coordinator-pinned spec file" in str(error)
+                    or "outside allowed_roots" in str(error)
+                ):
+                    top_share = (
+                        max((o.measured_cost_share for o in workload_obs), default=0.10)
+                        if "workload_obs" in locals()
+                        else 0.10
+                    )
+                    touched = patch_stats.changed_files if "patch_stats" in locals() else ()
+                    self.archive.record_envelope_gap(
+                        EnvelopeGap(
+                            candidate_id=candidate_id,
+                            target_engine="xengine",
+                            plane=EvolutionPlane.L2_SCHEDULER,
+                            category=EnvelopeGapCategory.PINNED_CONTRACT_BOUNDARY,
+                            blocked_by_boundary=(touched[0] if touched else "pinned_spec_contract"),
+                            attempted_optimization=str(error)[:240],
+                            observed_bottleneck_share=min(1.0, max(0.0, top_share)),
+                            required_rung="human_contract_extension",
+                            files_involved=touched,
+                        )
+                    )
+                self._write_failure(evidence_dir, error)
+                self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
+                self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
+                statuses.append(status)
+                if is_fail_stop or stage in {
+                    "preflight",
+                    "baseline_screen",
+                }:
+                    break
+        if self.task.enable_second_order_distillation and not self.task.propose_only:
+            self._run_post_campaign_distillation()
+        return statuses
+
+    def _distill_scout_probe_facts(
+        self,
+        *,
+        candidate_id: str,
+        scout_json_path: Path,
+        candidate_dir: Path,
+        evidence_dir: Path,
+        active_task: XEngineRSITask,
+    ) -> None:
+        raw_bytes = scout_json_path.read_bytes()
+        ev_sha = hashlib.sha256(raw_bytes).hexdigest()
+        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            return
+        hw = active_task.resolved_hardware_profile()
+        fp = build_xengine_invalidation_fingerprint(
+            candidate_dir,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+            topology_key=hw.canonical_topology_key(),
+            watched_files=(hw.overlay_script, f"{hw.kernel_backend_dir}/shm_allreduce.py"),
+            runtime_tags=infer_runtime_tags_from_task(active_task.image, gpu_arch=hw.gpu_arch),
+        )
+        facts = distill_facts_from_scout_telemetry(
+            payload,
+            evidence_sha256=ev_sha,
+            candidate_id=candidate_id,
+            fingerprint=fp,
+            scope_roots=active_task.allowed_roots,
+        )
+        if facts:
+            added = FactLedger(active_task.knowledge_dir).append_session_facts(facts)
+            (evidence_dir / "distilled-scout-facts.json").write_text(
+                json.dumps([f.model_dump(mode="json") for f in added], indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+    def _maybe_distill_regime_seesaw(
+        self,
+        *,
+        candidate_id: str,
+        cand_row: dict[str, object],
+        primary_gain: float,
+        evidence_dir: Path,
+        eff_task: XEngineRSITask,
+    ) -> None:
+        hw = eff_task.resolved_hardware_profile()
+        fp = build_xengine_invalidation_fingerprint(
+            eff_task.upstream_dir if eff_task.upstream_dir.is_dir() else None,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+            topology_key=hw.canonical_topology_key(),
+            runtime_tags=infer_runtime_tags_from_task(eff_task.image, gpu_arch=hw.gpu_arch),
+        )
+        niche = str(cand_row.get("niche_key") or "(plane=auto,target=deepseek_v41)")
+        distilled = []
+        for prof_key in eff_task.secondary_benchmark_profiles:
+            sec_file = evidence_dir / f"secondary-{prof_key}-decision.json"
+            if not sec_file.is_file():
+                continue
+            raw_bytes = sec_file.read_bytes()
+            sec_data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            if not isinstance(sec_data, dict) or sec_data.get("accepted", True):
+                continue
+            sec_gain = float(sec_data.get("geomean_gain") or 0.0)
+            fact = distill_fact_from_regime_seesaw(
+                candidate_id=candidate_id,
+                niche_key=niche,
+                primary_profile=eff_task.benchmark_profile,
+                primary_gain=primary_gain,
+                regressed_profile=prof_key,
+                regressed_gain=sec_gain,
+                evidence_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                fingerprint=fp,
+                scope_roots=eff_task.allowed_roots,
+            )
+            if fact is not None:
+                distilled.append(fact)
+        if distilled:
+            added = FactLedger(eff_task.knowledge_dir).append_session_facts(distilled)
+            (evidence_dir / "distilled-regime-facts.json").write_text(
+                json.dumps([f.model_dump(mode="json") for f in added], indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+    def _run_post_campaign_distillation(self) -> None:
+        hw = self.task.resolved_hardware_profile()
+        fp = build_xengine_invalidation_fingerprint(
+            self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
+            gpu_arch=hw.gpu_arch,
+            interconnect=hw.interconnect,
+            topology_key=hw.canonical_topology_key(),
+            runtime_tags=infer_runtime_tags_from_task(self.task.image, gpu_arch=hw.gpu_arch),
+        )
+        ledger = FactLedger(self.task.knowledge_dir)
+        two_strike_facts = distill_facts_from_two_strike_niches(
+            self.archive.list_candidates(),
+            fingerprint=fp,
+            scope_roots=self.task.allowed_roots,
+        )
+        if two_strike_facts:
+            ledger.append_session_facts(two_strike_facts)
+
+        promo_report = run_evening_gate_promotion(
+            self.archive,
+            registry_path=self.task.distilled_guards_path,
+            report_path=self.task.state_dir / "evening-gate-promotion-report.json",
+            upstream_dir=self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
+        )
+        compaction = ledger.compact_epoch(
+            promoted_guard_ids=promo_report.promoted_rule_ids,
+            superseded_subjects=promo_report.superseded_fact_subjects,
+        )
+        (self.task.state_dir / "knowledge-compaction-report.json").write_text(
+            compaction.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+        rfcs = synthesize_capability_unlock_rfcs(self.archive.list_envelope_gaps())
+        if rfcs:
+            save_capability_unlock_rfcs(
+                rfcs,
+                self.task.state_dir / "capability-unlock-rfcs.json",
+            )
+        cand_count = len(self.archive.list_candidates())
+        flywheel = evaluate_self_hosting_flywheel([self.task.proposer_backend] * cand_count)
+        (self.task.state_dir / "self-hosting-flywheel.json").write_text(
+            json.dumps(
+                {
+                    "total_sessions": flywheel.total_sessions,
+                    "self_hosted_sessions": flywheel.self_hosted_sessions,
+                    "self_hosted_ratio": round(flywheel.self_hosted_ratio, 4),
+                    "target_ratio": flywheel.target_ratio,
+                    "meets_target": flywheel.meets_target,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def resume(self, candidate_id: str) -> CandidateStatus:
+        """
+        Resumes an interrupted remote screen/verify candidate from its frozen
+        `baseline.tar.gz` and `candidate.tar.gz` archives and round-level checkpoints.
+        """
+        row = self.archive.get_candidate(candidate_id)
+        if str(row["status"]) not in {
+            CandidateStatus.PROPOSED.value,
+            CandidateStatus.FAILED.value,
+        }:
+            return CandidateStatus(str(row["status"]))
+
+        expected_parent = row.get("parent_id") or None
+        row_upstream = str(row.get("upstream_sha") or "") or self._upstream_sha()
+        current_parent = self.archive.current_parent(upstream_sha=row_upstream)
+        if expected_parent != current_parent:
+            raise RuntimeError(
+                f"Cannot resume {candidate_id}: lineage parent moved from "
+                f"{expected_parent} to {current_parent}"
+            )
+
+        evidence_raw = str(row["evidence_dir"] or "")
+        evidence_dir = (
+            Path(evidence_raw) if evidence_raw else self.task.state_dir / "evidence" / candidate_id
+        )
+        baseline_archive = evidence_dir / "baseline.tar.gz"
+        candidate_archive = evidence_dir / "candidate.tar.gz"
+        if not baseline_archive.is_file() or not candidate_archive.is_file():
+            raise FileNotFoundError(f"Frozen archives missing for {candidate_id} in {evidence_dir}")
+
+        expected_hash = str(row["source_hash"] or "")
+        actual_hash = hashlib.sha256(candidate_archive.read_bytes()).hexdigest()
+        if not expected_hash or actual_hash != expected_hash:
+            raise RuntimeError("candidate source hash mismatch on resume")
+
+        baseline_hash = hashlib.sha256(baseline_archive.read_bytes()).hexdigest()
+        expected_baseline_hash = str(row.get("baseline_hash") or "")
+        if expected_baseline_hash and baseline_hash != expected_baseline_hash:
+            raise RuntimeError("baseline source hash mismatch on resume")
+
+        campaign_selector = self.task.campaign
+        campaign_file = evidence_dir / "campaign.json"
+        if campaign_file.is_file():
+            try:
+                saved = json.loads(campaign_file.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and isinstance(saved.get("campaign_id"), str):
+                    campaign_selector = saved["campaign_id"]
+            except ValueError:
+                pass
+        active_campaign = resolve_campaign(campaign_selector)
+        active_task = apply_campaign_to_task(self.task, active_campaign)
+        expected_gate_sha = str(row.get("gate_contract_sha256") or "")
+        if expected_gate_sha or (evidence_dir / "gate-contract.json").is_file():
+            verify_gate_contract(active_task, evidence_dir, expected_sha256=expected_gate_sha)
+
+        changed_lines = int(row.get("changed_lines") or 0)
+        stage = "preflight"
+        try:
+            screen_metrics = evidence_dir / "screen-metrics.json"
+            all_verify_cached = (
+                screen_metrics.is_file()
+                and (evidence_dir / "candidate-metrics.json").is_file()
+                and (evidence_dir / "baseline-metrics.json").is_file()
+                and (evidence_dir / "verify-parity.json").is_file()
+            )
+            if not all_verify_cached:
+                self.remote.preflight()
+            if not screen_metrics.is_file():
+                if active_task.enable_gpu_smoke and hasattr(self.remote, "gpu_smoke"):
+                    stage = "screen"
+                    self.remote.gpu_smoke(candidate_id, candidate_archive)
+                if active_task.hot_prescreen_script is not None and hasattr(
+                    self.remote, "run_probe"
+                ):
+                    stage = "screen"
+                    self._run_hot_prescreen_and_gate(
+                        candidate_id,
+                        candidate_archive,
+                        evidence_dir,
+                        active_task,
+                    )
+                baseline_screen: Path | None = None
+                if hasattr(self.remote, "screen_baseline"):
+                    stage = "baseline_screen"
+                    baseline_screen = self.remote.screen_baseline(baseline_hash, baseline_archive)
+                stage = "screen"
+                self._run_screen_and_gate(
+                    candidate_id,
+                    baseline_screen,
+                    candidate_archive,
+                    evidence_dir,
+                    active_task=active_task,
+                )
+            else:
+                stage = "screen"
+                parity_path = evidence_dir / "screen-parity.json"
+                screen_decision = evaluate_screen(
+                    screen_metrics,
+                    parity_path if parity_path.is_file() else None,
+                    active_task,
+                    self._find_cached_baseline_screen(baseline_hash),
+                    require_parity=True,
+                )
+                if not screen_decision.passed:
+                    raise ScreenRejectedError("; ".join(screen_decision.reasons))
+
+            stage = "verify"
+            self.archive.update_stage(candidate_id, "verify")
+            resumed_status = self._finalize_verification(
+                candidate_id,
+                baseline_archive,
+                candidate_archive,
+                expected_hash,
+                changed_lines,
+                evidence_dir,
+                active_task=active_task,
+                expected_baseline_hash=baseline_hash,
+            )
+            self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
+            return resumed_status
+        except Exception as error:
+            status = (
+                CandidateStatus.FAILED
+                if isinstance(error, (RemotePreflightError, RemoteInfraError))
+                else (
+                    CandidateStatus.SCREEN_REJECTED if stage == "screen" else CandidateStatus.FAILED
+                )
+            )
+            self._write_failure(evidence_dir, error)
+            self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
+            self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
+            return status

@@ -24,11 +24,11 @@ PROMPT_CORPUS: tuple[str, ...] = (
     "Compute the squares of the first 50 prime numbers and format them as a table: "
     "2^2=4, 3^2=9, 5^2=25, 7^2=49, 11^2=121, 13^2=169, 17^2=289, 19^2=361, 23^2=529.",
     # 2. Structured JSON extraction probe
-    '{"service":"zstep","backend":"sm120","tp":8,"speculative":"dspark","k":5,'
+    '{"service":"xengine","backend":"sm120","tp":8,"speculative":"dspark","k":5,'
     '"metrics":{"ttft_ms":36.9,"tpot_ms":2.53,"p99_itl_ms":13.92,"idle_kv_usage":0.0}}',
     # 3. Rust systems / scheduler code probe
     "fn rewind_rejected_suffix_pages(seq: &mut ActiveSequence, verified_len: usize, "
-    "ledger: Option<&mut ZsLedger>, page_table: &mut ShadowPageTableHandle<'_>) -> Result<()> { "
+    "ledger: Option<&mut XeLedger>, page_table: &mut ShadowPageTableHandle<'_>) -> Result<()> { "
     "let needed_pages = verified_len.div_ceil(page_table.page_block_tokens()); "
     "page_table.clear_suffix(slot, needed_pages, seq.page_ids.len()); Ok(()) }",
     # 4. Python / CUDA kernel systems probe

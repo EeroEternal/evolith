@@ -1,7 +1,7 @@
 """Async OpenAI-compatible serving benchmark runner.
 
 Executes single-turn and stateful multi-turn agent workloads against any
-OpenAI-compatible `/v1/chat/completions` endpoint (vLLM, zstep, SGLang, etc.)
+OpenAI-compatible `/v1/chat/completions` endpoint (vLLM, xengine, SGLang, etc.)
 with explicit prefix-cache modeling (`shared_prefix`, `step_isolated`,
 `warmup_requests`, `zero_hit` first-block nonce), generic JSONL dataset
 support, and P50/P90/P99 SLA reporting.

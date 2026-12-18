@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from evolith.models import EvolutionPlane
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.composer import select_and_compose_best_stepping_stone_pair
-from evolith.zstep.task import CandidateStatus, PatchStats
-from evolith.zstep.tier0_prescreen import (
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.composer import select_and_compose_best_stepping_stone_pair
+from evolith.xengine.task import CandidateStatus, PatchStats
+from evolith.xengine.tier0_prescreen import (
     Tier0MiniStackMetrics,
     Tier0MiniStackSpec,
     evaluate_tier0_eligibility,
@@ -18,9 +18,9 @@ from evolith.zstep.tier0_prescreen import (
 
 def test_tkcc2_tier0_eligibility_and_fail_closed_prescreen(tmp_path: Path) -> None:
     py_only = PatchStats(
-        patch=b"diff --git a/worker/zstep_worker/models/deepseek_v41.py b/worker/zstep_worker/models/deepseek_v41.py\n",
+        patch=b"diff --git a/worker/xengine_worker/models/deepseek_v41_sm120.py b/worker/xengine_worker/models/deepseek_v41_sm120.py\n",
         changed_lines=12,
-        changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
     )
     assert not evaluate_tier0_eligibility(py_only).eligible
     for root in ("base", "candidate"):
@@ -34,9 +34,9 @@ def test_tkcc2_tier0_eligibility_and_fail_closed_prescreen(tmp_path: Path) -> No
     assert elig_py.mode == "persistent_worker_python_only"
 
     rust_patch = PatchStats(
-        patch=b"diff --git a/crates/zs-scheduler/src/serving.rs b/crates/zs-scheduler/src/serving.rs\n",
+        patch=b"diff --git a/crates/xe-scheduler/src/serving.rs b/crates/xe-scheduler/src/serving.rs\n",
         changed_lines=10,
-        changed_files=("crates/zs-scheduler/src/serving.rs",),
+        changed_files=("crates/xe-scheduler/src/serving.rs",),
     )
     elig_rs = evaluate_tier0_eligibility(rust_patch)
     assert elig_rs.eligible is False
@@ -80,33 +80,33 @@ def test_tkcc2_tier0_eligibility_and_fail_closed_prescreen(tmp_path: Path) -> No
 
 def test_av3_select_and_compose_best_stepping_stone_pair(tmp_path: Path) -> None:
     base_dir = tmp_path / "repo"
-    (base_dir / "worker/zstep_worker/kernels_sm120").mkdir(parents=True)
-    (base_dir / "worker/zstep_worker/models").mkdir(parents=True)
-    (base_dir / "worker/zstep_worker/kernels_sm120/shm_allreduce.py").write_text(
+    (base_dir / "worker/xengine_worker/kernels_sm120").mkdir(parents=True)
+    (base_dir / "worker/xengine_worker/models").mkdir(parents=True)
+    (base_dir / "worker/xengine_worker/kernels_sm120/shm_allreduce.py").write_text(
         "A = 1\n", encoding="utf-8"
     )
-    (base_dir / "worker/zstep_worker/models/deepseek_v41_dspark.py").write_text(
+    (base_dir / "worker/xengine_worker/models/deepseek_v41_sm120_dspark.py").write_text(
         "B = 1\n", encoding="utf-8"
     )
 
     patch_a = (
-        "diff --git a/worker/zstep_worker/kernels_sm120/shm_allreduce.py b/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
-        "--- a/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
-        "+++ b/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
+        "diff --git a/worker/xengine_worker/kernels_sm120/shm_allreduce.py b/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
+        "--- a/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
+        "+++ b/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
         "@@ -1 +1 @@\n"
         "-A = 1\n"
         "+A = 2\n"
     ).encode("utf-8")
     patch_b = (
-        "diff --git a/worker/zstep_worker/models/deepseek_v41_dspark.py b/worker/zstep_worker/models/deepseek_v41_dspark.py\n"
-        "--- a/worker/zstep_worker/models/deepseek_v41_dspark.py\n"
-        "+++ b/worker/zstep_worker/models/deepseek_v41_dspark.py\n"
+        "diff --git a/worker/xengine_worker/models/deepseek_v41_sm120_dspark.py b/worker/xengine_worker/models/deepseek_v41_sm120_dspark.py\n"
+        "--- a/worker/xengine_worker/models/deepseek_v41_sm120_dspark.py\n"
+        "+++ b/worker/xengine_worker/models/deepseek_v41_sm120_dspark.py\n"
         "@@ -1 +1 @@\n"
         "-B = 1\n"
         "+B = 2\n"
     ).encode("utf-8")
 
-    archive = ZStepArchive(tmp_path / "archive.sqlite3")
+    archive = XEngineArchive(tmp_path / "archive.sqlite3")
     archive.start_candidate(
         candidate_id="g0021",
         generation=21,
@@ -115,7 +115,7 @@ def test_av3_select_and_compose_best_stepping_stone_pair(tmp_path: Path) -> None
         source_hash="aaa",
         plane=EvolutionPlane.L1_KERNEL,
         changed_lines=10,
-        changed_files=("worker/zstep_worker/kernels_sm120/shm_allreduce.py",),
+        changed_files=("worker/xengine_worker/kernels_sm120/shm_allreduce.py",),
         hypothesis="comm overlap",
         patch_summary="shm_allreduce overlap",
         upstream_sha="deadbeef",
@@ -136,7 +136,7 @@ def test_av3_select_and_compose_best_stepping_stone_pair(tmp_path: Path) -> None
         source_hash="bbb",
         plane=EvolutionPlane.L2_SCHEDULER,
         changed_lines=12,
-        changed_files=("worker/zstep_worker/models/deepseek_v41_dspark.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120_dspark.py",),
         hypothesis="dspark graph capture",
         patch_summary="dspark graph",
         upstream_sha="deadbeef",

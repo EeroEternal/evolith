@@ -7,12 +7,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from evolith.zstep.gate_promoter import (
+from evolith.xengine.gate_promoter import (
     HistoricalPatchSample,
     cluster_remote_failures,
     evaluate_monotonic_guard_promotion,
 )
-from evolith.zstep.routing_fixtures import (
+from evolith.xengine.routing_fixtures import (
     MoELayerRoutingStats,
     MoERoutingFixture,
     compute_routing_skew_metrics,
@@ -76,7 +76,7 @@ def test_tkcc1_routing_fixture_pin_and_skew_fidelity(tmp_path: Path) -> None:
 
 
 def test_tkcc1_pinned_real_dsv41_routing_fixture_integrity_and_skew() -> None:
-    from evolith.zstep.routing_fixtures import (
+    from evolith.xengine.routing_fixtures import (
         PINNED_DSV41_ROUTING_FIXTURE_RELPATH,
         PINNED_DSV41_ROUTING_FIXTURE_SHA256,
     )

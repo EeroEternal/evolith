@@ -9,11 +9,11 @@ import pytest
 from typer.testing import CliRunner
 
 from evolith.cli import app
-from evolith.zstep.gates import (
+from evolith.xengine.gates import (
     diagnose_parity_report,
     evaluate_heterogeneous_batch_invariance,
 )
-from evolith.zstep.perf_model import (
+from evolith.xengine.perf_model import (
     TopologySpec,
     default_sm120_topology_seeds,
     evaluate_parallel_topology,
@@ -84,7 +84,7 @@ def _base_parity_payload() -> dict[str, object]:
 
 
 def test_inf2_heterogeneous_mixed_batch_invariance_canary_and_debug_cli(tmp_path: Path) -> None:
-    """INF-2: Mixed-batch canary catches exposure, token drift, logit drift, and powers zstep-debug-parity."""
+    """INF-2: Mixed-batch canary catches exposure, token drift, logit drift, and powers xengine-debug-parity."""
     # 1. Backward compatible when omitted unless require_present=True
     legacy = _base_parity_payload()
     assert evaluate_heterogeneous_batch_invariance(legacy, require_present=False).passed is True
@@ -123,7 +123,7 @@ def test_inf2_heterogeneous_mixed_batch_invariance_canary_and_debug_cli(tmp_path
     assert bad_rep.passed is False
     assert len(bad_rep.reasons) >= 3
 
-    # 4. diagnose_parity_report + `zstep-debug-parity` CLI exit codes & JSON output
+    # 4. diagnose_parity_report + `xengine-debug-parity` CLI exit codes & JSON output
     clean_path = tmp_path / "parity_clean.json"
     clean_path.write_text(json.dumps(clean_payload), encoding="utf-8")
     diag_clean = diagnose_parity_report(clean_path, require_mixed_canary=True)
@@ -132,10 +132,10 @@ def test_inf2_heterogeneous_mixed_batch_invariance_canary_and_debug_cli(tmp_path
     bad_path = tmp_path / "parity_bad.json"
     bad_path.write_text(json.dumps(bad_payload), encoding="utf-8")
     runner = CliRunner()
-    res_ok = runner.invoke(app, ["zstep-debug-parity", str(clean_path), "--require-mixed-canary", "--json"])
+    res_ok = runner.invoke(app, ["xengine-debug-parity", str(clean_path), "--require-mixed-canary", "--json"])
     assert res_ok.exit_code == 0
     assert json.loads(res_ok.stdout)["passed"] is True
 
-    res_fail = runner.invoke(app, ["zstep-debug-parity", str(bad_path), "--require-mixed-canary"])
+    res_fail = runner.invoke(app, ["xengine-debug-parity", str(bad_path), "--require-mixed-canary"])
     assert res_fail.exit_code == 1
     assert "Evolith-INF2-01" in res_fail.stdout
