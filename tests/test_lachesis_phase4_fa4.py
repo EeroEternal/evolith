@@ -186,3 +186,96 @@ def test_lachesis_host_witness_and_range_end():
         candidate_lse=0,
     )
     assert "kappa" in _check(row).violations[0]
+
+
+def test_fa4_digest_binds_decoded_inputs_only():
+    sample = _row()
+    digest = _check(sample).inputs_sha256
+    assert digest and len(digest) == 64
+    assert _check(sample | {"scale_log2": 1.0}).inputs_sha256 == digest
+    assert _check(sample | {"candidate_output": [1 + 2**-10] * 128}).inputs_sha256 == digest
+    for name in ("query", "keys", "values"):
+        changed = _row()
+        if name == "query":
+            changed[name][-1] = -0.0
+        elif name == "keys":
+            changed[name][0][-1] = 1
+        else:
+            changed[name][0][-1] = -1 + 2**-11
+        report = _check(changed)
+        assert report.passed and report.inputs_sha256 != digest
+    for invalid in (True, None, float("nan"), 0):
+        assert not verify_fa4_row_checks(
+            [sample], output_dtype="fp16", max_reduction_depth=invalid
+        ).passed
+
+
+def test_fa4_trusted_rows_required_in_hot_and_parity(tmp_path):
+    from evolith.zstep.gates import diagnose_parity_report, evaluate_hot_prescreen
+
+    first = _row()
+    second = _row()
+    second["keys"][0][-1] = 2
+    rows = [first, second]
+    digest = verify_fa4_row_checks(
+        rows, output_dtype="fp16", max_reduction_depth=8192
+    ).inputs_sha256
+    assert digest
+    path = tmp_path / "probe.json"
+    payload = dict(
+        geomean_speedup=1.05,
+        max_abs_err=0.001,
+        triton_recompilations=0,
+        cases=[
+            {
+                "name": "prime_squares_table",
+                **{
+                    f"{mode}_match": {"exact_token_match_rate": 1.0}
+                    for mode in ("single", "chunked", "batched")
+                },
+            }
+        ],
+        reduction_layout_audit=dict(
+            incumbent_layout="serial", candidate_layout="serial", output_dtype="fp16"
+        ),
+    )
+    for samples in (rows, None, [first], [second, first], [first, first], rows + [first]):
+        path.write_text(
+            json.dumps(payload if samples is None else payload | {"fa4_row_checks": samples})
+        )
+        hot = evaluate_hot_prescreen(path, fa4_inputs_sha256=digest)
+        parity = diagnose_parity_report(path, fa4_inputs_sha256=digest)
+        assert hot.passed == (samples is rows), hot.reasons
+        assert parity["passed"] == (samples is rows), parity["reasons"]
+        if samples is not rows:
+            assert any("TL-07" in msg for msg in hot.reasons)
+            assert any("TL-07" in msg for msg in parity["reasons"])
+
+
+def test_fa4_task_pin_cannot_be_removed(tmp_path):
+    from evolith.zstep.task import ZStepRSITask
+    from evolith.zstep.gates import (
+        build_gate_contract,
+        validate_monotonic_gate_contract,
+        evaluate_screen,
+    )
+
+    args = dict(
+        project_root=tmp_path,
+        source_repo=tmp_path / "src",
+        remote_host="gpu-test",
+        screen_tiers="s1:1:8:512:64",
+        verify_tiers="v1:1:8:512:64",
+    )
+    with pytest.raises(ValueError):
+        ZStepRSITask(**args, fa4_inputs_sha256="invalid")
+    task = ZStepRSITask(**args, fa4_inputs_sha256="a" * 64)
+    pinned, digest = build_gate_contract(task)
+    for replacement in (None, "b" * 64):
+        changed, new_digest = build_gate_contract(
+            ZStepRSITask(**args, fa4_inputs_sha256=replacement)
+        )
+        assert digest != new_digest
+        assert not validate_monotonic_gate_contract(pinned, changed)[0]
+    screen = evaluate_screen(tmp_path / "metrics.json", None, task)
+    assert any("TL-07" in msg for msg in screen.reasons)

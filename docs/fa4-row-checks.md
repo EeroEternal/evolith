@@ -54,3 +54,37 @@ A value above 1 fails.
 The SM120 implementation differs from the edited SM103a PTX in Lachesis.
 The measurements cover numerical agreement on generated inputs only.
 They establish neither hardware safety nor model-level performance.
+
+## Requiring a fixed sample set
+
+Capture the reference inputs once from a trusted run. For example, in the
+same container, write a fresh measurements file on a private writable mount.
+
+```sh
+/opt/sglang/bin/python /workspace/scripts/check_fa4_gpu.py \
+    --seed 731 --capture-keys 129 --measurements-out /results/fa4.json
+```
+
+Capture mode runs only the requested uniform case. The random stream
+therefore differs from the full sweep. Set the trusted
+`ZStepRSITask.fa4_inputs_sha256` to the printed case's `inputs_sha256`.
+The [two-device capture report](benchmarks/fa4-sm120-pinned-2026-12-18.json)
+records the same digest on both devices.
+
+In a trusted GPU probe call `capture_fa4_rows(candidate, q, k, v, scale, indices)`
+from the script outside the timed region. Pass the actual candidate callable
+with the FlashAttention forward signature, the same single-head inputs,
+the ordinary FP32 softmax scale and the ordered query indices. The helper
+synchronizes the device, checks input preservation and returns rows including
+the observed outputs. Include these as `fa4_row_checks` in hot probe and
+parity reports alongside the FP16 reduction layout audit. The example CLI
+executes the installed FlashAttention implementation. A custom candidate
+requires a probe that calls that candidate.
+
+The task pin binds row order, multiplicity, key count, scale and all decoded
+Q/K/V words. It cannot be dropped or changed within a locked gate contract.
+Use `zstep-debug-parity --fa4-inputs-sha256 DIGEST` for offline diagnosis.
+Leaving the task field unset preserves optional checks. A digest supplied
+by a candidate cannot activate or replace a trusted pin. The digest does
+not attest execution or prevent replay of a prior output for the same
+inputs. Keep probe execution and artifact collection under trusted control.

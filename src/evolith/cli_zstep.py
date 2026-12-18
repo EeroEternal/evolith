@@ -692,6 +692,9 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             "--allowed-output-param",
             help="Trusted writable `.param` name(s) for PTX write-set confinement (`[Evolith-PTX-13]`).",
         ),
+        fa4_inputs_sha256: str | None = typer.Option(
+            None, "--fa4-inputs-sha256", help="Require the trusted FA4 sample input digest."
+        ),
         max_reduction_depth: int = typer.Option(
             8192,
             "--max-reduction-depth",
@@ -715,6 +718,7 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
             max_cross_mode_logit_drift=max_logit_drift,
             require_mixed_canary=require_mixed_canary,
             allowed_output_params=allowed_output_param,
+            fa4_inputs_sha256=fa4_inputs_sha256,
             max_reduction_depth=max_reduction_depth,
         )
         if as_json:

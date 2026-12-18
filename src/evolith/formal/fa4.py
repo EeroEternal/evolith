@@ -8,6 +8,7 @@ safety, sample provenance, or a Lean proof for a different kernel.
 from dataclasses import dataclass
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
+import hashlib
 import math
 import struct
 
@@ -16,6 +17,7 @@ import struct
 class Fa4RowReport:
     violations: tuple[str, ...]
     max_bound_utilization: float
+    inputs_sha256: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -49,7 +51,7 @@ def _charge(x: int) -> int:
     return max(abs(x), 2**10) if x else 0
 
 
-def _check_row(item: object, limit: int) -> tuple[Decimal, str]:
+def _check_row(item: object, limit: int) -> tuple[Decimal, str, bytes]:
     fields = {"query", "keys", "values", "scale_log2", "candidate_output", "candidate_lse"}
     if not isinstance(item, dict) or set(item) != fields:
         raise ValueError(f"expected exactly {', '.join(sorted(fields))}")
@@ -58,7 +60,8 @@ def _check_row(item: object, limit: int) -> tuple[Decimal, str]:
         raise ValueError("key count outside trusted reduction depth or FA4 range")
     if not isinstance(values, list) or len(values) != len(keys):
         raise ValueError("values must have one row per key")
-    query = _ticks(_row(item["query"], "query"))
+    q = _row(item["query"], "query")
+    query = _ticks(q)
     charges = [_charge(x) for x in query]
     output = _row(item["candidate_output"], "candidate_output")
     lse = _word(item["candidate_lse"], "f", "candidate_lse")
@@ -66,10 +69,14 @@ def _check_row(item: object, limit: int) -> tuple[Decimal, str]:
     if scale <= 0:
         raise ValueError("scale_log2 must be positive")
 
+    # Encode the decoded words, including signed zero. Outputs vary by candidate.
+    digest = hashlib.sha256(struct.pack("<If128e", len(keys), scale, *q))
     scores = []
     budget = 0
     for key in keys:
-        k = _ticks(_row(key, "key"))
+        key_row = _row(key, "key")
+        digest.update(struct.pack("<128e", *key_row))
+        k = _ticks(key_row)
         budget = max(budget, sum(a * _charge(b) for a, b in zip(charges, k)))
         scores.append(sum(a * b for a, b in zip(query, k)))
     unit = Fraction(scale) / 2**48
@@ -93,7 +100,9 @@ def _check_row(item: object, limit: int) -> tuple[Decimal, str]:
         for score, row in zip(scores, values):
             weight = (score * step * ln2).exp()
             total += weight
-            for col, v in enumerate(_row(row, "value")):
+            value_row = _row(row, "value")
+            digest.update(struct.pack("<128e", *value_row))
+            for col, v in enumerate(value_row):
                 if abs(v) > 2**15:
                     raise ValueError("absolute value of V exceeds 32768")
                 term = weight * Decimal.from_float(v)
@@ -115,7 +124,7 @@ def _check_row(item: object, limit: int) -> tuple[Decimal, str]:
             ratio = error / bound
             if ratio > worst:
                 worst, field = ratio, f"candidate_output[{col}]"
-        return worst, field
+        return worst, field, digest.digest()
 
 
 def verify_fa4_row_checks(
@@ -124,12 +133,16 @@ def verify_fa4_row_checks(
     """Check JSON rows against the f16 output and natural-log LSE bounds."""
     errors = []
     peak = 0.0
-    if output_dtype != "fp16" or not isinstance(checks, list) or not checks:
+    inputs = hashlib.sha256(b"evolith.fa4.fp16.v1")
+    if type(max_reduction_depth) is not int or max_reduction_depth < 1:
+        errors.append("expected a positive integer reduction depth")
+    elif output_dtype != "fp16" or not isinstance(checks, list) or not checks:
         errors.append("expected fp16 kernel output and a nonempty row list")
     else:
         for index, item in enumerate(checks):
             try:
-                ratio, field = _check_row(item, max_reduction_depth)
+                ratio, field, row_digest = _check_row(item, max_reduction_depth)
+                inputs.update(row_digest)
                 peak = max(peak, float(ratio))
                 if ratio > 1:
                     errors.append(f"row {index} {field} exceeds its error bound ({ratio:.6g}x)")
@@ -142,4 +155,5 @@ def verify_fa4_row_checks(
             for error in errors
         ),
         peak,
+        inputs.hexdigest() if not errors else None,
     )
