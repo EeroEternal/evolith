@@ -169,3 +169,54 @@ with the new seed, and returning zeros all failed. The controller trusts
 the host, image and Python process. A candidate could delegate to another
 correct implementation. This check does not establish hardware attestation
 or demonstrate that a model benchmark dispatched the tested function.
+
+## Batch invariance and offline model dispatch
+
+Set `batch_invariance` to true in the execution file for Evolith-TL-09.
+The driver repeats the single request, then pairs it with a reversed,
+negated companion in both orders. The controller compares SHA-256 digests
+of every target output and LSE against the numerically checked single run.
+Serialization uses little-endian FP32, which represents finite FP16 and
+BF16 exactly and preserves signed zero. This samples one shape and seed.
+BF16 causal and GQA coverage here is empirical.
+
+For Evolith-TL-10, supply `--model-dir` on the GPU host and add
+`model_check` to the same execution file. This example uses Qwen/Qwen3-0.6B
+revision `c1899de289a04d12100db370d81485cdf75e47ca`. Replace the entrypoint
+with the function in your frozen worker.
+
+```json
+{
+  "entrypoint": "xengine_worker.attention:forward",
+  "keys": 129,
+  "mode": "bf16_causal",
+  "query_heads": 16,
+  "kv_heads": 8,
+  "batch_invariance": true,
+  "model_check": {
+    "weights_sha256": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+    "config_sha256": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
+    "layers": 28,
+    "prompt_ids": [785, 6722, 315, 9625, 374],
+    "steps": 4
+  }
+}
+```
+
+The offline container mounts only the checkpoint files `config.json` and
+`model.safetensors` from that directory, both read-only. Its image needs
+Transformers with Qwen3 eager attention, safetensors and CUDA profiling.
+The driver compares an eager run with a second run that calls the frozen
+entrypoint at each layer. One unpadded prefill and three cached decode
+steps must produce identical greedy token IDs and stay within the task's
+maximum absolute cross-mode logit drift. Every layer must have the expected
+query and KV lengths and a CUDA event containing `FlashAttentionForward`
+inside its synchronized call. Missing profiler coverage fails the check.
+
+This verifies the separate offline generation run. It cannot establish
+which kernel a serving benchmark used, prove that a kernel's result was
+consumed by an arbitrary wrapper, or measure throughput. The model, driver
+and candidate share a trusted Python process.
+
+See the [GPU results](benchmarks/lachesis-7-9-2026-12-18.json) and
+[FP32 optimizer checks](adam-checks.md).

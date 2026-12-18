@@ -42,6 +42,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from evolith.core.topology import PrecisionTrack
+from evolith.formal.adam import verify_adam_checks
 from evolith.formal.fa4 import verify_fa4_row_checks
 from evolith.formal.ptx_safety import (
     PtxModuleSignature,
@@ -1828,6 +1829,7 @@ def build_triton_evolution_audit_bundle(
     samples: Sequence[dict[str, object]] | None = None,
     observed_max_abs_drift: float | None = None,
     magnitude_sum: float | None = None,
+    adam_checks: list[dict[str, object]] | None = None,
     fa4_row_checks: list[dict[str, object]] | None = None,
     sealkv_merge_checks: Sequence[dict[str, object]] | None = None,
     trusted_allowed_output_params: Sequence[str] | None = None,
@@ -2370,6 +2372,16 @@ def build_triton_evolution_audit_bundle(
     if magnitude_sum is not None:
         reduction_audit_dict["magnitude_sum"] = magnitude_sum
 
+    serialized_adam = None
+    if adam_checks is not None:
+        adam = verify_adam_checks(adam_checks)
+        if out_dt_clean != "fp32":
+            violations.append("[Evolith-TL-11] FusedAdam requires FP32 | incompatible storage | Fix: use fp32.")
+        elif adam.passed:
+            serialized_adam = deepcopy(adam_checks)
+        violations.extend(adam.violations)
+        max_util = max(max_util, adam.max_bound_utilization)
+
     serialized_fa4 = None
     if fa4_row_checks is not None:
         fa4 = verify_fa4_row_checks(
@@ -2390,6 +2402,8 @@ def build_triton_evolution_audit_bundle(
     }
     if ptx_artifact is not None:
         gate_payload["ptx_source"] = ptx_artifact.combined_ptx_source
+    if serialized_adam is not None:
+        gate_payload["adam_checks"] = serialized_adam
     if serialized_fa4 is not None:
         gate_payload["fa4_row_checks"] = serialized_fa4
     if serialized_sealkv is not None:

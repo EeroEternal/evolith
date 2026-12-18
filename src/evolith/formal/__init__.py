@@ -8,6 +8,7 @@ from evolith.formal.diff_harness import (
     find_cpp_compiler,
     shrink_failing_input,
 )
+from evolith.formal.adam import AdamReport, verify_adam_checks
 from evolith.formal.fa4 import Fa4RowReport, verify_fa4_row_checks
 from evolith.formal.hy4_contracts import (
     HY4_DEFAULT_DFLY_TARGET_LAYERS,
@@ -120,6 +121,7 @@ __all__ = [
     "PtxModuleSignature",
     "PtxSafetyFinding",
     "PtxSafetyReport",
+    "AdamReport",
     "Fa4RowReport",
     "SealKvMergeReport",
     "TargetFormalManifest",
@@ -152,6 +154,7 @@ __all__ = [
     "shrink_failing_input",
     "strip_cpp_comments",
     "tree_sha256",
+    "verify_adam_checks",
     "verify_fa4_row_checks",
     "verify_factored_moe_router_contract",
     "verify_ring0_spec_immutability",

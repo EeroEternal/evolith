@@ -1,0 +1,172 @@
+{
+  "checkpoint": "Qwen/Qwen3-0.6B",
+  "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "candidate": "Frozen worker wrapping flash_attn.cute.flash_attn_func",
+  "adam": {
+    "collector_sha256": "cdbe45fd3621c8d2b7d18d62ae13c73c057941813125089bb3755c11b1ea33b6",
+    "samples_sha256": "f36b31936cc993017dee8f71d7a7b248bb4196a92c4aaac9974ec58e4eb896c8",
+    "adamw": {
+      "elements": 96,
+      "peak": 0.6888862182584397
+    },
+    "l2": {
+      "elements": 96,
+      "peak": 0.7721245514671714
+    },
+    "rejected_p_set_to_one": 192,
+    "rejected_m_set_to_one": 192,
+    "rejected_v_set_to_one": 192,
+    "exploratory_torch_host_correction": {
+      "elements": 192,
+      "violations": 46,
+      "peak": 1.9038693263690056
+    },
+    "exploratory_torch_rounded_power": {
+      "elements": 192,
+      "violations": 1,
+      "peak": 1.023077134144573
+    }
+  },
+  "batch": {
+    "bf16_causal": {
+      "passed": true,
+      "driver_sha256": "271061152c10a04f98b86d701ddf077b5e35715eef046fb28bc59efa3b8a2c3f",
+      "inputs_sha256": "6f14efeaa3d5b51aa7b8551509fdec9ba692e399785a57aa1c4e017aa5be7942",
+      "peak": 0.13322236161617004,
+      "source_hash": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "822e22413892faa33861e01568639fde6d526107e07575fa6724446d35f9bde9",
+      "keys": 129,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "mode": "bf16_causal",
+      "batch_digests": {
+        "first": "06487f5933a021191ea3559a0803164961fcc438a0bf2422e967351edbe5c594",
+        "last": "06487f5933a021191ea3559a0803164961fcc438a0bf2422e967351edbe5c594",
+        "repeat": "06487f5933a021191ea3559a0803164961fcc438a0bf2422e967351edbe5c594"
+      }
+    },
+    "paired_lse_corruption": {
+      "passed": false,
+      "driver_sha256": "271061152c10a04f98b86d701ddf077b5e35715eef046fb28bc59efa3b8a2c3f",
+      "inputs_sha256": "051d7b1f9ff8a53c1f1ec244b2a372da300cb0e4e7ee1d55f008250d2e9f8960",
+      "peak": 0.08817516833394663,
+      "source_hash": "d79fa5c83a6261f0f77a2bce682fb92e85a1051c3a3c8c195e4c5142807e5fd3",
+      "seed": "de10b2c4ecb9cba29d2790e453aa1bf1de8e040ac9b3d9d75c2ddf08389f3bb9",
+      "keys": 129,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "mode": "fp16"
+    },
+    "fp16": {
+      "passed": true,
+      "driver_sha256": "271061152c10a04f98b86d701ddf077b5e35715eef046fb28bc59efa3b8a2c3f",
+      "inputs_sha256": "2da45651f7329bef082437edbf82234a1e97259fd3a78384bf9cdc6fe7e074c9",
+      "peak": 0.10602675626103307,
+      "source_hash": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "1cad92550b018b3ff8977de07df2205e4296f0d01959b45d29d7c7b66a772749",
+      "keys": 129,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "mode": "fp16",
+      "batch_digests": {
+        "first": "974689b18b354b54e03532befd6e4cafc698218102bc834c0e9c52fc38ca6755",
+        "last": "974689b18b354b54e03532befd6e4cafc698218102bc834c0e9c52fc38ca6755",
+        "repeat": "974689b18b354b54e03532befd6e4cafc698218102bc834c0e9c52fc38ca6755"
+      }
+    }
+  },
+  "dispatch": {
+    "all_layers": {
+      "passed": true,
+      "driver_sha256": "6de24e23f39e36ccb9a5b49452314104f7de94e2566b6a89a8f71bc32967d905",
+      "inputs_sha256": "8247e2e8535982fb2228f39ededc4d055224af3487128f95ce1400779a41e303",
+      "peak": 0.14433045479115267,
+      "source_hash": "08ccfcd1d50b17c8c7ef2fa97e02e37c1eafb30151e0334041891e5709241519",
+      "seed": "0892035b99293e447b01f5c14fdf1c1fa3b7b8f70d589a0ea03e4ce2180ebd73",
+      "keys": 129,
+      "query_heads": 16,
+      "kv_heads": 8,
+      "mode": "bf16_causal",
+      "batch_digests": {
+        "first": "88450da7fbe9cde398ff7aec6217ec1c606c0cf0e655fc24e9f8e87f83b79e25",
+        "last": "88450da7fbe9cde398ff7aec6217ec1c606c0cf0e655fc24e9f8e87f83b79e25",
+        "repeat": "88450da7fbe9cde398ff7aec6217ec1c606c0cf0e655fc24e9f8e87f83b79e25"
+      },
+      "model_driver_sha256": "44c358032166347c4c209b5db9853fe9fcc454d9baca4fbee5f579465675b46e",
+      "reference": [
+        12095,
+        13,
+        576,
+        6722
+      ],
+      "candidate": [
+        12095,
+        13,
+        576,
+        6722
+      ],
+      "max_logit_drift": 0.375,
+      "calls": 112,
+      "calls_with_launch": 112,
+      "cuda_kernels": {
+        "kernel_cutlass_kernel_flash_attncuteflash_fwd_sm120FlashAttentionForwardSm120_object_at__tensorptrbf16gmemalign16o2i64div8i64div81i64div16i64div8_tensorptrbf16gmemalign16oi64div81i64div8i_0": 112
+      },
+      "violations": []
+    },
+    "decode_replaced_with_einsum": {
+      "passed": false,
+      "driver_sha256": "6de24e23f39e36ccb9a5b49452314104f7de94e2566b6a89a8f71bc32967d905",
+      "inputs_sha256": "61dfc44467b9ef94860f3a497efcbd463e91af44661a962696326c7c6d1f55ee",
+      "peak": 0.14498142634843655,
+      "source_hash": "b408af7cb7a27077dc46939c6e5aabc48d7799281da229b7693b28701cfd9f39",
+      "seed": "ec8dfa17adbd6f5dd8cf271297620ce114fc9f754a42f33d16f6c611a9cba15b",
+      "keys": 129,
+      "query_heads": 16,
+      "kv_heads": 8,
+      "mode": "bf16_causal",
+      "batch_digests": {
+        "repeat": "966ff527451a691c55e407606a0ffc875075d1a4cd7ad61e3fe13ff1587370a1",
+        "first": "966ff527451a691c55e407606a0ffc875075d1a4cd7ad61e3fe13ff1587370a1",
+        "last": "966ff527451a691c55e407606a0ffc875075d1a4cd7ad61e3fe13ff1587370a1"
+      },
+      "model_driver_sha256": "44c358032166347c4c209b5db9853fe9fcc454d9baca4fbee5f579465675b46e",
+      "reference": [
+        12095,
+        13,
+        576,
+        6722
+      ],
+      "candidate": [
+        12095,
+        13,
+        576,
+        6722
+      ],
+      "max_logit_drift": 0.375,
+      "calls": 112,
+      "calls_with_launch": 28,
+      "cuda_kernels": {
+        "kernel_cutlass_kernel_flash_attncuteflash_fwd_sm120FlashAttentionForwardSm120_object_at__tensorptrbf16gmemalign16o2i64div8i64div81i64div16i64div8_tensorptrbf16gmemalign16oi64div81i64div8i_0": 28
+      },
+      "violations": [
+        "[Evolith-TL-10] missing per-layer GPU evidence | FA4 execution unverified | Fix: rerun the frozen candidate."
+      ]
+    }
+  },
+  "gpu": "NVIDIA RTX 6000D",
+  "torch": "2.14.1+cu130",
+  "model_check": {
+    "config_sha256": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
+    "layers": 28,
+    "prompt_ids": [
+      785,
+      6722,
+      315,
+      9625,
+      374
+    ],
+    "steps": 4,
+    "weights_sha256": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b"
+  },
+  "max_logit_drift_allowed": 8.0
+}
