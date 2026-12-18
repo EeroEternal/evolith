@@ -1245,6 +1245,13 @@ def _skip_itanium_template_args(symbol: str, pos: int) -> int | None:
                 return None
             idx += seg_len
             continue
+        if ch == "L":
+            # Primary literal `L <type> <value> E` (e.g. `Li64E`): digits inside are literal values, not `<len><id>`
+            end_lit = symbol.find("E", idx + 1)
+            if end_lit < 0:
+                return None
+            idx = end_lit + 1
+            continue
         if ch == "I":
             depth += 1
             idx += 1
@@ -1609,6 +1616,10 @@ def _resolve_trusted_output_params_from_incumbent_abi(
 
             if ptx_abi_valid:
                 resolved.update(entry_grants)
+            else:
+                resolved.clear()
+        elif not abi_intact:
+            resolved.clear()
 
     if trusted_allowed_output_params is None and trusted_output_arg_names is None:
         return None

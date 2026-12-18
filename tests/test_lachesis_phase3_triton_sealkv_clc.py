@@ -2026,12 +2026,14 @@ def matmul_reduce_kernel(in_ptr, out_ptr, BLOCK: tl.constexpr = 64):
     }
     """
 
-    # 1. Exact, legacy Triton `0d1d...`, and true Itanium C++ mangled entry symbols pass:
+    # 1. Exact, legacy Triton `0d1d...`, and true Itanium C++ mangled entry symbols (including non-type `ILi64EE`) pass:
     for valid_entry in (
         "matmul_reduce_kernel",
         "matmul_reduce_kernel_0d1d",
         "_Z20matmul_reduce_kernelPvS_",
+        "_Z20matmul_reduce_kernelILi64EEvPvS_",
         "_ZN7evolith20matmul_reduce_kernelEPvS0_",
+        "_ZN7evolith3GpuILi120EE20matmul_reduce_kernelILi64EEEvPvS_",
     ):
         ok_ptx = aligned_ptx.replace(
             ".visible .entry matmul_reduce_kernel(",
