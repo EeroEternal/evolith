@@ -2010,7 +2010,10 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         if measurements_json is not None:
             if not measurements_json.is_file():
                 raise typer.BadParameter(f"Measurements JSON file not found: {measurements_json}")
-            m_data = json.loads(measurements_json.read_text(encoding="utf-8"))
+            try:
+                m_data = json.loads(measurements_json.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise typer.BadParameter(f"Malformed JSON in `--measurements-json`: {exc}") from exc
             if not isinstance(m_data, dict):
                 raise typer.BadParameter("`--measurements-json` must contain a JSON object")
             if m_data.get("samples") is not None:
@@ -2043,16 +2046,16 @@ def register_zstep(app: typer.Typer, console: Console) -> None:
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
 
+        console.print_json(bundle.model_dump_json())
+        if not bundle.passed:
+            raise typer.Exit(code=1)
+
         if output_gate_json is not None:
             output_gate_json.parent.mkdir(parents=True, exist_ok=True)
             output_gate_json.write_text(
                 json.dumps(bundle.gate_payload, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
-
-        console.print_json(bundle.model_dump_json())
-        if not bundle.passed:
-            raise typer.Exit(code=1)
 
     @app.command("zstep-sync-engines")
     def zstep_sync_engines_cmd(

@@ -1163,6 +1163,12 @@ def verify_sealkv_split_attention_merge(
                 "| Fix: supply `(split_maxes, split_sums)` when `partials_normalized=False`, or normalize partials per split.",
             ),
         )
+
+    if (
+        isinstance(split_outputs, (str, bytes))
+        or not isinstance(split_outputs, Sequence)
+        or len(split_outputs) == 0
+    ):
         return SealKvMergeReport(
             passed=False,
             violations=(

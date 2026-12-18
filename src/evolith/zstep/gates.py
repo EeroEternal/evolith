@@ -854,6 +854,32 @@ def _check_lachesis_contracts_in_payload(
     max_reduction_depth: int = DEFAULT_TRUSTED_MAX_REDUCTION_DEPTH,
 ) -> None:
     """Enforce Lachesis PTX safety + write confinement, condition-scaled bounds, MoE router, reduction-drift, and certificates."""
+    if "kernel_audit_passed" in payload:
+        kap = payload["kernel_audit_passed"]
+        if not isinstance(kap, bool):
+            reasons.append(
+                "[Evolith-Drift-04] `kernel_audit_passed` must be a boolean "
+                "| malformed sealed kernel audit status | Fix: build payload via `build_triton_evolution_audit_bundle`."
+            )
+        elif not kap:
+            reasons.append(
+                "[Evolith-Drift-04] Sealed kernel evolution audit bundle failed (`kernel_audit_passed=false`) "
+                "| unverified or failed Triton/PTX audit bundles cannot pass admission gates "
+                "| Fix: resolve all `kernel_audit_violations` before evaluation."
+            )
+
+    if "kernel_audit_violations" in payload:
+        raw_kav = payload["kernel_audit_violations"]
+        if not isinstance(raw_kav, list) or any(
+            not isinstance(v, str) or not v.strip() for v in raw_kav
+        ):
+            reasons.append(
+                "[Evolith-Drift-04] `kernel_audit_violations` must be a list of non-empty diagnostic strings "
+                "| malformed sealed kernel audit violations | Fix: build payload via `build_triton_evolution_audit_bundle`."
+            )
+        elif raw_kav:
+            reasons.extend(raw_kav)
+
     if (
         precision_track == PrecisionTrack.LOSSLESS
         and payload.get("precision_track") is not None
@@ -1264,7 +1290,18 @@ def _check_lachesis_contracts_in_payload(
                     log_base = str(item.get("log_base", "exp2")).strip().lower()
                     if log_base not in {"exp2", "exp"}:
                         raise ValueError("`log_base` must be 'exp2' or 'exp'")
-                    out_dt = str(item.get("output_dtype", "bf16")).strip().lower()
+                    rla_obj = payload.get("reduction_layout_audit")
+                    kernel_out_dt = (
+                        str(rla_obj.get("output_dtype")).strip().lower()
+                        if isinstance(rla_obj, dict) and rla_obj.get("output_dtype") is not None
+                        else None
+                    )
+                    default_skv_out = (
+                        kernel_out_dt
+                        if kernel_out_dt in {"bf16", "fp16", "fp32"}
+                        else "bf16"
+                    )
+                    out_dt = str(item.get("output_dtype", default_skv_out)).strip().lower()
                     acc_dt = str(item.get("accumulate_dtype", "fp32")).strip().lower()
                     lse_dt = str(item.get("lse_dtype", "fp32")).strip().lower()
                     if (
@@ -1275,6 +1312,18 @@ def _check_lachesis_contracts_in_payload(
                         raise ValueError(
                             "`output_dtype`/`accumulate_dtype`/`lse_dtype` must be in {'bf16', 'fp16', 'fp32'}"
                         )
+                    out_roundoff = {"fp32": 2.0**-24, "fp16": 2.0**-11, "bf16": 2.0**-8}
+                    if (
+                        kernel_out_dt in out_roundoff
+                        and out_roundoff[out_dt] > out_roundoff[kernel_out_dt]
+                    ):
+                        reasons.append(
+                            f"[Evolith-TL-06] `{label}` declared `output_dtype={out_dt}` wider than "
+                            f"kernel `output_dtype={kernel_out_dt}` "
+                            "| candidates cannot loosen `SealKV` output rounding bounds beyond the kernel's actual output storage dtype (`AGENTS.md`) "
+                            f"| Fix: match `sealkv_merge_checks` `output_dtype` to `{kernel_out_dt}` (or tighter)."
+                        )
+                        continue
                     if precision_track == PrecisionTrack.LOSSLESS and (
                         acc_dt != "fp32" or lse_dt != "fp32"
                     ):

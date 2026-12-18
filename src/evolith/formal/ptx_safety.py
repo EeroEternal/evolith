@@ -1932,11 +1932,166 @@ def _audit_cfg_may_reach_sync_and_pdl(
     return findings
 
 
+def _can_fold_mbar_reg(
+    cur_base: str,
+    next_base: str,
+    defs_all: dict[str, list[_PtxStmt]],
+    stale_folds: frozenset[tuple[str, str]],
+) -> bool:
+    if not _is_register_ident(next_base):
+        return True
+    nxt_defs = defs_all.get(next_base, ())
+    if len(nxt_defs) > 1:
+        return False
+    if len(nxt_defs) == 1 and nxt_defs[0].predicate is not None:
+        return False
+    return (cur_base, next_base) not in stale_folds
+
+
+def _compute_stale_single_def_folds(
+    stmts: tuple[_PtxStmt, ...],
+    defs_all: dict[str, list[_PtxStmt]],
+    succs: tuple[tuple[int, ...], ...],
+) -> frozenset[tuple[str, str]]:
+    """Identify `(dst_reg, src_reg)` single-def offset pairs where `src_reg` can mutate without refreshing `dst_reg`."""
+    n = len(stmts)
+    if n == 0:
+        return frozenset()
+    stmt_idx_by_id = {id(st): i for i, st in enumerate(stmts)}
+    candidate_pairs: list[tuple[str, int, str, int, int | None]] = []
+    for dst_reg, defs in defs_all.items():
+        if len(defs) != 1:
+            continue
+        st = defs[0]
+        if st.predicate is not None:
+            continue
+        idx_dst = stmt_idx_by_id.get(id(st))
+        if idx_dst is None:
+            continue
+        op = st.opcode
+        src_reg: str | None = None
+        const_reg: str | None = None
+        if op.startswith(("mov.", "cvta.shared.", "cvta.to.shared.")) and len(st.operands) >= 2:
+            raw_s = st.operands[1].strip()
+            if _is_register_ident(raw_s):
+                src_reg = raw_s
+            else:
+                m_sym = _MBAR_BASE_OFFSET_RE.match(raw_s)
+                if m_sym is not None and _is_register_ident(m_sym.group(1)):
+                    src_reg = m_sym.group(1)
+        elif op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            if _const_int_value_of_operand(b, defs_all, set()) is not None and _is_register_ident(a):
+                src_reg = a
+                if _is_register_ident(b):
+                    const_reg = b
+            elif _const_int_value_of_operand(a, defs_all, set()) is not None and _is_register_ident(b):
+                src_reg = b
+                if _is_register_ident(a):
+                    const_reg = a
+        elif op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
+            a, b = st.operands[1].strip(), st.operands[2].strip()
+            if _const_int_value_of_operand(b, defs_all, set()) is not None and _is_register_ident(a):
+                src_reg = a
+                if _is_register_ident(b):
+                    const_reg = b
+        if src_reg is None or src_reg == dst_reg:
+            continue
+        src_defs = defs_all.get(src_reg, ())
+        if len(src_defs) != 1 or src_defs[0].predicate is not None:
+            continue
+        idx_src = stmt_idx_by_id.get(id(src_defs[0]))
+        idx_const: int | None = None
+        if const_reg is not None:
+            c_defs = defs_all.get(const_reg, ())
+            if len(c_defs) == 1:
+                idx_const = stmt_idx_by_id.get(id(c_defs[0]))
+        if idx_src is not None:
+            candidate_pairs.append((dst_reg, idx_dst, src_reg, idx_src, idx_const))
+
+    if not candidate_pairs:
+        return frozenset()
+
+    tracked_regs = {dst_reg for dst_reg, _, _, _, _ in candidate_pairs} | {
+        src_reg for _, _, src_reg, _, _ in candidate_pairs
+    }
+    uses_by_reg: dict[str, set[int]] = {r_name: set() for r_name in tracked_regs}
+    for u_idx, st_u in enumerate(stmts):
+        for opnd in st_u.operands:
+            if "%" not in opnd:
+                continue
+            for tok in _REG_TOKEN_RE.findall(opnd):
+                if tok in uses_by_reg:
+                    uses_by_reg[tok].add(u_idx)
+
+    # Close transitive uses backwards up to `_normalize_mbar_addr`'s 8-hop limit (`R4-1`):
+    for _ in range(min(8, len(candidate_pairs))):
+        changed = False
+        for dst_reg, idx_dst, src_reg, _, _ in candidate_pairs:
+            extra = (uses_by_reg[dst_reg] - {idx_dst}) - uses_by_reg[src_reg]
+            if extra:
+                uses_by_reg[src_reg].update(extra)
+                changed = True
+        if not changed:
+            break
+
+    stale: set[tuple[str, str]] = set()
+    for dst_reg, idx_dst, src_reg, idx_src, idx_const in candidate_pairs:
+        uses = uses_by_reg[dst_reg] - {idx_dst}
+        if not uses:
+            continue
+        # If `const_reg` can be uninitialized when `idx_dst` reads it, treat `(dst_reg, src_reg)` as stale:
+        if idx_const is not None and idx_const != 0:
+            vis_c: set[int] = {0}
+            q_c: deque[int] = deque([0])
+            uninit_const = False
+            while q_c:
+                cc = q_c.popleft()
+                if cc == idx_dst:
+                    uninit_const = True
+                    break
+                for nc in succs[cc]:
+                    if 0 <= nc < n and nc != idx_const and nc not in vis_c:
+                        vis_c.add(nc)
+                        q_c.append(nc)
+            if uninit_const:
+                stale.add((dst_reg, src_reg))
+                continue
+        vis: set[int] = set()
+        q: deque[int] = deque()
+        if idx_dst != 0:
+            vis.add(0)
+            q.append(0)
+        for sv in succs[idx_src]:
+            if 0 <= sv < n and sv != idx_dst and sv not in vis:
+                vis.add(sv)
+                q.append(sv)
+        if idx_const is not None:
+            for cv in succs[idx_const]:
+                if 0 <= cv < n and cv != idx_dst and cv not in vis:
+                    vis.add(cv)
+                    q.append(cv)
+        is_stale = False
+        while q:
+            cur = q.popleft()
+            if cur in uses:
+                is_stale = True
+                break
+            for nv in succs[cur]:
+                if 0 <= nv < n and nv != idx_dst and nv not in vis:
+                    vis.add(nv)
+                    q.append(nv)
+        if is_stale:
+            stale.add((dst_reg, src_reg))
+    return frozenset(stale)
+
+
 def _normalize_mbar_addr(
     opnd: str,
     defs_all: dict[str, list[_PtxStmt]],
+    stale_folds: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[str, int] | None:
-    """Canonicalize a shared `mbarrier` operand `[base + const]` across single-def constant `add`/`sub`/`mov`."""
+    """Canonicalize a shared `mbarrier` operand `[base + const]` across non-stale single-def `add`/`sub`/`mov`."""
     m_br = _BRACKET_EXPR_RE.search(opnd)
     if m_br is None:
         return None
@@ -1965,11 +2120,16 @@ def _normalize_mbar_addr(
         if op.startswith(("mov.", "cvta.shared.", "cvta.to.shared.")) and len(st.operands) >= 2:
             src = st.operands[1].strip()
             if _is_register_ident(src):
+                if not _can_fold_mbar_reg(base, src, defs_all, stale_folds):
+                    break
                 base = src
                 continue
             m_sym = _MBAR_BASE_OFFSET_RE.match(src)
             if m_sym is not None and not _INT_LIT_RE.match(m_sym.group(1)):
-                base = m_sym.group(1)
+                cand_base = m_sym.group(1)
+                if not _can_fold_mbar_reg(base, cand_base, defs_all, stale_folds):
+                    break
+                base = cand_base
                 if m_sym.group(2) is not None and m_sym.group(3) is not None:
                     lit = int(m_sym.group(3), 0)
                     offset += lit if m_sym.group(2) == "+" else -lit
@@ -1979,10 +2139,14 @@ def _normalize_mbar_addr(
             la = _const_int_value_of_operand(a, defs_all, set())
             lb = _const_int_value_of_operand(b, defs_all, set())
             if lb is not None and _is_register_ident(a):
+                if not _can_fold_mbar_reg(base, a, defs_all, stale_folds):
+                    break
                 base = a
                 offset += lb
                 continue
             if la is not None and _is_register_ident(b):
+                if not _can_fold_mbar_reg(base, b, defs_all, stale_folds):
+                    break
                 base = b
                 offset += la
                 continue
@@ -1991,6 +2155,8 @@ def _normalize_mbar_addr(
             a, b = st.operands[1].strip(), st.operands[2].strip()
             lb = _const_int_value_of_operand(b, defs_all, set())
             if lb is not None and _is_register_ident(a):
+                if not _can_fold_mbar_reg(base, a, defs_all, stale_folds):
+                    break
                 base = a
                 offset -= lb
                 continue
@@ -2020,16 +2186,24 @@ def _stmt_mutates_mbar_phase(
 ) -> bool:
     """Return True if `st` starts, resets, or invalidates an `mbarrier` phase on `target_norm`."""
     op = st.opcode
-    if op.startswith(("mbarrier.init", "mbarrier.inval", "mbarrier.arrive", "mbarrier.expect_tx")):
+    if op.startswith(
+        (
+            "mbarrier.init",
+            "mbarrier.inval",
+            "mbarrier.arrive",
+            "mbarrier.expect_tx",
+            "tcgen05.commit",
+        )
+    ):
         br = _extract_first_bracket_operand(st.operands)
-        return br is not None and _normalize_mbar_addr(br, defs_all) == target_norm
+        return target_norm in _possible_normalized_shared_addrs(br, defs_all)
     if (
         (op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in op)
         or op.startswith("cp.async.mbarrier.arrive")
         or op.startswith("clusterlaunchcontrol.try_cancel")
     ):
         br = _extract_last_bracket_operand(st.operands)
-        return br is not None and _normalize_mbar_addr(br, defs_all) == target_norm
+        return target_norm in _possible_normalized_shared_addrs(br, defs_all)
     return False
 
 
@@ -2051,7 +2225,9 @@ def _cfg_can_retry_mbar_wait(
     queue: deque[int] = deque([start_false_idx])
     while queue:
         u = queue.popleft()
-        if _stmt_mutates_mbar_phase(stmts[u], target_norm, defs_all):
+        if _stmt_mutates_mbar_phase(stmts[u], target_norm, defs_all) or (
+            _is_register_ident(target_norm[0]) and target_norm[0] in _stmt_defined_regs(stmts[u])
+        ):
             continue
         for v in succs[u]:
             if v == wait_idx:
@@ -2068,6 +2244,7 @@ def _compute_confirmed_mbar_wait_edges(
     defs_all: dict[str, list[_PtxStmt]],
     branch_leader_guards: dict[int, _PredOrigin],
     succs: tuple[tuple[int, ...], ...] | None = None,
+    stale_folds: frozenset[tuple[str, str]] | None = None,
 ) -> tuple[
     dict[tuple[int, int], set[tuple[str, int]]],
     dict[tuple[int, int], set[tuple[str, int]]],
@@ -2093,6 +2270,11 @@ def _compute_confirmed_mbar_wait_edges(
     if n == 0:
         return all_lane_edges, any_lane_edges
     cfg_succs = succs if succs is not None else _build_kernel_cfg(kernel, defs_all)
+    eff_stale = (
+        stale_folds
+        if stale_folds is not None
+        else _compute_stale_single_def_folds(stmts, defs_all, cfg_succs)
+    )
 
     label_positions = set(kernel.labels.values()) | set(kernel.scoped_labels.values())
     for w_idx, w in enumerate(stmts):
@@ -2105,7 +2287,7 @@ def _compute_confirmed_mbar_wait_edges(
         if not _is_register_ident(p_wait):
             continue
         br_op = _extract_first_bracket_operand(w.operands)
-        norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+        norm = _normalize_mbar_addr(br_op, defs_all, eff_stale) if br_op is not None else None
         if norm is None:
             continue
         is_all_lane = (
@@ -2196,6 +2378,7 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
     branch_leader_guards: dict[int, _PredOrigin],
     all_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
     any_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]] | None = None,
+    stale_folds: frozenset[tuple[str, str]] | None = None,
 ) -> list[PtxSafetyFinding]:
     """Audit `[Evolith-PTX-11]` cyclic TMA ring `FULL` re-acquire (`E-reacquire`) & piecewise `expect_tx` (`D-TXP`)."""
     stmts = kernel.stmts
@@ -2204,12 +2387,19 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
         return []
     findings: list[PtxSafetyFinding] = []
     reported_keys: set[tuple[str, int]] = set()
+    eff_stale = (
+        stale_folds
+        if stale_folds is not None
+        else _compute_stale_single_def_folds(stmts, defs_all, succs)
+    )
 
     if all_lane_wait_edges is None or any_lane_wait_edges is None:
         all_lane_wait_edges, any_lane_wait_edges = _compute_confirmed_mbar_wait_edges(
             kernel,
             defs_all=defs_all,
             branch_leader_guards=branch_leader_guards,
+            succs=succs,
+            stale_folds=eff_stale,
         )
 
     # Precompute normalized mbarrier addresses for init/expect_tx/complete_tx sites
@@ -2224,7 +2414,7 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
         op = st.opcode
         if op.startswith("mbarrier.init"):
             br_op = _extract_first_bracket_operand(st.operands)
-            norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+            norm = _normalize_mbar_addr(br_op, defs_all, eff_stale) if br_op is not None else None
             if norm is not None and st.predicate is None:
                 init_addrs[i] = norm
                 if (
@@ -2234,46 +2424,53 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
                     all_lane_init_addrs[i] = norm
         if op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in op:
             mbar_op = _extract_last_bracket_operand(st.operands)
-            norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
+            norm = _normalize_mbar_addr(mbar_op, defs_all, eff_stale) if mbar_op is not None else None
             if norm is not None:
                 complete_tx_copies.append((i, norm))
                 reacquire_async_arrives.append((i, norm))
         elif op.startswith("cp.async.mbarrier.arrive"):
             mbar_op = _extract_first_bracket_operand(st.operands)
-            norm = _normalize_mbar_addr(mbar_op, defs_all) if mbar_op is not None else None
+            norm = _normalize_mbar_addr(mbar_op, defs_all, eff_stale) if mbar_op is not None else None
             if norm is not None:
                 reacquire_async_arrives.append((i, norm))
         if op.startswith(("mbarrier.expect_tx", "mbarrier.arrive.expect_tx")):
             br_op = _extract_first_bracket_operand(st.operands)
-            norm = _normalize_mbar_addr(br_op, defs_all) if br_op is not None else None
+            norm = _normalize_mbar_addr(br_op, defs_all, eff_stale) if br_op is not None else None
             if norm is not None:
                 expect_tx_sites[i] = norm
 
     # 11a. `E-reacquire`: a cyclic `cp.async.bulk...mbarrier::complete_tx` (or `cp.async.mbarrier.arrive`)
-    # reaching itself across loop iterations without traversing a confirmed-True all-lane acquiring wait edge:
+    # reaching itself across loop iterations without an active, un-clobbered confirmed-True all-lane wait
+    # (`awaited` becomes True on an `all_lane_wait_edges` transition for `full_addr`, and resets to False
+    # whenever `full_addr[0]` is redefined before the next refill):
     for c_idx, full_addr in reacquire_async_arrives:
         c_stmt = stmts[c_idx]
-        seen: set[int] = set()
-        q: deque[int] = deque()
+        seen: set[tuple[int, bool]] = set()
+        q: deque[tuple[int, bool]] = deque()
         for nxt in succs[c_idx]:
-            if full_addr in all_lane_wait_edges.get((c_idx, nxt), ()):
-                continue
-            seen.add(nxt)
-            q.append(nxt)
+            init_awaited = full_addr in all_lane_wait_edges.get((c_idx, nxt), ())
+            seen.add((nxt, init_awaited))
+            q.append((nxt, init_awaited))
         reaches_self_unreacquired = False
         while q:
-            cur = q.popleft()
+            cur, awaited = q.popleft()
             if cur == c_idx:
-                reaches_self_unreacquired = True
-                break
-            if all_lane_init_addrs.get(cur) == full_addr:
+                if not awaited:
+                    reaches_self_unreacquired = True
+                    break
                 continue
+            after_awaited = awaited
+            if all_lane_init_addrs.get(cur) == full_addr:
+                after_awaited = True
+            elif _is_register_ident(full_addr[0]) and full_addr[0] in _stmt_defined_regs(stmts[cur]):
+                after_awaited = False
             for nxt in succs[cur]:
-                if full_addr in all_lane_wait_edges.get((cur, nxt), ()):
-                    continue
-                if nxt not in seen:
-                    seen.add(nxt)
-                    q.append(nxt)
+                edge_awaited = after_awaited or (
+                    full_addr in all_lane_wait_edges.get((cur, nxt), ())
+                )
+                if (nxt, edge_awaited) not in seen:
+                    seen.add((nxt, edge_awaited))
+                    q.append((nxt, edge_awaited))
         if reaches_self_unreacquired:
             key = ("reacquire", c_stmt.lineno)
             if key not in reported_keys:
@@ -2302,12 +2499,115 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
                 )
 
     # 11b. `D-TXP` / `T1318`: splitting a single mbarrier phase across multiple `expect_tx` + `cp.async.bulk`
-    # waves (`cp.async.bulk [M]` -> `mbarrier.[arrive.]expect_tx [M]` -> `cp.async.bulk [M]` without a confirmed wait on `[M]`):
+    # waves (`cp.async.bulk [M]` -> `mbarrier.[arrive.]expect_tx [M]` -> `cp.async.bulk [M]` without a confirmed wait on `[M]`).
+    # Flow-sensitive `in_env` resolves multi-def register aliases (`mov %r4, full_mbar`) to their concrete target
+    # so dummy `mov`s cannot hide `D-TXP` (`R3-2b`) and switching `%r4` to a distinct barrier does not false-positive:
     if complete_tx_copies and expect_tx_sites:
+        in_env: list[dict[str, tuple[str, int]] | None] = [None] * n
+        in_env[0] = {}
+
+        def _resolve_in_env(
+            norm_addr: tuple[str, int],
+            env_map: dict[str, tuple[str, int]],
+        ) -> tuple[str, int]:
+            bound = env_map.get(norm_addr[0])
+            if bound is not None:
+                return (bound[0], bound[1] + norm_addr[1])
+            return norm_addr
+
+        def _lookup_reg_root(
+            reg_tok: str,
+            env_map: dict[str, tuple[str, int]],
+        ) -> tuple[str, int]:
+            if reg_tok in env_map:
+                return env_map[reg_tok]
+            cand = _normalize_mbar_addr(f"[{reg_tok}]", defs_all, eff_stale)
+            return cand if cand is not None else (reg_tok, 0)
+
+        def _step_reg_env(
+            st_cur: _PtxStmt,
+            env_in: dict[str, tuple[str, int]],
+        ) -> dict[str, tuple[str, int]]:
+            defs_cur = _stmt_defined_regs(st_cur)
+            if not defs_cur:
+                return env_in
+            out_e = {
+                k: v
+                for k, v in env_in.items()
+                if k not in defs_cur and v[0] not in defs_cur
+            }
+            if st_cur.predicate is not None or len(defs_cur) != 1:
+                return out_e
+            dst = defs_cur[0]
+            op_c = st_cur.opcode
+            if op_c.startswith(("mov.", "cvta.shared.", "cvta.to.shared.")) and len(st_cur.operands) >= 2:
+                src_tok = st_cur.operands[1].strip()
+                if _is_register_ident(src_tok):
+                    if src_tok != dst:
+                        out_e[dst] = _lookup_reg_root(src_tok, env_in)
+                else:
+                    m_s = _MBAR_BASE_OFFSET_RE.match(src_tok)
+                    if m_s is not None and not _INT_LIT_RE.match(m_s.group(1)):
+                        off_s = (
+                            (int(m_s.group(3), 0) if m_s.group(2) == "+" else -int(m_s.group(3), 0))
+                            if (m_s.group(2) is not None and m_s.group(3) is not None)
+                            else 0
+                        )
+                        sym_b = m_s.group(1)
+                        if _is_register_ident(sym_b):
+                            if sym_b != dst:
+                                b_r, o_r = _lookup_reg_root(sym_b, env_in)
+                                out_e[dst] = (b_r, o_r + off_s)
+                        else:
+                            out_e[dst] = (sym_b, off_s)
+            elif op_c.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st_cur.operands) >= 3:
+                a_t, b_t = st_cur.operands[1].strip(), st_cur.operands[2].strip()
+                la_v = _const_int_value_of_operand(a_t, defs_all, set())
+                lb_v = _const_int_value_of_operand(b_t, defs_all, set())
+                if lb_v is not None and _is_register_ident(a_t) and a_t != dst:
+                    b_r, o_r = _lookup_reg_root(a_t, env_in)
+                    out_e[dst] = (b_r, o_r + lb_v)
+                elif la_v is not None and _is_register_ident(b_t) and b_t != dst:
+                    b_r, o_r = _lookup_reg_root(b_t, env_in)
+                    out_e[dst] = (b_r, o_r + la_v)
+            elif op_c.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st_cur.operands) >= 3:
+                a_t, b_t = st_cur.operands[1].strip(), st_cur.operands[2].strip()
+                lb_v = _const_int_value_of_operand(b_t, defs_all, set())
+                if lb_v is not None and _is_register_ident(a_t) and a_t != dst:
+                    b_r, o_r = _lookup_reg_root(a_t, env_in)
+                    out_e[dst] = (b_r, o_r - lb_v)
+            return out_e
+
+        # First converge `in_env` to a clean fixpoint so loop/merge widening settles before `in_tx` propagation:
+        wl_env: deque[int] = deque([0])
+        in_q_env: set[int] = {0}
+        while wl_env:
+            ie = wl_env.popleft()
+            in_q_env.discard(ie)
+            cur_e = in_env[ie]
+            if cur_e is None:
+                continue
+            nxt_e = _step_reg_env(stmts[ie], cur_e)
+            for nxt in succs[ie]:
+                if not (0 <= nxt < n):
+                    continue
+                if in_env[nxt] is None:
+                    in_env[nxt] = dict(nxt_e)
+                    if nxt not in in_q_env:
+                        wl_env.append(nxt)
+                        in_q_env.add(nxt)
+                else:
+                    merged_e = {k: v for k, v in in_env[nxt].items() if nxt_e.get(k) == v}
+                    if len(merged_e) < len(in_env[nxt]):
+                        in_env[nxt] = merged_e
+                        if nxt not in in_q_env:
+                            wl_env.append(nxt)
+                            in_q_env.add(nxt)
+
         in_tx: list[
             tuple[
-                set[tuple[tuple[str, int], int]],
-                set[tuple[tuple[str, int], int, int]],
+                set[tuple[tuple[str, int], int, bool]],
+                set[tuple[tuple[str, int], int, int, bool]],
             ]
             | None
         ] = [None] * n
@@ -2321,28 +2621,67 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
             cur_pair = in_tx[i]
             if cur_pair is None:
                 continue
+            cur_env = in_env[i] or {}
             out_cp = set(cur_pair[0])
             out_sp = set(cur_pair[1])
             if i in init_addrs:
-                w_addr = init_addrs[i]
-                out_cp = {item for item in out_cp if item[0] != w_addr}
-                out_sp = {item for item in out_sp if item[0] != w_addr}
+                w_addr = _resolve_in_env(init_addrs[i], cur_env)
+                out_cp = {item for item in out_cp if not (not item[2] and item[0] == w_addr)}
+                out_sp = {item for item in out_sp if not (not item[3] and item[0] == w_addr)}
             if i in expect_tx_sites:
-                e_addr = expect_tx_sites[i]
-                for addr, first_cp_i in sorted(out_cp):
-                    if addr == e_addr:
-                        out_sp.add((e_addr, i, first_cp_i))
+                e_addr = _resolve_in_env(expect_tx_sites[i], cur_env)
+                for addr, first_cp_i, clob_cp in sorted(out_cp):
+                    if not clob_cp and addr == e_addr:
+                        out_sp.add((e_addr, i, first_cp_i, False))
             if i in copy_map:
-                out_cp.add((copy_map[i], i))
+                c_addr = _resolve_in_env(copy_map[i], cur_env)
+                out_cp.add((c_addr, i, False))
+            next_env = _step_reg_env(stmts[i], cur_env)
+            defined_i = set(_stmt_defined_regs(stmts[i]))
+            if defined_i:
+                out_cp = {
+                    (
+                        addr,
+                        cp_i,
+                        clob
+                        or (
+                            _is_register_ident(addr[0])
+                            and addr[0] in defined_i
+                            and len(defs_all.get(addr[0], ())) > 1
+                        ),
+                    )
+                    for addr, cp_i, clob in out_cp
+                }
+                out_sp = {
+                    (
+                        addr,
+                        exp_i,
+                        cp_i,
+                        clob
+                        or (
+                            _is_register_ident(addr[0])
+                            and addr[0] in defined_i
+                            and len(defs_all.get(addr[0], ())) > 1
+                        ),
+                    )
+                    for addr, exp_i, cp_i, clob in out_sp
+                }
             for nxt in succs[i]:
-                waited_addrs = any_lane_wait_edges.get((i, nxt), ())
+                if not (0 <= nxt < n):
+                    continue
+                raw_waited = any_lane_wait_edges.get((i, nxt), ())
+                waited_addrs = (
+                    {_resolve_in_env(w_a, next_env) for w_a in raw_waited}
+                    if raw_waited
+                    else set()
+                )
                 edge_cp = (
-                    {item for item in out_cp if item[0] not in waited_addrs}
+                    {item for item in out_cp if not (not item[2] and item[0] in waited_addrs)}
                     if waited_addrs
                     else out_cp
                 )
                 edge_sp = (
-                    {item for item in out_sp if item[0] not in waited_addrs}
+                    {item for item in out_sp if not (not item[3] and item[0] in waited_addrs)}
                     if waited_addrs
                     else out_sp
                 )
@@ -2359,14 +2698,15 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
                         wl.append(nxt)
                         in_q.add(nxt)
 
-        for cp2_idx, cp2_addr in complete_tx_copies:
+        for cp2_idx, cp2_raw_addr in complete_tx_copies:
             cur_pair = in_tx[cp2_idx]
             if cur_pair is None:
                 continue
+            cp2_addr = _resolve_in_env(cp2_raw_addr, in_env[cp2_idx] or {})
             matching_splits = sorted(
                 (exp_i, cp1_i)
-                for addr, exp_i, cp1_i in cur_pair[1]
-                if addr == cp2_addr
+                for addr, exp_i, cp1_i, clob_sp in cur_pair[1]
+                if not clob_sp and addr == cp2_addr
             )
             if matching_splits:
                 exp_idx, cp1_idx = matching_splits[0]
@@ -2436,17 +2776,21 @@ def _shared_ranges_overlap(
     return max(a[1], b[1]) < min(a[1] + a_bytes, b[1] + b_bytes)
 
 
-def _possible_normalized_shared_addrs(
+def _expand_shared_addrs_with_intermediates(
     opnd: str | None,
     defs_all: dict[str, list[_PtxStmt]],
-) -> set[tuple[str, int]]:
-    """Resolve all candidate `(base, byte_offset)` shared slots reachable through multi-def / `selp` chains."""
+    stale_folds: frozenset[tuple[str, str]] = frozenset(),
+    *,
+    stop_on_stale_folds: bool = False,
+) -> tuple[set[tuple[str, int]], set[str]]:
+    """Resolve candidate `(base, byte_offset)` shared slots and record intermediate expanded register bases."""
     if opnd is None:
-        return set()
-    direct = _normalize_mbar_addr(opnd, defs_all)
+        return set(), set()
+    direct = _normalize_mbar_addr(opnd, defs_all, stale_folds)
     if direct is None:
-        return set()
+        return set(), set()
     results: set[tuple[str, int]] = {direct}
+    expanded_bases: set[str] = set()
     visited: set[tuple[str, int]] = set()
     work: deque[tuple[str, int]] = deque([direct])
     while work and len(results) < 16:
@@ -2459,18 +2803,27 @@ def _possible_normalized_shared_addrs(
         for st in defs_all.get(base, ()):
             op = st.opcode
             if op.startswith(("mov.", "cvta.shared.", "cvta.to.shared.")) and len(st.operands) >= 2:
-                cand = _normalize_mbar_addr(f"[{st.operands[1].strip()}]", defs_all)
+                src_raw = st.operands[1].strip()
+                if stop_on_stale_folds and _is_register_ident(src_raw) and (base, src_raw) in stale_folds:
+                    continue
+                cand = _normalize_mbar_addr(f"[{src_raw}]", defs_all, stale_folds)
                 if cand is not None:
                     shifted = (cand[0], cand[1] + off)
+                    if shifted != (base, off):
+                        expanded_bases.add(base)
                     results.add(shifted)
                     work.append(shifted)
             elif op.startswith(("selp.", "slct.", "min.", "max.")) and len(st.operands) >= 3:
                 for arm in (st.operands[1].strip(), st.operands[2].strip()):
                     if _INT_LIT_RE.match(arm):
                         continue
-                    cand = _normalize_mbar_addr(f"[{arm}]", defs_all)
+                    if stop_on_stale_folds and _is_register_ident(arm) and (base, arm) in stale_folds:
+                        continue
+                    cand = _normalize_mbar_addr(f"[{arm}]", defs_all, stale_folds)
                     if cand is not None:
                         shifted = (cand[0], cand[1] + off)
+                        if shifted != (base, off):
+                            expanded_bases.add(base)
                         results.add(shifted)
                         work.append(shifted)
             elif op.startswith(("add.s32", "add.u32", "add.s64", "add.u64")) and len(st.operands) >= 3:
@@ -2478,23 +2831,66 @@ def _possible_normalized_shared_addrs(
                 la = _const_int_value_of_operand(a, defs_all, set())
                 lb = _const_int_value_of_operand(b, defs_all, set())
                 if lb is not None and _is_register_ident(a):
-                    cand = _normalize_mbar_addr(f"[{a}]", defs_all)
+                    if stop_on_stale_folds and (base, a) in stale_folds:
+                        continue
+                    cand = _normalize_mbar_addr(f"[{a}]", defs_all, stale_folds)
                     if cand is not None:
                         shifted = (cand[0], cand[1] + off + lb)
+                        if shifted != (base, off):
+                            expanded_bases.add(base)
                         results.add(shifted)
                         work.append(shifted)
                 elif la is not None and _is_register_ident(b):
-                    cand = _normalize_mbar_addr(f"[{b}]", defs_all)
+                    if stop_on_stale_folds and (base, b) in stale_folds:
+                        continue
+                    cand = _normalize_mbar_addr(f"[{b}]", defs_all, stale_folds)
                     if cand is not None:
                         shifted = (cand[0], cand[1] + off + la)
+                        if shifted != (base, off):
+                            expanded_bases.add(base)
                         results.add(shifted)
                         work.append(shifted)
+            elif op.startswith(("sub.s32", "sub.u32", "sub.s64", "sub.u64")) and len(st.operands) >= 3:
+                a, b = st.operands[1].strip(), st.operands[2].strip()
+                lb = _const_int_value_of_operand(b, defs_all, set())
+                if lb is not None and _is_register_ident(a):
+                    if stop_on_stale_folds and (base, a) in stale_folds:
+                        continue
+                    cand = _normalize_mbar_addr(f"[{a}]", defs_all, stale_folds)
+                    if cand is not None:
+                        shifted = (cand[0], cand[1] + off - lb)
+                        if shifted != (base, off):
+                            expanded_bases.add(base)
+                        results.add(shifted)
+                        work.append(shifted)
+    return results, expanded_bases
+
+
+def _possible_normalized_shared_addrs(
+    opnd: str | None,
+    defs_all: dict[str, list[_PtxStmt]],
+    stale_folds: frozenset[tuple[str, str]] = frozenset(),
+) -> set[tuple[str, int]]:
+    """Resolve all candidate `(base, byte_offset)` shared slots reachable through multi-def / `selp` chains."""
+    results, _ = _expand_shared_addrs_with_intermediates(opnd, defs_all, stale_folds)
     return results
 
 
-def _is_unpredicated_cta_barrier(st: _PtxStmt) -> bool:
-    return st.predicate is None and st.opcode.startswith(
-        ("bar.sync", "barrier.sync", "barrier.cta")
+def _is_unpredicated_cta_barrier(st: _PtxStmt, *, req_threads: int | None = None) -> bool:
+    if st.predicate is not None:
+        return False
+    if not (
+        st.opcode.startswith(("bar.sync", "barrier.sync", "barrier.cta.sync"))
+        or st.opcode == "barrier.cta"
+    ):
+        return False
+    if len(st.operands) <= 1:
+        return True
+    cnt_tok = st.operands[1].strip()
+    return (
+        req_threads is not None
+        and bool(_INT_LIT_RE.match(cnt_tok))
+        and int(cnt_tok, 0) == req_threads
     )
 
 
@@ -2504,6 +2900,8 @@ def _audit_clc_and_mbarrier_inval_hazards(
     defs_all: dict[str, list[_PtxStmt]],
     succs: tuple[tuple[int, ...], ...],
     any_lane_wait_edges: dict[tuple[int, int], set[tuple[str, int]]],
+    branch_leader_guards: dict[int, _PredOrigin] | None = None,
+    stale_folds: frozenset[tuple[str, str]] | None = None,
 ) -> list[PtxSafetyFinding]:
     """Audit `[Evolith-PTX-06]` CLC `E4-clcpred` provenance & `[Evolith-PTX-15]` CLC async / `mbarrier.inval` hazards.
 
@@ -2530,38 +2928,115 @@ def _audit_clc_and_mbarrier_inval_hazards(
 
     findings: list[PtxSafetyFinding] = []
     reported_keys: set[tuple[str, int]] = set()
+    eff_branch_leaders = branch_leader_guards or {}
+    eff_stale = (
+        stale_folds
+        if stale_folds is not None
+        else _compute_stale_single_def_folds(stmts, defs_all, succs)
+    )
+    all_clc_resp_norms: set[tuple[str, int]] = set()
 
     # --- Part A: Unawaited `clusterlaunchcontrol.try_cancel` response read, overwrite, or multicast exit ---
     for tc_idx, tc_stmt in enumerate(stmts):
         if not tc_stmt.opcode.startswith("clusterlaunchcontrol.try_cancel"):
             continue
         brackets = _extract_all_bracket_operands(tc_stmt.operands)
-        resp_norm = _normalize_mbar_addr(brackets[0], defs_all) if len(brackets) >= 1 else None
-        mbar_norm = _normalize_mbar_addr(brackets[-1], defs_all) if len(brackets) >= 2 else None
+        resp_norms = (
+            _possible_normalized_shared_addrs(brackets[0], defs_all, eff_stale)
+            if len(brackets) >= 1
+            else set()
+        )
+        all_clc_resp_norms.update(resp_norms)
+        mbar_norms, expanded_mbar_bases = (
+            _expand_shared_addrs_with_intermediates(
+                brackets[-1], defs_all, eff_stale, stop_on_stale_folds=True
+            )
+            if len(brackets) >= 2
+            else (set(), set())
+        )
+        mbar_direct = (
+            _normalize_mbar_addr(brackets[-1], defs_all, eff_stale)
+            if len(brackets) >= 2
+            else None
+        )
+        concrete_wait_targets: set[tuple[str, int]] = set()
+        for wt in mbar_norms:
+            wt_base = wt[0]
+            if _is_register_ident(wt_base):
+                wt_defs = defs_all.get(wt_base, ())
+                is_intermediate_mux = (
+                    wt_base in expanded_mbar_bases
+                    or len(wt_defs) > 1
+                    or (
+                        len(wt_defs) == 1
+                        and wt_defs[0].opcode.startswith(("selp.", "slct.", "min.", "max."))
+                    )
+                )
+                if is_intermediate_mux:
+                    continue
+            concrete_wait_targets.add(wt)
+        if not concrete_wait_targets and mbar_direct is not None:
+            concrete_wait_targets.add(mbar_direct)
+        all_tracked_bases = {wt[0] for wt in concrete_wait_targets if _is_register_ident(wt[0])}
+        if mbar_direct is not None and _is_register_ident(mbar_direct[0]):
+            all_tracked_bases.add(mbar_direct[0])
+        init_pending_targets = frozenset(concrete_wait_targets)
         is_multicast = ".multicast::cluster::all" in tc_stmt.opcode
 
-        visited_tc: set[int] = set()
-        queue_tc: deque[int] = deque()
+        # BFS state: `(stmt_idx, pending_concrete_targets, clobbered_mbar_bases)` so:
+        # 1. Overwriting `%r_mbar` before waiting invalidates subsequent wait edges on `("%r_mbar", off)`.
+        # 2. When `[%r_mbar]` comes from `selp` / multi-def registers, EVERY concrete target must be awaited
+        #    (unless the exact unclobbered `mbar_direct` register itself is awaited).
+        visited_tc: set[tuple[int, frozenset[tuple[str, int]], frozenset[str]]] = set()
+        queue_tc: deque[tuple[int, frozenset[tuple[str, int]], frozenset[str]]] = deque()
         unawaited_exit = False
+
+        def _advance_clc_wait_edge(
+            edge: tuple[int, int],
+            pending_t: frozenset[tuple[str, int]],
+            clobbered: frozenset[str],
+        ) -> frozenset[tuple[str, int]] | None:
+            """Return remaining unawaited concrete targets (`None` when the edge fully satisfies the wait)."""
+            waited = any_lane_wait_edges.get(edge, ())
+            if not waited:
+                return pending_t
+            if (
+                mbar_direct is not None
+                and mbar_direct in waited
+                and mbar_direct[0] not in clobbered
+            ):
+                return None
+            if not init_pending_targets:
+                return pending_t
+            rem = frozenset(
+                wt for wt in pending_t if not (wt in waited and wt[0] not in clobbered)
+            )
+            return None if not rem else rem
+
         for first_v in succs[tc_idx]:
-            if mbar_norm is not None and mbar_norm in any_lane_wait_edges.get((tc_idx, first_v), ()):
+            rem_first = _advance_clc_wait_edge((tc_idx, first_v), init_pending_targets, frozenset())
+            if rem_first is None:
                 continue
             if first_v >= n:
                 unawaited_exit = True
                 continue
-            if first_v not in visited_tc:
-                visited_tc.add(first_v)
-                queue_tc.append(first_v)
+            init_key = (first_v, rem_first, frozenset())
+            if init_key not in visited_tc:
+                visited_tc.add(init_key)
+                queue_tc.append(init_key)
 
         if not succs[tc_idx] and not tc_stmt.opcode.startswith("trap"):
             unawaited_exit = True
 
+        rep_resp = sorted(resp_norms)[0] if resp_norms else ("<resp>", 0)
+        rep_mbar = mbar_direct if mbar_direct is not None else ("<mbar>", 0)
+
         while queue_tc:
-            u = queue_tc.popleft()
+            u, pending_t, clobbered = queue_tc.popleft()
             st_u = stmts[u]
             op_u = st_u.opcode
 
-            if resp_norm is not None and (
+            if resp_norms and (
                 (
                     op_u.startswith("ld.")
                     and not op_u.startswith(("ld.param", "ld.global", "ld.local", "ld.const"))
@@ -2580,7 +3055,11 @@ def _audit_clc_and_mbarrier_inval_hazards(
                     else _shared_access_width_bytes(op_u)
                 )
                 src_norms = _possible_normalized_shared_addrs(src_br, defs_all)
-                if any(_shared_ranges_overlap(resp_norm, 16, sn, src_width) for sn in src_norms):
+                if any(
+                    _shared_ranges_overlap(rn, 16, sn, src_width)
+                    for rn in resp_norms
+                    for sn in src_norms
+                ):
                     key = ("clc_unawaited_read", st_u.lineno)
                     if key not in reported_keys:
                         reported_keys.add(key)
@@ -2592,14 +3071,14 @@ def _audit_clc_and_mbarrier_inval_hazards(
                                 lineno=st_u.lineno,
                                 instruction=st_u.raw,
                                 witness=(
-                                    f"`{tc_stmt.opcode}` (line {tc_stmt.lineno}) writes `{resp_norm[0]}+{resp_norm[1]}` "
+                                    f"`{tc_stmt.opcode}` (line {tc_stmt.lineno}) writes `{rep_resp[0]}+{rep_resp[1]}` "
                                     f"asynchronously, reaching `{st_u.raw}` (line {st_u.lineno}) without confirmed "
-                                    f"retry-loop wait on `{mbar_norm}`"
+                                    f"retry-loop wait on `{rep_mbar}`"
                                 ),
                                 message=(
                                     f"[Evolith-PTX-15] `{kernel.name}`:{st_u.lineno}: `{st_u.raw}` reads CLC response "
-                                    f"slot `{resp_norm[0]}+{resp_norm[1]}` before a retry-loop-confirmed acquiring "
-                                    f"`mbarrier.{{try_wait,test_wait}}` on `{mbar_norm}` (issued at line {tc_stmt.lineno}) "
+                                    f"slot `{rep_resp[0]}+{rep_resp[1]}` before a retry-loop-confirmed acquiring "
+                                    f"`mbarrier.{{try_wait,test_wait}}` on `{rep_mbar}` (issued at line {tc_stmt.lineno}) "
                                     "| `clusterlaunchcontrol.try_cancel` writes its 16-byte response asynchronously via `complete_tx`; reading before acquiring barrier completion races (PTX S:30336-30357) "
                                     "| Fix: poll `mbarrier.try_wait.parity.acquire.cta.shared::cta.b64` in a retry loop on the CLC barrier before loading `[resp]`."
                                 ),
@@ -2608,12 +3087,16 @@ def _audit_clc_and_mbarrier_inval_hazards(
 
             if (
                 u != tc_idx
-                and resp_norm is not None
+                and resp_norms
                 and op_u.startswith("clusterlaunchcontrol.try_cancel")
             ):
                 u_brs = _extract_all_bracket_operands(st_u.operands)
                 u_resps = _possible_normalized_shared_addrs(u_brs[0] if u_brs else None, defs_all)
-                if any(_shared_ranges_overlap(resp_norm, 16, ur, 16) for ur in u_resps):
+                if any(
+                    _shared_ranges_overlap(rn, 16, ur, 16)
+                    for rn in resp_norms
+                    for ur in u_resps
+                ):
                     key = ("clc_unawaited_overwrite", st_u.lineno)
                     if key not in reported_keys:
                         reported_keys.add(key)
@@ -2626,11 +3109,11 @@ def _audit_clc_and_mbarrier_inval_hazards(
                                 instruction=st_u.raw,
                                 witness=(
                                     f"`{st_u.raw}` (line {st_u.lineno}) overwrites in-flight CLC response buffer "
-                                    f"`{resp_norm[0]}+{resp_norm[1]}` from line {tc_stmt.lineno} before barrier wait"
+                                    f"`{rep_resp[0]}+{rep_resp[1]}` from line {tc_stmt.lineno} before barrier wait"
                                 ),
                                 message=(
                                     f"[Evolith-PTX-15] `{kernel.name}`:{st_u.lineno}: `{st_u.opcode}` re-uses CLC "
-                                    f"response buffer `{resp_norm[0]}+{resp_norm[1]}` while prior `try_cancel` (line {tc_stmt.lineno}) is still unawaited "
+                                    f"response buffer `{rep_resp[0]}+{rep_resp[1]}` while prior `try_cancel` (line {tc_stmt.lineno}) is still unawaited "
                                     "| concurrent async `try_cancel` writes to the same 16-byte shared response slot corrupt the response handle (PTX S:30336-30357) "
                                     "| Fix: complete the retry-loop acquiring `mbarrier.try_wait` (or pipeline distinct `[resp_stage]` slots) before issuing another `try_cancel`."
                                 ),
@@ -2644,15 +3127,21 @@ def _audit_clc_and_mbarrier_inval_hazards(
                 unawaited_exit = True
                 continue
 
+            defined_u = set(_stmt_defined_regs(st_u))
+            newly_clobbered = {b for b in all_tracked_bases if b in defined_u}
+            next_clobbered = clobbered | frozenset(newly_clobbered)
+
             for v in succs[u]:
-                if mbar_norm is not None and mbar_norm in any_lane_wait_edges.get((u, v), ()):
+                rem_next = _advance_clc_wait_edge((u, v), pending_t, next_clobbered)
+                if rem_next is None:
                     continue
                 if v >= n:
                     unawaited_exit = True
                     continue
-                if v not in visited_tc:
-                    visited_tc.add(v)
-                    queue_tc.append(v)
+                nxt_state = (v, rem_next, next_clobbered)
+                if nxt_state not in visited_tc:
+                    visited_tc.add(nxt_state)
+                    queue_tc.append(nxt_state)
 
         if is_multicast and unawaited_exit:
             key = ("clc_multicast_exit", tc_stmt.lineno)
@@ -2667,7 +3156,7 @@ def _audit_clc_and_mbarrier_inval_hazards(
                         instruction=tc_stmt.raw,
                         witness=(
                             f"multicast `{tc_stmt.raw}` (line {tc_stmt.lineno}) can reach CTA exit without "
-                            f"confirmed acquiring wait on `{mbar_norm}`"
+                            f"confirmed acquiring wait on `{rep_mbar}`"
                         ),
                         message=(
                             f"[Evolith-PTX-15] `{kernel.name}`:{tc_stmt.lineno}: `.multicast::cluster::all` "
@@ -2683,32 +3172,49 @@ def _audit_clc_and_mbarrier_inval_hazards(
         s.opcode.startswith("clusterlaunchcontrol.") for s in stmts
     )
     if has_clc_queries:
+        # State tuple:
+        #   0 `h_prov`: `(handle_reg, cid, deps_tuple, load_q_tuple)`
+        #   1 `pos_p`: `(pred_reg, cid, cleared_q_tuple, deps_tuple)`
+        #   2 `neg_p`: `(pred_reg, cid, cleared_q_tuple, deps_tuple)`
+        #   3 `conf_h`: `(cid, deps_tuple)`
+        #   4 `pend_q`: `q_idx` (MAY-set: union on join; 0..3 MUST-sets: intersection on join)
+        #   5 `reg_loads`: `(word_reg, load_q_idx)` (MAY-set tracking thread `ld.shared` reads of `[resp]`, Finding #10a)
         _ClcInState = tuple[
-            frozenset[tuple[str, str, tuple[str, ...]]],
-            frozenset[tuple[str, str, int]],
-            frozenset[tuple[str, str, int]],
-            frozenset[str],
+            frozenset[tuple[str, str, tuple[str, ...], tuple[int, ...]]],
+            frozenset[tuple[str, str, tuple[int, ...], tuple[str, ...]]],
+            frozenset[tuple[str, str, tuple[int, ...], tuple[str, ...]]],
+            frozenset[tuple[str, tuple[str, ...]]],
             frozenset[int],
+            frozenset[tuple[str, int]],
         ]
         in_states: dict[int, _ClcInState] = {
-            0: (frozenset(), frozenset(), frozenset(), frozenset(), frozenset())
+            0: (
+                frozenset(),
+                frozenset(),
+                frozenset(),
+                frozenset(),
+                frozenset(),
+                frozenset(),
+            )
         }
         worklist: deque[int] = deque([0])
 
-        def _lookup_handle_id(
+        def _lookup_handle_meta(
             h_reg: str,
-            h_prov: frozenset[tuple[str, str, tuple[str, ...]]],
-        ) -> str:
-            for reg, cid, _deps in h_prov:
+            h_prov: frozenset[tuple[str, str, tuple[str, ...], tuple[int, ...]]],
+            r_loads: frozenset[tuple[str, int]],
+        ) -> tuple[str, tuple[str, ...], tuple[int, ...]]:
+            for reg, cid, deps, lqs in h_prov:
                 if reg == h_reg:
-                    return cid
-            return f"reg128:{h_reg}"
+                    return cid, deps, lqs
+            direct_lqs = tuple(sorted(lq for r_name, lq in r_loads if r_name == h_reg))
+            return f"reg128:{h_reg}", (h_reg,), direct_lqs
 
         def _transfer_clc_node(
             u: int,
             state: _ClcInState,
         ) -> list[tuple[int, _ClcInState]]:
-            h_prov, pos_p, neg_p, conf_h, pend_q = state
+            h_prov, pos_p, neg_p, conf_h, pend_q, r_loads = state
             st = stmts[u]
             op = st.opcode
 
@@ -2718,10 +3224,10 @@ def _audit_clc_and_mbarrier_inval_hazards(
                 matched_pos = [item for item in pos_p if item[0] == b_reg] if b_reg else []
                 matched_neg = [item for item in neg_p if item[0] == b_reg] if b_reg else []
                 if (matched_pos or matched_neg) and t_idx is not None and 0 <= t_idx < n and t_idx != (u + 1):
-                    item_cid, item_q = (
-                        (matched_pos[0][1], matched_pos[0][2])
+                    item_cid, item_qs, item_deps = (
+                        (matched_pos[0][1], matched_pos[0][2], matched_pos[0][3])
                         if matched_pos
-                        else (matched_neg[0][1], matched_neg[0][2])
+                        else (matched_neg[0][1], matched_neg[0][2], matched_neg[0][3])
                     )
                     taken_is_true = (bool(matched_pos) and not negated) or (
                         bool(matched_neg) and negated
@@ -2730,10 +3236,18 @@ def _audit_clc_and_mbarrier_inval_hazards(
                         h_prov,
                         pos_p,
                         neg_p,
-                        conf_h | {item_cid},
-                        pend_q - {item_q},
+                        conf_h | {(item_cid, item_deps)},
+                        pend_q - set(item_qs),
+                        r_loads,
                     )
-                    false_state: _ClcInState = (h_prov, pos_p, neg_p, conf_h, pend_q)
+                    false_state: _ClcInState = (
+                        h_prov,
+                        pos_p,
+                        neg_p,
+                        conf_h,
+                        pend_q,
+                        r_loads,
+                    )
                     out_edges: list[tuple[int, _ClcInState]] = []
                     for v in succs[u]:
                         if v == t_idx:
@@ -2747,13 +3261,14 @@ def _audit_clc_and_mbarrier_inval_hazards(
             next_neg = set(neg_p)
             next_conf = set(conf_h)
             next_pend = set(pend_q)
+            next_rloads = set(r_loads)
 
             defined = _stmt_defined_regs(st)
             if defined:
                 def_set = set(defined)
                 invalidated_cids = {f"reg128:{d}" for d in def_set} | {
                     cid
-                    for _reg, cid, deps in next_h
+                    for _reg, cid, deps, _lqs in next_h
                     if (set(deps) & def_set)
                 }
                 next_h = {
@@ -2764,14 +3279,46 @@ def _audit_clc_and_mbarrier_inval_hazards(
                 next_pos = {
                     item
                     for item in next_pos
-                    if item[0] not in def_set and item[1] not in invalidated_cids
+                    if item[0] not in def_set
+                    and item[1] not in invalidated_cids
+                    and not (set(item[3]) & def_set)
                 }
                 next_neg = {
                     item
                     for item in next_neg
-                    if item[0] not in def_set and item[1] not in invalidated_cids
+                    if item[0] not in def_set
+                    and item[1] not in invalidated_cids
+                    and not (set(item[3]) & def_set)
                 }
-                next_conf -= invalidated_cids
+                next_conf = {
+                    item
+                    for item in next_conf
+                    if item[0] not in invalidated_cids and not (set(item[1]) & def_set)
+                }
+                next_rloads = {
+                    item for item in next_rloads if item[0] not in def_set
+                }
+
+            # Detect thread `ld.shared*` / generic `ld.*` reading any `try_cancel` `[resp]` slot (`S:30378-30379`):
+            is_resp_thread_load = False
+            if (
+                all_clc_resp_norms
+                and op.startswith("ld.")
+                and not op.startswith(("ld.param", "ld.global", "ld.local", "ld.const"))
+            ):
+                u_brs = _extract_all_bracket_operands(st.operands)
+                if u_brs:
+                    src_norms = _possible_normalized_shared_addrs(u_brs[0], defs_all)
+                    src_w = _shared_access_width_bytes(op)
+                    if any(
+                        _shared_ranges_overlap(rn, 16, sn, src_w)
+                        for rn in all_clc_resp_norms
+                        for sn in src_norms
+                    ):
+                        is_resp_thread_load = True
+                        next_pend.add(u)
+                        for d_reg in defined:
+                            next_rloads.add((d_reg, u))
 
             if st.predicate is None:
                 if op == "mov.b128" and len(st.operands) >= 2:
@@ -2782,10 +3329,22 @@ def _audit_clc_and_mbarrier_inval_hazards(
                             parts = tuple(p.strip() for p in rhs[1:-1].split(",") if p.strip())
                             cid = f"pack128:{':'.join(parts)}"
                             deps = tuple(p for p in parts if _is_register_ident(p))
-                            next_h.add((dst, cid, deps))
+                            part_lqs = tuple(
+                                sorted(
+                                    {
+                                        lq
+                                        for r_name, lq in next_rloads
+                                        if r_name in deps
+                                    }
+                                )
+                            )
+                            next_h.add((dst, cid, deps, part_lqs))
                         elif _is_register_ident(rhs):
-                            src_cid = _lookup_handle_id(rhs, h_prov)
-                            next_h.add((dst, src_cid, (rhs,)))
+                            src_cid, src_deps, src_lqs = _lookup_handle_meta(
+                                rhs, h_prov, r_loads
+                            )
+                            merged_deps = tuple(dict.fromkeys((*src_deps, rhs)))
+                            next_h.add((dst, src_cid, merged_deps, src_lqs))
                 elif (
                     op.startswith("ld.")
                     and not op.startswith(("ld.param", "ld.global", "ld.local", "ld.const"))
@@ -2794,7 +3353,8 @@ def _audit_clc_and_mbarrier_inval_hazards(
                 ):
                     dst = st.operands[0].strip()
                     if _is_register_ident(dst):
-                        next_h.add((dst, f"ld128:{u}:{dst}", ()))
+                        lqs = (u,) if is_resp_thread_load else ()
+                        next_h.add((dst, f"ld128:{u}:{dst}", (dst,), lqs))
                 elif op in {"mov.pred", "not.pred"} and len(st.operands) >= 2:
                     dst_p = st.operands[0].strip()
                     src_p = st.operands[1].strip()
@@ -2802,21 +3362,22 @@ def _audit_clc_and_mbarrier_inval_hazards(
                         src_pos = [item for item in pos_p if item[0] == src_p]
                         src_neg = [item for item in neg_p if item[0] == src_p]
                         if op == "mov.pred":
-                            for _, cid, q_i in src_pos:
-                                next_pos.add((dst_p, cid, q_i))
-                            for _, cid, q_i in src_neg:
-                                next_neg.add((dst_p, cid, q_i))
+                            for _, cid, q_tup, deps in src_pos:
+                                next_pos.add((dst_p, cid, q_tup, deps))
+                            for _, cid, q_tup, deps in src_neg:
+                                next_neg.add((dst_p, cid, q_tup, deps))
                         else:
-                            for _, cid, q_i in src_pos:
-                                next_neg.add((dst_p, cid, q_i))
-                            for _, cid, q_i in src_neg:
-                                next_pos.add((dst_p, cid, q_i))
+                            for _, cid, q_tup, deps in src_pos:
+                                next_neg.add((dst_p, cid, q_tup, deps))
+                            for _, cid, q_tup, deps in src_neg:
+                                next_pos.add((dst_p, cid, q_tup, deps))
                 elif op.startswith("clusterlaunchcontrol.query_cancel.is_canceled") and len(st.operands) >= 2:
                     dst_p = st.operands[0].strip()
                     src_h = st.operands[-1].strip()
                     if _is_register_ident(dst_p) and _is_register_ident(src_h):
-                        cid = _lookup_handle_id(src_h, h_prov)
-                        next_pos.add((dst_p, cid, u))
+                        cid, deps, h_lqs = _lookup_handle_meta(src_h, h_prov, r_loads)
+                        q_tup = tuple(sorted({*h_lqs, u}))
+                        next_pos.add((dst_p, cid, q_tup, deps))
                         next_pend.add(u)
             elif op.startswith("clusterlaunchcontrol.query_cancel.is_canceled"):
                 next_pend.add(u)
@@ -2827,6 +3388,7 @@ def _audit_clc_and_mbarrier_inval_hazards(
                 frozenset(next_neg),
                 frozenset(next_conf),
                 frozenset(next_pend),
+                frozenset(next_rloads),
             )
             return [(v, out_st) for v in succs[u]]
 
@@ -2847,6 +3409,7 @@ def _audit_clc_and_mbarrier_inval_hazards(
                         prev[2] & cand_state[2],
                         prev[3] & cand_state[3],
                         prev[4] | cand_state[4],
+                        prev[5] | cand_state[5],
                     )
                     if merged != prev:
                         in_states[v] = merged
@@ -2855,22 +3418,22 @@ def _audit_clc_and_mbarrier_inval_hazards(
         for idx, st in enumerate(stmts):
             if idx not in in_states:
                 continue
-            h_prov, pos_p, neg_p, conf_h, pend_q = in_states[idx]
+            h_prov, pos_p, neg_p, conf_h, pend_q, r_loads = in_states[idx]
             op = st.opcode
 
             if op.startswith("clusterlaunchcontrol.query_cancel.get_first_ctaid") and st.operands:
                 src_h = st.operands[-1].strip()
-                cid = _lookup_handle_id(src_h, h_prov)
-                authorized = cid in conf_h
+                cid, _h_deps, _h_lqs = _lookup_handle_meta(src_h, h_prov, r_loads)
+                authorized = any(c == cid for c, _d in conf_h)
                 if not authorized and st.predicate is not None:
                     negated, p_reg = _parse_predicate_token(st.predicate)
                     if p_reg is not None:
                         if not negated and any(
-                            pr == p_reg and pcid == cid for pr, pcid, _ in pos_p
+                            pr == p_reg and pcid == cid for pr, pcid, _q, _d in pos_p
                         ):
                             authorized = True
                         elif negated and any(
-                            pr == p_reg and pcid == cid for pr, pcid, _ in neg_p
+                            pr == p_reg and pcid == cid for pr, pcid, _q, _d in neg_p
                         ):
                             authorized = True
                 if not authorized:
@@ -2903,9 +3466,13 @@ def _audit_clc_and_mbarrier_inval_hazards(
                     negated, p_reg = _parse_predicate_token(st.predicate)
                     if p_reg is not None:
                         if not negated:
-                            cleared_by_inline.update(q_i for pr, _c, q_i in pos_p if pr == p_reg)
+                            for pr, _c, q_tup, _d in pos_p:
+                                if pr == p_reg:
+                                    cleared_by_inline.update(q_tup)
                         else:
-                            cleared_by_inline.update(q_i for pr, _c, q_i in neg_p if pr == p_reg)
+                            for pr, _c, q_tup, _d in neg_p:
+                                if pr == p_reg:
+                                    cleared_by_inline.update(q_tup)
                 remaining_failed = sorted(pend_q - cleared_by_inline)
                 if remaining_failed:
                     q_stmt = stmts[remaining_failed[0]]
@@ -2920,14 +3487,14 @@ def _audit_clc_and_mbarrier_inval_hazards(
                                 lineno=st.lineno,
                                 instruction=st.raw,
                                 witness=(
-                                    f"`{st.raw}` (line {st.lineno}) is reachable when `{q_stmt.raw}` "
-                                    f"(line {q_stmt.lineno}) returned `is_canceled == False`"
+                                    f"`{st.raw}` (line {st.lineno}) is reachable after `{q_stmt.raw}` "
+                                    f"(line {q_stmt.lineno}) without confirming `is_canceled == True`"
                                 ),
                                 message=(
                                     f"[Evolith-PTX-15] `{kernel.name}`:{st.lineno}: `{st.opcode}` can execute after "
-                                    f"`{q_stmt.opcode}` (line {q_stmt.lineno}) observed a failed cancellation "
-                                    "| issuing `clusterlaunchcontrol.try_cancel` after the executing CTA observed a failed `try_cancel` response is PTX UB (PTX S:30378-30379, `clc-try-cancel-again-after-observed-failure-bad`) "
-                                    "| Fix: exit the persistent tile-claim loop immediately when `is_canceled` returns false (`@%p_ok bra L_NEXT_TILE;`)."
+                                    f"`{q_stmt.opcode}` (line {q_stmt.lineno}) observed or loaded a failed cancellation response "
+                                    "| issuing `clusterlaunchcontrol.try_cancel` after the executing CTA read/observed a failed `try_cancel` response is PTX UB (PTX S:30378-30379, `clc-try-cancel-again-after-observed-failure-bad`) "
+                                    "| Fix: query `is_canceled` and exit the persistent tile-claim loop immediately when false (`@%p_ok bra L_NEXT_TILE;`)."
                                 ),
                             )
                         )
@@ -2935,51 +3502,217 @@ def _audit_clc_and_mbarrier_inval_hazards(
     # --- Part C: Weak `mbarrier.inval` after unconfirmed wait (`D-Q1`) & live-mbarrier `st.shared` reuse (`T825`) ---
     known_mbar_addrs: set[tuple[str, int]] = set()
     for st in stmts:
-        if st.opcode.startswith("mbarrier."):
+        op_m = st.opcode
+        if op_m.startswith(("mbarrier.", "tcgen05.commit")):
             br = _extract_first_bracket_operand(st.operands)
-            norm = _normalize_mbar_addr(br, defs_all) if br is not None else None
-            if norm is not None:
-                known_mbar_addrs.add(norm)
+            known_mbar_addrs.update(_possible_normalized_shared_addrs(br, defs_all))
+        elif (
+            (op_m.startswith("cp.async.bulk") and "mbarrier::complete_tx" in op_m)
+            or op_m.startswith("cp.async.mbarrier.arrive")
+            or op_m.startswith("clusterlaunchcontrol.try_cancel")
+        ):
+            br = _extract_last_bracket_operand(st.operands)
+            known_mbar_addrs.update(_possible_normalized_shared_addrs(br, defs_all))
 
     if known_mbar_addrs:
+        label_positions_mbar = set(kernel.labels.values()) | set(kernel.scoped_labels.values())
+        req_cta_threads = kernel.req_threads_per_cta
+
+        # Precompute leader-guarded `mbarrier.inval` nodes & exact forward skip edges `(bra_idx, join_idx)`
+        # so both Part C (cyclic loop post-inval `bar.sync`) and Part D (`T825` live-mbarrier `st.shared`)
+        # track leader-guarded invalidation along exact CFG edges rather than spoofing merge labels:
+        inline_leader_inval_nodes: dict[int, set[tuple[str, int]]] = {}
+        leader_inval_skip_edges: dict[tuple[int, int], set[tuple[str, int]]] = {}
+        confirmed_wait_inval_nodes: dict[int, set[tuple[str, int]]] = {}
+        for u_i, st_i in enumerate(stmts):
+            if not st_i.opcode.startswith("mbarrier.inval"):
+                continue
+            i_br = _extract_first_bracket_operand(st_i.operands)
+            i_norms = _possible_normalized_shared_addrs(i_br, defs_all)
+            if not i_norms:
+                continue
+            if u_i in eff_branch_leaders:
+                inline_leader_inval_nodes.setdefault(u_i, set()).update(i_norms)
+                for back in range(u_i - 1, max(-1, u_i - 513), -1):
+                    if (back + 1) in label_positions_mbar:
+                        break
+                    st_b = stmts[back]
+                    if st_b.opcode.startswith(("bra", "brx.", "ret", "exit", "trap", "bar.", "barrier.")):
+                        if st_b.opcode.startswith("bra") and st_b.predicate is not None and st_b.operands:
+                            m_target = _resolve_label_for_stmt(kernel, st_b, st_b.operands[-1].strip())
+                            if m_target is not None and m_target > u_i:
+                                leader_inval_skip_edges.setdefault((back, m_target), set()).update(i_norms)
+                        break
+            elif st_i.predicate is None:
+                confirmed_wait_inval_nodes.setdefault(u_i, set()).update(i_norms)
+            elif _inline_leader_guard_origin(st_i.predicate, defs_all) is not None:
+                inline_leader_inval_nodes.setdefault(u_i, set()).update(i_norms)
+            else:
+                for mb_cand in i_norms:
+                    if u_i > 0 and mb_cand in any_lane_wait_edges.get((u_i - 1, u_i), ()):
+                        neg_p, p_tok = _parse_predicate_token(st_i.predicate)
+                        neg_b, b_tok = _parse_predicate_token(stmts[u_i - 1].predicate)
+                        if not neg_p and neg_b and p_tok is not None and p_tok == b_tok:
+                            confirmed_wait_inval_nodes.setdefault(u_i, set()).update(i_norms)
+
         for inv_idx, inv_stmt in enumerate(stmts):
             if not inv_stmt.opcode.startswith("mbarrier.inval"):
                 continue
             br = _extract_first_bracket_operand(inv_stmt.operands)
-            mb_norm = _normalize_mbar_addr(br, defs_all) if br is not None else None
-            if mb_norm is None:
+            inv_norms = _possible_normalized_shared_addrs(br, defs_all)
+            if not inv_norms:
                 continue
+
+            # Collect all phase producers and wait queries on any `mb_norm` overlapping `inv_norms`:
+            kernel_has_async_or_cluster_prod = False
+            kernel_intra_cta_arrives: list[int] = []
+            candidate_sources: list[tuple[int, tuple[str, int], bool]] = []
+            init_sources: list[tuple[int, tuple[str, int]]] = []
 
             for src_idx, src_stmt in enumerate(stmts):
                 if src_idx == inv_idx:
                     continue
                 src_op = src_stmt.opcode
-                is_wait_on_mb = False
-                is_active_phase_on_mb = False
-                if src_op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
+                matched_mbs: set[tuple[str, int]] = set()
+                is_async_or_unconfirmed_query = False
+                is_thread_cta_arrive = False
+                is_init_stmt = False
+
+                if src_op.startswith("mbarrier.init"):
                     s_br = _extract_first_bracket_operand(src_stmt.operands)
-                    is_wait_on_mb = (
-                        s_br is not None and _normalize_mbar_addr(s_br, defs_all) == mb_norm
-                    )
-                elif src_op.startswith(("mbarrier.arrive", "mbarrier.expect_tx")):
+                    matched_mbs = _possible_normalized_shared_addrs(s_br, defs_all) & inv_norms
+                    is_init_stmt = True
+                elif src_op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
                     s_br = _extract_first_bracket_operand(src_stmt.operands)
-                    is_active_phase_on_mb = (
-                        s_br is not None and _normalize_mbar_addr(s_br, defs_all) == mb_norm
-                    )
+                    matched_mbs = _possible_normalized_shared_addrs(s_br, defs_all) & inv_norms
+                    is_async_or_unconfirmed_query = True
+                elif src_op.startswith(("mbarrier.arrive.expect_tx", "mbarrier.expect_tx", "tcgen05.commit")):
+                    s_br = _extract_first_bracket_operand(src_stmt.operands)
+                    matched_mbs = _possible_normalized_shared_addrs(s_br, defs_all) & inv_norms
+                    is_async_or_unconfirmed_query = True
+                elif src_op.startswith("mbarrier.arrive"):
+                    s_br = _extract_first_bracket_operand(src_stmt.operands)
+                    matched_mbs = _possible_normalized_shared_addrs(s_br, defs_all) & inv_norms
+                    if ".cluster" in src_op:
+                        is_async_or_unconfirmed_query = True
+                    else:
+                        is_thread_cta_arrive = True
                 elif (
                     (src_op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in src_op)
                     or src_op.startswith("cp.async.mbarrier.arrive")
                     or src_op.startswith("clusterlaunchcontrol.try_cancel")
                 ):
                     s_br = _extract_last_bracket_operand(src_stmt.operands)
-                    is_active_phase_on_mb = (
-                        s_br is not None and _normalize_mbar_addr(s_br, defs_all) == mb_norm
-                    )
-                if not (is_wait_on_mb or is_active_phase_on_mb):
-                    continue
+                    matched_mbs = _possible_normalized_shared_addrs(s_br, defs_all) & inv_norms
+                    is_async_or_unconfirmed_query = True
 
-                vis_inv: set[int] = set()
-                q_inv: deque[int] = deque()
+                if not matched_mbs:
+                    continue
+                mb_pick = sorted(matched_mbs)[0]
+                if is_init_stmt:
+                    init_sources.append((src_idx, mb_pick))
+                elif is_thread_cta_arrive:
+                    kernel_intra_cta_arrives.append(src_idx)
+                    candidate_sources.append((src_idx, mb_pick, False))
+                elif is_async_or_unconfirmed_query:
+                    if not src_op.startswith(("mbarrier.test_wait", "mbarrier.try_wait")):
+                        kernel_has_async_or_cluster_prod = True
+                    candidate_sources.append((src_idx, mb_pick, True))
+
+            arrive_set = set(kernel_intra_cta_arrives)
+
+            def _is_certified_closing_cta_bar(bar_u: int, mb_target: tuple[str, int]) -> bool:
+                """Return True iff full-CTA barrier `bar_u` strictly post-dominates every intra-CTA `arrive` on `mb_target` before `inv_idx`/exit and cannot reach an `arrive` in the same phase."""
+                if kernel_has_async_or_cluster_prod or not _is_unpredicated_cta_barrier(
+                    stmts[bar_u], req_threads=req_cta_threads
+                ):
+                    return False
+                if not arrive_set:
+                    return True
+                # (i) Every intra-CTA `mbarrier.arrive` on `mb` must visit THIS `bar_u` before reaching
+                # `inv_idx` or kernel exit (rejects warp-divergent split `bar.sync` nodes):
+                for arr_i in arrive_set:
+                    if arr_i == bar_u:
+                        return False
+                    vis_a: set[int] = set()
+                    q_a: deque[int] = deque()
+                    for fv in succs[arr_i]:
+                        if fv == bar_u:
+                            continue
+                        if fv >= n or fv == inv_idx:
+                            return False
+                        vis_a.add(fv)
+                        q_a.append(fv)
+                    if not succs[arr_i]:
+                        return False
+                    while q_a:
+                        ca = q_a.popleft()
+                        if ca == bar_u:
+                            continue
+                        st_ca = stmts[ca]
+                        if st_ca.opcode.startswith(("ret", "exit")) or (
+                            not succs[ca] and not st_ca.opcode.startswith("trap")
+                        ):
+                            return False
+                        for nv in succs[ca]:
+                            if nv == bar_u:
+                                continue
+                            if nv >= n or nv == inv_idx:
+                                return False
+                            if nv not in vis_a:
+                                vis_a.add(nv)
+                                q_a.append(nv)
+                # (ii) From `bar_u`, no CFG path can reach any `mbarrier.arrive` (or pre-sync `mbarrier.init`)
+                # on `mb_target` without FIRST crossing `inv_idx` (or its leader-skip edge) followed by a
+                # post-inval full-CTA `bar.sync` (allows clean cyclic `init -> arrive -> bar -> inval -> bar` loops):
+                vis_b: set[tuple[int, bool]] = set()
+                q_b: deque[tuple[int, bool]] = deque()
+                for nb in succs[bar_u]:
+                    seen_inv0 = (nb == inv_idx) or (
+                        mb_target in leader_inval_skip_edges.get((bar_u, nb), ())
+                    )
+                    if nb in arrive_set and not seen_inv0:
+                        return False
+                    if 0 <= nb < n and (nb, seen_inv0) not in vis_b:
+                        vis_b.add((nb, seen_inv0))
+                        q_b.append((nb, seen_inv0))
+                while q_b:
+                    cb, seen_inv = q_b.popleft()
+                    st_cb = stmts[cb]
+                    if seen_inv and _is_unpredicated_cta_barrier(st_cb, req_threads=req_cta_threads):
+                        continue
+                    if cb in arrive_set:
+                        return False
+                    if seen_inv and st_cb.opcode.startswith("mbarrier.init"):
+                        init_br = _extract_first_bracket_operand(st_cb.operands)
+                        if mb_target in _possible_normalized_shared_addrs(init_br, defs_all):
+                            return False
+                    now_seen_inv = seen_inv or (cb == inv_idx)
+                    for nb in succs[cb]:
+                        edge_seen_inv = now_seen_inv or (
+                            mb_target in leader_inval_skip_edges.get((cb, nb), ())
+                        )
+                        if nb in arrive_set and not edge_seen_inv:
+                            return False
+                        if 0 <= nb < n and (nb, edge_seen_inv) not in vis_b:
+                            vis_b.add((nb, edge_seen_inv))
+                            q_b.append((nb, edge_seen_inv))
+                return True
+
+            # Seed from `init` (or entry `0`) as well so peer-warp deleted-wait / split-`bar.sync` races are audited:
+            if kernel_has_async_or_cluster_prod or kernel_intra_cta_arrives:
+                if init_sources:
+                    for i_idx, mb_pick in init_sources:
+                        candidate_sources.append((i_idx, mb_pick, kernel_has_async_or_cluster_prod))
+                else:
+                    candidate_sources.append((0, sorted(inv_norms)[0], kernel_has_async_or_cluster_prod))
+
+            for src_idx, mb_norm, requires_mbar_wait in candidate_sources:
+                if src_idx == inv_idx:
+                    continue
+                src_stmt = stmts[src_idx]
+                vis_inv: set[tuple[int, bool]] = set()
+                q_inv: deque[tuple[int, bool]] = deque()
                 reached_unconfirmed = False
                 for first_v in succs[src_idx]:
                     if mb_norm in any_lane_wait_edges.get((src_idx, first_v), ()):
@@ -2987,28 +3720,35 @@ def _audit_clc_and_mbarrier_inval_hazards(
                     if first_v == inv_idx:
                         reached_unconfirmed = True
                         break
-                    if 0 <= first_v < n and first_v not in vis_inv:
-                        vis_inv.add(first_v)
-                        q_inv.append(first_v)
+                    if 0 <= first_v < n and (first_v, False) not in vis_inv:
+                        vis_inv.add((first_v, False))
+                        q_inv.append((first_v, False))
 
                 while q_inv and not reached_unconfirmed:
-                    u = q_inv.popleft()
+                    u, clobbered_mb = q_inv.popleft()
                     st_u = stmts[u]
-                    if _is_unpredicated_cta_barrier(st_u):
+                    if not requires_mbar_wait and _is_certified_closing_cta_bar(u, mb_norm):
                         continue
-                    if st_u.opcode.startswith(("mbarrier.inval", "mbarrier.init")):
+                    if (
+                        st_u.opcode.startswith(("mbarrier.inval", "mbarrier.init"))
+                        and st_u.predicate is None
+                        and u not in eff_branch_leaders
+                    ):
                         u_br = _extract_first_bracket_operand(st_u.operands)
-                        if u_br is not None and _normalize_mbar_addr(u_br, defs_all) == mb_norm:
+                        if mb_norm in _possible_normalized_shared_addrs(u_br, defs_all):
                             continue
+                    next_clob = clobbered_mb or (
+                        _is_register_ident(mb_norm[0]) and mb_norm[0] in _stmt_defined_regs(st_u)
+                    )
                     for v in succs[u]:
-                        if mb_norm in any_lane_wait_edges.get((u, v), ()):
+                        if not next_clob and mb_norm in any_lane_wait_edges.get((u, v), ()):
                             continue
                         if v == inv_idx:
                             reached_unconfirmed = True
                             break
-                        if 0 <= v < n and v not in vis_inv:
-                            vis_inv.add(v)
-                            q_inv.append(v)
+                        if 0 <= v < n and (v, next_clob) not in vis_inv:
+                            vis_inv.add((v, next_clob))
+                            q_inv.append((v, next_clob))
 
                 if reached_unconfirmed:
                     key = ("weak_mbar_inval", inv_stmt.lineno)
@@ -3023,32 +3763,43 @@ def _audit_clc_and_mbarrier_inval_hazards(
                                 instruction=inv_stmt.raw,
                                 witness=(
                                     f"`{src_stmt.raw}` (line {src_stmt.lineno}) reaches weak `{inv_stmt.raw}` "
-                                    f"(line {inv_stmt.lineno}) without a retry-loop-confirmed acquiring wait or CTA `bar.sync`"
+                                    f"(line {inv_stmt.lineno}) without a retry-loop-confirmed acquiring wait or post-phase CTA `bar.sync`"
                                 ),
                                 message=(
                                     f"[Evolith-PTX-15] `{kernel.name}`:{inv_stmt.lineno}: `{inv_stmt.raw}` invalidates "
-                                    f"`{mb_norm[0]}+{mb_norm[1]}` without a retry-loop-confirmed acquiring wait or CTA barrier "
-                                    f"after `{src_stmt.opcode}` (line {src_stmt.lineno}) "
-                                    "| one-shot `mbarrier.{test_wait,try_wait}` outside a retry loop orders nothing in PTX, so weak `mbarrier.inval` races with peer `mbarrier.arrive` (PTX S:7099-7119, S:29197-29209, Lachesis D-Q1) "
-                                    "| Fix: spin-retry `mbarrier.{test_wait,try_wait}` (`LW: mbarrier.test_wait %p, [mb], parity; @!%p bra LW;`) or execute CTA-wide `bar.sync` before `mbarrier.inval`."
+                                    f"`{mb_norm[0]}+{mb_norm[1]}` without a retry-loop-confirmed acquiring wait "
+                                    f"(or closing CTA barrier) after `{src_stmt.opcode}` (line {src_stmt.lineno}) "
+                                    "| one-shot `mbarrier.{test_wait,try_wait}` outside a retry loop and `bar.sync` across in-flight async operations do not order `mbarrier.inval`, causing races with peer/async arrivals (PTX S:7099-7119, S:29197-29209, Lachesis D-Q1) "
+                                    "| Fix: spin-retry `mbarrier.{test_wait,try_wait}` (`LW: mbarrier.test_wait %p, [mb], parity; @!%p bra LW;`) on the completed phase before `mbarrier.inval`."
                                 ),
                             )
                         )
                     break
 
         for st_idx, st_s in enumerate(stmts):
-            if not (
-                st_s.opcode.startswith("st.")
-                and not st_s.opcode.startswith(
-                    ("st.global", "st.local", "st.param", "st.bulk", "st.async")
+            op_s = st_s.opcode
+            is_shared_plain_write = (
+                (
+                    op_s.startswith("st.")
+                    and not op_s.startswith(("st.global", "st.local", "st.param", "st.async"))
                 )
-            ):
+                or (
+                    op_s.startswith("cp.async")
+                    and not op_s.startswith("cp.async.mbarrier")
+                    and ".global.shared" not in op_s
+                )
+            )
+            if not is_shared_plain_write:
                 continue
             br = _extract_first_bracket_operand(st_s.operands)
             dst_norms = _possible_normalized_shared_addrs(br, defs_all)
             if not dst_norms:
                 continue
-            st_width = _shared_access_width_bytes(st_s.opcode)
+            st_width = (
+                16
+                if op_s.startswith(("cp.async.bulk", "st.bulk"))
+                else _shared_access_width_bytes(op_s)
+            )
             overlapping_mbars = [
                 mb_addr
                 for mb_addr in sorted(known_mbar_addrs)
@@ -3058,37 +3809,63 @@ def _audit_clc_and_mbarrier_inval_hazards(
                 continue
             target_mb = overlapping_mbars[0]
             for src_idx, src_stmt in enumerate(stmts):
-                if src_idx == st_idx or not src_stmt.opcode.startswith(
-                    ("mbarrier.init", "mbarrier.arrive", "mbarrier.expect_tx", "mbarrier.try_wait", "mbarrier.test_wait")
+                if src_idx == st_idx:
+                    continue
+                src_op = src_stmt.opcode
+                if src_op.startswith(
+                    (
+                        "mbarrier.init",
+                        "mbarrier.arrive",
+                        "mbarrier.expect_tx",
+                        "mbarrier.try_wait",
+                        "mbarrier.test_wait",
+                        "tcgen05.commit",
+                    )
                 ):
+                    s_br = _extract_first_bracket_operand(src_stmt.operands)
+                elif (
+                    (src_op.startswith("cp.async.bulk") and "mbarrier::complete_tx" in src_op)
+                    or src_op.startswith("cp.async.mbarrier.arrive")
+                    or src_op.startswith("clusterlaunchcontrol.try_cancel")
+                ):
+                    s_br = _extract_last_bracket_operand(src_stmt.operands)
+                else:
                     continue
-                s_br = _extract_first_bracket_operand(src_stmt.operands)
-                if s_br is None or _normalize_mbar_addr(s_br, defs_all) != target_mb:
+                if target_mb not in _possible_normalized_shared_addrs(s_br, defs_all):
                     continue
-                vis_live: set[int] = set()
-                q_live: deque[int] = deque()
+
+                # State `(node_idx, leader_inval_seen_awaiting_bar_sync)`:
+                vis_live: set[tuple[int, bool]] = set()
+                q_live: deque[tuple[int, bool]] = deque()
                 reached_live_store = False
                 for first_v in succs[src_idx]:
                     if first_v == st_idx:
                         reached_live_store = True
                         break
-                    if 0 <= first_v < n and first_v not in vis_live:
-                        vis_live.add(first_v)
-                        q_live.append(first_v)
+                    edge_pend0 = target_mb in leader_inval_skip_edges.get((src_idx, first_v), ())
+                    if 0 <= first_v < n and (first_v, edge_pend0) not in vis_live:
+                        vis_live.add((first_v, edge_pend0))
+                        q_live.append((first_v, edge_pend0))
                 while q_live and not reached_live_store:
-                    u = q_live.popleft()
+                    u, pend_cta_sync = q_live.popleft()
                     st_u = stmts[u]
-                    if st_u.opcode.startswith("mbarrier.inval") and st_u.predicate is None:
-                        u_br = _extract_first_bracket_operand(st_u.operands)
-                        if u_br is not None and _normalize_mbar_addr(u_br, defs_all) == target_mb:
-                            continue
+                    if target_mb in confirmed_wait_inval_nodes.get(u, ()):
+                        continue
+                    if pend_cta_sync and _is_unpredicated_cta_barrier(st_u, req_threads=req_cta_threads):
+                        continue
+                    now_pend_sync = pend_cta_sync or (
+                        target_mb in inline_leader_inval_nodes.get(u, ())
+                    )
                     for v in succs[u]:
                         if v == st_idx:
                             reached_live_store = True
                             break
-                        if 0 <= v < n and v not in vis_live:
-                            vis_live.add(v)
-                            q_live.append(v)
+                        edge_pend = now_pend_sync or (
+                            target_mb in leader_inval_skip_edges.get((u, v), ())
+                        )
+                        if 0 <= v < n and (v, edge_pend) not in vis_live:
+                            vis_live.add((v, edge_pend))
+                            q_live.append((v, edge_pend))
                 if reached_live_store:
                     key = ("live_mbar_store", st_s.lineno)
                     if key not in reported_keys:
@@ -3106,9 +3883,9 @@ def _audit_clc_and_mbarrier_inval_hazards(
                                 ),
                                 message=(
                                     f"[Evolith-PTX-15] `{kernel.name}`:{st_s.lineno}: `{st_s.raw}` reuses live `mbarrier` "
-                                    f"slot `{target_mb[0]}+{target_mb[1]}` as plain shared memory without `mbarrier.inval` "
+                                    f"slot `{target_mb[0]}+{target_mb[1]}` as plain shared memory without CTA-ordered `mbarrier.inval` "
                                     "| PTX S:28749-28750 forbids non-mbarrier access before `mbarrier.inval`, and B300/H200 barrier hardware writes back `0xfffff800001ffffe` overwriting the store (Lachesis T825) "
-                                    "| Fix: execute `mbarrier.inval.shared::cta.b64 [mb]` (ordered after phase completion) before reusing `[mb]` for `st.shared`."
+                                    "| Fix: execute leader-guarded `@%p_elect mbarrier.inval.shared::cta.b64 [mb]; bar.sync 0;` (after phase completion) before reusing `[mb]`."
                                 ),
                             )
                         )
@@ -4048,12 +4825,14 @@ def _audit_kernel_sync_discipline(
         return findings, unmodeled, 0, 0, 0, ()
 
     succs = _build_kernel_cfg(kernel, defs_all)
+    stale_folds = _compute_stale_single_def_folds(stmts, defs_all, succs)
     branch_leader_guards = _compute_branch_leader_guards(kernel, defs_all)
     all_lane_wait_edges, any_lane_wait_edges = _compute_confirmed_mbar_wait_edges(
         kernel,
         defs_all=defs_all,
         branch_leader_guards=branch_leader_guards,
         succs=succs,
+        stale_folds=stale_folds,
     )
 
     # 1. Single-lane leader guard verification for `mbarrier.init` (FA-4 #3197):
@@ -4349,6 +5128,7 @@ def _audit_kernel_sync_discipline(
             branch_leader_guards=branch_leader_guards,
             all_lane_wait_edges=all_lane_wait_edges,
             any_lane_wait_edges=any_lane_wait_edges,
+            stale_folds=stale_folds,
         )
     )
 
@@ -4359,6 +5139,8 @@ def _audit_kernel_sync_discipline(
             defs_all=defs_all,
             succs=succs,
             any_lane_wait_edges=any_lane_wait_edges,
+            branch_leader_guards=branch_leader_guards,
+            stale_folds=stale_folds,
         )
     )
 
@@ -4584,6 +5366,7 @@ class PtxModuleSignature(BaseModel):
     has_global_fp_atomic: bool = False
     global_fp_atomic_instructions: tuple[str, ...] = ()
     narrow_mma_accum_dtypes: tuple[str, ...] = ()
+    half_only_entries: tuple[str, ...] = ()
     has_fp32_or_fp64_accum_ops: bool = False
     has_half_precision_arith_ops: bool = False
 
@@ -4621,11 +5404,14 @@ def inspect_ptx_module_signature(ptx_source: str) -> PtxModuleSignature:
     entry_params: dict[str, tuple[str, ...]] = {}
     fp_atomics: list[str] = []
     narrow_mma: set[str] = set()
+    half_only_entries: list[str] = []
     has_wide_acc = False
     has_half_arith = False
 
     for k in kernels:
         entry_params[k.name] = k.params
+        k_wide = False
+        k_half = False
         for st in k.stmts:
             op = st.opcode
             is_fp_atom = (
@@ -4646,17 +5432,27 @@ def inspect_ptx_module_signature(ptx_source: str) -> PtxModuleSignature:
                     d_tok = m_dt.group(1)
                     if d_tok == "f16":
                         narrow_mma.add("fp16")
+                        k_half = True
                     elif d_tok == "bf16":
                         narrow_mma.add("bf16")
+                        k_half = True
                     elif d_tok in {"f32", "f64"}:
-                        has_wide_acc = True
+                        k_wide = True
             elif op.startswith("tcgen05.mma"):
-                has_wide_acc = True
+                if "collector::f16" in op or ".acc::f16" in op:
+                    narrow_mma.add("fp16")
+                    k_half = True
+                else:
+                    k_wide = True
             elif op.startswith(("fma.", "add.", "sub.", "mad.")):
                 if ".f32" in op or ".f64" in op:
-                    has_wide_acc = True
+                    k_wide = True
                 elif ".f16" in op or ".bf16" in op:
-                    has_half_arith = True
+                    k_half = True
+        has_wide_acc = has_wide_acc or k_wide
+        has_half_arith = has_half_arith or k_half
+        if k_half and not k_wide:
+            half_only_entries.append(k.name)
 
     return PtxModuleSignature(
         target_arch=tm.group(1) if tm else "",
@@ -4666,6 +5462,7 @@ def inspect_ptx_module_signature(ptx_source: str) -> PtxModuleSignature:
         has_global_fp_atomic=bool(fp_atomics),
         global_fp_atomic_instructions=tuple(fp_atomics),
         narrow_mma_accum_dtypes=tuple(sorted(narrow_mma)),
+        half_only_entries=tuple(half_only_entries),
         has_fp32_or_fp64_accum_ops=has_wide_acc,
         has_half_precision_arith_ops=has_half_arith,
     )
