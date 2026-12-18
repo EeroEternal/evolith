@@ -1,6 +1,7 @@
 """Exercise a real XEngine tool round trip through an isolated Nebula gateway."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import secrets
@@ -116,75 +117,91 @@ def main():
         )
         return choice, usage
 
-    before = counters()
-    first, cold = turn("cold")
-    require(first["finish_reason"] == "tool_calls", "missing tool call")
-    assistant = first["message"]
-    (call,) = assistant["tool_calls"]
-    require(
-        call["id"]
-        and call["function"]["name"] == "lookup"
-        and json.loads(call["function"]["arguments"]) == {"key": key},
-        "wrong key or tool",
-    )
-    messages.extend([assistant, {"role": "tool", "tool_call_id": call["id"], "content": result}])
-    if args.check_branch:
-        headers["X-Agent-Branch-Id"] = "sibling"
-        sibling, _ = turn("sibling")
-        require(sibling["message"]["content"].strip() == result, "wrong sibling result")
-        require(
-            counters()["tool_continuation_hit_total"] == before["tool_continuation_hit_total"],
-            "sibling consumed lease",
-        )
-        headers["X-Agent-Branch-Id"] = "main"
-    time.sleep(args.pause)
-    second, warm = turn("resume")
-    require(
-        second["finish_reason"] == "stop" and second["message"]["content"].strip() == result,
-        "wrong tool result",
-    )
-    after = counters()
-    require(
-        after["tool_pause_marked_total"] == before["tool_pause_marked_total"] + 1,
-        "expected one pause",
-    )
-    require(
-        after["tool_continuation_hit_total"]
-        == before["tool_continuation_hit_total"] + int(not args.expect_expired),
-        "unexpected continuation count",
-    )
-    require(cold["prompt_tokens_details"]["cached_tokens"] == 0, "cold prefix was cached")
-    cached = warm["prompt_tokens_details"]["cached_tokens"]
-    require(
-        0 < cached <= warm["prompt_tokens"] and cached >= cold["prompt_tokens"] * 0.99,
-        "insufficient prefix reuse",
-    )
-    for usage in (cold, warm):
-        require(
-            130048 <= usage["prompt_tokens"] and usage["total_tokens"] <= 131072,
-            "outside 128K context validation range",
-        )
-    if args.boundary:
+    def finish(branch):
+        headers["X-Agent-Branch-Id"] = branch
         headers["X-Agent-Branch-Finish"] = "true"
-        messages[:] = messages[:2]
-        messages[1]["content"] += " oak" * (131071 - cold["prompt_tokens"])
-        body["max_tokens"] = 1
-        _, edge = turn("boundary")
-        require(
-            edge["prompt_tokens"] == 131071 and edge["total_tokens"] == 131072,
-            "expected exactly 131072 tokens",
+        request(
+            "/v1/chat/completions",
+            dict(
+                model=args.model,
+                messages=[dict(role="user", content="end")],
+                max_tokens=1,
+                temperature=0,
+            ),
         )
-        body["max_tokens"] = 2
-        try:
-            request("/v1/chat/completions", body)
-        except RuntimeError as error:
+
+    with ExitStack() as cleanup:
+        cleanup.callback(finish, "main")
+        before = counters()
+        first, cold = turn("cold")
+        require(first["finish_reason"] == "tool_calls", "missing tool call")
+        assistant = first["message"]
+        (call,) = assistant["tool_calls"]
+        require(
+            call["id"]
+            and call["function"]["name"] == "lookup"
+            and json.loads(call["function"]["arguments"]) == {"key": key},
+            "wrong key or tool",
+        )
+        messages.extend([assistant, {"role": "tool", "tool_call_id": call["id"], "content": result}])
+        if args.check_branch:
+            headers["X-Agent-Branch-Id"] = "sibling"
+            cleanup.callback(finish, "sibling")
+            sibling, _ = turn("sibling")
+            require(sibling["message"]["content"].strip() == result, "wrong sibling result")
             require(
-                str(error).startswith("400:") and "context_length_exceeded" in str(error),
-                f"unexpected rejection: {error}",
+                counters()["tool_continuation_hit_total"] == before["tool_continuation_hit_total"],
+                "sibling consumed lease",
             )
-        else:
-            raise RuntimeError("accepted over-limit request")
-        print(json.dumps(dict(rejected_total=131073)))
+            headers["X-Agent-Branch-Id"] = "main"
+        time.sleep(args.pause)
+        second, warm = turn("resume")
+        require(
+            second["finish_reason"] == "stop" and second["message"]["content"].strip() == result,
+            "wrong tool result",
+        )
+        after = counters()
+        require(
+            after["tool_pause_marked_total"] == before["tool_pause_marked_total"] + 1,
+            "expected one pause",
+        )
+        require(
+            after["tool_continuation_hit_total"]
+            == before["tool_continuation_hit_total"] + int(not args.expect_expired),
+            "unexpected continuation count",
+        )
+        require(cold["prompt_tokens_details"]["cached_tokens"] == 0, "cold prefix was cached")
+        cached = warm["prompt_tokens_details"]["cached_tokens"]
+        require(
+            0 < cached <= warm["prompt_tokens"] and cached >= cold["prompt_tokens"] * 0.99,
+            "insufficient prefix reuse",
+        )
+        for usage in (cold, warm):
+            require(
+                130048 <= usage["prompt_tokens"] and usage["total_tokens"] <= 131072,
+                "outside 128K context validation range",
+            )
+        if args.boundary:
+            headers["X-Agent-Branch-Finish"] = "true"
+            messages[:] = messages[:2]
+            messages[1]["content"] += " oak" * (131071 - cold["prompt_tokens"])
+            body["max_tokens"] = 1
+            _, edge = turn("boundary")
+            require(
+                edge["prompt_tokens"] == 131071 and edge["total_tokens"] == 131072,
+                "expected exactly 131072 tokens",
+            )
+            body["max_tokens"] = 2
+            try:
+                request("/v1/chat/completions", body)
+            except RuntimeError as error:
+                require(
+                    str(error).startswith("400:") and "context_length_exceeded" in str(error),
+                    f"unexpected rejection: {error}",
+                )
+            else:
+                raise RuntimeError("accepted over-limit request")
+            print(json.dumps(dict(rejected_total=131073)))
     print(
         json.dumps(
             dict(

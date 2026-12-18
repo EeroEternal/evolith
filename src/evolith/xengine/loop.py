@@ -60,6 +60,7 @@ from evolith.xengine.promotion import (
     export_patch,
     promote_patch,
 )
+from evolith.xengine.evokernels import ENGINE, check_sources
 from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
     build_gate_contract,
@@ -469,10 +470,17 @@ class XEngineRSILoop:
             if active_campaign is not None
             else "(plane=<l1_kernel|l2_scheduler>,focus=<short_tag>)"
         )
+        kernel_guidance = ""
+        if task.evokernels_repo is not None:
+            kernel_guidance = (
+                "The SM120 tree is the EvoKernels projection. For measured kernel bottlenecks, "
+                "edit existing operator sources under worker/xengine_worker/kernels_sm120/ "
+                "using engine identifiers. Keep engine-dependent changes explicit.\n"
+            )
         return f"""Parent: {parent_id or "frozen-xengine-baseline"}
 Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
 
-Strict Modification Contract:
+{kernel_guidance}Strict Modification Contract:
 - Edit ONLY these allowlisted xengine source paths:
 {allowed_list}
 - Maximum changed lines (added + deleted): {task.max_changed_lines} LOC.
@@ -885,7 +893,21 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 _ws = 1
             costs = StageCostLedger(evidence_dir, candidate_id, _ws)
             costs.begin("propose")
+            active_task = self.task
             try:
+                if self.task.evokernels_repo is not None:
+                    stage = "preflight"
+                    hw = self.task.resolved_hardware_profile()
+                    if hw.kernel_backend_dir.rstrip("/") != ENGINE.rstrip("/"):
+                        raise ValueError("EvoKernels projection requires an SM120 hardware profile")
+                    hashes = check_sources(self.task.evokernels_repo, self.task.upstream_dir)
+                    (evidence_dir / "evokernels-baseline.json").write_text(
+                        json.dumps(
+                            {"upstream_sha": upstream_sha, "parent_id": parent_id, "files": hashes},
+                            indent=2,
+                        ) + "\n"
+                    )
+                    stage = "propose"
                 blocked = self.archive.blocked_niches(
                     strike_limit=self.task.premise_strike_limit,
                     parent_id=parent_id,

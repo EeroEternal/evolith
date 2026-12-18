@@ -376,6 +376,20 @@ def _classify_source_pairs(
     )
 
 
+def _wheel_requires_restart(paths: list[str], candidate_dir: Path) -> bool:
+    return (candidate_dir / "worker/third_party/evokernels.sha256").is_file() and any(
+        path.startswith("worker/xengine_worker/kernels_sm120/") for path in paths
+    )
+
+
+def _wheel_restart_plan() -> PatchHotReloadPlan:
+    return PatchHotReloadPlan(
+        tier=HotReloadTier.COLD_RESTART,
+        recapture_graphs=False,
+        cold_reasons=("SM120 runtime imports the frozen EvoKernels wheel",),
+    )
+
+
 def classify_xengine_patch_for_hot_reload(
     changed_files: Iterable[str],
     baseline_dir: Path,
@@ -383,6 +397,9 @@ def classify_xengine_patch_for_hot_reload(
 ) -> PatchHotReloadPlan:
     """Classify a `xengine` candidate diff into `hot_fast`, `hot_graph`, or `cold_restart`."""
     rel_list = sorted({f.strip().replace("\\", "/").lstrip("./") for f in changed_files if f.strip()})
+
+    if _wheel_requires_restart(rel_list, candidate_dir):
+        return _wheel_restart_plan()
 
     def _read_from_dirs(rel: str) -> tuple[str | None, str | None]:
         base_file = baseline_dir / rel
@@ -407,6 +424,8 @@ def classify_xengine_patch_from_archive(
             recapture_graphs=False,
             cold_reasons=("empty patch has no hot-reloadable modules",),
         )
+    if _wheel_requires_restart(rel_list, candidate_dir):
+        return _wheel_restart_plan()
     if not baseline_archive.is_file():
         return PatchHotReloadPlan(
             tier=HotReloadTier.COLD_RESTART,

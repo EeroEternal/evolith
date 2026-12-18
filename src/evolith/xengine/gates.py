@@ -4,6 +4,7 @@ import ast
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
+from io import BytesIO
 import importlib.util
 import json
 import math
@@ -14,6 +15,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+from zipfile import ZipFile
 
 from evolith.core.adversarial_parity import CanaryAuditReport
 from evolith.core.formal_replay import (
@@ -43,6 +45,7 @@ from evolith.formal.tensorlean import (
     verify_sealkv_split_attention_merge,
 )
 from evolith.xengine.replay_contract import ReplayReceipt
+from evolith.xengine.evokernels import WHEEL, frozen_wheel
 from evolith.xengine.execution_evidence import evaluate_policy_execution_evidence
 from evolith.xengine.forced_replay import (
     evaluate_forced_replay_audit,
@@ -214,6 +217,12 @@ def run_local_gates(candidate_dir: Path, task: XEngineRSITask, evidence_dir: Pat
     if py_tests:
         py_env = dict(os.environ)
         worker_path = str(candidate_dir / "worker")
+        wheel_files = frozen_wheel(candidate_dir)
+        if wheel_files:
+            installed = evidence_dir.resolve() / "local-wheel" / hashlib.sha256(wheel_files[WHEEL]).hexdigest()
+            with ZipFile(BytesIO(wheel_files[WHEEL])) as wheel:
+                wheel.extractall(installed)
+            worker_path = f"{installed}{os.pathsep}{worker_path}"
         existing_pp = py_env.get("PYTHONPATH", "")
         py_env["PYTHONPATH"] = (
             f"{worker_path}{os.pathsep}{existing_pp}" if existing_pp else worker_path

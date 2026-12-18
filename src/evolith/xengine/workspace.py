@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import gzip
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -12,6 +13,7 @@ import tempfile
 import threading
 
 from evolith.models import EvolutionPlane
+from evolith.xengine.evokernels import frozen_wheel
 from evolith.xengine.task import PatchStats, XEngineRSITask
 
 _EXCLUDED_PARTS = {".git", "target", "__pycache__", ".pytest_cache", ".ruff_cache"}
@@ -257,6 +259,7 @@ class XEngineWorkspace:
         return self.capture_patch_stats(candidate_dir).patch
 
     def freeze_source(self, source_dir: Path, destination: Path) -> Path:
+        wheel_files = frozen_wheel(source_dir)
         destination.parent.mkdir(parents=True, exist_ok=True)
         with (
             destination.open("wb") as raw_fh,
@@ -290,6 +293,11 @@ class XEngineWorkspace:
                 info.uname = ""
                 info.gname = ""
                 info.mode = 0o755 if (stat.st_mode & 0o111) else 0o644
-                with path.open("rb") as src_fh:
-                    archive.addfile(info, src_fh)
+                if info.name in wheel_files:
+                    content = wheel_files[info.name]
+                    info.size = len(content)
+                    archive.addfile(info, BytesIO(content))
+                else:
+                    with path.open("rb") as src_fh:
+                        archive.addfile(info, src_fh)
         return destination
