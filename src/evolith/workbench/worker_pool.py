@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from evolith.core.envelope import EnvelopeFailureLog
 from evolith.core.patch_safety import PatchStats, scan_patch_boundaries
-from evolith.core.surface import default_zstep_surface
+from evolith.core.surface import default_xengine_surface
 from evolith.workbench.engine import MorphableWorkbenchEngine
 from evolith.workbench.native_hotswap import CompiledNativeOp, ExternCOpLoader
 from evolith.workbench.state_keeper import GuardedGraphRunner, StateKeeper
@@ -484,7 +484,7 @@ class _RankResidentContext:
         self.state_keeper.reattach_scheduler_channel(cfg.shm_name)
         env_log = EnvelopeFailureLog(Path(cfg.envelope_db_path)) if cfg.envelope_db_path else None
         self.engine = MorphableWorkbenchEngine(
-            default_zstep_surface(),
+            default_xengine_surface(),
             state_keeper=self.state_keeper,
             graph_mode="required",
             graph_buckets=cfg.active_decode_buckets,
@@ -530,9 +530,9 @@ class _RankResidentContext:
             sys.path.insert(0, self.cfg.worker_root)
         import torch
 
-        from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
-        from zstep_worker.numa_pin import pin_process_to_device_numa
-        from zstep_worker.shm_bridge import ShmBridge
+        from xengine_worker.models.deepseek_v41 import DeepSeekV41StepRunner
+        from xengine_worker.numa_pin import pin_process_to_device_numa
+        from xengine_worker.shm_bridge import ShmBridge
 
         orig_install_pw = getattr(DeepSeekV41StepRunner, "_install_piecewise_hooks", None)
         if callable(orig_install_pw) and not getattr(
@@ -619,8 +619,8 @@ class _RankResidentContext:
         )
 
         try:
-            from zstep_worker.kernels_sm120.moe_router import dsv41_sqrt_softplus_topk_kernel
-            from zstep_worker.kernels_sm120.norm_quant import rmsnorm_quantize_mxfp8_group32_kernel
+            from xengine_worker.kernels_sm120.moe_router import dsv41_sqrt_softplus_topk_kernel
+            from xengine_worker.kernels_sm120.norm_quant import rmsnorm_quantize_mxfp8_group32_kernel
 
             self._watched_triton.extend(
                 [
@@ -1058,7 +1058,7 @@ class _RankResidentContext:
 
     def reattach_shm_rank(self, new_shm_name: str) -> dict[str, Any]:
         if self.cfg.runner_kind != "mock":
-            from zstep_worker.shm_bridge import ShmBridge
+            from xengine_worker.shm_bridge import ShmBridge
 
             old_bridge = self._bridge
             new_bridge = ShmBridge(name=new_shm_name)
@@ -1654,7 +1654,7 @@ def _worker_process_main(
 
 
 def _load_reference_token_streams(worker_root: str) -> list[np.ndarray]:
-    """Load real BPE prompt+greedy token streams from zstep's golden reference JSON if present."""
+    """Load real BPE prompt+greedy token streams from xengine's golden reference JSON if present."""
     if not worker_root:
         return []
     ref_path = Path(worker_root).resolve().parent / "docs/benchmarks/phase3_vllm_greedy_reference.json"

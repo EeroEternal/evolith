@@ -40,7 +40,7 @@ class EnvelopeGap(BaseModel):
 
     gap_id: str = Field(default_factory=lambda: f"gap-{uuid.uuid4().hex[:12]}")
     candidate_id: str = ""
-    target_engine: str = "zstep"
+    target_engine: str = "xengine"
     plane: EvolutionPlane = EvolutionPlane.L1_KERNEL
     category: EnvelopeGapCategory
     blocked_by_boundary: str
@@ -73,7 +73,7 @@ class EnvelopeFailureLog:
             CREATE TABLE IF NOT EXISTS envelope_gaps (
                 gap_id TEXT PRIMARY KEY,
                 candidate_id TEXT NOT NULL DEFAULT '',
-                target_engine TEXT NOT NULL DEFAULT 'zstep',
+                target_engine TEXT NOT NULL DEFAULT 'xengine',
                 plane TEXT NOT NULL DEFAULT 'l1_kernel',
                 category TEXT NOT NULL,
                 blocked_by_boundary TEXT NOT NULL,
@@ -236,7 +236,7 @@ def synthesize_capability_unlock_rfcs(
         norm_boundary = g.blocked_by_boundary.strip()
         if not norm_boundary:
             continue
-        key = (g.target_engine.strip() or "zstep", g.category, norm_boundary)
+        key = (g.target_engine.strip() or "xengine", g.category, norm_boundary)
         grouped.setdefault(key, []).append(g)
 
     rfcs: list[CapabilityUnlockRFC] = []

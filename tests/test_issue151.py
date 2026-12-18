@@ -5,13 +5,13 @@ import pytest
 
 from evolith.core.source_graph import check_composition
 from evolith.core.surface import TargetSurface, UnitDecl, analyze_changeset_blast_radius
-from evolith.zstep.gates import (
+from evolith.xengine.gates import (
     _check_extended_verification_gates,
     build_gate_contract,
     validate_monotonic_gate_contract,
 )
-from evolith.zstep.replay_contract import ReplayContract
-from evolith.zstep.task import ZStepRSITask
+from evolith.xengine.replay_contract import ReplayContract
+from evolith.xengine.task import XEngineRSITask
 
 
 def _frame(t: int, c: int) -> dict:
@@ -29,7 +29,7 @@ def test_replay_uses_registered_spec(tmp_path: Path) -> None:
         speculative_enabled=True,
         entry_mode="cold",
     )
-    task = ZStepRSITask(project_root=tmp_path, source_repo=tmp_path, agent_replay_contract=spec)
+    task = XEngineRSITask(project_root=tmp_path, source_repo=tmp_path, agent_replay_contract=spec)
     contract, digest = build_gate_contract(task)
     unregistered = task.model_copy(update={"agent_replay_contract": None})
     other, other_digest = build_gate_contract(unregistered)
@@ -52,7 +52,7 @@ def test_replay_uses_registered_spec(tmp_path: Path) -> None:
         replay_context_mode="actual_output",
     )
 
-    def reasons_for(target: ZStepRSITask) -> list[str]:
+    def reasons_for(target: XEngineRSITask) -> list[str]:
         reasons: list[str] = []
         _check_extended_verification_gates(target, tmp_path, reasons, "c" * 64)
         return reasons
@@ -114,7 +114,7 @@ def test_both_revisions_and_transitive_composition(tmp_path: Path) -> None:
 
 
 def test_shadow_approval_cost_uncertainty_and_holdout(tmp_path: Path) -> None:
-    from evolith.zstep.shadow_policy import shadow_report, write_shadow_report
+    from evolith.xengine.shadow_policy import shadow_report, write_shadow_report
 
     engine = "a" * 64
     portfolio = tmp_path / "portfolio"
@@ -184,8 +184,8 @@ def test_tier0_rejects_unverified_execution_and_rollback(tmp_path: Path) -> None
     from hashlib import sha256
     from unittest.mock import Mock
 
-    from evolith.zstep.task import PatchStats
-    from evolith.zstep.tier0_prescreen import run_workbench_tier0_prescreen
+    from evolith.xengine.task import PatchStats
+    from evolith.xengine.tier0_prescreen import run_workbench_tier0_prescreen
 
     patch = PatchStats(patch=b"change", changed_lines=1, changed_files=("worker/test.py",))
     digest = sha256(patch.patch).hexdigest()
@@ -220,7 +220,7 @@ def test_tier0_rejects_unverified_execution_and_rollback(tmp_path: Path) -> None
 
 
 def test_rank_by_observed_cost_preserves_distinct_symbols(tmp_path: Path) -> None:
-    from evolith.zstep.kernel_observation import rank_kernel_events
+    from evolith.xengine.kernel_observation import rank_kernel_events
 
     path = tmp_path / "events.json"
     path.write_text('[["gemmA", 2], ["gemmB", 7], ["gemmA", 3]]')

@@ -17,9 +17,9 @@ Build trust into **codebase structure, types, static checks, and verification ar
 Whenever a bug, candidate failure, or review finding occurs, climb **top-down** and stop at the highest layer that can enforce it deterministically:
 
 1. **API / Type Signature**: Make the illegal state unrepresentable (strong Pydantic / dataclass contracts, frozen anchors, typed enums instead of loose `dict[str, Any]` or raw strings).
-2. **`<1s` Static / AST Guard**: Encode the invariant in `tests/test_architecture_boundaries.py` or `src/evolith/zstep/redteam.py` using the mandatory 3-part actionable format:
+2. **`<1s` Static / AST Guard**: Encode the invariant in `tests/test_architecture_boundaries.py` or `src/evolith/xengine/redteam.py` using the mandatory 3-part actionable format:
    `[Rule-ID] <violated invariant> | <why it breaks correctness/perf> | Fix: <exact canonical API or module>`.
-3. **Property / Formal / Runtime Invariant**: Add a Hypothesis PBT (`tests/test_zstep_hypothesis_pbt.py`), Z3 SMT proof (`src/evolith/zstep/formal_verifier.py`), or fail-closed gate with an explicit negative control.
+3. **Property / Formal / Runtime Invariant**: Add a Hypothesis PBT (`tests/test_xengine_hypothesis_pbt.py`), Z3 SMT proof (`src/evolith/xengine/formal_verifier.py`), or fail-closed gate with an explicit negative control.
 4. **Prose (`AGENTS.md`)**: Last resort only, when none of layers 1–3 can express the constraint.
 
 ## 2. Design First (`/architect`) & Impact Map (`/blast-radius`)
@@ -27,7 +27,7 @@ Whenever a bug, candidate failure, or review finding occurs, climb **top-down** 
 Before writing implementation code:
 - **Check Paved Path & Layering**:
   `core` → `{hardware, model_families}` → `lab` → `targets` → `cli*`
-  `core` → `zstep` → `workbench` → `cli*`
+  `core` → `xengine` → `workbench` → `cli*`
   Synthetic demos (`controller`, `planes`, `verifiers`, `cli_demo`) are strictly isolated from production packages (`[Evolith-Arch-02]`).
 - **Blast Radius**: Search all callers of modified contracts across `src/evolith/` and `tests/` before changing signatures. Preserve append-only lineage schemas and fail-closed admission gates (`AGENTS.md`).
 

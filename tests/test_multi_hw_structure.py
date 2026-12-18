@@ -23,8 +23,8 @@ from evolith.model_families import (
 from evolith.models import EvolutionPlane
 from evolith.targets import Sm120Policy, get_target, list_targets, load_profile
 from evolith.targets.export_nebula import export_profile_for_nebula
-from evolith.zstep.hardware import BUILTIN_HARDWARE_PROFILES
-from evolith.zstep.workspace import classify_plane
+from evolith.xengine.hardware import BUILTIN_HARDWARE_PROFILES
+from evolith.xengine.workspace import classify_plane
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,10 +45,10 @@ def test_hardware_model_and_target_registries() -> None:
     assert qwen4.attention_geometry.total_qk_head_dim == 256
     assert qwen4.attention_geometry.qk_rope_head_dim == 64
 
-    sm120_qwen4 = get_target("zstep", "nvidia_sm120", "qwen4_moe")
+    sm120_qwen4 = get_target("xengine", "nvidia_sm120", "qwen4_moe")
     assert sm120_qwen4.capability_gaps(qwen4.operator_families) == []
 
-    sail_target = get_target("zstep", "thead_ppu_zw810e", "deepseek_v41")
+    sail_target = get_target("xengine", "thead_ppu_zw810e", "deepseek_v41")
     assert sail_target.capability_gaps(get_model_family("deepseek_v41").operator_families) == []
     assert sail_target.capability_gaps(["moe_experts", "unmodeled_custom_op"]) == [
         "unmodeled_custom_op"
@@ -63,18 +63,18 @@ def test_all_declarative_profiles_load_and_resolve() -> None:
 
     for path in profile_paths:
         profile = load_profile(path)
-        assert profile.engine == "zstep"
+        assert profile.engine == "xengine"
         assert profile.docker_dockerfile.startswith("deploy/docker/Dockerfile.")
         if profile.approved_policy_path:
             assert (REPO_ROOT / profile.approved_policy_path).is_file()
 
 
 def test_export_profile_for_nebula_sail_gen3(tmp_path: Path) -> None:
-    profile_path = REPO_ROOT / "profiles" / "ppu_zw810e_dsv41_zstep.json"
+    profile_path = REPO_ROOT / "profiles" / "ppu_zw810e_dsv41_xengine.json"
     out_dir = tmp_path / "nebula_bundle"
     result = export_profile_for_nebula(
         profile_path,
-        image="zstep:sail-zw810e-gen3",
+        image="xengine:sail-zw810e-gen3",
         model_uid="deepseek-v4.1-flash",
         model_dir="/model/DeepSeek-V4.1-Flash",
         output_dir=out_dir,
@@ -83,26 +83,26 @@ def test_export_profile_for_nebula_sail_gen3(tmp_path: Path) -> None:
     assert result["status"] == "exported"
 
     manifest = json.loads((out_dir / "nebula-deployment.json").read_text(encoding="utf-8"))
-    assert manifest["engine_type"] == "zstep"
-    assert manifest["docker_image"] == "zstep:sail-zw810e-gen3"
+    assert manifest["engine_type"] == "xengine"
+    assert manifest["docker_image"] == "xengine:sail-zw810e-gen3"
     approved = json.loads(
         (REPO_ROOT / "docs/benchmarks/ppu_zw810e_sail_20261128/approved_sail_policy.json").read_text(
             encoding="utf-8"
         )
     )
-    assert manifest["env"]["ZSTEP_BACKEND"] == "sail"
+    assert manifest["env"]["XENGINE_BACKEND"] == "sail"
     assert (
-        manifest["env"]["ZSTEP_SAIL_MOE_PREFILL_BACKEND"] == approved["moe_prefill_backend"]
+        manifest["env"]["XENGINE_SAIL_MOE_PREFILL_BACKEND"] == approved["moe_prefill_backend"]
     )
     assert (
-        manifest["env"]["ZSTEP_SAIL_ENGRAM_INDEXER_BACKEND"]
+        manifest["env"]["XENGINE_SAIL_ENGRAM_INDEXER_BACKEND"]
         == approved["engram_indexer_backend"]
     )
     assert "--speculative-method" in manifest["extra_args"]
     assert "dspark" in manifest["extra_args"]
 
     env_text = (out_dir / "policy.env").read_text(encoding="utf-8")
-    assert "ZSTEP_SAIL_LM_HEAD_DTYPE=bf16" in env_text
+    assert "XENGINE_SAIL_LM_HEAD_DTYPE=bf16" in env_text
 
 
 def test_cli_profiles_and_export_nebula(tmp_path: Path) -> None:
@@ -118,9 +118,9 @@ def test_cli_profiles_and_export_nebula(tmp_path: Path) -> None:
         [
             "export-nebula",
             "--profile",
-            str(REPO_ROOT / "profiles" / "ppu_zw810e_dsv41_zstep.json"),
+            str(REPO_ROOT / "profiles" / "ppu_zw810e_dsv41_xengine.json"),
             "--image",
-            "zstep:sail-zw810e-gen3",
+            "xengine:sail-zw810e-gen3",
             "--model-uid",
             "deepseek-v4.1-flash",
             "--model-dir",
@@ -149,7 +149,7 @@ def test_orthogonal_microarch_attention_geometry_and_register_strategy() -> None
     assert sm100.microarch.has_tensor_memory is True
     assert sail.microarch.mma_execution_model == "sail_matrix_ozaki"
 
-    # Every zstep hardware preset bridges cleanly to canonical evolith.hardware
+    # Every xengine hardware preset bridges cleanly to canonical evolith.hardware
     for preset in BUILTIN_HARDWARE_PROFILES.values():
         assert preset.canonical_accelerator_spec().arch
 
@@ -195,9 +195,9 @@ def test_orthogonal_microarch_attention_geometry_and_register_strategy() -> None
     assert sm100_audit.needs_register_recycling() is False
     assert format_register_wall_guidance([sm100_audit]) == ()
 
-    assert classify_plane(["worker/zstep_worker/kernels_sail/dsv41_sail_ops.py"]) == EvolutionPlane.L1_KERNEL
-    assert classify_plane(["worker/zstep_worker/kernels_sm120/b12x_dsv41.py"]) == EvolutionPlane.L1_KERNEL
-    assert classify_plane(["worker/zstep_worker/runtime_loop.py"]) == EvolutionPlane.L2_SCHEDULER
+    assert classify_plane(["worker/xengine_worker/kernels_sail/dsv41_sail_ops.py"]) == EvolutionPlane.L1_KERNEL
+    assert classify_plane(["worker/xengine_worker/kernels_sm120/dsv41_native_ops.py"]) == EvolutionPlane.L1_KERNEL
+    assert classify_plane(["worker/xengine_worker/runtime_loop.py"]) == EvolutionPlane.L2_SCHEDULER
 
 
 def test_sm120_policy_validation_and_nebula_precision_boundary(tmp_path: Path) -> None:
@@ -214,11 +214,11 @@ def test_sm120_policy_validation_and_nebula_precision_boundary(tmp_path: Path) -
         ).model_dump_json(),
         encoding="utf-8",
     )
-    profile_path = REPO_ROOT / "profiles" / "sm120_6000d_dsv41_zstep.json"
+    profile_path = REPO_ROOT / "profiles" / "sm120_6000d_dsv41_xengine.json"
     out_dir = tmp_path / "sm120_nebula"
     result = export_profile_for_nebula(
         profile_path,
-        image="zstep:sm120-6000d",
+        image="xengine:sm120-6000d",
         model_uid="deepseek-v4.1-flash",
         model_dir="/models/DeepSeek-V4.1-Flash",
         output_dir=out_dir,
@@ -227,10 +227,10 @@ def test_sm120_policy_validation_and_nebula_precision_boundary(tmp_path: Path) -
     )
     assert result["status"] == "exported"
     manifest = json.loads((out_dir / "nebula-deployment.json").read_text(encoding="utf-8"))
-    assert manifest["env"]["ZSTEP_BACKEND"] == "cuda"
-    assert manifest["env"]["ZSTEP_MEGA_GATE_MIN_TOKENS"] == "4"
-    assert manifest["env"]["ZSTEP_SHM_ENABLE_PXB_BFP"] == "2"
-    assert manifest["env"]["ZSTEP_SM120_FP8_FMHA_ZERO_C_QK"] == "1"
+    assert manifest["env"]["XENGINE_BACKEND"] == "cuda"
+    assert manifest["env"]["XENGINE_MEGA_GATE_MIN_TOKENS"] == "4"
+    assert manifest["env"]["XENGINE_SHM_ENABLE_PXB_BFP"] == "2"
+    assert manifest["env"]["XENGINE_SM120_FP8_FMHA_ZERO_C_QK"] == "1"
     assert manifest["env"]["PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING"] == "0"
 
     lossy_policy_file = tmp_path / "sm120_lossy_policy.json"
@@ -244,7 +244,7 @@ def test_sm120_policy_validation_and_nebula_precision_boundary(tmp_path: Path) -
     with pytest.raises(ValueError, match="Lossy Sm120Policy"):
         export_profile_for_nebula(
             profile_path,
-            image="zstep:sm120-6000d",
+            image="xengine:sm120-6000d",
             model_uid="deepseek-v4.1-flash",
             model_dir="/models/DeepSeek-V4.1-Flash",
             output_dir=tmp_path / "rejected_lossy",

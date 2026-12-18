@@ -51,7 +51,7 @@ def register_targets(app: typer.Typer) -> None:
     @app.command("export-nebula")
     def export_nebula(
         profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
-        image: Annotated[str, typer.Option(help="Target zstep Docker image tag for Nebula.")],
+        image: Annotated[str, typer.Option(help="Target xengine Docker image tag for Nebula.")],
         model_uid: Annotated[str, typer.Option(help="Nebula model UID.")],
         model_dir: Annotated[str, typer.Option(help="Model path inside /model or host mount.")],
         output: Annotated[Path, typer.Option()] = Path("dist/nebula"),
@@ -76,10 +76,10 @@ def register_targets(app: typer.Typer) -> None:
             _emit(refusal(str(exc)))
             raise typer.Exit(2) from exc
 
-    @app.command("zstep-sail-evolve")
-    def zstep_sail_evolve(
+    @app.command("xengine-sail-evolve")
+    def xengine_sail_evolve(
         remote: Annotated[str, typer.Option(help="SSH destination, e.g. user@gpu-server.")],
-        local_zstep_repo: Annotated[Path, typer.Option(exists=True, file_okay=False)],
+        local_xengine_repo: Annotated[Path, typer.Option(exists=True, file_okay=False)],
         remote_root: Annotated[Path, typer.Option()],
         model_dir: Annotated[Path, typer.Option()],
         output: Annotated[Path, typer.Option()] = Path("results"),
@@ -110,17 +110,17 @@ def register_targets(app: typer.Typer) -> None:
     ) -> None:
         """Observe 8x810E SAIL operator costs, confirm micro-winners, and verify against incumbent."""
         try:
-            from evolith.targets.zstep.sail import (
+            from evolith.targets.xengine.sail import (
                 DEFAULT_SAIL_CONTAINER_IMAGE,
-                ZstepSailEvolution,
-                ZstepSailEvolutionConfig,
+                XEngineSailEvolution,
+                XEngineSailEvolutionConfig,
             )
 
-            result = ZstepSailEvolution(
-                ZstepSailEvolutionConfig(
+            result = XEngineSailEvolution(
+                XEngineSailEvolutionConfig(
                     remote=remote,
                     port=port,
-                    local_zstep_repo=local_zstep_repo,
+                    local_xengine_repo=local_xengine_repo,
                     remote_root=remote_root,
                     model_dir=model_dir,
                     output=output,

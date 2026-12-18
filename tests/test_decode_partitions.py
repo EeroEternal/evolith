@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from evolith.zstep.decode_partitions import propose_partitions
+from evolith.xengine.decode_partitions import propose_partitions
 
 
 def sample(rows, us, ref=0, repeat=0):

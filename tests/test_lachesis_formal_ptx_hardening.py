@@ -30,9 +30,9 @@ from evolith.formal import (
     verify_factored_moe_router_contract,
 )
 from evolith.hardware.skill_packs import BUILTIN_SKILL_PACKS
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.task import CandidateStatus
-from evolith.zstep.tree_search import (
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.task import CandidateStatus
+from evolith.xengine.tree_search import (
     SurgicalRepairCategory,
     TreeBranchKind,
     build_surgical_repair_prompt_section,
@@ -362,7 +362,7 @@ def test_setmaxnreg_pool_deadlock_and_refuse_by_name_cli(tmp_path: Path) -> None
     res = runner.invoke(
         app,
         [
-            "zstep-audit-ptx",
+            "xengine-audit-ptx",
             str(ptx_file),
             "--fail-closed-unmodeled",
             "--require-explicit-fp-rounding",
@@ -600,10 +600,10 @@ def test_hardware_epistemology_co_toolchain_staleness_and_fence_cost_surgical_re
             == SurgicalRepairCategory.PTX_OR_BOUNDARY_WITNESS
         )
 
-    with ZStepArchive(tmp_path / "repair.sqlite3") as archive:
+    with XEngineArchive(tmp_path / "repair.sqlite3") as archive:
         seed_patch = (
-            b"--- a/worker/zstep_worker/kernels_sm120/csrc/epilogue.cu\n"
-            b"+++ b/worker/zstep_worker/kernels_sm120/csrc/epilogue.cu\n"
+            b"--- a/worker/xengine_worker/kernels_sm120/csrc/epilogue.cu\n"
+            b"+++ b/worker/xengine_worker/kernels_sm120/csrc/epilogue.cu\n"
             b"@@ -1 +1,2 @@\n+// tma store candidate\n"
         )
         archive.start_candidate(
@@ -613,7 +613,7 @@ def test_hardware_epistemology_co_toolchain_staleness_and_fence_cost_surgical_re
             seed_patch,
             "sha_p105",
             changed_lines=12,
-            changed_files=("worker/zstep_worker/kernels_sm120/csrc/epilogue.cu",),
+            changed_files=("worker/xengine_worker/kernels_sm120/csrc/epilogue.cu",),
             upstream_sha="sha_inc",
             hypothesis="4D TMA bulk epilogue store",
         )

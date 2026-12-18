@@ -1,8 +1,8 @@
-"""`zs-wire` v5 POSIX Shared-Memory Step Publisher & Source Layout Parity Guard.
+"""`xe-wire` v5 POSIX Shared-Memory Step Publisher & Source Layout Parity Guard.
 
 Extracted from `gpu_daemon.py` (`P1-3`) so wire constants, `WireGeometry`,
 `WirePlanLayout`, `PosixShmStepPublisher`, and `verify_wire_shm_source_parity`
-form an isolated, independently testable layer with zero dependency on `evolith.zstep`.
+form an isolated, independently testable layer with zero dependency on `evolith.xengine`.
 """
 
 from __future__ import annotations
@@ -20,9 +20,9 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel, Field
 
-# Exact `zs-wire` v6 binary layout constants mirrored from `zstep_worker/shm_bridge.py`
-ZSTEP_SHM_MAGIC = 0x5A53_5445_505F_5631
-ZSTEP_PROTOCOL_VERSION = 6
+# Exact `xe-wire` v6 binary layout constants mirrored from `xengine_worker/shm_bridge.py`
+XENGINE_SHM_MAGIC = 0x5A53_5445_505F_5631
+XENGINE_PROTOCOL_VERSION = 6
 SHM_SUPERBLOCK_STRUCT_BYTES = 128
 SHM_SUPERBLOCK_REGION_BYTES = 4096
 WORKER_STATES_OFFSET = 4096
@@ -185,7 +185,7 @@ def compute_wire_layout_hash(layout: WirePlanLayout, result_slot_stride: int) ->
     fnv_prime = 0x0000_0100_0000_01B3
     mask64 = 0xFFFF_FFFF_FFFF_FFFF
     words = (
-        ZSTEP_PROTOCOL_VERSION,
+        XENGINE_PROTOCOL_VERSION,
         SHM_SUPERBLOCK_STRUCT_BYTES,
         WORKER_STATE_BYTES,
         STEP_HEADER_BYTES,
@@ -248,7 +248,7 @@ def compute_wire_layout_hash(layout: WirePlanLayout, result_slot_stride: int) ->
 
 
 class PosixShmStepPublisher:
-    """Creates a `zs-wire` v5 POSIX SHM superblock and publishes prefill/decode plans."""
+    """Creates a `xe-wire` v5 POSIX SHM superblock and publishes prefill/decode plans."""
 
     def __init__(
         self,
@@ -312,8 +312,8 @@ class PosixShmStepPublisher:
             "<Q9I",
             self._mapping,
             0,
-            ZSTEP_SHM_MAGIC,
-            ZSTEP_PROTOCOL_VERSION,
+            XENGINE_SHM_MAGIC,
+            XENGINE_PROTOCOL_VERSION,
             g.world_size,
             g.max_seqs,
             g.max_step_tokens,
@@ -528,8 +528,8 @@ class PosixShmStepPublisher:
 
 
 _MIRRORED_WIRE_CONSTANTS: dict[str, int] = {
-    "ZSTEP_SHM_MAGIC": ZSTEP_SHM_MAGIC,
-    "ZSTEP_PROTOCOL_VERSION": ZSTEP_PROTOCOL_VERSION,
+    "XENGINE_SHM_MAGIC": XENGINE_SHM_MAGIC,
+    "XENGINE_PROTOCOL_VERSION": XENGINE_PROTOCOL_VERSION,
     "SHM_SUPERBLOCK_STRUCT_BYTES": SHM_SUPERBLOCK_STRUCT_BYTES,
     "SHM_SUPERBLOCK_REGION_BYTES": SHM_SUPERBLOCK_REGION_BYTES,
     "WORKER_STATES_OFFSET": WORKER_STATES_OFFSET,
@@ -570,7 +570,7 @@ _RUST_CONST_RE = re.compile(
 
 
 class WireLayoutParityError(RuntimeError):
-    """Raised when `evolith.workbench.wire_shm` constants drift from `zstep` source."""
+    """Raised when `evolith.workbench.wire_shm` constants drift from `xengine` source."""
 
 
 class WireLayoutParityReport(BaseModel):
@@ -653,12 +653,12 @@ def _extract_rust_int_constants(rs_source: str) -> dict[str, int]:
 
 
 def verify_wire_shm_source_parity(
-    zstep_root: Path,
+    xengine_root: Path,
     *,
     geometry: WireGeometry | None = None,
     strict: bool = False,
 ) -> WireLayoutParityReport:
-    """Verify `wire_shm.py` constants against `shm_bridge.py` and `crates/zs-wire/src/lib.rs`."""
+    """Verify `wire_shm.py` constants against `shm_bridge.py` and `crates/xe-wire/src/lib.rs`."""
     geom = geometry or WireGeometry()
     plan_layout = WirePlanLayout.compute(geom)
     result_stride = _align_up(
@@ -672,9 +672,9 @@ def verify_wire_shm_source_parity(
     checked_count = 0
 
     candidates: list[tuple[str, Path, bool]] = [
-        ("worker/zstep_worker/shm_bridge.py", zstep_root / "worker/zstep_worker/shm_bridge.py", True),
-        ("zstep_worker/shm_bridge.py", zstep_root / "zstep_worker/shm_bridge.py", True),
-        ("crates/zs-wire/src/lib.rs", zstep_root / "crates/zs-wire/src/lib.rs", False),
+        ("worker/xengine_worker/shm_bridge.py", xengine_root / "worker/xengine_worker/shm_bridge.py", True),
+        ("xengine_worker/shm_bridge.py", xengine_root / "xengine_worker/shm_bridge.py", True),
+        ("crates/xe-wire/src/lib.rs", xengine_root / "crates/xe-wire/src/lib.rs", False),
     ]
     for rel_label, path, is_py in candidates:
         if not path.is_file():
@@ -692,7 +692,7 @@ def verify_wire_shm_source_parity(
                     f"[Evolith-Wire-01] `{rel_label}` constant `{const_name}` = {actual_val} "
                     f"!= workbench.wire_shm ({expected_val}) "
                     "| ABI/SHM offset drift risks silent resident worker memory corruption "
-                    "| Fix: synchronize `evolith.workbench.wire_shm` constants and layout hash with `zs-wire`."
+                    "| Fix: synchronize `evolith.workbench.wire_shm` constants and layout hash with `xe-wire`."
                 )
 
     report = WireLayoutParityReport(

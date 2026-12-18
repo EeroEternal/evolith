@@ -1020,7 +1020,7 @@ def _format_prior_run_parts(run: BenchmarkPriorRun) -> tuple[str, str]:
     role = (
         f"INCUMBENT|{run.approval_state.value}"
         if run.is_incumbent
-        else ("EXTERNAL_REF" if run.engine != "zstep" else run.approval_state.value)
+        else ("EXTERNAL_REF" if run.engine not in {"xengine", "zstep"} else run.approval_state.value)
     )
     metric_str = _format_prior_run_metrics(run.metrics)
     core = (
@@ -1077,13 +1077,13 @@ def render_benchmark_priors_section(
         )
         ordered_runs = sorted(
             priors.runs,
-            key=lambda r: 0 if r.is_incumbent else (1 if r.engine != "zstep" else 2),
+            key=lambda r: 0 if r.is_incumbent else (1 if r.engine not in {"xengine", "zstep"} else 2),
         )
         essentials: list[tuple[str, str]] = []
         secondaries: list[tuple[str, str]] = []
         for run in ordered_runs:
             parts = _format_prior_run_parts(run)
-            if run.is_incumbent or run.engine != "zstep":
+            if run.is_incumbent or run.engine not in {"xengine", "zstep"}:
                 essentials.append(parts)
             else:
                 secondaries.append(parts)
@@ -1211,7 +1211,7 @@ def render_knowledge_packs_markdown(
     allowed_roots: tuple[str, ...] = (),
     hardware_arch: str | None = None,
 ) -> str:
-    """Render a human-readable Markdown view of `knowledge_packs/` on demand (`zstep-memory --markdown`)."""
+    """Render a human-readable Markdown view of `knowledge_packs/` on demand (`xengine-memory --markdown`)."""
     facts = load_knowledge_pack_facts(project_root, hardware_arch=hardware_arch)
     guards = load_knowledge_pack_guards(project_root, hardware_arch=hardware_arch)
     eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch) if hardware_arch else None

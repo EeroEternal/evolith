@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from evolith.cli import app
 from evolith.formal import verify_fa4_row_checks
 from evolith.formal.triton_audit import build_triton_evolution_audit_bundle
-from evolith.zstep.gates import _check_lachesis_contracts_in_payload
+from evolith.xengine.gates import _check_lachesis_contracts_in_payload
 
 
 def _fp32(x):
@@ -137,7 +137,7 @@ def test_fa4_measurements_cli(tmp_path):
     measurements = tmp_path / "measurements.json"
     output = tmp_path / "gate.json"
     args = [
-        "zstep-build-kernel-audit",
+        "xengine-build-kernel-audit",
         "--incumbent-source",
         str(source),
         "--candidate-source",
@@ -211,7 +211,7 @@ def test_fa4_digest_binds_decoded_inputs_only():
 
 
 def test_fa4_trusted_rows_required_in_hot_and_parity(tmp_path):
-    from evolith.zstep.gates import diagnose_parity_report, evaluate_hot_prescreen
+    from evolith.xengine.gates import diagnose_parity_report, evaluate_hot_prescreen
 
     first = _row()
     second = _row()
@@ -253,8 +253,8 @@ def test_fa4_trusted_rows_required_in_hot_and_parity(tmp_path):
 
 
 def test_fa4_task_pin_cannot_be_removed(tmp_path):
-    from evolith.zstep.task import ZStepRSITask
-    from evolith.zstep.gates import (
+    from evolith.xengine.task import XEngineRSITask
+    from evolith.xengine.gates import (
         build_gate_contract,
         validate_monotonic_gate_contract,
         evaluate_screen,
@@ -268,12 +268,12 @@ def test_fa4_task_pin_cannot_be_removed(tmp_path):
         verify_tiers="v1:1:8:512:64",
     )
     with pytest.raises(ValueError):
-        ZStepRSITask(**args, fa4_inputs_sha256="invalid")
-    task = ZStepRSITask(**args, fa4_inputs_sha256="a" * 64)
+        XEngineRSITask(**args, fa4_inputs_sha256="invalid")
+    task = XEngineRSITask(**args, fa4_inputs_sha256="a" * 64)
     pinned, digest = build_gate_contract(task)
     for replacement in (None, "b" * 64):
         changed, new_digest = build_gate_contract(
-            ZStepRSITask(**args, fa4_inputs_sha256=replacement)
+            XEngineRSITask(**args, fa4_inputs_sha256=replacement)
         )
         assert digest != new_digest
         assert not validate_monotonic_gate_contract(pinned, changed)[0]

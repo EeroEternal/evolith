@@ -25,7 +25,7 @@ def register_workbench(app: typer.Typer, console: Console) -> None:
         patch_file: Path = typer.Option(..., "--patch", exists=True, readable=True),
     ) -> None:
         """Compute declarative TargetSurface ActionRung & blast radius for a unified diff."""
-        from evolith.core.surface import analyze_changeset_blast_radius, default_zstep_surface
+        from evolith.core.surface import analyze_changeset_blast_radius, default_xengine_surface
 
         patch_text = patch_file.read_text(encoding="utf-8", errors="replace")
         files = tuple(
@@ -38,7 +38,7 @@ def register_workbench(app: typer.Typer, console: Console) -> None:
             )
         )
         plan = analyze_changeset_blast_radius(
-            default_zstep_surface(),
+            default_xengine_surface(),
             changed_files=files,
             baseline_root=baseline_root,
             source_root=source_root,

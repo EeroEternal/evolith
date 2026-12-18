@@ -1,0 +1,233 @@
+"""Export native XEngine patches and create isolated, immutable accepted branches."""
+
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from pydantic import BaseModel
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.task import CandidateStatus
+
+
+class PatchReceipt(BaseModel):
+    candidate_id: str
+    xengine_patch_path: str
+    xengine_patch_sha256: str
+    changed_files_xengine: tuple[str, ...]
+
+
+class AutoBranchSyncResult(BaseModel):
+    candidate_id: str
+    branch_name: str
+    xengine_repo: str
+    synced: bool
+    xengine_commit_sha: str = ""
+    error: str = ""
+
+
+def export_patch(candidate_id: str, patch: bytes, evidence_dir: Path) -> PatchReceipt:
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    path = evidence_dir / "candidate.xengine.patch"
+    path.write_bytes(patch)
+    receipt = PatchReceipt(
+        candidate_id=candidate_id,
+        xengine_patch_path=str(path),
+        xengine_patch_sha256=hashlib.sha256(patch).hexdigest(),
+        changed_files_xengine=_extract_patch_files(patch.decode()),
+    )
+    (evidence_dir / "xengine-manifest.json").write_text(receipt.model_dump_json(indent=2) + "\n")
+    return receipt
+
+
+_GIT_DIFF_PREFIXES: tuple[str, ...] = ("a/", "b/", "i/", "w/", "c/", "o/", "1/", "2/")
+
+
+def _split_diff_path_prefix(raw_path: str) -> tuple[str, str]:
+    """Split a git diff header path into `(prefix, repo_rel_path)`.
+
+    Handles default (`a/`/`b/`), `diff.mnemonicPrefix=true` (`i/`/`w/`/`c/`/`o/`),
+    and `diff.noprefix=true` (empty prefix) headers while leaving `/dev/null` intact.
+    """
+    cleaned = raw_path.strip()
+    if cleaned == "/dev/null":
+        return ("", "/dev/null")
+    for prefix in _GIT_DIFF_PREFIXES:
+        if cleaned.startswith(prefix):
+            return (prefix, cleaned[len(prefix) :])
+    return ("", cleaned)
+
+
+def _patch_uses_noprefix(patch_text: str) -> bool:
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line[len("diff --git ") :].split(" ", 1)
+            if len(parts) == 2:
+                left_pfx, _ = _split_diff_path_prefix(parts[0])
+                right_pfx, _ = _split_diff_path_prefix(parts[1])
+                return not left_pfx and not right_pfx
+        if line.startswith("+++ ") and not line.startswith("+++ /dev/null"):
+            pfx, _ = _split_diff_path_prefix(line[4:])
+            return not pfx
+    return False
+
+
+def _extract_patch_files(patch_text: str) -> tuple[str, ...]:
+    files: list[str] = []
+    seen: set[str] = set()
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line[len("diff --git ") :].split(" ", 1)
+            if len(parts) == 2:
+                _, rel = _split_diff_path_prefix(parts[1])
+                if rel and rel != "/dev/null" and rel not in seen:
+                    seen.add(rel)
+                    files.append(rel)
+        elif line.startswith("+++ "):
+            _, rel = _split_diff_path_prefix(line[4:])
+            if rel and rel != "/dev/null" and rel not in seen:
+                seen.add(rel)
+                files.append(rel)
+    return tuple(files)
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout
+
+
+def _git_apply_patch(repo: Path, patch_bytes: bytes, *, check_only: bool) -> None:
+    strip_flag = (
+        "-p0" if _patch_uses_noprefix(patch_bytes.decode("utf-8", errors="replace")) else "-p1"
+    )
+    with tempfile.NamedTemporaryFile(suffix=".patch", delete=False) as tmp:
+        tmp.write(patch_bytes)
+        tmp_path = Path(tmp.name)
+    try:
+        cmd = ["git", "-C", str(repo), "apply", strip_flag, "--3way"]
+        if check_only:
+            cmd = ["git", "-C", str(repo), "apply", strip_flag, "--check"]
+        cmd.append(str(tmp_path))
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ValueError(
+                f"[Evolith-Sync-02] `git apply` failed in `{repo}`: {proc.stderr.strip()} "
+                "| patch does not apply cleanly to target engine checkout "
+                "| Fix: align target repo base revision or resolve conflict manually."
+            )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _sanitize_branch_suffix(candidate_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", candidate_id.strip()).strip("-.")
+    return cleaned or "candidate"
+
+
+def _resolve_base_ref(repo: Path, preferred: str = "main") -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", preferred],
+        capture_output=True,
+        text=True,
+    )
+    return preferred if proc.returncode == 0 else "HEAD"
+
+
+def _branch_exists(repo: Path, branch_name: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{branch_name}"],
+        capture_output=True,
+    )
+    return proc.returncode == 0
+
+
+def promote_patch(
+    *,
+    candidate_id: str,
+    patch: bytes,
+    xengine_repo: Path,
+    evidence_dir: Path,
+    branch_prefix: str = "evolith/accepted-",
+    dry_run: bool = False,
+    archive: XEngineArchive,
+) -> AutoBranchSyncResult:
+    repo = xengine_repo.resolve()
+    branch = branch_prefix + _sanitize_branch_suffix(candidate_id)
+    sha = ""
+    error = ""
+    try:
+        if not (repo / ".git").exists() or not branch.startswith("evolith/accepted-"):
+            raise ValueError("Expected XEngine checkout and isolated evolith/accepted- branch")
+        row = archive.get_candidate(candidate_id)
+        if (
+            row["status"] != CandidateStatus.ACCEPTED.value
+            or row["patch"] != patch
+            or not patch.strip()
+        ):
+            raise ValueError("Promotion requires the exact archived ACCEPTED patch")
+        upstream = str(row.get("upstream_sha") or "")
+        base = upstream if re.fullmatch("[0-9a-f]{7,40}", upstream) else _resolve_base_ref(repo)
+        layers = [patch]
+        seen = {candidate_id}
+        while parent := row.get("parent_id"):
+            if parent in seen:
+                raise ValueError("Cycle in accepted lineage")
+            seen.add(parent)
+            row = archive.get_candidate(str(parent))
+            if (
+                row["status"] != CandidateStatus.ACCEPTED.value
+                or row.get("upstream_sha") != upstream
+            ):
+                raise ValueError("Parent must be accepted against the same upstream")
+            if row["patch"]:
+                layers.append(bytes(row["patch"]))
+        with tempfile.TemporaryDirectory(prefix="evolith-xengine-") as tmp:
+            wt = Path(tmp) / "candidate"
+            _git(repo, "worktree", "add", "--detach", str(wt), base)
+            try:
+                for layer in reversed(layers):
+                    _git_apply_patch(wt, layer, check_only=True)
+                    _git_apply_patch(wt, layer, check_only=False)
+                _git(wt, "add", "-A")
+                if _branch_exists(repo, branch):
+                    sha = _git(repo, "rev-parse", f"refs/heads/{branch}").strip()
+                    if _git(wt, "write-tree") != _git(repo, "rev-parse", sha + "^{tree}"):
+                        raise ValueError("Existing accepted branch has a different tree")
+                elif not dry_run:
+                    _git(
+                        wt,
+                        "-c",
+                        "user.name=Evolith Coordinator",
+                        "-c",
+                        "user.email=evolith@local.invalid",
+                        "commit",
+                        "--no-gpg-sign",
+                        "-m",
+                        f"evolith: apply ACCEPTED candidate {candidate_id}",
+                    )
+                    sha = _git(wt, "rev-parse", "HEAD").strip()
+                    _git(repo, "branch", branch, sha)
+            finally:
+                _git(repo, "worktree", "remove", "--force", str(wt))
+    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        error = str(getattr(exc, "stderr", None) or exc)
+    result = AutoBranchSyncResult(
+        candidate_id=candidate_id,
+        branch_name=branch,
+        xengine_repo=str(repo),
+        synced=not error and not dry_run,
+        xengine_commit_sha=sha if not error else "",
+        error=error,
+    )
+    if not dry_run:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / "xengine-branch-sync.json").write_text(
+            result.model_dump_json(indent=2) + "\n"
+        )
+    return result

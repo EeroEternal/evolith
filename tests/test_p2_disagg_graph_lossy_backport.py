@@ -5,11 +5,11 @@ Covers:
    with KV-cache transport latency/bandwidth physics, Nebula L3 short-prompt PD bypass,
    KV-link saturation rejection, and `MultiRegimeLedger.rank_targets_by_island()`.
 2. `P2-2`: Full-workload Kineto CUDA Graph coverage attribution + Python AST graph-break
-   pinpointing (`zstep-audit-graph`) and register-contract-enforced `Triton` / `CuTe-DSL` /
+   pinpointing (`xengine-audit-graph`) and register-contract-enforced `Triton` / `CuTe-DSL` /
    `TileLang` kernel evolution templates (`[Evolith-DSL-01..03]`).
 3. `P2-3`: Per-layer KL sensitivity probe & mixed-precision `CALIBRATED_LOSSY` navigator
    (mechanically protecting `lm_head` / `router_gate` and KL outliers) plus archive-backed
-   `zstep -> vLLM / SGLang` verified lossless kernel backport exporter (`[Evolith-BP-01]`).
+   `xengine -> vLLM / SGLang` verified lossless kernel backport exporter (`[Evolith-BP-01]`).
 """
 
 from __future__ import annotations
@@ -42,9 +42,9 @@ from evolith.core import (
     validate_candidate_against_dsl_template,
 )
 from evolith.models import EvolutionPlane
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.backport import BackportTargetEngine, export_verified_kernel_backport
-from evolith.zstep.task import CandidateStatus
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.backport import BackportTargetEngine, export_verified_kernel_backport
+from evolith.xengine.task import CandidateStatus
 
 
 def test_p2_1_disaggregated_pd_topology_and_island_ledger() -> None:
@@ -171,7 +171,7 @@ def test_p2_2_graph_coverage_probe_and_dsl_register_templates(tmp_path: Path) ->
     # Host buffer `stats_cpu.item()` was NOT flagged; only device `x.sum().item()`!
     assert len([b for b in src_breaks if b.cause == GraphBreakCause.HOST_SYNC_CALL]) == 1
 
-    # CLI `zstep-audit-graph` check
+    # CLI `xengine-audit-graph` check
     trace_path = tmp_path / "trace.json"
     src_path = tmp_path / "model.py"
     trace_path.write_text(json.dumps(trace), encoding="utf-8")
@@ -179,7 +179,7 @@ def test_p2_2_graph_coverage_probe_and_dsl_register_templates(tmp_path: Path) ->
     cli_res = CliRunner().invoke(
         app,
         [
-            "zstep-audit-graph",
+            "xengine-audit-graph",
             "--trace-json",
             str(trace_path),
             "--source-py",
@@ -271,7 +271,7 @@ def test_p2_3_lossy_kl_navigator_and_cross_engine_backport_exporter(tmp_path: Pa
     assert protected_dict[(60, "lm_head")] == "pinned_sensitive_module"
     assert "kl_outlier" in protected_dict[(0, "mla_qkv")]
 
-    # Cross-Engine Verified Lossless Kernel Backport (`zstep -> vLLM / SGLang`)
+    # Cross-Engine Verified Lossless Kernel Backport (`xengine -> vLLM / SGLang`)
     ev_good = tmp_path / "ev_good"
     ev_good.mkdir()
     (ev_good / "parity.json").write_text(
@@ -305,13 +305,13 @@ def test_p2_3_lossy_kl_navigator_and_cross_engine_backport_exporter(tmp_path: Pa
     )
 
     kernel_patch = (
-        b"diff --git a/worker/zstep_worker/kernels_sm120/shm_allreduce.py "
-        b"b/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
-        b"--- a/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
-        b"+++ b/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
+        b"diff --git a/worker/xengine_worker/kernels_sm120/shm_allreduce.py "
+        b"b/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
+        b"--- a/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
+        b"+++ b/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
         b"@@ -1 +1 @@\n-BLOCKS = 8\n+BLOCKS = 16\n"
     )
-    with ZStepArchive(tmp_path / "archive.sqlite3") as archive:
+    with XEngineArchive(tmp_path / "archive.sqlite3") as archive:
         archive.start_candidate(
             "g0003-goodkern",
             3,
@@ -319,7 +319,7 @@ def test_p2_3_lossy_kl_navigator_and_cross_engine_backport_exporter(tmp_path: Pa
             kernel_patch,
             "sha3",
             changed_lines=2,
-            changed_files=("worker/zstep_worker/kernels_sm120/shm_allreduce.py",),
+            changed_files=("worker/xengine_worker/kernels_sm120/shm_allreduce.py",),
             upstream_sha="2bea5a1",
         )
         archive.accept_candidate("g0003-goodkern", str(ev_good), 0.0567)
@@ -331,7 +331,7 @@ def test_p2_3_lossy_kl_navigator_and_cross_engine_backport_exporter(tmp_path: Pa
             kernel_patch,
             "sha4",
             changed_lines=2,
-            changed_files=("worker/zstep_worker/kernels_sm120/shm_allreduce.py",),
+            changed_files=("worker/xengine_worker/kernels_sm120/shm_allreduce.py",),
         )
         archive.finish_candidate(
             "g0004-nearmiss",
@@ -348,7 +348,7 @@ def test_p2_3_lossy_kl_navigator_and_cross_engine_backport_exporter(tmp_path: Pa
             kernel_patch,
             "sha5",
             changed_lines=2,
-            changed_files=("worker/zstep_worker/kernels_sm120/shm_allreduce.py",),
+            changed_files=("worker/xengine_worker/kernels_sm120/shm_allreduce.py",),
         )
         archive.accept_candidate("g0005-lossy", str(ev_lossy), 0.12)
 

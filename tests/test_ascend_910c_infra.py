@@ -29,27 +29,27 @@ from evolith.targets import (
     load_profile,
 )
 from evolith.targets.export_nebula import export_profile_for_nebula
-from evolith.zstep.hardware import (
+from evolith.xengine.hardware import (
     infer_ascend_hardware_profile_from_probe,
     resolve_benchmark_profile,
     resolve_hardware_profile,
 )
-from evolith.zstep.memory_ring import load_memory_ring
-from evolith.zstep.perf_model import (
+from evolith.xengine.memory_ring import load_memory_ring
+from evolith.xengine.perf_model import (
     TopologySpec,
     default_ascend_910c_topology_params,
     default_ascend_910c_topology_seeds,
     effective_dual_die_collective_bw_gbps,
     rank_parallel_topology_seeds,
 )
-from evolith.zstep.profiling import (
+from evolith.xengine.profiling import (
     build_step_phase_map,
     parse_ascend_msprof_kernel_csv,
     parse_ascend_observe_summary,
 )
-from evolith.zstep.remote import RemotePreflightError, ZStepRemoteRunner
-from evolith.zstep.task import ZStepRSITask
-from evolith.zstep.workspace import classify_plane
+from evolith.xengine.remote import RemotePreflightError, XEngineRemoteRunner
+from evolith.xengine.task import XEngineRSITask
+from evolith.xengine.workspace import classify_plane
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -122,8 +122,8 @@ def test_ascend_910c_variants_presets_and_probe_parser() -> None:
     assert dp4.canonical_accelerator_spec().docker_backend == "ascend"
 
     bench = resolve_benchmark_profile("ascend-dsv41-k4")
-    assert bench.env_overrides["ZSTEP_BACKEND"] == "ascend"
-    assert bench.env_overrides["ZSTEP_NUM_SPEC_TOKENS"] == "4"
+    assert bench.env_overrides["XENGINE_BACKEND"] == "ascend"
+    assert bench.env_overrides["XENGINE_NUM_SPEC_TOKENS"] == "4"
 
     probed = infer_ascend_hardware_profile_from_probe(_sample_npu_smi_info(), dp_size=4)
     assert probed.profile_id == "ascend-16x910c-dp4tp4-ep16"
@@ -142,18 +142,18 @@ def test_ascend_910c_variants_presets_and_probe_parser() -> None:
         infer_ascend_hardware_profile_from_probe("empty")
 
     assert (
-        classify_plane(["worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py"])
+        classify_plane(["worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py"])
         == EvolutionPlane.L1_KERNEL
     )
 
 
 def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path) -> None:
-    profile_path = REPO_ROOT / "profiles" / "ascend_910c_dsv41_zstep.json"
+    profile_path = REPO_ROOT / "profiles" / "ascend_910c_dsv41_xengine.json"
     profile = load_profile(profile_path)
-    assert profile.name == "ascend_910c_dsv41_zstep"
+    assert profile.name == "ascend_910c_dsv41_xengine"
     assert profile.docker_backend == "ascend"
     assert profile.target == ASCEND_910C_DSV41_TARGET
-    assert get_target("zstep", "huawei_ascend_910c", "deepseek_v41") == ASCEND_910C_DSV41_TARGET
+    assert get_target("xengine", "huawei_ascend_910c", "deepseek_v41") == ASCEND_910C_DSV41_TARGET
     assert profile.target.capability_gaps(
         get_model_family("deepseek_v41").operator_families
     ) == ["icn_allreduce"]
@@ -191,19 +191,19 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
     assert p9362.resolved_w8a8_attn() == "on"
     assert p9392.resolved_w8a8_attn() == "off"
     env9392 = p9392.to_worker_env_dict()
-    assert env9392["ZSTEP_BACKEND"] == "ascend"
-    assert env9392["ZSTEP_ASCEND_DP_SIZE"] == "4"
-    assert env9392["ZSTEP_ASCEND_W8A8_ATTN"] == "off"
-    assert env9392["ZSTEP_ASCEND_MEGAMOE_SHARED_FUSION"] == "0"
-    assert env9392["ZSTEP_ASCEND_KV_C8_QUANT"] == "0"
+    assert env9392["XENGINE_BACKEND"] == "ascend"
+    assert env9392["XENGINE_ASCEND_DP_SIZE"] == "4"
+    assert env9392["XENGINE_ASCEND_W8A8_ATTN"] == "off"
+    assert env9392["XENGINE_ASCEND_MEGAMOE_SHARED_FUSION"] == "0"
+    assert env9392["XENGINE_ASCEND_KV_C8_QUANT"] == "0"
     assert env9392["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
     lossy_910c_env = Ascend910CPolicy(
         precision_track="calibrated_lossy",
         enable_kv_c8_quant=True,
         graph_tiers=(256, 512, 4096),
     ).to_worker_env_dict()
-    assert lossy_910c_env["ZSTEP_ASCEND_KV_C8_QUANT"] == "1"
-    assert lossy_910c_env["ZSTEP_ASCEND_GRAPH_TIERS"] == "256,512,4096"
+    assert lossy_910c_env["XENGINE_ASCEND_KV_C8_QUANT"] == "1"
+    assert lossy_910c_env["XENGINE_ASCEND_GRAPH_TIERS"] == "256,512,4096"
 
     # Deterministic A3 GLOBAL_SLICE dual-die CPU binding plan
     plan = build_ascend_a3_cpu_binding_plan(num_dies=16, total_cpus=192, numa_nodes=2)
@@ -233,7 +233,7 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
     out_dir = tmp_path / "ascend_nebula"
     exported = export_profile_for_nebula(
         profile_path,
-        image="zstep:ascend-910c-cann93",
+        image="xengine:ascend-910c-cann93",
         model_uid="deepseek-v4.1-flash",
         model_dir="/models/DeepSeek-V4.1-Flash",
         output_dir=out_dir,
@@ -242,8 +242,8 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
     )
     assert exported["status"] == "exported"
     manifest = json.loads((out_dir / "nebula-deployment.json").read_text(encoding="utf-8"))
-    assert manifest["env"]["ZSTEP_BACKEND"] == "ascend"
-    assert manifest["env"]["ZSTEP_ASCEND_DP_SIZE"] == "4"
+    assert manifest["env"]["XENGINE_BACKEND"] == "ascend"
+    assert manifest["env"]["XENGINE_ASCEND_DP_SIZE"] == "4"
     assert manifest["env"]["TASK_QUEUE_ENABLE"] == "1"
     assert manifest["extra_args"][:2] == ["--world-size", "16"]
 
@@ -258,7 +258,7 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
     with pytest.raises(ValueError, match="Lossy Ascend910CPolicy"):
         export_profile_for_nebula(
             profile_path,
-            image="zstep:ascend-910c-cann93",
+            image="xengine:ascend-910c-cann93",
             model_uid="deepseek-v4.1-flash",
             model_dir="/models/DeepSeek-V4.1-Flash",
             output_dir=tmp_path / "rejected_lossy",
@@ -268,12 +268,12 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
 
     raw_shared_910c = tmp_path / "raw_shared_910c.json"
     raw_shared_910c.write_text(
-        json.dumps({"ZSTEP_ASCEND_MEGA_SHARED_FUSION": "1"}), encoding="utf-8"
+        json.dumps({"XENGINE_ASCEND_MEGA_SHARED_FUSION": "1"}), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="Evolith-Policy-910C-01"):
         export_profile_for_nebula(
             profile_path,
-            image="zstep:ascend-910c-cann93",
+            image="xengine:ascend-910c-cann93",
             model_uid="deepseek-v4.1-flash",
             model_dir="/models/DeepSeek-V4.1-Flash",
             output_dir=tmp_path / "rejected_raw_shared_910c",
@@ -283,7 +283,7 @@ def test_ascend_910c_policy_cpu_binding_profile_and_nebula_export(tmp_path: Path
 
 
 def test_remote_runner_ascend_backend_preflight_probe_and_scripts(tmp_path: Path) -> None:
-    task = ZStepRSITask(
+    task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "source",
         remote_host="ascend-test-host",
@@ -301,19 +301,19 @@ def test_remote_runner_ascend_backend_preflight_probe_and_scripts(tmp_path: Path
             return subprocess.CompletedProcess(args, 0, "deepseek_v41\n", "")
         return subprocess.CompletedProcess(args, 0, "27.0.0\n", "")
 
-    runner = ZStepRemoteRunner(task, executor=idle_exec)
+    runner = XEngineRemoteRunner(task, executor=idle_exec)
     runner.preflight()
     assert any("npu-smi info" in " ".join(c) for c in calls)
     assert not any("nvidia-smi" in " ".join(c) for c in calls)
 
     probed = runner.probe_hardware()
     assert probed.profile_id == "ascend-16x910c-dp4tp4-ep16"
-    assert (tmp_path / ".evolith/zstep-rsi/hardware-profile.json").is_file()
+    assert (tmp_path / ".evolith/xengine-rsi/hardware-profile.json").is_file()
 
     def busy_exec(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args, 0, _sample_npu_smi_info(busy_die0=True), "")
 
-    busy_runner = ZStepRemoteRunner(task, executor=busy_exec)
+    busy_runner = XEngineRemoteRunner(task, executor=busy_exec)
     with pytest.raises(RemotePreflightError, match="NPU die 0 is occupied"):
         busy_runner.preflight()
 
@@ -330,8 +330,8 @@ def test_remote_runner_ascend_backend_preflight_probe_and_scripts(tmp_path: Path
     assert "--device=/dev/devmm_svm" in script
     assert "--device=/dev/hisi_hdc" in script
     assert "/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro" in script
-    assert "-e ZSTEP_BACKEND=ascend" in script
-    assert "-e ZSTEP_ASCEND_DP_SIZE=4" in script
+    assert "-e XENGINE_BACKEND=ascend" in script
+    assert "-e XENGINE_ASCEND_DP_SIZE=4" in script
     assert "-e PYTORCH_NPU_ALLOC_CONF=expandable_segments:True" in script
     assert "-e TASK_QUEUE_ENABLE=1" in script
     assert "--world-size 16" in script
@@ -344,7 +344,7 @@ def test_remote_runner_ascend_backend_preflight_probe_and_scripts(tmp_path: Path
         ("worker/tests/test_ascend_dsv41_ops.py",),
     )
     assert "--device=/dev/davinci15" in smoke
-    assert "-e ZSTEP_BACKEND=ascend" in smoke
+    assert "-e XENGINE_BACKEND=ascend" in smoke
 
 
 def test_ascend_msprof_csv_and_observe_telemetry_parsers(tmp_path: Path) -> None:
@@ -383,7 +383,7 @@ def test_ascend_msprof_csv_and_observe_telemetry_parsers(tmp_path: Path) -> None
     assert discovered is not None
     assert discovered.source == "msprof:c32_kernel_details.csv"
 
-    # ZSTEP_ASCEND_OBSERVE_PATH summary JSON + JSONL parsing
+    # XENGINE_ASCEND_OBSERVE_PATH summary JSON + JSONL parsing
     obs_json = {
         "steps": 691,
         "num_spec_tokens": 4,
@@ -476,8 +476,8 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     # Synthetic negative controls: uint64 CeilDiv, hardcoded 24 AIC blocks,
     # missing KERNEL_TASK_TYPE_DEFAULT, and MTE2_V without V_MTE2 drain
     bad_patch = (
-        "--- a/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
-        "+++ b/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "--- a/worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "+++ b/worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
         "@@ -10,0 +11,1 @@\n"
         "+auto tiles = CeilDiv<uint64_t>(static_cast<uint64_t>(rows), 64);\n"
     )
@@ -487,8 +487,8 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     assert "DG-ASCEND910C-UINT64-CEILDIV-01" in hits[0].message
 
     bad_blocks_patch = (
-        "--- a/worker/zstep_worker/kernels_ascend/csrc/torch_bridge.cpp\n"
-        "+++ b/worker/zstep_worker/kernels_ascend/csrc/torch_bridge.cpp\n"
+        "--- a/worker/xengine_worker/kernels_ascend/csrc/torch_bridge.cpp\n"
+        "+++ b/worker/xengine_worker/kernels_ascend/csrc/torch_bridge.cpp\n"
         "@@ -20,0 +21,1 @@\n"
         "+const uint32_t blocks = 24;\n"
     )
@@ -500,8 +500,8 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     assert "DG-ASCEND910C-HARDCODED-AIC-BLOCKS-01" in block_hits[0].message
 
     bad_task_type_patch = (
-        "--- a/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
-        "+++ b/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "--- a/worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "+++ b/worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
         "@@ -50,0 +51,3 @@\n"
         '+extern "C" __global__ __aicore__ void bad_kernel(GM_ADDR x) {\n'
         "+    int32_t bid = AscendC::GetBlockIdx();\n"
@@ -513,8 +513,8 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     assert len(evaluate_guard_on_patch(task_type_guard, bad_task_type_patch)) == 1
 
     bad_drain_patch = (
-        "--- a/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
-        "+++ b/worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "--- a/worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
+        "+++ b/worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp\n"
         "@@ -80,0 +81,5 @@\n"
         "+for (int32_t r = bid; r < n; r += nb) {\n"
         "+    AscendC::DataCopy(buf, srcG[r], 64);\n"
@@ -526,14 +526,14 @@ def test_ascend_910c_knowledge_pack_guards_and_memory_ring_isolation() -> None:
     assert len(evaluate_guard_on_patch(drain_guard, bad_drain_patch)) == 1
 
     bad_scalar_cmp_patch = (
-        "--- a/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
-        "+++ b/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
+        "--- a/worker/xengine_worker/models/deepseek_v41_ascend.py\n"
+        "+++ b/worker/xengine_worker/models/deepseek_v41_ascend.py\n"
         "@@ -3835,0 +3836,1 @@\n"
         "+valid_pick = (top_c_i32 < comp_lens[:, None]) & (top_vals_sorted > -1.0e19)\n"
     )
     good_scalar_cmp_patch = (
-        "--- a/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
-        "+++ b/worker/zstep_worker/models/deepseek_v41_ascend.py\n"
+        "--- a/worker/xengine_worker/models/deepseek_v41_ascend.py\n"
+        "+++ b/worker/xengine_worker/models/deepseek_v41_ascend.py\n"
         "@@ -3835,0 +3836,2 @@\n"
         "+eps = 1e-20\n"
         "+ext_idx.indexer_topk_slots_f32(scores_red, None, comp_lens, seq_ids, mla_bt, out)\n"

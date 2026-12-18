@@ -1,5 +1,5 @@
 """Tests for Two-Key Shared Operator Primitives (`PrimitiveAlgebraId` x `LayoutSpecializationId`),
-symbolic `TensorLean` specs, native-FP8 lossless track, and soft-decoupled `zstep` AST handshake."""
+symbolic `TensorLean` specs, native-FP8 lossless track, and soft-decoupled `xengine` AST handshake."""
 
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ from evolith.formal import (
     get_primitive_algebra,
     list_specializations_for_primitive,
     verify_tensorlean_proof_bundle,
-    verify_zstep_primitive_handshake,
+    verify_xengine_primitive_handshake,
 )
 from evolith.model_families import get_model_family, list_model_families
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.backport import export_verified_kernel_backport
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.backport import export_verified_kernel_backport
 
 
 def test_primitive_algebra_registry_separates_distinct_rmsnorm_and_hc_algebras() -> None:
@@ -65,18 +65,18 @@ def test_primitive_algebra_registry_separates_distinct_rmsnorm_and_hc_algebras()
     assert len(BUILTIN_PRIMITIVE_ALGEBRAS) >= 12
 
 
-def test_soft_decoupled_zstep_ast_handshake_and_cross_model_archive_lookup(
+def test_soft_decoupled_xengine_ast_handshake_and_cross_model_archive_lookup(
     tmp_path: Path,
 ) -> None:
-    zstep_root = tmp_path / "zstep"
-    prim_dir = zstep_root / "worker/zstep_worker/kernels_sm120/primitives"
+    xengine_root = tmp_path / "xengine"
+    prim_dir = xengine_root / "worker/xengine_worker/kernels_sm120/primitives"
     prim_dir.mkdir(parents=True)
 
     hy4_reqs = get_model_family("hy_v4_flash").primitive_ids
     manifest_entries = {
         pid: {
             "ring0_math_sha256": get_primitive_algebra(pid).ring0_math_sha256,
-            "module": "zstep_worker.kernels_sm120.primitives",
+            "module": "xengine_worker.kernels_sm120.primitives",
         }
         for pid in hy4_reqs
     }
@@ -85,8 +85,8 @@ def test_soft_decoupled_zstep_ast_handshake_and_cross_model_archive_lookup(
         encoding="utf-8",
     )
 
-    rep_ok = verify_zstep_primitive_handshake(
-        zstep_root, gpu_arch="sm120", model_family="hy_v4_flash"
+    rep_ok = verify_xengine_primitive_handshake(
+        xengine_root, gpu_arch="sm120", model_family="hy_v4_flash"
     )
     assert rep_ok.passed is True
     assert set(rep_ok.verified_primitives) == set(hy4_reqs)
@@ -95,14 +95,14 @@ def test_soft_decoupled_zstep_ast_handshake_and_cross_model_archive_lookup(
     bad_entries = dict(manifest_entries)
     bad_entries["norm.rmsnorm_t5_bf16_mul"] = {
         "ring0_math_sha256": "f" * 64,
-        "module": "zstep_worker.kernels_sm120.primitives",
+        "module": "xengine_worker.kernels_sm120.primitives",
     }
     (prim_dir / "manifest.py").write_text(
         f"REGISTERED_PRIMITIVES = {repr(bad_entries)}\n",
         encoding="utf-8",
     )
-    rep_bad = verify_zstep_primitive_handshake(
-        zstep_root, gpu_arch="sm120", model_family="hy_v4_flash"
+    rep_bad = verify_xengine_primitive_handshake(
+        xengine_root, gpu_arch="sm120", model_family="hy_v4_flash"
     )
     assert rep_bad.passed is False
     assert any("[Evolith-Prim-02]" in m for m in rep_bad.hash_mismatches)
@@ -147,11 +147,11 @@ def test_soft_decoupled_zstep_ast_handshake_and_cross_model_archive_lookup(
         encoding="utf-8",
     )
     patch = (
-        b"--- a/worker/zstep_worker/kernels_sm120/primitives/fp8_block128_gemm.py\n"
-        b"+++ b/worker/zstep_worker/kernels_sm120/primitives/fp8_block128_gemm.py\n"
+        b"--- a/worker/xengine_worker/kernels_sm120/primitives/fp8_block128_gemm.py\n"
+        b"+++ b/worker/xengine_worker/kernels_sm120/primitives/fp8_block128_gemm.py\n"
         b"@@ -1 +1,2 @@\n+# tile specialization\n"
     )
-    with ZStepArchive(tmp_path / "archive.sqlite3") as archive:
+    with XEngineArchive(tmp_path / "archive.sqlite3") as archive:
         archive.start_candidate(
             "g0101-fp8-win",
             1,

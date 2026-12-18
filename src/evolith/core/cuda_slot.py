@@ -8,7 +8,7 @@ CUDA context creations contend on NVIDIA driver kernel locks
 
 Design invariants:
 - Pure Python stdlib (zero third-party or cross-package imports) so `workbench`,
-  `zstep`, and standalone CLI helpers can share one canonical implementation
+  `xengine`, and standalone CLI helpers can share one canonical implementation
   without violating package layering (`[Evolith-Arch-05]`).
 - State persists in `<lock_dir>/state.json`, updated atomically via temp-file
   rename under a short `fcntl.flock` on `<lock_dir>/lock` (no lock held while
@@ -70,8 +70,8 @@ ENV_MARK = "EVOLITH_CUDA_SLOT_ID"
 ENV_READY_FILE = "EVOLITH_CUDA_SLOT_READY"
 
 FOREIGN_BOOT_MARKERS: tuple[str, ...] = (
-    "zstep_worker",
-    "zs-server",
+    "xengine_worker",
+    "xe-server",
     "sglang.launch_server",
     "vllm.entrypoints",
 )

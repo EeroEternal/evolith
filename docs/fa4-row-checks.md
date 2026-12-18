@@ -1,6 +1,6 @@
 # Checking FA4 attention samples
 
-Use `evolith zstep-build-kernel-audit` with `--output-dtype fp16` and
+Use `evolith xengine-build-kernel-audit` with `--output-dtype fp16` and
 `--measurements-json measurements.json`. Add a nonempty `fa4_row_checks`
 array to the measurements object. Each entry represents one unmasked query
 row at one head and batch, with exactly these fields.
@@ -67,7 +67,7 @@ same container, write a fresh measurements file on a private writable mount.
 
 Capture mode runs only the requested uniform case. The random stream
 therefore differs from the full sweep. Set the trusted
-`ZStepRSITask.fa4_inputs_sha256` to the printed case's `inputs_sha256`.
+`XEngineRSITask.fa4_inputs_sha256` to the printed case's `inputs_sha256`.
 The [two-device capture report](benchmarks/fa4-sm120-pinned-2026-12-18.json)
 records the same digest on both devices.
 
@@ -83,7 +83,7 @@ requires a probe that calls that candidate.
 
 The task pin binds row order, multiplicity, key count, scale and all decoded
 Q/K/V words. It cannot be dropped or changed within a locked gate contract.
-Use `zstep-debug-parity --fa4-inputs-sha256 DIGEST` for offline diagnosis.
+Use `xengine-debug-parity --fa4-inputs-sha256 DIGEST` for offline diagnosis.
 Leaving the task field unset preserves optional checks. A digest supplied
 by a candidate cannot activate or replace a trusted pin. The digest does
 not attest execution or prevent replay of a prior output for the same

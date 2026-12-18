@@ -2,8 +2,8 @@
 
 Covers Slice 1 (Ring-1 Zero-Exec Declarative Static Guards & 4-Gate Monotonic Promotion)
 and Slice 2 (Ring-2 Evidence-Pinned FactLedger, Causal Attribution Gate `[Evolith-KDG-01]`,
-`InvalidationFingerprint` staleness downgrade, APC prefix byte-stability, and `ZStepRSILoop`
-/ `zstep-distill` integration).
+`InvalidationFingerprint` staleness downgrade, APC prefix byte-stability, and `XEngineRSILoop`
+/ `xengine-distill` integration).
 """
 
 from __future__ import annotations
@@ -32,12 +32,12 @@ from evolith.core.knowledge import (
     distill_facts_from_scout_telemetry,
     evaluate_fact_freshness,
 )
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.gate_promoter import run_evening_gate_promotion
-from evolith.zstep.loop import ZStepRSILoop
-from evolith.zstep.memory_ring import load_memory_ring, load_session_knowledge_delta
-from evolith.zstep.redteam import RedTeamRejectedError, run_redteam_gate
-from evolith.zstep.task import CandidateStatus, PatchStats, ZStepRSITask
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.gate_promoter import run_evening_gate_promotion
+from evolith.xengine.loop import XEngineRSILoop
+from evolith.xengine.memory_ring import load_memory_ring, load_session_knowledge_delta
+from evolith.xengine.redteam import RedTeamRejectedError, run_redteam_gate
+from evolith.xengine.task import CandidateStatus, PatchStats, XEngineRSITask
 
 
 def _make_diff(rel_path: str, added_lines: list[str]) -> bytes:
@@ -55,7 +55,7 @@ def test_guard_dsl_blocks_comment_spoofing_and_unsafe_regex() -> None:
     spec = DeclarativeGuardSpec(
         rule_id="DG-TEST-INT64-01",
         category="indices_offsets",
-        file_globs=("worker/zstep_worker/**/*.py",),
+        file_globs=("worker/xengine_worker/**/*.py",),
         scope="added_lines",
         matcher_kind="stripped_regex",
         forbidden_pattern=r"\.index_copy_\([^#\n]*\bslot_ids_gpu\b",
@@ -63,7 +63,7 @@ def test_guard_dsl_blocks_comment_spoofing_and_unsafe_regex() -> None:
         violated_invariant="Uncast int32 `slot_ids_gpu` passed to `index_copy_`",
         why_it_fails="CUDA `index_copy_` requires int64 index tensors",
         canonical_fix="Cast index via `.to(torch.int64)`",
-        positive_bad_file="worker/zstep_worker/models/deepseek_v41.py",
+        positive_bad_file="worker/xengine_worker/models/deepseek_v41_sm120.py",
         positive_bad_snippet="buf.index_copy_(0, self.slot_ids_gpu[:n], src)",
         negative_good_snippet="buf.index_copy_(0, self.slot_ids_gpu[:n].to(torch.int64), src)",
     )
@@ -72,7 +72,7 @@ def test_guard_dsl_blocks_comment_spoofing_and_unsafe_regex() -> None:
 
     # Negative control 1: Python comment containing `.to(torch.int64)` MUST NOT spoof `unless_accompanied_by`!
     spoof_diff = _make_diff(
-        "worker/zstep_worker/models/deepseek_v41.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
         ["buf.index_copy_(0, self.slot_ids_gpu[:n], src)  # .to(torch.int64)"],
     ).decode("utf-8")
     hits = evaluate_guard_on_patch(spec, spoof_diff)
@@ -84,14 +84,14 @@ def test_guard_dsl_blocks_comment_spoofing_and_unsafe_regex() -> None:
     ast_spec = DeclarativeGuardSpec(
         rule_id="DG-TEST-AST-CALL-01",
         category="execution_context",
-        file_globs=("worker/zstep_worker/**/*.py",),
+        file_globs=("worker/xengine_worker/**/*.py",),
         scope="added_lines",
         matcher_kind="py_ast_call",
         forbidden_pattern="torch.cuda.empty_cache",
         violated_invariant="`torch.cuda.empty_cache()` called on worker path",
         why_it_fails="Synchronizes all streams and breaks CUDA Graph capture",
         canonical_fix="Reuse pre-allocated StateKeeper buffers",
-        positive_bad_file="worker/zstep_worker/models/deepseek_v41.py",
+        positive_bad_file="worker/xengine_worker/models/deepseek_v41_sm120.py",
         positive_bad_snippet="torch.cuda.empty_cache()",
         negative_good_snippet="buf.zero_()",
     )
@@ -116,15 +116,15 @@ def test_guard_dsl_blocks_comment_spoofing_and_unsafe_regex() -> None:
 def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_redteam(
     tmp_path: Path,
 ) -> None:
-    task = ZStepRSITask(
+    task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "source",
     )
-    archive = ZStepArchive(task.state_dir / "archive.sqlite3")
+    archive = XEngineArchive(task.state_dir / "archive.sqlite3")
 
     # 1. Remote crash: uncast int32 index (wasted 2.5 GPU-h)
     bad_patch = _make_diff(
-        "worker/zstep_worker/models/deepseek_v41.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
         ["self.buf.index_copy_(0, self.slot_ids_gpu[:n], src)"],
     )
     archive.start_candidate(
@@ -134,7 +134,7 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
         bad_patch,
         "h1",
         changed_lines=1,
-        changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
     )
     archive.finish_candidate(
         "g0004-bad",
@@ -146,7 +146,7 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
 
     # 2. Remote Triton recompilation crash: unaligned comp_bt_gpu slice (wasted 1.75 GPU-h)
     bt_patch = _make_diff(
-        "worker/zstep_worker/models/deepseek_v41.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
         ["sub = self.comp_bt_gpu[r_start:r_end]"],
     )
     archive.start_candidate(
@@ -156,7 +156,7 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
         bt_patch,
         "h2",
         changed_lines=1,
-        changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
     )
     archive.finish_candidate(
         "g0003-recomp",
@@ -168,7 +168,7 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
 
     # 3. Positive near-miss stepping stone (+2.88% Verify gain < 3.0% gate) — MUST NOT be blocked!
     stone_patch = _make_diff(
-        "worker/zstep_worker/kernels_sm120/b12x_dsv41.py",
+        "worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",
         ["use_mla_decode_graph = torch.cuda.is_current_stream_capturing()"],
     )
     archive.start_candidate(
@@ -178,7 +178,7 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
         stone_patch,
         "h3",
         changed_lines=1,
-        changed_files=("worker/zstep_worker/kernels_sm120/b12x_dsv41.py",),
+        changed_files=("worker/xengine_worker/kernels_sm120/dsv41_native_ops.py",),
     )
     archive.finish_candidate(
         "g0025-stone",
@@ -191,7 +191,7 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
 
     # 4. Accepted incumbent (+5.67% gain) — MUST NOT be blocked!
     acc_patch = _make_diff(
-        "worker/zstep_worker/models/deepseek_v41.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
         ["self.buf.index_copy_(0, self.slot_ids_gpu[:n].to(torch.int64), src)"],
     )
     archive.start_candidate(
@@ -201,7 +201,7 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
         acc_patch,
         "h4",
         changed_lines=1,
-        changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
     )
     archive.accept_candidate("g0008-acc", str(tmp_path / "ev4"), 0.0567, gpu_hours=4.1)
 
@@ -209,12 +209,12 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
     bad_stone_killer = DeclarativeGuardSpec(
         rule_id="DG-BAD-KILL-STONE",
         category="execution_context",
-        file_globs=("worker/zstep_worker/**/*.py",),
+        file_globs=("worker/xengine_worker/**/*.py",),
         forbidden_pattern=r"is_current_stream_capturing|comp_bt_gpu",
         violated_invariant="Overbroad test rule",
         why_it_fails="Hits stepping stone",
         canonical_fix="Narrow pattern",
-        positive_bad_file="worker/zstep_worker/models/deepseek_v41.py",
+        positive_bad_file="worker/xengine_worker/models/deepseek_v41_sm120.py",
         positive_bad_snippet="x = is_current_stream_capturing()",
         negative_good_snippet="x = 1",
     )
@@ -237,20 +237,20 @@ def test_evening_gate_promoter_protects_accepted_and_near_miss_stones_and_wires_
     repeat_bad_stats = PatchStats(
         patch=bt_patch,
         changed_lines=1,
-        changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
     )
     with pytest.raises(RedTeamRejectedError, match="DG-SM120-UNALIGNED-BT-01"):
         run_redteam_gate(tmp_path, repeat_bad_stats, task, tmp_path / "ev-rt-block")
 
     # And the fixed 16B-aligned version passes Red-Team cleanly!
     fixed_bt_patch = _make_diff(
-        "worker/zstep_worker/models/deepseek_v41.py",
+        "worker/xengine_worker/models/deepseek_v41_sm120.py",
         ["sub = self._tbo_comp_bt_gpu[u][:u_reqs]"],
     )
     fixed_stats = PatchStats(
         patch=fixed_bt_patch,
         changed_lines=1,
-        changed_files=("worker/zstep_worker/models/deepseek_v41.py",),
+        changed_files=("worker/xengine_worker/models/deepseek_v41_sm120.py",),
     )
     rt_ok = run_redteam_gate(tmp_path, fixed_stats, task, tmp_path / "ev-rt-ok")
     assert rt_ok.passed is True
@@ -302,7 +302,7 @@ def test_knowledge_causal_gate_blocks_single_trial_superstition_and_distills_rea
         evidence_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         candidate_id="r7-scout",
         fingerprint=fp,
-        scope_roots=("worker/zstep_worker/kernels_sm120",),
+        scope_roots=("worker/xengine_worker/kernels_sm120",),
     )
 
     by_subj = {f.subject_key: f for f in facts}
@@ -356,21 +356,21 @@ def test_knowledge_causal_gate_blocks_single_trial_superstition_and_distills_rea
 
 
 class _DistillLoopWorkspace:
-    def __init__(self, task: ZStepRSITask) -> None:
+    def __init__(self, task: XEngineRSITask) -> None:
         self.task = task
 
     def create_candidate(self, candidate_id: str, patches: list[bytes]) -> Path:
         cdir = self.task.candidates_dir / candidate_id
         cdir.mkdir(parents=True, exist_ok=True)
-        (cdir / "worker/zstep_worker/models").mkdir(parents=True, exist_ok=True)
-        (cdir / "worker/zstep_worker/models/deepseek_v41.py").write_text(
+        (cdir / "worker/xengine_worker/models").mkdir(parents=True, exist_ok=True)
+        (cdir / "worker/xengine_worker/models/deepseek_v41_sm120.py").write_text(
             "def step():\n    return 1\n", encoding="utf-8"
         )
         return cdir
 
     def capture_patch(self, candidate_dir: Path) -> bytes:
         return _make_diff(
-            "worker/zstep_worker/models/deepseek_v41.py",
+            "worker/xengine_worker/models/deepseek_v41_sm120.py",
             [f"x_{candidate_dir.name.replace('-', '_')} = 1"],
         )
 
@@ -483,9 +483,9 @@ class _StubScoutRemote:
 def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("evolith.zstep.loop.run_local_gates", lambda *args: None)
-    monkeypatch.setattr("evolith.zstep.loop.run_dispatch_verification", lambda *args: None)
-    monkeypatch.setattr("evolith.zstep.loop.run_formal_verification", lambda *args, **kw: None)
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *args: None)
+    monkeypatch.setattr("evolith.xengine.loop.run_dispatch_verification", lambda *args: None)
+    monkeypatch.setattr("evolith.xengine.loop.run_formal_verification", lambda *args, **kw: None)
 
     (tmp_path / "memory").mkdir(parents=True)
     (tmp_path / "memory/playbook.md").write_text(
@@ -495,7 +495,7 @@ def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
         "## Active Directives\n- Focus on MLA crossover.\n", encoding="utf-8"
     )
 
-    task = ZStepRSITask(
+    task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "source",
         max_generations=2,
@@ -511,7 +511,7 @@ def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
                 kind=FactKind.RESOURCE_CEILING,
                 evidence_kind=CausalEvidenceKind.CONTROLLED_SCOUT_PROBE,
                 subject_key="pxb_ring_cap",
-                scope_roots=("worker/zstep_worker",),
+                scope_roots=("worker/xengine_worker",),
                 summary="PXB IPC ring must stay <= 180 MiB",
                 actionable_rule="Keep 2-slot PXB ring",
                 evidence_sha256="e" * 64,
@@ -531,8 +531,8 @@ def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
     assert load_session_knowledge_delta(task.knowledge_dir, hardware_arch="sm120") == ""
 
     proposer = _TwoGenScoutProposer()
-    archive = ZStepArchive(task.state_dir / "archive.sqlite3")
-    loop = ZStepRSILoop(
+    archive = XEngineArchive(task.state_dir / "archive.sqlite3")
+    loop = XEngineRSILoop(
         task,
         workspace=_DistillLoopWorkspace(task),
         archive=archive,
@@ -562,7 +562,7 @@ def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
     assert (task.state_dir / "evening-gate-promotion-report.json").is_file()
     assert (task.state_dir / "knowledge-compaction-report.json").is_file()
 
-    # Verify `evolith zstep-distill` CLI command
+    # Verify `evolith xengine-distill` CLI command
     runner = CliRunner()
     repo_r7 = (
         Path(__file__).resolve().parents[1]
@@ -572,7 +572,7 @@ def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
     res = runner.invoke(
         app,
         [
-            "zstep-distill",
+            "xengine-distill",
             "--state-dir",
             str(cli_state),
             "--scout-json",
@@ -589,7 +589,7 @@ def test_apc_prefix_byte_stability_and_loop_second_order_distillation(
 
 
 def test_slice3_gpu_hour_empirical_roi_campaign_ranking_and_near_miss_bonus() -> None:
-    from evolith.zstep.campaigns import (
+    from evolith.xengine.campaigns import (
         WorkloadBottleneckObservation,
         list_campaigns,
         select_campaign,
@@ -677,7 +677,7 @@ def test_slice3_envelope_gap_capability_unlock_rfc_synthesis_and_cli(tmp_path: P
     from evolith.models import EvolutionPlane
 
     state_dir = tmp_path / "state"
-    archive = ZStepArchive(state_dir / "archive.sqlite3")
+    archive = XEngineArchive(state_dir / "archive.sqlite3")
 
     # Negative control 1: single hit (< min_hits=2) ignored
     archive.record_envelope_gap(
@@ -708,10 +708,10 @@ def test_slice3_envelope_gap_capability_unlock_rfc_synthesis_and_cli(tmp_path: P
                 candidate_id=cid,
                 plane=EvolutionPlane.L2_SCHEDULER,
                 category=EnvelopeGapCategory.PINNED_CONTRACT_BOUNDARY,
-                blocked_by_boundary="crates/zs-wire/src/lib.rs",
+                blocked_by_boundary="crates/xe-wire/src/lib.rs",
                 attempted_optimization="Add draft confidence slot to StepResultSlot",
                 observed_bottleneck_share=0.22,
-                files_involved=("crates/zs-wire/src/lib.rs",),
+                files_involved=("crates/xe-wire/src/lib.rs",),
             )
         )
 
@@ -732,12 +732,12 @@ def test_slice3_envelope_gap_capability_unlock_rfc_synthesis_and_cli(tmp_path: P
     assert len(rfcs) == 2
     assert rfcs[0].blocked_by_boundary == "sm120_w4a8_nvfp4"
     assert rfcs[0].hit_count == 3
-    assert rfcs[1].blocked_by_boundary == "crates/zs-wire/src/lib.rs"
-    assert rfcs[1].involved_files == ("crates/zs-wire/src/lib.rs",)
+    assert rfcs[1].blocked_by_boundary == "crates/xe-wire/src/lib.rs"
+    assert rfcs[1].involved_files == ("crates/xe-wire/src/lib.rs",)
     archive.close()
 
     runner = CliRunner()
-    res = runner.invoke(app, ["zstep-distill", "--state-dir", str(state_dir)])
+    res = runner.invoke(app, ["xengine-distill", "--state-dir", str(state_dir)])
     assert res.exit_code == 0, res.stdout
     out = json.loads(res.stdout)
     assert len(out["capability_unlock_rfcs"]) == 2

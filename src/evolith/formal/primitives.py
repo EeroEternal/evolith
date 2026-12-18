@@ -15,9 +15,9 @@ hardware tile/bucket specializations across model families (`DeepSeek-V4.1`, `Qw
      are never compromised by boolean mega-kernel flags.
 2. **`LayoutSpecializationSpec` (Ring-1/2)**:
    - Keyed by `specialization_id`, referencing a parent `primitive_id` plus `gpu_arch`,
-     `KernelDslTemplate`, shape-bucket ladder, and `zstep` Python entrypoint.
-3. **Soft-Decoupled `zstep` AST Handshake (`verify_zstep_primitive_handshake`)**:
-   - Inspects `<zstep_root>/worker/zstep_worker/kernels_<arch>/primitives/manifest.py`
+     `KernelDslTemplate`, shape-bucket ladder, and `xengine` Python entrypoint.
+3. **Soft-Decoupled `xengine` AST Handshake (`verify_xengine_primitive_handshake`)**:
+   - Inspects `<xengine_root>/worker/xengine_worker/kernels_<arch>/primitives/manifest.py`
      via pure Python `ast` (zero GPU import required) to report capability gaps and
      fail-stop on any `ring0_math_sha256` drift (`[Evolith-Prim-02]`).
 """
@@ -64,7 +64,7 @@ class LayoutSpecializationSpec(BaseModel):
     gpu_arch: str
     dsl_template: KernelDslTemplate
     shape_bucket_ladder: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
-    zstep_entrypoint: str
+    xengine_entrypoint: str
 
     @model_validator(mode="after")
     def _validate_template_link(self) -> LayoutSpecializationSpec:
@@ -80,7 +80,7 @@ class LayoutSpecializationSpec(BaseModel):
 
 
 class PrimitiveHandshakeReport(BaseModel):
-    """Result of AST handshake between Evolith's Ring-0 registry and a `zstep` checkout."""
+    """Result of AST handshake between Evolith's Ring-0 registry and a `xengine` checkout."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -433,28 +433,28 @@ BUILTIN_LAYOUT_SPECIALIZATIONS: dict[str, LayoutSpecializationSpec] = {
         primitive_id="gemm.fp8_e4m3_block128.bf16_out",
         gpu_arch="sm120",
         dsl_template=BUILTIN_KERNEL_DSL_TEMPLATES["sm120_fp8_block128_gemm_triton"],
-        zstep_entrypoint="zstep_worker.kernels_sm120.primitives.fp8_block128_gemm:fp8_block128_linear",
+        xengine_entrypoint="xengine_worker.kernels_sm120.primitives.fp8_block128_gemm:fp8_block128_linear",
     ),
     "sm120.triton.rmsnorm_gemma": LayoutSpecializationSpec(
         specialization_id="sm120.triton.rmsnorm_gemma",
         primitive_id="norm.rmsnorm_gemma_unit_offset",
         gpu_arch="sm120",
         dsl_template=BUILTIN_KERNEL_DSL_TEMPLATES["sm120_rmsnorm_gemma_triton"],
-        zstep_entrypoint="zstep_worker.kernels_sm120.primitives.rmsnorm:rmsnorm_gemma_unit_offset",
+        xengine_entrypoint="xengine_worker.kernels_sm120.primitives.rmsnorm:rmsnorm_gemma_unit_offset",
     ),
     "sm120.triton.rmsnorm_t5": LayoutSpecializationSpec(
         specialization_id="sm120.triton.rmsnorm_t5",
         primitive_id="norm.rmsnorm_t5_bf16_mul",
         gpu_arch="sm120",
         dsl_template=BUILTIN_KERNEL_DSL_TEMPLATES["sm120_rmsnorm_t5_triton"],
-        zstep_entrypoint="zstep_worker.kernels_sm120.primitives.rmsnorm:rmsnorm_t5_bf16_mul",
+        xengine_entrypoint="xengine_worker.kernels_sm120.primitives.rmsnorm:rmsnorm_t5_bf16_mul",
     ),
     "sm120.triton.mla_absorbed_decode": LayoutSpecializationSpec(
         specialization_id="sm120.triton.mla_absorbed_decode",
         primitive_id="attn.mla_absorbed_latent",
         gpu_arch="sm120",
         dsl_template=BUILTIN_KERNEL_DSL_TEMPLATES["sm120_mla_absorbed_decode_triton"],
-        zstep_entrypoint="zstep_worker.kernels_sm120.primitives.mla_absorbed:paged_mla_absorbed_decode",
+        xengine_entrypoint="xengine_worker.kernels_sm120.primitives.mla_absorbed:paged_mla_absorbed_decode",
     ),
 }
 
@@ -484,15 +484,15 @@ def list_specializations_for_primitive(
     return tuple(sorted(out, key=lambda item: item.specialization_id))
 
 
-def inspect_zstep_registered_primitives(
-    zstep_root: Path,
+def inspect_xengine_registered_primitives(
+    xengine_root: Path,
     *,
     gpu_arch: str = "sm120",
 ) -> tuple[str, dict[str, dict[str, str]]]:
-    """Parse `REGISTERED_PRIMITIVES` from `<zstep_root>` via pure Python AST (zero GPU execution)."""
+    """Parse `REGISTERED_PRIMITIVES` from `<xengine_root>` via pure Python AST (zero GPU execution)."""
     canon = _canonical_arch_family(gpu_arch)
-    manifest_rel = f"worker/zstep_worker/kernels_{canon}/primitives/manifest.py"
-    manifest_path = zstep_root / manifest_rel
+    manifest_rel = f"worker/xengine_worker/kernels_{canon}/primitives/manifest.py"
+    manifest_path = xengine_root / manifest_rel
     if not manifest_path.is_file():
         return manifest_rel, {}
     tree = ast.parse(manifest_path.read_text(encoding="utf-8"), filename=manifest_rel)
@@ -516,15 +516,15 @@ def inspect_zstep_registered_primitives(
     return manifest_rel, {}
 
 
-def verify_zstep_primitive_handshake(
-    zstep_root: Path,
+def verify_xengine_primitive_handshake(
+    xengine_root: Path,
     *,
     gpu_arch: str = "sm120",
     model_family: str | None = None,
     required_primitives: tuple[str, ...] | None = None,
 ) -> PrimitiveHandshakeReport:
-    """Verify soft-decoupled `PrimitiveAlgebraId` & `ring0_math_sha256` handshake against a `zstep` checkout."""
-    manifest_rel, zstep_map = inspect_zstep_registered_primitives(zstep_root, gpu_arch=gpu_arch)
+    """Verify soft-decoupled `PrimitiveAlgebraId` & `ring0_math_sha256` handshake against a `xengine` checkout."""
+    manifest_rel, xengine_map = inspect_xengine_registered_primitives(xengine_root, gpu_arch=gpu_arch)
     if required_primitives is not None:
         req_ids = required_primitives
     elif model_family is not None:
@@ -539,10 +539,10 @@ def verify_zstep_primitive_handshake(
     mismatches: list[str] = []
     for pid in req_ids:
         alg = get_primitive_algebra(pid)
-        if pid not in zstep_map:
+        if pid not in xengine_map:
             missing.append(pid)
             continue
-        entry = zstep_map[pid]
+        entry = xengine_map[pid]
         declared_sha = entry.get("ring0_math_sha256", "").strip()
         expected_sha = alg.ring0_math_sha256
         if declared_sha and declared_sha != expected_sha:

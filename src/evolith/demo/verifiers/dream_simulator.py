@@ -63,7 +63,7 @@ class DreamTraceSimulator:
     Replays synthetic multi-turn Coding Agent & RAG traces via an analytic queuing model
     to unit-test GEPA AST crossover, Occam's Razor complexity gating, and MAP-Elites
     archive behavior without requiring GPUs. Real GPU scheduler/kernel verification
-    lives in `evolith.zstep`.
+    lives in `evolith.xengine`.
     """
 
     ALLOWED_MODULES: frozenset[str] = frozenset(
@@ -175,7 +175,7 @@ class DreamTraceSimulator:
             "import json, sys\n"
             f"sys.path.insert(0, {src_root!r})\n"
             "from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator\n"
-            "from evolith.zstep.perf_model import IterationTimeModel\n"
+            "from evolith.xengine.perf_model import IterationTimeModel\n"
             "cfg = json.loads(sys.stdin.read())\n"
             "cm = IterationTimeModel(**cfg['calibrated_model']) if cfg.get('calibrated_model') else None\n"
             "sim = DreamTraceSimulator(num_requests=cfg['num_requests'], seed=cfg['seed'], calibrated_model=cm)\n"

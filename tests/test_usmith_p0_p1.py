@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from evolith.zstep.critical_path import (
+from evolith.xengine.critical_path import (
     CTAPhaseKey,
     CTAPhaseStamp,
     CrossRankLink,
@@ -18,7 +18,7 @@ from evolith.zstep.critical_path import (
     validate_proposal_against_critical_path,
     walk_cta_critical_path,
 )
-from evolith.zstep.graph_ir import (
+from evolith.xengine.graph_ir import (
     GraphMutationOp,
     KernelNode,
     StepGraphIR,
@@ -34,7 +34,7 @@ from evolith.zstep.graph_ir import (
     plan_arena_memory,
     verify_step_graph,
 )
-from evolith.zstep.perf_model import (
+from evolith.xengine.perf_model import (
     DeploymentConfig,
     FrontierPoint,
     OnlineFrontierPredictor,
@@ -43,8 +43,8 @@ from evolith.zstep.perf_model import (
     default_sm120_topology_seeds,
     dominates_or_extends_frontier,
 )
-from evolith.zstep.profiling import build_hardware_reflection_card
-from evolith.zstep.proposer import parse_proposal_metadata
+from evolith.xengine.profiling import build_hardware_reflection_card
+from evolith.xengine.proposer import parse_proposal_metadata
 
 
 # ---------------------------------------------------------------------------

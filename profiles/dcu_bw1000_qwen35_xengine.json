@@ -1,0 +1,16 @@
+{
+  "name": "dcu_bw1000_qwen35_xengine",
+  "engine": "xengine",
+  "hardware": "hygon_dcu_bw1000",
+  "model_family": "qwen35_dense",
+  "approved_policy_path": null,
+  "docker": {
+    "backend": "dcu",
+    "dockerfile": "deploy/docker/Dockerfile.dcu"
+  },
+  "nebula": {
+    "engine_type": "xengine",
+    "speculative_method": "none",
+    "num_speculative_tokens": 0
+  }
+}

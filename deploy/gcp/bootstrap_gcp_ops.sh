@@ -84,7 +84,7 @@ cat <<'NEXT'
 Next steps:
   1. Edit /opt/evolith-ops/secrets/ops.env (chmod 600) with CF_ACCOUNT_ID, CF_EMAIL_API_TOKEN,
      CF_EMAIL_FROM, EVOLITH_NOTIFY_EMAIL, and registry/repo paths.
-  2. Clone evolith, zstep, and XEngine into /opt/evolith-ops/repos/ and install evolith venv:
+  2. Clone evolith and XEngine into /opt/evolith-ops/repos/ and install evolith venv:
        cd /opt/evolith-ops/repos/evolith && uv venv .venv && uv pip install -e ".[dev]"
   3. Test Cloudflare Email delivery:
        evo-notify-test --dry-run

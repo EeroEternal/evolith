@@ -34,12 +34,12 @@ from evolith.formal import (
     verify_ring0_spec_immutability,
     verify_tensorlean_proof_bundle,
 )
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.backport import BackportTargetEngine, export_verified_kernel_backport
-from evolith.zstep.formal_verifier import run_formal_verification
-from evolith.zstep.gates import evaluate_hot_prescreen
-from evolith.zstep.task import CandidateStatus
-from evolith.zstep.tree_search import (
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.backport import BackportTargetEngine, export_verified_kernel_backport
+from evolith.xengine.formal_verifier import run_formal_verification
+from evolith.xengine.gates import evaluate_hot_prescreen
+from evolith.xengine.task import CandidateStatus
+from evolith.xengine.tree_search import (
     SurgicalRepairCategory,
     TreeBranchKind,
     build_surgical_repair_prompt_section,
@@ -286,7 +286,7 @@ def test_ptx_safety_verifier_passes_safe_sm120_and_catches_all_hazards(tmp_path:
 
     # Verify wiring into `run_formal_verification` and `evaluate_hot_prescreen`:
     cand_dir = tmp_path / "cand_bad_ptx"
-    ptx_dir = cand_dir / "worker/zstep_worker/kernels_sm120/csrc"
+    ptx_dir = cand_dir / "worker/xengine_worker/kernels_sm120/csrc"
     ptx_dir.mkdir(parents=True)
     (ptx_dir / "buggy.ptx").write_text(BUGGY_32BIT_OFFSET_PTX, encoding="utf-8")
     with pytest.raises(FormalViolationError, match="PTX_64BIT_GLOBAL_OFFSET_SAFETY"):
@@ -407,11 +407,11 @@ def test_tensorlean_spec_ring0_immutability_proof_verifier_and_backport_attestat
         encoding="utf-8",
     )
     patch_bytes = (
-        b"--- a/worker/zstep_worker/kernels_sm120/csrc/epilogue.cu\n"
-        b"+++ b/worker/zstep_worker/kernels_sm120/csrc/epilogue.cu\n"
+        b"--- a/worker/xengine_worker/kernels_sm120/csrc/epilogue.cu\n"
+        b"+++ b/worker/xengine_worker/kernels_sm120/csrc/epilogue.cu\n"
         b"@@ -1 +1,2 @@\n+// verified epilogue\n"
     )
-    with ZStepArchive(tmp_path / "archive.sqlite3") as archive:
+    with XEngineArchive(tmp_path / "archive.sqlite3") as archive:
         archive.start_candidate(
             "g0099-deadbeef",
             99,
@@ -419,7 +419,7 @@ def test_tensorlean_spec_ring0_immutability_proof_verifier_and_backport_attestat
             patch_bytes,
             "sha_p99",
             changed_lines=2,
-            changed_files=("worker/zstep_worker/kernels_sm120/csrc/epilogue.cu",),
+            changed_files=("worker/xengine_worker/kernels_sm120/csrc/epilogue.cu",),
             upstream_sha="abc1234",
             hypothesis="fused rmsnorm epilogue",
         )
@@ -465,10 +465,10 @@ def test_witness_guided_surgical_repair_and_cli_audit_ptx(tmp_path: Path) -> Non
         is None
     )
 
-    with ZStepArchive(tmp_path / "tree.sqlite3") as archive:
+    with XEngineArchive(tmp_path / "tree.sqlite3") as archive:
         seed_patch = (
-            b"--- a/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
-            b"+++ b/worker/zstep_worker/kernels_sm120/shm_allreduce.py\n"
+            b"--- a/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
+            b"+++ b/worker/xengine_worker/kernels_sm120/shm_allreduce.py\n"
             b"@@ -1 +1,2 @@\n+# fast rag-tile candidate\n"
         )
         archive.start_candidate(
@@ -478,7 +478,7 @@ def test_witness_guided_surgical_repair_and_cli_audit_ptx(tmp_path: Path) -> Non
             seed_patch,
             "sha_p42",
             changed_lines=18,
-            changed_files=("worker/zstep_worker/kernels_sm120/shm_allreduce.py",),
+            changed_files=("worker/xengine_worker/kernels_sm120/shm_allreduce.py",),
             upstream_sha="sha_inc",
             hypothesis="peel tail mask on grouped MoE epilogue",
         )
@@ -506,7 +506,7 @@ def test_witness_guided_surgical_repair_and_cli_audit_ptx(tmp_path: Path) -> Non
     res_ok = runner.invoke(
         app,
         [
-            "zstep-audit-ptx",
+            "xengine-audit-ptx",
             str(good_ptx),
             "--emit-spec-template",
             "sm120_decode_epilogue_triton",
@@ -519,5 +519,5 @@ def test_witness_guided_surgical_repair_and_cli_audit_ptx(tmp_path: Path) -> Non
 
     bad_ptx = tmp_path / "bad.ptx"
     bad_ptx.write_text(BUGGY_SYNC_HAZARDS_PTX, encoding="utf-8")
-    res_bad = runner.invoke(app, ["zstep-audit-ptx", str(bad_ptx)])
+    res_bad = runner.invoke(app, ["xengine-audit-ptx", str(bad_ptx)])
     assert res_bad.exit_code == 1

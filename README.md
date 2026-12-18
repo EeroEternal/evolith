@@ -16,7 +16,7 @@ Correctness and measurement gates are not evolvable rewards. See
 
 - **Self-Evolving Optimizer (this repo)**: [`EeroEternal/evolith`](https://github.com/EeroEternal/evolith)
 - **Independent Evaluator & `Receipt v1` Judge**: [`EeroEternal/evalith`](https://github.com/EeroEternal/evalith)
-- **Serving Engines**: [`EeroEternal/zstep`](https://github.com/EeroEternal/zstep) · [`EeroEternal/XEngine`](https://github.com/EeroEternal/XEngine)
+- **Serving engine** [`EeroEternal/XEngine`](https://github.com/EeroEternal/XEngine)
 - **Evolith RSI Evidence Archive (Google Drive)**: https://drive.google.com/drive/folders/1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0
 - **Evalith Full Benchmark Archive (Google Drive)**: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
 
@@ -46,8 +46,8 @@ Correctness and measurement gates are not evolvable rewards. See
 - **Qwen Ultrafast:** `qwen-ultrafast` adds a remote Rust/CUDA adapter with a
   bounded BF16 GEMV block-size space, independent component checks, exact-token
   full-model AB/BA verification and successor-versus-incumbent promotion.
-- **zstep multi-GPU RSI engine (`evolith.zstep` & `evolith.workbench`):** an
-  isolated source-evolution loop for [`zstep`](https://github.com/EeroEternal/zstep)
+- **xengine multi-GPU RSI engine (`evolith.xengine` & `evolith.workbench`):** an
+  isolated source-evolution loop for [`xengine`](https://github.com/EeroEternal/XEngine)
   across `8× NVIDIA RTX 6000D` / `RTX 5090` (`SM120`, `PP=2×TP=4` and `TP=8`)
   and `8× PPU-ZW810E` (`SAIL`), featuring:
   - **Ring-0 Immutable Verification & Cold Court:** SHA-256 spec-pinning, AST +
@@ -73,10 +73,10 @@ Correctness and measurement gates are not evolvable rewards. See
     historical `ACCEPTED` patches), causal `FactLedger` with
     `InvalidationFingerprint` staleness downgrade (`knowledge.py`), APC-aligned
     dual-watermark `memory_ring.py`, GPU-hour-normalized campaign ROI scheduling,
-    and `CapabilityUnlockRFC` synthesis (`evolith zstep-distill`).
+    and `CapabilityUnlockRFC` synthesis (`evolith xengine-distill`).
 - **Package topology (`tests/test_architecture_boundaries.py`):** strict acyclic
   DAG (`core -> {hardware, model_families} -> lab -> targets`, plus `workbench`
-  and `zstep -> cli_*`), mechanically isolated from the pedagogical NumPy
+  and `xengine -> cli_*`), mechanically isolated from the pedagogical NumPy
   prototype under `evolith.demo` (`[Evolith-Arch-01..04]`).
 - **History:** unique run IDs, atomic JSON reports, per-stage GPU-hour cost
   ledgers (`stage_costs.py`), source/environment metadata, and append-only
@@ -85,10 +85,10 @@ Correctness and measurement gates are not evolvable rewards. See
 
 Supported real-hardware targets include **Qwen3.5-27B BF16** (vLLM L0/L1
 adapter), **Qwen3.8-Flash-Next** (`qwen-ultrafast` Rust/CUDA adapter), and
-**DeepSeek-V4.1-Flash / Qwen4-35B-A3B / GLM-5.1** through the `zstep-*`
+**DeepSeek-V4.1-Flash / Qwen4-35B-A3B / GLM-5.1** through the `xengine-*`
 multi-regime source adapter (`SM120` and `PPU-ZW810E SAIL`). Shadow-traffic
-tier calibration (`zstep-calibrate-shadow`), offline topology ranking
-(`zstep-rank-topologies`), and deterministic KV replay validation
+tier calibration (`xengine-calibrate-shadow`), offline topology ranking
+(`xengine-rank-topologies`), and deterministic KV replay validation
 (`agent_replay.py`) complement — and never replace — live cold-container GPU
 verification.
 
@@ -186,12 +186,21 @@ change the runtime default. This is not whole-engine observation or arbitrary
 Rust/CUDA source evolution; other operators require their own trusted
 benchmark and observation capability.
 
-### zstep remote source adapter
+### XEngine remote source adapter
 
-`zstep-submit`, `zstep-evolve`, `zstep-resume`, `zstep-status`,
-`zstep-campaigns`, `zstep-evidence`, `zstep-distill`, `zstep-calibrate-shadow`,
-and `zstep-rank-topologies` evaluate scoped Rust/CUDA/Python patches against
-[`zstep`](https://github.com/EeroEternal/zstep) (`DeepSeek-V4.1-Flash`,
+XEngine is the sole evolution target. The default source is `../XEngine`.
+Use `EVOLITH_XENGINE_*` for remote settings and `xengine-*` for CLI commands.
+Start a fresh XEngine campaign and keep historical receipts under their original
+engine identity. Accepted changes produce `candidate.xengine.patch` and an
+isolated `evolith/accepted-<id>` branch unless `EVOLITH_AUTO_SYNC_ENGINES=0`.
+The Docker publisher builds XEngine alone. The optional [two-service Compose deployment](deploy/agentic/README.md)
+pairs it with Nebula. [Bundle both image digests](docs/gcp-mobile-ops-and-release-workflow.md#xengine-and-nebula-deployment-bundle)
+for a reproducible SM120 deployment.
+
+`xengine-submit`, `xengine-evolve`, `xengine-resume`, `xengine-status`,
+`xengine-campaigns`, `xengine-evidence`, `xengine-distill`, `xengine-calibrate-shadow`,
+and `xengine-rank-topologies` evaluate scoped Rust/CUDA/Python patches against
+[`xengine`](https://github.com/EeroEternal/XEngine) (`DeepSeek-V4.1-Flash`,
 `Qwen4-35B-A3B`, and `GLM-5.1` on `8× NVIDIA RTX 6000D` / `RTX 5090` SM120 and
 `8× PPU-ZW810E` SAIL, container `vllm/vllm-openai:v0.31.0` with
 `--network=none --shm-size=32g`). Benchmark harnesses, wire structs, overlays,
@@ -199,11 +208,11 @@ and reference fixtures are SHA-256 pinned (`spec-pins.json`) and excluded from
 `allowed_roots`.
 
 ```bash
-uv run evolith zstep-submit \
-  --source /path/to/zstep \
+uv run evolith xengine-submit \
+  --source ../XEngine \
   --host gpu-server --user ubuntu \
   --model-dir /models/DeepSeek-V4.1-Flash \
-  --baseline-sha 2bea5a1 --gpu-smoke \
+  --baseline-sha "$(git -C ../XEngine rev-parse HEAD)" --gpu-smoke \
   --patch path/to/candidate.patch \
   --niche-key "(plane=l1_kernel,focus=pxb_2slot_dualgrid)" \
   --hypothesis "..." --summary "..."
@@ -341,7 +350,7 @@ then run `bash scripts/container.sh test -q /workspace/tests`.
 - End-to-end tests currently cover six serialized, short deterministic text
   generations in eager mode, not production load, full logits, long contexts,
   SLO goodput or energy.
-- In `evolith.zstep`, `repeats=3` interleaved medians with `max_tier_cv <= 0.10`
+- In `evolith.xengine`, `repeats=3` interleaved medians with `max_tier_cv <= 0.10`
   bound run-to-run dispersion on idle GPUs (with paired per-round SE lower
   confidence bounds via `compute_paired_round_stats`), `agent_replay` and
   `perf_model` provide deterministic offline cache/NNLS step-time simulators

@@ -1286,13 +1286,13 @@ def test_wave29b_memory_ring_renders_incumbent_and_vllm_ascend_without_truncatin
     tmp_path: Path,
 ) -> None:
     """Section 1.6.5: `memory_ring.py` renders BOTH Wave 26B1 and `vllm_ascend` at 16000 & 14000 budgets."""
-    from evolith.zstep.memory_ring import (
-        build_zstep_invalidation_fingerprint,
+    from evolith.xengine.memory_ring import (
+        build_xengine_invalidation_fingerprint,
         infer_runtime_tags_from_task,
         load_memory_ring_with_ids,
     )
 
-    active_fp = build_zstep_invalidation_fingerprint(
+    active_fp = build_xengine_invalidation_fingerprint(
         None,
         gpu_arch="ascend_950pr",
         interconnect="hccs_8npu",

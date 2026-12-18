@@ -1,6 +1,6 @@
 """Deterministic SystemIdentity, structured diff, and immutable snapshot staging.
 
-Unifies provenance across Evolith adapters (`lab`, `zstep`, `workbench`) by
+Unifies provenance across Evolith adapters (`lab`, `xengine`, `workbench`) by
 hashing `(files, config, env_allowlist, artifacts, topology, platform)` into a
 single canonical digest and staging read-only snapshots so candidate workers
 never import from a mutable agent workspace.

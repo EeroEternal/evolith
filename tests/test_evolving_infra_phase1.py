@@ -10,13 +10,13 @@ import pytest
 
 from evolith.demo.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
 from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator
-from evolith.zstep.agent_replay import (
+from evolith.xengine.agent_replay import (
     AgentTraceEvent,
     compare_eviction_policies,
     validate_agent_replay_run,
 )
-from evolith.zstep.gates import compute_paired_round_stats, evaluate_candidate
-from evolith.zstep.perf_model import (
+from evolith.xengine.gates import compute_paired_round_stats, evaluate_candidate
+from evolith.xengine.perf_model import (
     DecodeStepSample,
     IterationTimeModel,
     PrefillStepSample,
@@ -24,8 +24,8 @@ from evolith.zstep.perf_model import (
     expert_fraction,
     fit_steps,
 )
-from evolith.zstep.remote import ZStepRemoteRunner
-from evolith.zstep.task import TierMetric, ZStepRSITask
+from evolith.xengine.remote import XEngineRemoteRunner
+from evolith.xengine.task import TierMetric, XEngineRSITask
 
 
 def _load_scrub_module():
@@ -191,7 +191,7 @@ def test_paired_round_se_gate_and_remote_probe_runner(tmp_path: Path) -> None:
     }
     stats = compute_paired_round_stats(base, cand)
     assert stats is not None
-    task = ZStepRSITask(
+    task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-test",
@@ -220,7 +220,7 @@ def test_paired_round_se_gate_and_remote_probe_runner(tmp_path: Path) -> None:
             Path(args[-1]).write_text('{"pxb_us": 26.8}\n', encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    res_path = ZStepRemoteRunner(task, executor=fake_exec).run_probe(
+    res_path = XEngineRemoteRunner(task, executor=fake_exec).run_probe(
         "p001", src_tar, probe_py, out_json
     )
     assert json.loads(res_path.read_text(encoding="utf-8"))["pxb_us"] == 26.8
@@ -257,16 +257,16 @@ def test_scrub_transcript_redacts_secrets_ips_paths_and_fails_closed(tmp_path: P
 
 
 def test_campaign_t24_and_archive_upstream_rebase_isolation(tmp_path: Path) -> None:
-    from evolith.zstep.archive import ZStepArchive
-    from evolith.zstep.campaigns import resolve_campaign
+    from evolith.xengine.archive import XEngineArchive
+    from evolith.xengine.campaigns import resolve_campaign
 
     spec = resolve_campaign("t2-4")
     assert spec is not None
     assert spec.campaign_id == "t2-4-agent-adaptive-kv-sched"
-    assert "crates/zs-kv/src" in spec.allowed_roots
-    assert "crates/zs-scheduler/src" in spec.allowed_roots
+    assert "crates/xe-kv/src" in spec.allowed_roots
+    assert "crates/xe-scheduler/src" in spec.allowed_roots
 
-    with ZStepArchive(tmp_path / "archive.sqlite3") as archive:
+    with XEngineArchive(tmp_path / "archive.sqlite3") as archive:
         archive.start_candidate(
             "g0003-oldbase",
             3,

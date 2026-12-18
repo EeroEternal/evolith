@@ -8,7 +8,7 @@ plugin model while remaining 100% deterministic for Automatic Prefix Caching (AP
 Adding a new accelerator backend (e.g. ROCm, Metal, Ascend, Trainium) requires
 only registering a `HardwareSkillPack` or dropping a declarative directory under
 `<project_root>/hardware_packs/<pack_id>/pack.json` (plus optional `skills.md`),
-with zero edits to `ZStepRSILoop`.
+with zero edits to `XEngineRSILoop`.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ class HardwareSkillPack(BaseModel):
     display_name: str
     vendor: str
     arch_aliases: tuple[str, ...] = ()
-    kernel_backend_dir: str = "worker/zstep_worker/kernels_sm120"
+    kernel_backend_dir: str = "worker/xengine_worker/kernels_sm120"
     profiler_tools: tuple[str, ...] = ()
     alignment_sweet_spots: tuple[str, ...] = ()
     kernel_writing_guidelines: tuple[str, ...] = ()
@@ -45,7 +45,7 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         display_name="NVIDIA Blackwell Workstation / Consumer SM120 (RTX 6000D / RTX 5090)",
         vendor="nvidia",
         arch_aliases=("sm120", "sm_120", "sm_120a", "sm120a", "rtx6000d", "rtx5090", "cuda"),
-        kernel_backend_dir="worker/zstep_worker/kernels_sm120",
+        kernel_backend_dir="worker/xengine_worker/kernels_sm120",
         profiler_tools=(
             "torch.profiler (Kineto CPU+CUDA Chrome trace)",
             "ptxas --verbose (register spill audit)",
@@ -88,7 +88,7 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         display_name="NVIDIA Blackwell Datacenter SM100 (B200 / B300 / GB300)",
         vendor="nvidia",
         arch_aliases=("sm100", "sm_100", "sm_100a", "sm100a", "b200", "b300", "gb300"),
-        kernel_backend_dir="worker/zstep_worker/kernels_sm100",
+        kernel_backend_dir="worker/xengine_worker/kernels_sm100",
         profiler_tools=(
             "torch.profiler (Kineto CPU+CUDA Chrome trace)",
             "ptxas --verbose",
@@ -122,7 +122,7 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         display_name="NVIDIA Hopper SM90 (H100 / H200)",
         vendor="nvidia",
         arch_aliases=("sm90", "sm_90", "sm_90a", "sm90a", "h100", "h200"),
-        kernel_backend_dir="worker/zstep_worker/kernels_sm90",
+        kernel_backend_dir="worker/xengine_worker/kernels_sm90",
         profiler_tools=("torch.profiler (Kineto)", "ptxas --verbose", "ncu"),
         alignment_sweet_spots=(
             "Use async WGMMA + TMA descriptor pipelining with ping-pong warpgroup schedules.",
@@ -147,11 +147,11 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         display_name="T-Head PPU-ZW810E (SAIL SDK / HGGC)",
         vendor="thead",
         arch_aliases=("ppu_zw810e", "sail", "zw810e", "ppu001", "ppu"),
-        kernel_backend_dir="worker/zstep_worker/kernels_sail",
+        kernel_backend_dir="worker/xengine_worker/kernels_sail",
         profiler_tools=(
             "sail_observer (operator share & regime profiler)",
             "hggc compiler diagnostics",
-            "zstep bench-tiers + parity audit",
+            "xengine bench-tiers + parity audit",
         ),
         alignment_sweet_spots=(
             "Ozaki BF16 split MMA for high-accuracy linear/attention ops.",
@@ -182,8 +182,8 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "epilogue_norm": ("fused_epilogue_exact", "vec_1pass_mhc", "gdn_conv1d"),
         },
         phase_roots_override={
-            "collectives": ("worker/zstep_worker/kernels_sail/comm.py", "worker/zstep_worker/kernels_sail"),
-            "moe_gemm": ("worker/zstep_worker/kernels_sail/moe.py", "worker/zstep_worker/kernels_sail"),
+            "collectives": ("worker/xengine_worker/kernels_sail/ppu_collectives.py", "worker/xengine_worker/kernels_sail"),
+            "moe_gemm": ("worker/xengine_worker/kernels_sail/dsv41_sail_ops.py", "worker/xengine_worker/kernels_sail"),
         },
     ),
     "amd_rocm": HardwareSkillPack(
@@ -191,7 +191,7 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         display_name="AMD Instinct CDNA3/CDNA4 ROCm (MI300X / MI350X)",
         vendor="amd",
         arch_aliases=("rocm", "gfx950", "gfx942", "mi350x", "mi300x", "mi300a", "hip"),
-        kernel_backend_dir="worker/zstep_worker/kernels_rocm",
+        kernel_backend_dir="worker/xengine_worker/kernels_rocm",
         profiler_tools=(
             "rocprofv3 (HIP kernel & RCCL trace)",
             "torch.profiler (Kineto ROCm Chrome trace)",
@@ -229,11 +229,11 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "gfx936",
             "c3000",
         ),
-        kernel_backend_dir="worker/zstep_worker/kernels_dcu",
+        kernel_backend_dir="worker/xengine_worker/kernels_dcu",
         profiler_tools=(
             "rocprofiler / hipprofiler / roctracer (HIP kernel & RCCL/HSW trace)",
             "hy-smi --showtopo --showmeminfo vram (8-card HSW & HBM telemetry)",
-            "ZSTEP_DCU_OBSERVE_PATH (per-bucket decode/verify/prefill timing)",
+            "XENGINE_DCU_OBSERVE_PATH (per-bucket decode/verify/prefill timing)",
         ),
         alignment_sweet_spots=(
             "80 CUs, Wave64, 64 KB LDS, 8 MB L2, 64 GiB HBM (4096-bit @ 1800 MHz, 1106-1169 GB/s measured streaming BW).",
@@ -276,7 +276,7 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         display_name="Apple Silicon Metal / MLX (M4 Max Unified Memory)",
         vendor="apple",
         arch_aliases=("metal", "mlx", "apple_m4", "m4_max", "apple_silicon"),
-        kernel_backend_dir="worker/zstep_worker/kernels_metal",
+        kernel_backend_dir="worker/xengine_worker/kernels_metal",
         profiler_tools=(
             "MLX metal profiler / GPU capture",
             "Instruments Metal System Trace",
@@ -316,10 +316,10 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "ascend910_9392",
             "atlas_a3",
         ),
-        kernel_backend_dir="worker/zstep_worker/kernels_ascend",
+        kernel_backend_dir="worker/xengine_worker/kernels_ascend",
         profiler_tools=(
             "msprof / torch_npu.profiler (Level1 + PipeUtilization kernel_details.csv)",
-            "ZSTEP_ASCEND_OBSERVE_PATH (zero-overhead per-bucket verify/prefill/spec telemetry)",
+            "XENGINE_ASCEND_OBSERVE_PATH (zero-overhead per-bucket verify/prefill/spec telemetry)",
             "npu-smi info / npu-smi topo / hccn_tool (16-die HCCS/SIO topology & HBM probe)",
         ),
         alignment_sweet_spots=(
@@ -330,9 +330,9 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "Use A3 `GLOBAL_SLICE` CPU/IRQ/NUMA binding (`>= 5` CPUs/NPU) with `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` and `TASK_QUEUE_ENABLE=1` for low-CV cold-container AB/BA measurements.",
         ),
         kernel_writing_guidelines=(
-            "Fuse fragmented PyTorch/aclnn index/gather/cast chains into single `__aicore__` Ascend C kernels (always run a clean rebuild of `csrc/build` and `libzstep_ascend_ops.so` to avoid stale `merge_aic_obj_text` objects).",
+            "Fuse fragmented PyTorch/aclnn index/gather/cast chains into single `__aicore__` Ascend C kernels (always run a clean rebuild of `csrc/build` and `libxengine_ascend_ops.so` to avoid stale `merge_aic_obj_text` objects).",
             "Keep `_aux_stream` AIV concurrency strictly bounded (`<= aiv_cores - 8`) and verify `NPUGraph + MIX-24 (N=4608)` zero-deadlock stress tests on both 40-AIV and 48-AIV profiles.",
-            "Keep full 40-layer + DSpark `NPUGraph` buckets (`decode`/`verify`/`prefill`/`mixed`) free of host `.item()`/`.cpu()` syncs and register all new env knobs in `AscendRuntimeConfig` (`ZStep-AST-08`).",
+            "Keep full 40-layer + DSpark `NPUGraph` buckets (`decode`/`verify`/`prefill`/`mixed`) free of host `.item()`/`.cpu()` syncs and register all new env knobs in `AscendRuntimeConfig` (`XEngine-AST-08`).",
             "Never substitute SM120 or PPU-ZW810E benchmark numbers when 910C hardware evidence is absent.",
         ),
         known_pitfalls=(
@@ -414,23 +414,23 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         },
         phase_roots_override={
             "collectives": (
-                "worker/zstep_worker/kernels_ascend/hccl_collectives.py",
-                "worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
+                "worker/xengine_worker/kernels_ascend/hccl_collectives.py",
+                "worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
             ),
             "moe_gemm": (
-                "worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",
-                "worker/zstep_worker/kernels_ascend/csrc/dsv41_cube_kernels.cpp",
-                "worker/zstep_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp",
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
+                "worker/xengine_worker/kernels_ascend/csrc/dsv41_cube_kernels.cpp",
+                "worker/xengine_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp",
             ),
             "mla_swa_attn": (
-                "worker/zstep_worker/models/deepseek_v41_ascend.py",
-                "worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",
+                "worker/xengine_worker/models/deepseek_v41_ascend.py",
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
             ),
             "epilogue_norm": (
-                "worker/zstep_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
-                "worker/zstep_worker/kernels_ascend/csrc/torch_bridge.cpp",
-                "worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",
-                "worker/zstep_worker/env_config.py",
+                "worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
+                "worker/xengine_worker/kernels_ascend/csrc/torch_bridge.cpp",
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
+                "worker/xengine_worker/env_config.py",
             ),
         },
     ),
@@ -448,20 +448,20 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "huawei_ascend_950pr",
             "atlas_a5",
         ),
-        kernel_backend_dir="worker/zstep_worker/kernels_ascend",
+        kernel_backend_dir="worker/xengine_worker/kernels_ascend",
         profiler_tools=(
             "msprof / torch_npu.profiler (Level1 + PipeUtilization kernel_details.csv)",
-            "ZSTEP_ASCEND_OBSERVE_PATH (zero-overhead per-bucket verify/prefill/spec telemetry)",
+            "XENGINE_ASCEND_OBSERVE_PATH (zero-overhead per-bucket verify/prefill/spec telemetry)",
             "npu-smi info (single-die 84 GiB HBM per NPU, 28 AIC / 56 AIV)",
         ),
         alignment_sweet_spots=(
             "Single-die package (1 die per NPU, 84 GiB HBM, 28 AIC / 56 AIV, 112 MB L2): prefer TP=2/4 for Qwen4-35B and TP=8 or DP=2xTP=4/EP=8 for DeepSeek-V4.1-Flash.",
-            "56 AIV cores exceed the 48-AIV threshold: BF16 FRACTAL_NZ `wq_b/wo_a` is preferred over W8A8 attention (`ZSTEP_ASCEND_W8A8_ATTN=auto` resolves to disabled).",
+            "56 AIV cores exceed the 48-AIV threshold: BF16 FRACTAL_NZ `wq_b/wo_a` is preferred over W8A8 attention (`XENGINE_ASCEND_W8A8_ATTN=auto` resolves to disabled).",
             "Ascend 950 (`arch35`) supports `aclnnMegaMoe` shared-expert fusion (`mega_moe_supports_shared_fusion('Ascend950PR_957c') == True`) and native FP8/MXFP8 pipelines.",
         ),
         kernel_writing_guidelines=(
             "Build AOT Ascend C libraries with host arch awareness (`x86_64-linux` or `aarch64-linux` CANN paths) and `--soc Ascend950PR_957c`.",
-            "Keep full-layer `NPUGraph` buckets free of host `.item()`/`.cpu()` syncs and register all new env knobs in `AscendRuntimeConfig` (`ZStep-AST-08`).",
+            "Keep full-layer `NPUGraph` buckets free of host `.item()`/`.cpu()` syncs and register all new env knobs in `AscendRuntimeConfig` (`XEngine-AST-08`).",
             "Never substitute 910C, SM120, or PPU-ZW810E benchmark numbers when 950PR hardware evidence is absent.",
         ),
         known_pitfalls=(
@@ -479,10 +479,10 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             "epilogue_norm": ("npu_rms_norm", "npu_swiglu", "npu_rotary", "npu_quant"),
         },
         phase_roots_override={
-            "collectives": ("worker/zstep_worker/kernels_ascend/hccl_collectives.py",),
-            "moe_gemm": ("worker/zstep_worker/kernels_ascend/dsv41_ascend_ops.py",),
-            "mla_swa_attn": ("worker/zstep_worker/models/deepseek_v41_ascend.py",),
-            "epilogue_norm": ("worker/zstep_worker/kernels_ascend/qwen4_ascend_ops.py",),
+            "collectives": ("worker/xengine_worker/kernels_ascend/hccl_collectives.py",),
+            "moe_gemm": ("worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",),
+            "mla_swa_attn": ("worker/xengine_worker/models/deepseek_v41_ascend.py",),
+            "epilogue_norm": ("worker/xengine_worker/kernels_ascend/qwen4_ascend_ops.py",),
         },
     ),
 }

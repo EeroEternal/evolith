@@ -1,5 +1,5 @@
 [Unit]
-Description=Evolith Nightly Status & Dual-Engine Control Plane Digest
+Description=Evolith Nightly Status & XEngine Control Plane Digest
 After=network-online.target
 Wants=network-online.target
 

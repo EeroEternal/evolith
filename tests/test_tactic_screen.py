@@ -3,7 +3,7 @@ from itertools import permutations
 
 import pytest
 
-from evolith.zstep.tactic_screen import screen_tactics
+from evolith.xengine.tactic_screen import screen_tactics
 
 
 def trial(name, times, mismatches=0, unchanged=True):

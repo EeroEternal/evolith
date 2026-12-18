@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from evolith.zstep.execution_evidence import (
+from evolith.xengine.execution_evidence import (
     NEGATIVE_CONTROL_BASELINE_ONLY,
     NEGATIVE_CONTROL_MISSING_RANK,
     NEGATIVE_CONTROL_ZERO_TARGET_REQUESTS,
     ExpectedRegimeHit,
     evaluate_policy_execution_evidence,
 )
-from evolith.zstep.stall_gate import (
+from evolith.xengine.stall_gate import (
     HotScreenAgreementSpec,
     StallGateSpec,
     compute_stall_round,
@@ -25,7 +25,7 @@ from evolith.zstep.stall_gate import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-CONTRACT = REPO / "src" / "evolith" / "zstep" / "contracts" / "issue51_preregistered_gates.json"
+CONTRACT = REPO / "src" / "evolith" / "xengine" / "contracts" / "issue51_preregistered_gates.json"
 OP = "all_reduce_prefill"
 
 
@@ -48,7 +48,7 @@ def _resolution(regime: str, *, matched: bool, resolved: str, executed: str, ran
 
 def _merged(**over):
     base = {
-        "schema_version": "zstep.exec_audit.merged.v2",
+        "schema_version": "xengine.exec_audit.merged.v2",
         "world_size": 4,
         "ranks_merged": [0, 1, 2, 3],
         "rank_coverage_complete": True,
@@ -101,7 +101,7 @@ def test_negative_control_zero_target_requests() -> None:
     [
         {"ranks_merged": [0, 1, 2], "rank_coverage_complete": False, "missing_ranks": [3]},
         {"world_size": 2, "ranks_merged": [0, 1]},
-        {"schema_version": "zstep.exec_audit.v1"},  # legacy rank-0-only merge
+        {"schema_version": "xengine.exec_audit.v1"},  # legacy rank-0-only merge
     ],
 )
 def test_negative_control_missing_participating_rank(over) -> None:
@@ -247,7 +247,7 @@ def test_hot_screen_agreement_rule() -> None:
 
 
 def test_stage_cost_ledger_records_stages_and_efficiency(tmp_path: Path) -> None:
-    from evolith.zstep.stage_costs import StageCostLedger, summarize_stage_costs
+    from evolith.xengine.stage_costs import StageCostLedger, summarize_stage_costs
 
     dirs = []
     for i, status in enumerate(["accepted", "screen_rejected", "verify_rejected"]):

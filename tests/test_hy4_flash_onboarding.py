@@ -28,7 +28,7 @@ from evolith.formal import (
 )
 from evolith.model_families import get_model_family
 from evolith.targets.registry import get_target
-from evolith.targets.zstep.sm120 import SM120_HY4_FLASH_TARGET, Sm120Policy
+from evolith.targets.xengine.sm120 import SM120_HY4_FLASH_TARGET, Sm120Policy
 
 
 def test_hy4_flash_model_family_and_sm120_target_registered() -> None:
@@ -47,16 +47,16 @@ def test_hy4_flash_model_family_and_sm120_target_registered() -> None:
     assert "engram_ngram_memory" in spec.operator_families
     assert "ihc_mixes" in spec.operator_families
 
-    target = get_target("zstep", "nvidia_sm120", "hy4_flash")
+    target = get_target("xengine", "nvidia_sm120", "hy4_flash")
     assert target == SM120_HY4_FLASH_TARGET
     assert "latent_moe_experts" in target.supported_operator_families
     assert "swa_mla_attn" in target.supported_operator_families
 
     policy = Sm120Policy()
     env_dict = policy.to_worker_env_dict()
-    assert env_dict["ZSTEP_HY4_ENABLE_FUSED_IHC"] == "1"
-    assert env_dict["ZSTEP_HY4_ENGRAM_HOST_OFFLOAD"] == "1"
-    assert env_dict["ZSTEP_HY4_CLAMPED_LATENT_MOE"] == "1"
+    assert env_dict["XENGINE_HY4_ENABLE_FUSED_IHC"] == "1"
+    assert env_dict["XENGINE_HY4_ENGRAM_HOST_OFFLOAD"] == "1"
+    assert env_dict["XENGINE_HY4_CLAMPED_LATENT_MOE"] == "1"
     worker_dict = policy.to_worker_policy_dict()
     assert worker_dict["hy4_enable_fused_ihc"] == 1
     assert worker_dict["hy4_enable_engram_host_offload"] == 1
@@ -213,9 +213,9 @@ def test_hy4_phase2_knowledge_capsules_and_profile_verified() -> None:
     assert ev_data["model_family"] == "hy4_flash"
     assert ev_data["adaptive_dfly2_crossover_policy"]["triton_recompilations_zero_verified"] is True
 
-    profile_path = repo_root / "profiles" / "sm120_6000d_hy4_flash_zstep.json"
+    profile_path = repo_root / "profiles" / "sm120_6000d_hy4_flash_xengine.json"
     profile_raw = profile_path.read_text(encoding="utf-8")
-    assert scan_privacy_leaks(profile_raw, "profiles/sm120_6000d_hy4_flash_zstep.json") == []
+    assert scan_privacy_leaks(profile_raw, "profiles/sm120_6000d_hy4_flash_xengine.json") == []
     profile_obj = json.loads(profile_raw)
     assert profile_obj["model_family"] == "hy4_flash"
     assert profile_obj["nebula"]["speculative_method"] == "dfly2"

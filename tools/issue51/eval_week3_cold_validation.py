@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Evaluate Week-3 alternating ABABAB cold validation against the frozen stall gate.
 
-Loads ``src/evolith/zstep/contracts/issue51_preregistered_gates.json`` (SHA-256
+Loads ``src/evolith/xengine/contracts/issue51_preregistered_gates.json`` (SHA-256
 verified), runs ``evaluate_stall_gate`` over the 3 incumbent + 3 candidate
 holdout rounds, and reports startup vs replay stage cost share & GPU-hour
 efficiency (EeroEternal/evolith#51 Week 3).
@@ -41,7 +41,7 @@ def main() -> int:
     args = ap.parse_args()
 
     sys.path.insert(0, args.evolith_src)
-    from evolith.zstep.stall_gate import (
+    from evolith.xengine.stall_gate import (
         evaluate_stall_gate,
         load_preregistered_contract,
     )

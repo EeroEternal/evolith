@@ -1,4 +1,4 @@
-"""Lachesis Phase-2 regression tests: E-reacquire/D-TXP, write confinement, witness certificates, formal surface & zstep Triton drift gates."""
+"""Lachesis Phase-2 regression tests: E-reacquire/D-TXP, write confinement, witness certificates, formal surface & xengine Triton drift gates."""
 
 from __future__ import annotations
 
@@ -22,8 +22,8 @@ from evolith.formal import (
     audit_formal_surface_completeness,
     audit_ptx_safety,
 )
-from evolith.zstep.archive import ZStepArchive
-from evolith.zstep.gates import (
+from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.gates import (
     audit_triton_reduction_layout_drift,
     build_gate_contract,
     diagnose_parity_report,
@@ -35,9 +35,9 @@ from evolith.zstep.gates import (
     verify_gate_contract,
     write_gate_contract,
 )
-from evolith.zstep.loop import ScreenRejectedError, ZStepRSILoop
-from evolith.zstep.task import CandidateStatus, TierMetric, ZStepRSITask
-from evolith.zstep.tree_search import (
+from evolith.xengine.loop import ScreenRejectedError, XEngineRSILoop
+from evolith.xengine.task import CandidateStatus, TierMetric, XEngineRSITask
+from evolith.xengine.tree_search import (
     SurgicalRepairCategory,
     build_surgical_repair_prompt_section,
     classify_surgical_repair_reason,
@@ -460,7 +460,7 @@ def test_search_independent_protocol_witness_certificates_and_formal_surface() -
     assert chk_weak.reason is not None and "[Evolith-Cert-02]" in chk_weak.reason
 
 
-def test_zstep_gates_triton_reduction_layout_drift_and_lachesis_contracts(
+def test_xengine_gates_triton_reduction_layout_drift_and_lachesis_contracts(
     tmp_path: Path,
 ) -> None:
     # 1. Round-6 Triton reduction-layout change (`BLOCK_K: 64 -> 128`, `num_warps: 4 -> 8`)
@@ -656,7 +656,7 @@ def test_zstep_gates_triton_reduction_layout_drift_and_lachesis_contracts(
     assert isinstance(diag_reasons, list)
     assert any("[Evolith-TL-04]" in str(r) for r in diag_reasons)
 
-    # 4. `TreeSearch` routing + `zstep-audit-ptx --allowed-output-param --audit-formal-surface` CLI:
+    # 4. `TreeSearch` routing + `xengine-audit-ptx --allowed-output-param --audit-formal-surface` CLI:
     for failure_msg in (
         "[Evolith-PTX-11] cyclic TMA bulk copy refills stage without re-acquiring FULL mbarrier",
         "[Evolith-PTX-13] global write may target ['param:p_in']",
@@ -672,13 +672,13 @@ def test_zstep_gates_triton_reduction_layout_drift_and_lachesis_contracts(
         SurgicalRepairTarget(
             candidate_id="g0201-ring",
             generation=201,
-            niche_key="worker/zstep_worker",
+            niche_key="worker/xengine_worker",
             category=SurgicalRepairCategory.PTX_OR_BOUNDARY_WITNESS,
             status=CandidateStatus.SCREEN_REJECTED.value,
             screen_gain=0.06,
             geomean_gain=0.0,
             changed_lines=14,
-            changed_files=("worker/zstep_worker/kernels_sm120/tma_ring.cu",),
+            changed_files=("worker/xengine_worker/kernels_sm120/tma_ring.cu",),
             hypothesis="2-stage TMA ring",
             metric_delta="+6.0%",
             failure_reason="[Evolith-PTX-11] missing FULL re-acquire",
@@ -694,7 +694,7 @@ def test_zstep_gates_triton_reduction_layout_drift_and_lachesis_contracts(
     cli_ok = runner.invoke(
         app,
         [
-            "zstep-audit-ptx",
+            "xengine-audit-ptx",
             str(ptx_path),
             "--allowed-output-param",
             "p_out",
@@ -711,7 +711,7 @@ def test_zstep_gates_triton_reduction_layout_drift_and_lachesis_contracts(
     cli_fail = runner.invoke(
         app,
         [
-            "zstep-audit-ptx",
+            "xengine-audit-ptx",
             str(ptx_path),
             "--allowed-output-param",
             "p_in",
@@ -1559,7 +1559,7 @@ def test_adversarial_pr156_round2_p0_3_trusted_output_whitelist_wired_across_pro
     cand_tar = tmp_path / "cand.tar.gz"
     cand_tar.write_bytes(b"tar")
 
-    task_trusted = ZStepRSITask(
+    task_trusted = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-test",
@@ -1659,13 +1659,13 @@ def test_adversarial_pr156_round2_p0_3_trusted_output_whitelist_wired_across_pro
             probe_obj["allowed_output_params"] = cand_allowed_field
             parity_obj["allowed_output_params"] = cand_allowed_field
 
-        # 1) `ZStepRSILoop._run_hot_prescreen_and_gate` (`loop.py` L580):
+        # 1) `XEngineRSILoop._run_hot_prescreen_and_gate` (`loop.py` L580):
         ev_dir = tmp_path / f"ev_{case_idx}"
         ev_dir.mkdir(parents=True, exist_ok=True)
-        loop = ZStepRSILoop(
+        loop = XEngineRSILoop(
             active_task,
             workspace=object(),
-            archive=ZStepArchive(ev_dir / "archive.sqlite3"),
+            archive=XEngineArchive(ev_dir / "archive.sqlite3"),
             proposer=object(),
             remote=_StubRemote(probe_obj),
         )
@@ -1701,10 +1701,10 @@ def test_adversarial_pr156_round2_p0_3_trusted_output_whitelist_wired_across_pro
         "geomean_speedup": 1.12,
         "ptx_source": clean_out_ptx,
     }
-    loop_ok = ZStepRSILoop(
+    loop_ok = XEngineRSILoop(
         task_trusted,
         workspace=object(),
-        archive=ZStepArchive(ev_clean / "archive.sqlite3"),
+        archive=XEngineArchive(ev_clean / "archive.sqlite3"),
         proposer=object(),
         remote=_StubRemote(clean_probe_obj),
     )
@@ -1740,7 +1740,7 @@ def test_adversarial_pr156_round2_p0_3_trusted_output_whitelist_wired_across_pro
     cli_par_ok = runner.invoke(
         app,
         [
-            "zstep-debug-parity",
+            "xengine-debug-parity",
             str(clean_parity_file),
             "--allowed-output-param",
             "p_out",
@@ -1753,7 +1753,7 @@ def test_adversarial_pr156_round2_p0_3_trusted_output_whitelist_wired_across_pro
     cli_par_bad = runner.invoke(
         app,
         [
-            "zstep-debug-parity",
+            "xengine-debug-parity",
             str(clean_parity_file),
             "--json",
         ],
@@ -1765,7 +1765,7 @@ def test_adversarial_pr156_round3_p0_1_gate_contract_locks_whitelist_and_reducti
     tmp_path: Path,
 ) -> None:
     """PR #156 Round-3 P0-1: `build_gate_contract`, `verify_gate_contract`, and `validate_monotonic_gate_contract` lock `allowed_output_params` & `max_reduction_depth`."""
-    strict_task = ZStepRSITask(
+    strict_task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-test",
@@ -1781,7 +1781,7 @@ def test_adversarial_pr156_round3_p0_1_gate_contract_locks_whitelist_and_reducti
     assert verify_gate_contract(strict_task, ev_dir, expected_sha256=sha_strict) == sha_strict
 
     # Permuting duplicate/reordered identical whitelist set keeps canonical SHA-256 stable:
-    reordered_same = ZStepRSITask(
+    reordered_same = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-test",
@@ -1982,7 +1982,7 @@ def test_adversarial_pr156_round3_p0_3_comment_or_header_only_ptx_cannot_bypass_
         ),
     )
 
-    task = ZStepRSITask(
+    task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-test",
@@ -2183,7 +2183,7 @@ def test_adversarial_pr156_round4_p1_exact_struct_field_output_whitelist(
     # - `params+8` -> `params` (widening single field to whole struct): REJECTED
     # - `params+0` -> `params` (widening field 0 to whole struct): REJECTED
     # - `params+0x8` == `params+8` (canonical SHA-256 equality): EQUAL
-    t_whole = ZStepRSITask(
+    t_whole = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path / "src",
         remote_host="gpu-test",

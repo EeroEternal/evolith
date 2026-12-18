@@ -1,7 +1,7 @@
 """Facade re-exporting Evolith Resident `Workbench` Daemon, Worker Pool & Wire SHM (`P1-3`).
 
 Implementation is modularized across:
-- `evolith.workbench.wire_shm`: `zs-wire` v5 SHM layout, publisher & source layout parity guard
+- `evolith.workbench.wire_shm`: `xe-wire` v5 SHM layout, publisher & source layout parity guard
 - `evolith.workbench.worker_pool`: resident `StateKeeper` ranks, CUDAGraph recapture & 2PC `hot_apply`
 - `evolith.workbench.rpc_server`: `WorkbenchGpuDaemon` coordinator & `WorkbenchRpcClient`
 """
@@ -47,8 +47,8 @@ from evolith.workbench.wire_shm import (
     WireLayoutParityError,
     WireLayoutParityReport,
     WirePlanLayout,
-    ZSTEP_PROTOCOL_VERSION,
-    ZSTEP_SHM_MAGIC,
+    XENGINE_PROTOCOL_VERSION,
+    XENGINE_SHM_MAGIC,
     compute_wire_layout_hash,
     verify_wire_shm_source_parity,
 )
@@ -104,8 +104,8 @@ __all__ = [
     "WorkbenchDaemonConfig",
     "WorkbenchGpuDaemon",
     "WorkbenchRpcClient",
-    "ZSTEP_PROTOCOL_VERSION",
-    "ZSTEP_SHM_MAGIC",
+    "XENGINE_PROTOCOL_VERSION",
+    "XENGINE_SHM_MAGIC",
     "compute_wire_layout_hash",
     "inner_screen_consistency_rate",
     "recapture_dsv41_decode_buckets",

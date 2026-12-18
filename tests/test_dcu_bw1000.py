@@ -15,7 +15,7 @@ from evolith.hardware import get_accelerator, resolve_accelerator_by_arch
 from evolith.hardware.skill_packs import resolve_skill_pack
 from evolith.targets import load_profile
 from evolith.targets.export_nebula import export_profile_for_nebula
-from evolith.targets.zstep.dcu import (
+from evolith.targets.xengine.dcu import (
     BW1000_PHASE3_STRATEGY_SPACE,
     BW1000HardwareView,
     BW1000LatencySLO,
@@ -23,7 +23,7 @@ from evolith.targets.zstep.dcu import (
     DcuBW1000Policy,
     select_bw1000_serving_policy,
 )
-from evolith.zstep.hardware import (
+from evolith.xengine.hardware import (
     BUILTIN_BENCHMARK_PROFILES,
     BUILTIN_HARDWARE_PROFILES,
     infer_dcu_hardware_profile_from_probe,
@@ -48,7 +48,7 @@ def test_bw1000_accelerator_registry_and_skill_pack() -> None:
     skill = resolve_skill_pack("gfx936")
     assert skill is not None
     assert skill.pack_id == "hygon_bw1000"
-    assert skill.kernel_backend_dir == "worker/zstep_worker/kernels_dcu"
+    assert skill.kernel_backend_dir == "worker/xengine_worker/kernels_dcu"
     assert any("hipblasLt" in gap for gap in skill.explicit_capability_gaps)
 
 
@@ -77,12 +77,12 @@ def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -
     assert "bw1000-qwen4" in BUILTIN_BENCHMARK_PROFILES
     assert "bw1000-qwen4-mtp" not in BUILTIN_BENCHMARK_PROFILES
     assert "bw1000-dsv41-k5" not in BUILTIN_BENCHMARK_PROFILES
-    assert BUILTIN_BENCHMARK_PROFILES["bw1000-qwen4"].env_overrides["ZSTEP_SPEC_METHOD"] == "none"
+    assert BUILTIN_BENCHMARK_PROFILES["bw1000-qwen4"].env_overrides["XENGINE_SPEC_METHOD"] == "none"
     assert "bw1000-8xhcu-tp8" in BUILTIN_HARDWARE_PROFILES
 
     for fname, expected_family in (
-        ("dcu_bw1000_qwen4_zstep.json", "qwen4_moe"),
-        ("dcu_bw1000_qwen35_zstep.json", "qwen35_dense"),
+        ("dcu_bw1000_qwen4_xengine.json", "qwen4_moe"),
+        ("dcu_bw1000_qwen35_xengine.json", "qwen35_dense"),
     ):
         prof_path = REPO_ROOT / "profiles" / fname
         payload = json.loads(prof_path.read_text(encoding="utf-8"))
@@ -98,14 +98,14 @@ def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -
         out_dir = tmp_path / expected_family
         res = export_profile_for_nebula(
             prof_path,
-            image="zstep-dcu-bw1000:dtk2610-py3.12",
+            image="xengine-dcu-bw1000:dtk2610-py3.12",
             model_uid=f"test-{expected_family}",
             model_dir="/model",
             output_dir=out_dir,
             repo_root=REPO_ROOT,
         )
         manifest = json.loads(Path(res["nebula_deployment"]).read_text(encoding="utf-8"))
-        assert manifest["env"]["ZSTEP_BACKEND"] == "dcu"
+        assert manifest["env"]["XENGINE_BACKEND"] == "dcu"
         assert manifest["env"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
         assert "--no-enable-prefix-caching" in manifest["extra_args"]
         assert "--enable-prefix-caching" not in manifest["extra_args"]
@@ -188,10 +188,10 @@ def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -
     assert prof_pcie.interconnect == "pcie_sys"
 
     policy_env = DcuBW1000Policy().to_env()
-    assert policy_env["ZSTEP_BACKEND"] == "dcu"
+    assert policy_env["XENGINE_BACKEND"] == "dcu"
     assert policy_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
 
-    assert prof.kernel_backend_dir == "worker/zstep_worker/kernels_dcu"
+    assert prof.kernel_backend_dir == "worker/xengine_worker/kernels_dcu"
 
 
 def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> None:
@@ -206,8 +206,8 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
 
     # Mixed HSW patch: adds unrelated `blk_start` alongside forbidden `const int start = rank * chunk;`
     mixed_bad_hsw = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
         "@@ -100,0 +101,4 @@\n"
         "+void hsw_allreduce_2shot_mixed(int rank, int chunk) {\n"
         "+  const int blk_start = 0;\n"
@@ -219,8 +219,8 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     )
 
     good_hsw = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/hsw_allreduce_kernels.hip\n"
         "@@ -100,0 +101,4 @@\n"
         "+void hsw_allreduce_2shot_good(int rank, int blk_start, int r_chunk) {\n"
         "+  const int r_start = blk_start + rank * r_chunk;\n"
@@ -231,15 +231,15 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     # Mixed host-macro patch: adds a valid `__device__` helper using __HIP_DEVICE_COMPILE__ + __gfx936__
     # AND a bad host launcher using bare __gfx936__ in the same patch
     mixed_bad_macro = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
         "@@ -10,0 +11,10 @@\n"
         "+__device__ void helper_ok() {\n"
         "+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)\n"
         "+  __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);\n"
         "+#endif\n"
         "+}\n"
-        "+hipError_t zstep_dcu_bad_launch() {\n"
+        "+hipError_t xengine_dcu_bad_launch() {\n"
         "+#if defined(__gfx936__)\n"
         "+  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n"
         "+#endif\n"
@@ -251,16 +251,16 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     )
 
     mixed_good_macro = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
         "@@ -10,0 +11,10 @@\n"
         "+__device__ void helper_ok() {\n"
         "+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)\n"
         "+  __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);\n"
         "+#endif\n"
         "+}\n"
-        "+hipError_t zstep_dcu_good_launch() {\n"
-        "+#if defined(ZSTEP_DCU_HAS_MMAC) && ZSTEP_DCU_HAS_MMAC\n"
+        "+hipError_t xengine_dcu_good_launch() {\n"
+        "+#if defined(XENGINE_DCU_HAS_MMAC) && XENGINE_DCU_HAS_MMAC\n"
         "+  hipLaunchKernelGGL(fast_k, dim3(1), dim3(64), 0, 0);\n"
         "+#endif\n"
         "+}\n"
@@ -271,8 +271,8 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     # even when legal pure-eid swizzle lines exist in the same patch.
     mmac_guard = guards_by_id["DG-BW1000-MMAC-KPHASE-NO-TILE-ID-01"]
     mixed_bad_mmac = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
         "@@ -2100,0 +2101,6 @@\n"
         "+void dcu_qwen4_moe_fc2_mmac_mixed(int eid, int tile_id, int k_steps) {\n"
         "+  const int n_blk_idx = (blockIdx.y + eid) % 4;\n"
@@ -284,8 +284,8 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     )
 
     multiline_bad_kphase = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
         "@@ -2100,0 +2101,5 @@\n"
         "+void dcu_qwen4_moe_fc2_mmac_ml(int eid, int tile_id, int k_steps) {\n"
         "+  const int k_phase = (eid +\n"
@@ -297,8 +297,8 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     )
 
     multiline_bad_nblk = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
         "@@ -2100,0 +2101,7 @@\n"
         "+void dcu_qwen4_moe_fc1_mmac_ml(int eid, int tile_id, int n_blocks) {\n"
         "+  const int n_blk_idx =\n"
@@ -312,8 +312,8 @@ def test_bw1000_phase2_guards_block_mixed_patches_without_false_positives() -> N
     )
 
     good_mmac = (
-        "--- a/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
-        "+++ b/worker/zstep_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "--- a/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
+        "+++ b/worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip\n"
         "@@ -2100,0 +2101,10 @@\n"
         "+void dcu_qwen4_moe_fc2_mmac_good(int eid, int tile_id, int n_blocks) {\n"
         "+  const int n_blk_idx =\n"
@@ -678,7 +678,7 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert any("capability_gap" in v for v in d_unknown.selected.slo_violations)
 
     # P1-5 regression: full round-trip select_bw1000_serving_policy -> export_profile_for_nebula
-    q4_profile = REPO_ROOT / "profiles" / "dcu_bw1000_qwen4_zstep.json"
+    q4_profile = REPO_ROOT / "profiles" / "dcu_bw1000_qwen4_xengine.json"
     # Case A: TP4x2 + APC
     tp4x2_pol = DcuBW1000Policy(
         topology="tp4x2",
@@ -690,7 +690,7 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     p_a.write_text(json.dumps(tp4x2_pol.to_dict()), encoding="utf-8")
     res_a = export_profile_for_nebula(
         q4_profile,
-        image="zstep-dcu-bw1000:dtk2610-py3.12",
+        image="xengine-dcu-bw1000:dtk2610-py3.12",
         model_uid="test-q4-tp4x2",
         model_dir="/model",
         output_dir=tmp_path / "out_tp4x2",
@@ -712,7 +712,7 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     p_b.write_text(json.dumps(d_c4.selected.policy.to_dict()), encoding="utf-8")
     res_b = export_profile_for_nebula(
         q4_profile,
-        image="zstep-dcu-bw1000:dtk2610-py3.12",
+        image="xengine-dcu-bw1000:dtk2610-py3.12",
         model_uid="test-q4-mtp4",
         model_dir="/model",
         output_dir=tmp_path / "out_mtp4",
@@ -731,11 +731,11 @@ def test_bw1000_slo_driven_tp8_vs_tp4x2_and_adaptive_mtp_selector(tmp_path: Path
     assert m_b["extra_args"][m_b["extra_args"].index("--max-spec-batch-size") + 1] == "4"
 
     # Fail-stop: Qwen3.5 DCU profile MUST reject APC/MTP policies
-    q35_profile = REPO_ROOT / "profiles" / "dcu_bw1000_qwen35_zstep.json"
+    q35_profile = REPO_ROOT / "profiles" / "dcu_bw1000_qwen35_xengine.json"
     with pytest.raises(ValueError, match="unsupported for model_family='qwen35_dense'"):
         export_profile_for_nebula(
             q35_profile,
-            image="zstep-dcu-bw1000:dtk2610-py3.12",
+            image="xengine-dcu-bw1000:dtk2610-py3.12",
             model_uid="test-q35-bad",
             model_dir="/model",
             output_dir=tmp_path / "out_q35_bad",

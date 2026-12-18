@@ -3,13 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from evolith.hardware import resolve_accelerator_by_arch, resolve_skill_pack
-from evolith.zstep.hardware import (
+from evolith.xengine.hardware import (
     infer_ascend_hardware_profile_from_probe,
     resolve_benchmark_profile,
     resolve_hardware_profile,
 )
-from evolith.zstep.remote import ZStepRemoteRunner
-from evolith.zstep.task import ZStepRSITask
+from evolith.xengine.remote import XEngineRemoteRunner
+from evolith.xengine.task import XEngineRSITask
 
 
 def _sample_npu_smi_950pr(num_npus: int = 8) -> str:
@@ -41,7 +41,7 @@ def test_ascend_950pr_registry_and_skill_pack() -> None:
     pack = resolve_skill_pack("ascend_950pr")
     assert pack is not None
     assert pack.pack_id == "huawei_ascend_950pr"
-    assert pack.kernel_backend_dir == "worker/zstep_worker/kernels_ascend"
+    assert pack.kernel_backend_dir == "worker/xengine_worker/kernels_ascend"
 
 
 def test_ascend_950pr_builtin_profiles_and_probe_parser() -> None:
@@ -56,7 +56,7 @@ def test_ascend_950pr_builtin_profiles_and_probe_parser() -> None:
     assert p4.tp_size == 4
 
     b_qwen = resolve_benchmark_profile("ascend-950pr-qwen4-mtp3")
-    assert b_qwen.env_overrides["ZSTEP_BACKEND"] == "ascend"
+    assert b_qwen.env_overrides["XENGINE_BACKEND"] == "ascend"
 
     probed_8 = infer_ascend_hardware_profile_from_probe(_sample_npu_smi_950pr(8), dp_size=1)
     assert probed_8.profile_id == "ascend-8x950pr-tp8"
@@ -70,7 +70,7 @@ def test_ascend_950pr_builtin_profiles_and_probe_parser() -> None:
 
 
 def test_ascend_950pr_docker_device_args_omit_devmm_svm(tmp_path: Path) -> None:
-    task = ZStepRSITask(
+    task = XEngineRSITask(
         project_root=tmp_path,
         source_repo=tmp_path,
         remote_host="ascend-host.example",
@@ -79,7 +79,7 @@ def test_ascend_950pr_docker_device_args_omit_devmm_svm(tmp_path: Path) -> None:
         benchmark_profile="ascend-950pr-qwen4-mtp3",
         gpu_ids="0,1,2,3,4,5,6,7",
     )
-    runner = ZStepRemoteRunner(task)
+    runner = XEngineRemoteRunner(task)
     args = runner._docker_device_args()
     assert "--device=/dev/davinci0" in args
     assert "--device=/dev/davinci_manager" in args
@@ -96,7 +96,7 @@ def test_parse_npu_smi_info_supports_ascend_950pr_idle_and_busy() -> None:
         + "| 2 | 12345 | VLLMWorker_TP | 71200 | 99 |\n"
         + "| 3 | 12346 | VLLMWorker_TP | 71200 | 100 |\n"
     )
-    total_by_die, proc_mem_by_die = ZStepRemoteRunner._parse_npu_smi_info(sample)
+    total_by_die, proc_mem_by_die = XEngineRemoteRunner._parse_npu_smi_info(sample)
     assert total_by_die == {"0": 86016, "1": 86016, "2": 86016, "3": 86016}
     assert proc_mem_by_die == {"0": 0, "1": 0, "2": 71200, "3": 71200}
 
@@ -137,22 +137,22 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
         num_speculative_tokens=3,
     )
     env950 = p950.to_worker_env_dict()
-    assert env950["ZSTEP_ASCEND_MEGA_MOE"] == "1"
-    assert env950["ZSTEP_ASCEND_MEGA_W4A8"] == "1"
-    assert env950["ZSTEP_ASCEND_MEGA_SHARED_FUSION"] == "1"
-    assert env950["ZSTEP_ASCEND_USE_NZ_WEIGHTS"] == "1"
-    assert env950["ZSTEP_ASCEND_MXFP8_DENSE"] == "1"
-    assert env950["ZSTEP_ASCEND_MXFP4_GMM"] == "1"
-    assert env950["ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"
-    assert env950["ZSTEP_ASCEND_AUX_AIV_CAP"] == "48"
-    assert env950["ZSTEP_MAX_PREFILL_CHUNK"] == "4096"
-    assert env950["ZSTEP_MAX_SPEC_BATCH_SIZE"] == "16"
-    assert env950["ZSTEP_NUM_SPEC_TOKENS"] == "3"
+    assert env950["XENGINE_ASCEND_MEGA_MOE"] == "1"
+    assert env950["XENGINE_ASCEND_MEGA_W4A8"] == "1"
+    assert env950["XENGINE_ASCEND_MEGA_SHARED_FUSION"] == "1"
+    assert env950["XENGINE_ASCEND_USE_NZ_WEIGHTS"] == "1"
+    assert env950["XENGINE_ASCEND_MXFP8_DENSE"] == "1"
+    assert env950["XENGINE_ASCEND_MXFP4_GMM"] == "1"
+    assert env950["XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"
+    assert env950["XENGINE_ASCEND_AUX_AIV_CAP"] == "48"
+    assert env950["XENGINE_MAX_PREFILL_CHUNK"] == "4096"
+    assert env950["XENGINE_MAX_SPEC_BATCH_SIZE"] == "16"
+    assert env950["XENGINE_NUM_SPEC_TOKENS"] == "3"
     assert env950["HCCL_BUFFSIZE"] == "128"
-    assert env950["ZSTEP_ASCEND_EP8_SP_MOE"] == "1"
-    assert env950["ZSTEP_ASCEND_EP8_SP_MOE_MIN_ROWS"] == "32"
+    assert env950["XENGINE_ASCEND_EP8_SP_MOE"] == "1"
+    assert env950["XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS"] == "32"
 
-    # Negative-toggle round-trip contract matching zstep AscendRuntimeConfig.from_env()
+    # Negative-toggle round-trip contract matching xengine AscendRuntimeConfig.from_env()
     p950_off = Ascend950PRPolicy(
         enable_megamoe=False,
         enable_megamoe_w4a8=False,
@@ -166,18 +166,18 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
         num_speculative_tokens=0,
     )
     env950_off = p950_off.to_worker_env_dict()
-    assert env950_off["ZSTEP_ASCEND_MEGA_MOE"] == "0"
-    assert env950_off["ZSTEP_ASCEND_MEGA_W4A8"] == "0"
-    assert env950_off["ZSTEP_ASCEND_MEGA_SHARED_FUSION"] == "0"
-    assert env950_off["ZSTEP_ASCEND_MXFP8_DENSE"] == "0"
-    assert env950_off["ZSTEP_ASCEND_MXFP4_GMM"] == "0"
-    assert env950_off["ZSTEP_ASCEND_EP8_SP_MOE"] == "0"
-    assert env950_off["ZSTEP_ASCEND_EP8_SP_MOE_MIN_ROWS"] == "80"
-    assert env950_off["ZSTEP_ASCEND_USE_NZ_WEIGHTS"] == "0"
-    assert env950_off["ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD"] == "1"
-    assert env950_off["ZSTEP_ASCEND_KV_C8_QUANT"] == "0"
-    assert env950_off["ZSTEP_ASCEND_KV_FP8"] == "0"
-    assert env950_off["ZSTEP_SPEC_METHOD"] == "none"
+    assert env950_off["XENGINE_ASCEND_MEGA_MOE"] == "0"
+    assert env950_off["XENGINE_ASCEND_MEGA_W4A8"] == "0"
+    assert env950_off["XENGINE_ASCEND_MEGA_SHARED_FUSION"] == "0"
+    assert env950_off["XENGINE_ASCEND_MXFP8_DENSE"] == "0"
+    assert env950_off["XENGINE_ASCEND_MXFP4_GMM"] == "0"
+    assert env950_off["XENGINE_ASCEND_EP8_SP_MOE"] == "0"
+    assert env950_off["XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS"] == "80"
+    assert env950_off["XENGINE_ASCEND_USE_NZ_WEIGHTS"] == "0"
+    assert env950_off["XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD"] == "1"
+    assert env950_off["XENGINE_ASCEND_KV_C8_QUANT"] == "0"
+    assert env950_off["XENGINE_ASCEND_KV_FP8"] == "0"
+    assert env950_off["XENGINE_SPEC_METHOD"] == "none"
 
     with pytest.raises(ValueError):
         Ascend950PRPolicy.model_validate({"enable_ccu_ep8_sp_moe": True})
@@ -203,20 +203,20 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
         graph_tiers=(256, 384, 512, 2048, 8192, 65536),
     )
     env_dyn = p950_dyn.to_worker_env_dict()
-    assert env_dyn["ZSTEP_NUM_SPEC_TOKENS"] == "4"
-    assert env_dyn["ZSTEP_SPEC_HIGH_BATCH_THRESHOLD"] == "40"
-    assert env_dyn["ZSTEP_SPEC_HIGH_BATCH_TOKENS"] == "2"
-    assert env_dyn["ZSTEP_ASCEND_GRAPH_TIERS"] == "256,384,512,2048,8192,65536"
+    assert env_dyn["XENGINE_NUM_SPEC_TOKENS"] == "4"
+    assert env_dyn["XENGINE_SPEC_HIGH_BATCH_THRESHOLD"] == "40"
+    assert env_dyn["XENGINE_SPEC_HIGH_BATCH_TOKENS"] == "2"
+    assert env_dyn["XENGINE_ASCEND_GRAPH_TIERS"] == "256,384,512,2048,8192,65536"
     with pytest.raises(ValueError, match="strictly ascending"):
         Ascend950PRPolicy(graph_tiers=(512, 384, 2048))
 
-    profile_path = repo_root / "profiles" / "ascend_950pr_dsv41_zstep.json"
+    profile_path = repo_root / "profiles" / "ascend_950pr_dsv41_xengine.json"
     policy_file = tmp_path / "ascend950_policy.json"
     policy_file.write_text(p950.model_dump_json(), encoding="utf-8")
     out_dir = tmp_path / "nebula_950pr"
     exported = export_profile_for_nebula(
         profile_path,
-        image="zstep:ascend-950pr-cann92",
+        image="xengine:ascend-950pr-cann92",
         model_uid="deepseek-v4.1-flash",
         model_dir="/models/DeepSeek-V4.1-Flash",
         output_dir=out_dir,
@@ -225,8 +225,8 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
     )
     assert exported["status"] == "exported"
     manifest = json.loads((out_dir / "nebula-deployment.json").read_text(encoding="utf-8"))
-    assert manifest["env"]["ZSTEP_ASCEND_MEGA_SHARED_FUSION"] == "1"
-    assert manifest["env"]["ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"
+    assert manifest["env"]["XENGINE_ASCEND_MEGA_SHARED_FUSION"] == "1"
+    assert manifest["env"]["XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"
     assert manifest["extra_args"] == [
         "--world-size",
         "8",
@@ -248,7 +248,7 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
     out_nospec = tmp_path / "nebula_950pr_nospec"
     export_profile_for_nebula(
         profile_path,
-        image="zstep:ascend-950pr-cann92",
+        image="xengine:ascend-950pr-cann92",
         model_uid="deepseek-v4.1-flash",
         model_dir="/models/DeepSeek-V4.1-Flash",
         output_dir=out_nospec,
@@ -261,14 +261,14 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
     assert "--speculative-method" not in nospec_manifest["extra_args"]
     assert "--num-speculative-tokens" not in nospec_manifest["extra_args"]
     assert "--max-spec-batch-size" not in nospec_manifest["extra_args"]
-    assert nospec_manifest["env"]["ZSTEP_SPEC_METHOD"] == "none"
+    assert nospec_manifest["env"]["XENGINE_SPEC_METHOD"] == "none"
 
     dyn_file = tmp_path / "ascend950_dynspec.json"
     dyn_file.write_text(p950_dyn.model_dump_json(), encoding="utf-8")
     out_dyn = tmp_path / "nebula_950pr_dynspec"
     export_profile_for_nebula(
         profile_path,
-        image="zstep:ascend-950pr-cann92",
+        image="xengine:ascend-950pr-cann92",
         model_uid="deepseek-v4.1-flash",
         model_dir="/models/DeepSeek-V4.1-Flash",
         output_dir=out_dyn,
@@ -299,8 +299,8 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
         enable_kv_c8_quant=True,
     )
     lossy_env = lossy_policy.to_worker_env_dict()
-    assert lossy_env["ZSTEP_ASCEND_KV_C8_QUANT"] == "1"
-    assert lossy_env["ZSTEP_ASCEND_KV_FP8"] == "1"
+    assert lossy_env["XENGINE_ASCEND_KV_C8_QUANT"] == "1"
+    assert lossy_env["XENGINE_ASCEND_KV_FP8"] == "1"
     lossy_file = tmp_path / "ascend950_lossy.json"
     lossy_file.write_text(
         lossy_policy.model_dump_json(),
@@ -309,7 +309,7 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Lossy Ascend950PRPolicy"):
         export_profile_for_nebula(
             profile_path,
-            image="zstep:ascend-950pr-cann92",
+            image="xengine:ascend-950pr-cann92",
             model_uid="deepseek-v4.1-flash",
             model_dir="/models/DeepSeek-V4.1-Flash",
             output_dir=tmp_path / "rejected_lossy_950pr",
@@ -320,21 +320,21 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
     # Raw-env bypass attempts on lossless profile must also fail [Evolith-Precision-01]
     # including worker-truthy values like "y", "2", "enabled" (`not in ('', '0', 'false', 'no', 'off')`)
     for bad_env in (
-        {"ZSTEP_ASCEND_KV_FP8": "1"},
-        {"ZSTEP_ASCEND_KV_FP8": "y"},
-        {"ZSTEP_ASCEND_KV_FP8": "2"},
-        {"ZSTEP_ASCEND_KV_C8_QUANT": "true"},
-        {"ZSTEP_ASCEND_KV_C8_QUANT": "enabled"},
-        {"ZSTEP_ASCEND_KV_TURBOQUANT_4BIT": "1"},
-        {"ZSTEP_KV_CACHE_DTYPE": "fp8"},
-        {"ZSTEP_KV_DRAM_CODEC": "fp8_e4m3"},
+        {"XENGINE_ASCEND_KV_FP8": "1"},
+        {"XENGINE_ASCEND_KV_FP8": "y"},
+        {"XENGINE_ASCEND_KV_FP8": "2"},
+        {"XENGINE_ASCEND_KV_C8_QUANT": "true"},
+        {"XENGINE_ASCEND_KV_C8_QUANT": "enabled"},
+        {"XENGINE_ASCEND_KV_TURBOQUANT_4BIT": "1"},
+        {"XENGINE_KV_CACHE_DTYPE": "fp8"},
+        {"XENGINE_KV_DRAM_CODEC": "fp8_e4m3"},
     ):
         raw_lossy_file = tmp_path / "raw_lossy_override.json"
         raw_lossy_file.write_text(json.dumps(bad_env), encoding="utf-8")
         with pytest.raises(ValueError, match="Evolith-Precision-01"):
             export_profile_for_nebula(
                 profile_path,
-                image="zstep:ascend-950pr-cann92",
+                image="xengine:ascend-950pr-cann92",
                 model_uid="deepseek-v4.1-flash",
                 model_dir="/models/DeepSeek-V4.1-Flash",
                 output_dir=tmp_path / "rejected_raw_lossy_950pr",
@@ -364,12 +364,12 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         verify_benchmark_priors_promotion,
         verify_repository_knowledge_packs,
     )
-    from evolith.zstep.memory_ring import (
-        build_zstep_invalidation_fingerprint,
+    from evolith.xengine.memory_ring import (
+        build_xengine_invalidation_fingerprint,
         infer_runtime_tags_from_task,
         load_memory_ring_with_ids,
     )
-    from evolith.zstep.profiling import build_step_phase_map, parse_ascend_msprof_kernel_csv
+    from evolith.xengine.profiling import build_step_phase_map, parse_ascend_msprof_kernel_csv
 
     repo_root = Path(__file__).resolve().parents[1]
     assert _canonical_arch_family("huawei_ascend_950pr") == "ascend_950pr"
@@ -434,7 +434,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     # Verify runtime fingerprint on ascend-8x950pr-dp2tp4-ep8 keeps all 18/18 facts ACTIVE
     hw_dp2 = resolve_hardware_profile("ascend-8x950pr-dp2tp4-ep8")
     assert hw_dp2.canonical_topology_key() == "dp2_tp4_ep8"
-    active_fp = build_zstep_invalidation_fingerprint(
+    active_fp = build_xengine_invalidation_fingerprint(
         None,
         gpu_arch=hw_dp2.gpu_arch,
         interconnect=hw_dp2.interconnect,
@@ -1154,7 +1154,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
         json.dumps({"steps": 100}),
         encoding="utf-8",
     )
-    (contaminated_dir / "zstep_obs.json").write_text(
+    (contaminated_dir / "xengine_obs.json").write_text(
         json.dumps({"steps": 100}),
         encoding="utf-8",
     )
@@ -1168,7 +1168,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     assert abs(unpolluted_by_phase["moe_gemm"] - 4.0) < 1e-3
     assert abs(unpolluted_by_phase["collectives"] - 1.0) < 1e-3
 
-    # 2. Automatic step-count wiring in build_step_phase_map from co-sampled zstep_obs.json
+    # 2. Automatic step-count wiring in build_step_phase_map from co-sampled xengine_obs.json
     #    while ignoring unrelated *obs*.json files when CSV lacks Step ID
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()

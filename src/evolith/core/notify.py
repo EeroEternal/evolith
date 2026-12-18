@@ -229,7 +229,6 @@ def format_candidate_accepted_email(
     output_tps: float | None = None,
     tpot_ms: float | None = None,
     ttft_ms: float | None = None,
-    zstep_branch: str = "",
     xengine_branch: str = "",
     pr_urls: list[str] | None = None,
     ci_passed: bool = True,
@@ -248,8 +247,6 @@ def format_candidate_accepted_email(
         lines.append(f"Mean TPOT : {tpot_ms:.2f} ms")
     if ttft_ms is not None:
         lines.append(f"Med TTFT  : {ttft_ms:.2f} ms")
-    if zstep_branch:
-        lines.append(f"zstep br  : {zstep_branch}")
     if xengine_branch:
         lines.append(f"XEngine br: {xengine_branch}")
     for url in pr_urls or []:

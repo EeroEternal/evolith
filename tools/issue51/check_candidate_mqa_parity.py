@@ -19,7 +19,7 @@ from pathlib import Path
 
 def _build_structured_100k_prompt(repeat_blocks: int = 1600) -> str:
     block = (
-        "Section {i}: The Evolith-ZStep joint verification protocol requires every "
+        "Section {i}: The Evolith-XEngine joint verification protocol requires every "
         "participating rank to record serving-stage operator dispatch decisions "
         "without weakening correctness, precision, or admission thresholds.\n"
     )

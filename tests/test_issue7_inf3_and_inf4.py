@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from evolith.zstep.agent_replay import (
+from evolith.xengine.agent_replay import (
     BranchAwareBlockCache,
     HostKvDedupRegistry,
     LockstepClock,
     mean_residual_idle_time,
     validate_agent_replay_run,
 )
-from evolith.zstep.shadow_calibration import (
+from evolith.xengine.shadow_calibration import (
     ShadowRequestSample,
     build_vllm_backport_manifest,
     evaluate_self_hosting_flywheel,
@@ -122,7 +122,7 @@ def test_inf4_shadow_traffic_tiers_flywheel_and_vllm_backport() -> None:
         synthesize_agent_verify_tiers(samples[:3])
 
     flywheel_ok = evaluate_self_hosting_flywheel(
-        ["openai", "nebula", "zstep", "openai", "openai", "openai", "openai", "claude", "gemini", "openai"]
+        ["openai", "nebula", "xengine", "openai", "openai", "openai", "openai", "claude", "gemini", "openai"]
     )
     assert flywheel_ok.self_hosted_sessions == 8
     assert flywheel_ok.meets_target is True
@@ -132,7 +132,7 @@ def test_inf4_shadow_traffic_tiers_flywheel_and_vllm_backport() -> None:
 
     manifest = build_vllm_backport_manifest(
         kernel_name="sm120_fused_moe_epilogue",
-        source_relpath="worker/zstep_worker/kernels_sm120/moe_epilogue.py",
+        source_relpath="worker/xengine_worker/kernels_sm120/moe_epilogue.py",
         verified_speedup_pct=6.4,
         parity_exact_match=1.0,
     )

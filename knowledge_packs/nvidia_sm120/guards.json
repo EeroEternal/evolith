@@ -7,7 +7,7 @@
       "category": "initial_values",
       "gpu_arch": "sm120",
       "file_globs": [
-        "worker/zstep_worker/**/*.py"
+        "worker/xengine_worker/**/*.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -29,7 +29,7 @@
       "violated_invariant": "Tail-padding enabled on GDN / chunked delta-rule recurrent prefill state",
       "why_it_fails": "GDN recurrent state `h_t = exp(g_t) * h_{t-1}` decays across trailing dummy slots, silently corrupting post-chunk state and output logits",
       "canonical_fix": "Use front-padding (`front_pad=True`) or exact ragged chunk boundaries without trailing dummy slots",
-      "positive_bad_file": "worker/zstep_worker/kernels_sm120/gdn_chunk.py",
+      "positive_bad_file": "worker/xengine_worker/kernels_sm120/gdn_chunk.py",
       "positive_bad_snippet": "out, state = chunk_gated_delta_rule(q, k, v, g, tail_pad=True)",
       "negative_good_snippet": "out, state = chunk_gated_delta_rule(q, k, v, g, front_pad=True)",
       "source_failure_ids": [
@@ -44,7 +44,7 @@
       "category": "execution_context",
       "gpu_arch": "sm120",
       "file_globs": [
-        "worker/zstep_worker/**/*.py"
+        "worker/xengine_worker/**/*.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -66,7 +66,7 @@
       "violated_invariant": "SM-partitioned CUDA Green Context on full-chip cooperative persistent stream",
       "why_it_fails": "156-SM/170-SM persistent cooperative kernels (`tp_moe_dynamic_launch`) fail with CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE (720) on reduced-SM Green Contexts",
       "canonical_fix": "Use single-stream CUDA PDL overlap on the full-SM primary context instead of SM partitioning",
-      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_file": "worker/xengine_worker/models/deepseek_v41_sm120.py",
       "positive_bad_snippet": "ctx = cuGreenCtxCreate(sm_resource, flags=0)",
       "negative_good_snippet": "stream = torch.cuda.Stream(priority=-1)",
       "source_failure_ids": [
@@ -85,7 +85,7 @@
       "category": "indices_offsets",
       "gpu_arch": "sm120",
       "file_globs": [
-        "worker/zstep_worker/**/*.py"
+        "worker/xengine_worker/**/*.py"
       ],
       "scope": "added_lines",
       "matcher_kind": "stripped_regex",
@@ -107,7 +107,7 @@
       "violated_invariant": "Unaligned row slice into int32 `self.comp_bt_gpu[start:end]`",
       "why_it_fails": "4-byte rows sliced at `start % 4 != 0` break 16-byte pointer alignment and trigger runtime Triton JIT recompilations (`TRITON_RECOMPILATIONS > 0`)",
       "canonical_fix": "Use pre-allocated 16-byte-aligned `self._tbo_comp_bt_gpu[u][:u_reqs]` or enforce `start % 4 == 0`",
-      "positive_bad_file": "worker/zstep_worker/models/deepseek_v41.py",
+      "positive_bad_file": "worker/xengine_worker/models/deepseek_v41_sm120.py",
       "positive_bad_snippet": "sub_bt = self.comp_bt_gpu[r_start:r_end]",
       "negative_good_snippet": "sub_bt = self._tbo_comp_bt_gpu[u][:u_reqs]",
       "source_failure_ids": [

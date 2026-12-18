@@ -14,7 +14,7 @@ from evolith.core.notify import (
     CloudflareEmailNotifier,
     EmailMessage,
 )
-from evolith.zstep.ops_workflow import (
+from evolith.xengine.ops_workflow import (
     collect_mobile_status,
     render_mobile_status,
     run_promote_workflow,
@@ -34,24 +34,19 @@ def register_ops(app: typer.Typer, console: Console) -> None:
             os.environ.get("EVOLITH_REPO", ""),
             help="Path to local evolith git repository.",
         ),
-        zstep_repo: str = typer.Option(
-            os.environ.get("EVOLITH_ZSTEP_REPO", ""),
-            help="Path to local zstep git repository.",
-        ),
         xengine_repo: str = typer.Option(
             os.environ.get("EVOLITH_XENGINE_REPO", ""),
             help="Path to local XEngine git repository.",
         ),
         archive_path: str = typer.Option(
             os.environ.get("EVOLITH_ARCHIVE_PATH", ""),
-            help="Path to Evolith zstep archive SQLite DB or directory.",
+            help="Path to Evolith xengine archive SQLite DB or directory.",
         ),
         width: int = typer.Option(54, min=36, max=120, help="Max output column width (mobile default 54)."),
         as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON snapshot."),
     ) -> None:
         snap = collect_mobile_status(
             evolith_repo=_opt_path(evolith_repo),
-            zstep_repo=_opt_path(zstep_repo),
             xengine_repo=_opt_path(xengine_repo),
             archive_path=_opt_path(archive_path),
         )
@@ -81,22 +76,20 @@ def register_ops(app: typer.Typer, console: Console) -> None:
     @app.command("ops-promote")
     def ops_promote_cmd(
         candidate_id: str = typer.Option(..., help="ACCEPTED Evolith candidate ID to promote."),
-        archive_path: Path = typer.Option(..., help="Path to Evolith zstep archive DB or directory."),
-        zstep_repo: Path = typer.Option(..., help="Path to local zstep repository."),
+        archive_path: Path = typer.Option(..., help="Path to Evolith xengine archive DB or directory."),
         xengine_repo: Path = typer.Option(..., help="Path to local XEngine repository."),
         evidence_dir: Path = typer.Option(
             Path("/opt/evolith-ops/state/promotions"),
-            help="Directory for dual-engine sync receipts.",
+            help="Directory for XEngine sync receipts.",
         ),
-        run_ci: bool = typer.Option(True, help="Run ./scripts/ci_linux.sh --local --quiet in both branches."),
-        open_pr: bool = typer.Option(False, help="Push branches and open PRs via gh CLI."),
+        run_ci: bool = typer.Option(True, help="Run ./scripts/ci_linux.sh --local --quiet on the XEngine branch."),
+        open_pr: bool = typer.Option(False, help="Push the XEngine branch and open a PR via gh CLI."),
         notify: bool = typer.Option(False, help="Send summary via Cloudflare Email Service."),
         dry_run: bool = typer.Option(False, "--dry-run", help="Plan promotion without mutating repos or sending email."),
     ) -> None:
         result = run_promote_workflow(
             archive_path=archive_path,
             candidate_id=candidate_id,
-            zstep_repo=zstep_repo,
             xengine_repo=xengine_repo,
             evidence_dir=evidence_dir,
             run_ci=run_ci,
@@ -105,7 +98,7 @@ def register_ops(app: typer.Typer, console: Console) -> None:
             dry_run=dry_run,
         )
         console.print_json(result.model_dump_json())
-        if result.error or (run_ci and not result.ci_passed) or not result.drift_clean:
+        if result.error or (run_ci and not dry_run and not result.ci_passed):
             raise typer.Exit(code=1)
 
     @app.command("ops-publish")

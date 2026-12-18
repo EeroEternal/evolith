@@ -2,7 +2,7 @@
 
 This guide sets up a lightweight **GCP Linux VM** as an always-on control plane for:
 1. Running `evolith` campaigns against remote GPU/NPU clusters (SM120, Ascend 910C/950DT, PPU-ZW810E);
-2. Automatically promoting `ACCEPTED` winners into isolated `zstep` and `XEngine` branches, running local Linux CI (`./scripts/ci_linux.sh --local --quiet`, never GitHub Actions), and opening PRs;
+2. Automatically promoting `ACCEPTED` winners into isolated `XEngine` branches, running local Linux CI (`./scripts/ci_linux.sh --local --quiet`, never GitHub Actions), and opening PRs;
 3. Building and publishing license-compliant public Docker images (`sm120`, `ascend`, and MIT-only `sail-overlay`) with explicit confirmation;
 4. Checking status and approving releases comfortably from a mobile phone over **Mosh + tmux** with **Cloudflare Email Service** notifications.
 
@@ -72,11 +72,10 @@ evo-status
 # 2. Tail live nightly evolution / CI logs
 evo-watch
 
-# 3. Promote an ACCEPTED candidate into isolated zstep + XEngine branches, run Linux CI, open PRs, and email summary
+# 3. Promote an ACCEPTED candidate into isolated XEngine branches, run Linux CI, open PRs, and email summary
 evo-promote \
   --candidate-id <id> \
-  --archive-path /opt/evolith-ops/state/zstep_archive.db \
-  --zstep-repo /opt/evolith-ops/repos/zstep \
+  --archive-path /opt/evolith-ops/state/xengine_archive.db \
   --xengine-repo /opt/evolith-ops/repos/XEngine \
   --run-ci --open-pr --notify
 
@@ -93,4 +92,30 @@ evo-publish \
 # Add `--push --confirm-publish --sign --sbom` after verifying the dry-run plan.
 ```
 
-> **Public Image & License Boundary**: Public Docker images are built and published strictly from **`XEngine`** (`ghcr.io/<org>/xengine:<tag>-<backend>`, never `zstep`). Public registries accept `--backend sm120`, `--backend ascend`, and MIT-only `--backend sail-overlay` (`FROM scratch`). Full vendor SAIL images (`Dockerfile.sail`) are rejected fail-closed by `XEngine/scripts/publish_release_image.py`.
+> **Public Image & License Boundary**: Public Docker images are built and published strictly from **`XEngine`** (`ghcr.io/<org>/xengine:<tag>-<backend>`). Public registries accept `--backend sm120`, `--backend ascend`, and MIT-only `--backend sail-overlay` (`FROM scratch`). Full vendor SAIL images (`Dockerfile.sail`) are rejected fail-closed by `XEngine/scripts/publish_release_image.py`.
+
+## XEngine and Nebula deployment bundle
+
+The XEngine publisher still builds and gates a single engine image. For the
+two-service SM120 distribution, build the Nebula image separately in the
+Nebula checkout with `scripts/build_cli_image.sh nebula:local`. Run its Linux
+CI and validate the assembled gateway from the Evolith checkout with
+`NEBULA_IMAGE=nebula:local python3 scripts/smoke_agentic.py`. This uses the
+local `rust:1.93.1-bookworm` image as a CPU fixture, an isolated Compose
+project, and an ephemeral port. It exercises routing only. Validate model
+correctness, tool output and cache behavior on the target GPU separately.
+
+For a release, obtain both immutable references from the approved registry
+after each image has passed its own release process. Use the full SM120
+runtime. The packager writes a new ZIP and refuses tag-only references.
+
+```sh
+python3 deploy/agentic/bundle.py \
+  --xengine "$XENGINE_DIGEST_REF" --nebula "$NEBULA_DIGEST_REF" \
+  --output dist/agentic-sm120.zip
+```
+
+The archive contains Compose configuration, a blank environment template,
+deployment instructions and a checksum manifest. Image layers, model weights
+and credentials stay outside the archive. Packaging does not check registry
+availability, grant release approval or push artifacts.

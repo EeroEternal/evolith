@@ -199,7 +199,7 @@ class DeclarativeGuardSpec(BaseModel):
             raise ValueError(
                 "[Evolith-GuardDSL-05] `file_globs` must contain at least one non-empty glob | "
                 "unscoped guards risk cross-language false positives | "
-                "Fix: specify explicit target globs such as `worker/zstep_worker/**/*.py`."
+                "Fix: specify explicit target globs such as `worker/xengine_worker/**/*.py`."
             )
         for label, val in (
             ("violated_invariant", self.violated_invariant),

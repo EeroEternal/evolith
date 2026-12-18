@@ -43,7 +43,7 @@ class HotApplyResult(BaseModel):
 
 
 class GraduationBundle(BaseModel):
-    """Verified inner-loop winner ready for cold-start promotion on formal `zstep`."""
+    """Verified inner-loop winner ready for cold-start promotion on formal `xengine`."""
 
     ready_for_cold_verify: bool
     candidate_id: str
@@ -57,7 +57,7 @@ class GraduationBundle(BaseModel):
 
 
 class MorphableWorkbenchEngine:
-    """Evolith's built-in resident optimization engine paired with formal `zstep` graduation."""
+    """Evolith's built-in resident optimization engine paired with formal `xengine` graduation."""
 
     def __init__(
         self,
@@ -313,7 +313,7 @@ class MorphableWorkbenchEngine:
         shadow_passed: bool = True,
         min_net_gate_ratio: float = 1.03,
     ) -> GraduationBundle:
-        """Check whether an inner-screened candidate is ready for cold-start `zstep` Verify.
+        """Check whether an inner-screened candidate is ready for cold-start `xengine` Verify.
 
         Catches Occam complexity penalties (such as `g0010`'s 138-LOC `-0.36%` tax)
         and eager fallbacks BEFORE spending 60+ minutes of 8xGPU cold-start Verify!

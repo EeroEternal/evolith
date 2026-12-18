@@ -12,7 +12,7 @@ Evolith's trusted outer-loop cold-start verification:
 - `StepBottleneckLedger` & `CallSiteContract`: workload-driven bottleneck ranking,
   frozen call-site extraction, and `--shadow` per-operator differential pinpointing.
 - `MorphableWorkbenchEngine`: 2PC transactional `hot_apply` with hard timeout
-  watchdog, automatic rollback, and graduation bundle checks for formal `zstep`.
+  watchdog, automatic rollback, and graduation bundle checks for formal `xengine`.
 """
 
 from __future__ import annotations

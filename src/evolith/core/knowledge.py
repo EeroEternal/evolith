@@ -100,6 +100,15 @@ def _roots_overlap(fact_roots: tuple[str, ...], allowed_roots: tuple[str, ...]) 
         return True
     for fr in fact_roots:
         f_norm = fr.strip().strip("/")
+        if f_norm.startswith("worker/zstep_worker/"):
+            f_norm = f_norm.replace("worker/zstep_worker/", "worker/xengine_worker/", 1)
+            f_norm = (
+                f_norm.replace("/models/deepseek_v41.py", "/models/deepseek_v41_sm120.py")
+                .replace("/models/deepseek_v41_dspark.py", "/models/deepseek_v41_sm120_dspark.py")
+                .replace("/kernels_sm120/b12x_dsv41.py", "/kernels_sm120/dsv41_native_ops.py")
+            )
+        elif f_norm.startswith("crates/zs-"):
+            f_norm = f_norm.replace("crates/zs-", "crates/xe-", 1)
         if not f_norm:
             continue
         for a_norm in norm_allowed:
