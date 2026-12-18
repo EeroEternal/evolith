@@ -177,3 +177,22 @@ def test_bf16_gates_require_geometry_and_bind_masked_tail():
             fa4_inputs_sha256=digest,
         )
         assert any("TL-07" in msg for msg in reasons)
+
+
+def test_causal_prefix_and_visits_across_query_tile_boundaries():
+    from evolith.formal.fa4 import _causal_counts
+
+    for keys in (1, 2, 127, 128, 129, 255, 256, 257, 513, 8192):
+        for length in (1, 4, 127, 128, 129, 255, 256, 257, 511, 512, 513):
+            # For each tile, use the number of
+            # queries still to come to locate the right-aligned diagonal.
+            for start in range(0, length, 256):
+                stop = min(start + 256, length)
+                tile_keys = keys - (length - stop)
+                expected_visits = max(1, math.ceil(tile_keys / 128))
+                for position in range(start, stop):
+                    suffix = length - position - 1
+                    assert _causal_counts(length, position, keys) == (
+                        max(0, keys - suffix),
+                        expected_visits,
+                    )
