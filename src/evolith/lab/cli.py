@@ -217,3 +217,73 @@ def register(app: typer.Typer) -> None:
         except (ImportError, RuntimeError, ValueError, TypeError, OSError) as exc:
             emit(refusal(str(exc)))
             raise typer.Exit(2) from exc
+
+    @app.command("qwen4-megakernel-evolve")
+    def qwen4_megakernel_evolve(
+        remote: Annotated[str, typer.Option(help="SSH destination for SM120 GPU host, e.g. p3.")],
+        output: Annotated[Path, typer.Option()] = Path("results"),
+        port: Annotated[int, typer.Option(min=1, max=65535)] = 22,
+        remote_root: Annotated[Path, typer.Option()] = Path("/tmp/evolith-qwen4-sm120"),
+        model_dir: Annotated[Path, typer.Option()] = Path("/mnt/share_hdd_01/Qwen4-35B-A3B"),
+        container_image: Annotated[str | None, typer.Option()] = None,
+        control_path: Annotated[Path | None, typer.Option()] = None,
+        initial_policy_path: Annotated[
+            Path | None,
+            typer.Option(exists=True, dir_okay=False, readable=True),
+        ] = None,
+        parent_run: Annotated[str | None, typer.Option()] = None,
+        gpu: Annotated[int, typer.Option(min=0, max=7)] = 0,
+        prompt: Annotated[
+            str, typer.Option()
+        ] = (
+            "Write a Python function binary_search(arr, target) that returns the index "
+            "of target in a sorted list, or -1 if absent:\n\ndef binary_search(arr, target):"
+        ),
+        observe_tokens: Annotated[int, typer.Option(min=8, max=64)] = 24,
+        cycles: Annotated[int, typer.Option(min=1, max=8)] = 2,
+        evaluations: Annotated[int, typer.Option(min=2, max=64)] = 12,
+        model_evaluations: Annotated[int, typer.Option(min=1, max=8)] = 3,
+        families_per_cycle: Annotated[int, typer.Option(min=1, max=5)] = 4,
+        rounds: Annotated[int, typer.Option(min=5, max=101)] = 19,
+        iterations: Annotated[int, typer.Option(min=1, max=500)] = 30,
+        model_pairs: Annotated[int, typer.Option(min=5, max=19)] = 5,
+        min_share: Annotated[float, typer.Option(min=0.001, max=0.99)] = 0.03,
+        time_budget: Annotated[int, typer.Option(min=60, max=7200)] = 3600,
+    ):
+        """Observe single-GPU SM120 Qwen4-35B-A3B costs, MegaVerify tasks, and evolve megakernels."""
+        try:
+            from evolith.lab.qwen4_megakernel import (
+                DEFAULT_QWEN4_CONTAINER_IMAGE,
+                Qwen4MegakernelConfig,
+                Qwen4MegakernelEvolution,
+            )
+
+            result = Qwen4MegakernelEvolution(
+                Qwen4MegakernelConfig(
+                    remote=remote,
+                    port=port,
+                    remote_root=remote_root,
+                    model_dir=model_dir,
+                    output=output,
+                    container_image=container_image or DEFAULT_QWEN4_CONTAINER_IMAGE,
+                    control_path=control_path,
+                    initial_policy_path=initial_policy_path,
+                    parent_run=parent_run,
+                    gpu=gpu,
+                    prompt=prompt,
+                    observe_tokens=observe_tokens,
+                    cycles=cycles,
+                    evaluations=evaluations,
+                    model_evaluations=model_evaluations,
+                    families_per_cycle=families_per_cycle,
+                    rounds=rounds,
+                    iterations=iterations,
+                    model_pairs=model_pairs,
+                    min_share=min_share,
+                    seconds=time_budget,
+                )
+            ).run()
+            emit(result)
+        except (ImportError, RuntimeError, ValueError, TypeError, OSError) as exc:
+            emit(refusal(str(exc)))
+            raise typer.Exit(2) from exc
