@@ -2,7 +2,7 @@
 
 > **实现状态（2026-12 刷新）**：本文保留早期研究蓝图以供背景对照；**真实已实现架构与实测结论以 [README.md](README.md) 及 `docs/` 实测报告为准**：
 > - **真实测量与自进化主栈**：`evolith.core` $\rightarrow$ `{hardware, model_families}` $\rightarrow$ `{lab, targets, workbench, xengine}` $\rightarrow$ `cli_*`（由 `tests/test_architecture_boundaries.py` `[Evolith-Arch-01..04]` 静态强制无环与隔离）。
-> - **已落地闭环能力**：L0/L1 参数搜索与 vLLM 回归、`qwen-ultrafast` 远端适配器、`evolith.xengine` 多工况源码演化（冻结在位基线 3 轮冷容器交错 `AB/BA`、跨语言 AST+Z3 形式化验证、流式卡顿门控 `stall_gate`、常驻热筛 `evolith.workbench` + `HotScreenAgreementLedger` 熔断器、显式三分支树搜索 `Auto-Compose / Surgical Repair / Explore`、以及 Ring 1–2 受控二阶知识蒸馏 `guard_dsl / FactLedger / xengine-distill`），已在 `8× RTX 6000D`（SM120）与 `8× PPU-ZW810E`（SAIL）取得完整实测归档。
+> - **已落地闭环能力**：L0/L1 参数搜索与 vLLM 回归、`evolith.xengine` 多工况源码演化（冻结在位基线 3 轮冷容器交错 `AB/BA`、跨语言 AST+Z3 形式化验证、流式卡顿门控 `stall_gate`、常驻热筛 `evolith.workbench` + `HotScreenAgreementLedger` 熔断器、显式三分支树搜索 `Auto-Compose / Surgical Repair / Explore`、以及 Ring 1–2 受控二阶知识蒸馏 `guard_dsl / FactLedger / xengine-distill`），已在 `8× RTX 6000D`（SM120）与 `8× PPU-ZW810E`（SAIL）取得完整实测归档。
 > - **合成教学演示隔离**：早期基于 NumPy 的教学原型已整体收拢至 `src/evolith/demo/`（仅通过 `evolith demo-*` 命令访问），其推断计数器与合成加速比不构成硬件实测结论，亦不可授权任何真实 GPU 适配器。
 
 > **文档定位**：本文档提供一套**100% 聚焦于大模型推理引擎（如 vLLM / SGLang / Xinference / TensorRT-LLM）** 的递归自我改进（Recursive Self-Improvement, RSI）系统设计方案与工程实施指南。
