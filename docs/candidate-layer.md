@@ -32,3 +32,9 @@ worker import root. Missing evidence blocks comparison. Never synthesize
 observations from the expected manifest. A matching layer does not establish
 execution. Existing policy execution audit, correctness and admission rules
 still apply. This module does not deploy, update services or grant promotion.
+
+Use verify_installed_worker on the controller with the signed-off manifest,
+layer tar and a read-only snapshot of /opt/evolith/worker. Disable Python
+bytecode writes in the worker and keep JIT output outside this immutable
+tree. The check rejects additional files, changed sources, missing content,
+symlinks and hardlinks. Never import worker modules into the judge.

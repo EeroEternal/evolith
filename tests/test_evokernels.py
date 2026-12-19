@@ -161,6 +161,23 @@ worker_python() {
         with pytest.raises(ValueError):
             require_rank_coverage(manifest, bad, layer=target, world_size=2, required_paths=paths)
 
+    from evolith.xengine.candidate_layer import verify_installed_worker
+
+    snapshot = tmp_path / "snapshot"
+    with tarfile.open(target) as stream:
+        for member in stream:
+            installed = snapshot / member.name.removeprefix("opt/evolith/worker/")
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            installed.write_bytes(stream.extractfile(member).read())
+    verify_installed_worker(manifest, target, snapshot)
+    installed_op = snapshot / "evokernels/sm120/op.py"
+    installed_op.write_text("STAGES = 2")
+    with pytest.raises(ValueError, match="Installed worker differs"):
+        verify_installed_worker(manifest, target, snapshot)
+    installed_op.unlink()
+    installed_op.symlink_to(op)
+    with pytest.raises(ValueError, match="Unexpected worker link"):
+        verify_installed_worker(manifest, target, snapshot)
     target.write_bytes(b"")
     with pytest.raises(ValueError, match="Layer differs"):
         require_rank_coverage(

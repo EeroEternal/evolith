@@ -130,6 +130,33 @@ def build_layer(
     return manifest
 
 
+def _layer_inventory(manifest: LayerManifest, layer: Path) -> dict[str, str]:
+    blob = layer.read_bytes()
+    if len(blob) != manifest.size or _hash(blob) != manifest.layer_sha256:
+        raise ValueError("Layer differs from manifest")
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as stream:
+        return {m.name: _hash(stream.extractfile(m).read()) for m in stream if m.isfile()}
+
+
+def verify_installed_worker(manifest: LayerManifest, layer: Path, snapshot: Path) -> None:
+    """Compare a read-only export of /opt/evolith/worker without importing worker code."""
+    expected = _layer_inventory(manifest, layer)
+    if snapshot.is_symlink() or not snapshot.is_dir():
+        raise ValueError("Missing or indirect worker snapshot")
+    actual = {}
+    for path in snapshot.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Unexpected worker link")
+        if path.is_dir():
+            continue
+        name = f"{ROOT}/worker/{path.relative_to(snapshot).as_posix()}"
+        if name not in expected or not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError("Unexpected worker file")
+        actual[name] = _hash(path.read_bytes())
+    if actual != expected:
+        raise ValueError("Installed worker differs from frozen layer")
+
+
 class RankObservation(StrictRecord):
     rank: int = Field(ge=0)
     manifest_sha256: Digest
@@ -159,11 +186,7 @@ def require_rank_coverage(
         raise ValueError("Missing or duplicate rank")
     if not required_paths:
         raise ValueError("No target paths")
-    blob = layer.read_bytes()
-    if len(blob) != manifest.size or _hash(blob) != manifest.layer_sha256:
-        raise ValueError("Layer differs from manifest")
-    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as stream:
-        inventory = {m.name for m in stream if m.isfile()}
+    inventory = _layer_inventory(manifest, layer)
     for path in required_paths:
         _safe(path)
         if f"{ROOT}/worker/{path}" not in inventory or not path.startswith(
