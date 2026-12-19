@@ -16,6 +16,8 @@ services:
       - --max-model-len
       - "${MAX_MODEL_LEN:-32768}"
       - --enable-prefix-caching
+      - --drain-timeout-secs
+      - "${DRAIN_TIMEOUT_SECS:-30}"
     deploy:
       resources:
         reservations:
@@ -48,9 +50,12 @@ services:
         condition: service_healthy
     command: ["up", "--xengine-url", "http://xengine:8000", "--xengine-model", "${MODEL_UID:?Set MODEL_UID}"]
     environment:
+      MODEL_UID: "${MODEL_UID:?Set MODEL_UID}"
+      NEBULA_HEALTH_TOKEN: "${NEBULA_TOKEN:?Set a random hex NEBULA_TOKEN}"
       NEBULA_SESSION_ID_HEADERS: x-agent-session-id
       NEBULA_TOOL_PAUSE_TTL_MS: "${TOOL_PAUSE_TTL_MS:-60000}"
-      NEBULA_AUTH_TOKENS: "${NEBULA_TOKEN:?Set a random hex NEBULA_TOKEN}:viewer"
+      NEBULA_XENGINE_TOKENIZER_MODE: "${NEBULA_XENGINE_TOKENIZER_MODE:-}"
+      NEBULA_AUTH_TOKENS: "${NEBULA_TOKEN:?Set a random hex NEBULA_TOKEN}:${NEBULA_ROLE:-viewer}"
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-8081}:8081"
     networks: [inference, default]
@@ -58,11 +63,40 @@ services:
       test:
         - CMD-SHELL
         - >-
-          curl -fsS -H "Authorization: Bearer $${NEBULA_AUTH_TOKENS%:viewer}"
-          http://127.0.0.1:8081/v1/models | grep -q '"id":'
+          curl -fsS -H "Authorization: Bearer $$NEBULA_HEALTH_TOKEN"
+          http://127.0.0.1:8081/v1/models | grep -qF "\"id\":\"$$MODEL_UID\""
       interval: 5s
       timeout: 3s
       retries: 6
+
+  gpu-metrics:
+    image: ${XENGINE_IMAGE:?Set XENGINE_IMAGE to the full SM120 runtime}
+    profiles: [gpu-metrics]
+    entrypoint: ["python3", "-u", "/opt/gpu_metrics.py"]
+    environment:
+      MODEL_UID: "${MODEL_UID:?Set MODEL_UID}"
+      GPU_METRICS_PORT: "9101"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${WORLD_SIZE:?Set WORLD_SIZE to the GPU count}
+              capabilities: [gpu]
+    volumes:
+      - ./gpu_metrics.py:/opt/gpu_metrics.py:ro
+    ports:
+      - "127.0.0.1:${GPU_METRICS_PORT:-9101}:9101"
+    networks: [inference]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c "import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:9101/healthz', timeout=2).close()"
+      interval: 10s
+      timeout: 4s
+      retries: 3
 
 networks:
   inference:

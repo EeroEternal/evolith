@@ -4,7 +4,8 @@
 
 1. 在当前目录执行 `cp .env.example .env`。将 `MODEL_DIR` 设为包含模型权重、配置和 tokenizer 的绝对目录。将 `MODEL_UID` 设为不超过 63 个字符的短名称，仅使用小写字母、数字和短横线，首字符须为小写字母或数字。将 `WORLD_SIZE` 设为模型支持的并行 GPU 数量。
 2. 根据可用显存选择 `MAX_MODEL_LEN`，默认 32768。上下文预算包括输入和输出。不同权重、显存和并发设置需要分别实测。
-3. 在同一个 shell 中运行以下命令。请将生成的令牌保存在自己的密钥管理工具中，后续 Compose 操作需使用同一个令牌。请勿分享包含展开环境变量的 Compose 输出。
+3. `NEBULA_ROLE` 默认 `viewer`（只读推理）。需要调用 `/platform/v1` 部署/扩缩/停止等写入 API 时改为 `operator` 或 `admin`。DeepSeek-V4.1-Flash 模型设置 `NEBULA_XENGINE_TOKENIZER_MODE=deepseek_v41`。XEngine 默认 drained 30 秒，`DRAIN_TIMEOUT_SECS` 必须小于 `stop_grace_period`（45 秒）。
+4. 在同一个 shell 中运行以下命令。请将生成的令牌保存在自己的密钥管理工具中，后续 Compose 操作需使用同一个令牌。请勿分享包含展开环境变量的 Compose 输出。
 
 ```sh
 export NEBULA_TOKEN="$(openssl rand -hex 32)"
@@ -19,6 +20,30 @@ curl -fsS -H "Authorization: Bearer $NEBULA_TOKEN" http://127.0.0.1:8081/v1/mode
 Nebula 检查引擎就绪状态和模型身份，实例不可用时撤销路由，恢复后重新注册。引擎启用本地自动前缀缓存。该配置只运行一个推理实例，元数据仅保存在内存中，不启动共享 KV 管理器、跨机传输或 PD 分离。服务重启后需要重新预热。
 
 执行 `docker compose down` 停止当前项目并保留缓存卷。更换版本时请保留上一个部署包，先验证目标硬件上的正确性和实际负载，再切换流量。
+
+## Evolith profile 打包
+
+`bundle.py` 可接收 `evolith export-nebula` 生成的 `nebula-deployment.json`，把 profile 的 `extra_args`（页大小、prefill chunk、投机解码等）和 `env` 写入包内的 `compose.override.yaml`。Docker Compose 会自动加载该 override，无需修改 `compose.yaml`：
+
+```sh
+python3 deploy/agentic/bundle.py \
+  --xengine "$XENGINE_DIGEST_REF" --nebula "$NEBULA_DIGEST_REF" \
+  --deployment dist/nebula/nebula-deployment.json \
+  --output dist/agentic-sm120.zip
+```
+
+profile 包会自动把 `MODEL_UID`、`WORLD_SIZE` 和 DeepSeek-V4.1 的 `NEBULA_XENGINE_TOKENIZER_MODE` 填入 `.env.example`，仍须设置 `MODEL_DIR` 和 `NEBULA_TOKEN`。单机 compose 只接受 `replicas=1` 且不含 `topology` 的 xengine profile；多副本或 PD 分离会 fail-closed 拒绝打包。
+
+## GPU 指标（可选）
+
+默认不启动 GPU exporter。需要 GPU 利用率/显存与模型归属时启用 `gpu-metrics` profile；它按抓取请求现场调用 `nvidia-smi`，不保存历史：
+
+```sh
+docker compose --profile gpu-metrics up -d --wait --wait-timeout 2100
+curl -fsS http://127.0.0.1:${GPU_METRICS_PORT:-9101}/metrics
+```
+
+输出 `nebula_node_gpu_utilization`、`nebula_node_gpu_memory_used_mb`、`nebula_node_gpu_memory_total_mb`、`nebula_node_gpu_temperature`，并用 `nebula_node_gpu_engine_info{gpu_index,model_uid,replica_id}` 关联当前模型。仅监听宿主机回环地址。
 
 ## Agent 分支与工具暂停
 

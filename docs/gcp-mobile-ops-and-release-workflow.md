@@ -112,10 +112,19 @@ runtime. The packager writes a new ZIP and refuses tag-only references.
 ```sh
 python3 deploy/agentic/bundle.py \
   --xengine "$XENGINE_DIGEST_REF" --nebula "$NEBULA_DIGEST_REF" \
+  --deployment dist/nebula/nebula-deployment.json \
   --output dist/agentic-sm120.zip
 ```
 
-The archive contains Compose configuration, a blank environment template,
+Omit `--deployment` for the generic template; pass the `evolith
+export-nebula` manifest to carry profile `extra_args` and allowlisted
+`XENGINE_*` env vars in a generated `compose.override.yaml`. The generated
+`.env.example` prefills `MODEL_UID`, `WORLD_SIZE`, and DeepSeek-V4.1 tokenizer
+mode; `MODEL_DIR` and `NEBULA_TOKEN` remain user-supplied. The bundle also
+ships an optional `gpu-metrics` Compose profile (`--profile gpu-metrics`) for
+on-demand `nvidia-smi` GPU metrics with model attribution.
+
+The archive contains Compose configuration, an environment template,
 deployment instructions and a checksum manifest. Image layers, model weights
 and credentials stay outside the archive. Packaging does not check registry
 availability, grant release approval or push artifacts.
