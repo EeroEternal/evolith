@@ -93,6 +93,7 @@ def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path, version: s
     info = f"evokernels-{version}.dist-info"
     with ZipFile(wheel, "w") as bundle:
         bundle.writestr(f"{info}/METADATA", f"Name: evokernels\nVersion: {version}\n")
+        bundle.writestr("evokernels/__init__.py", "")
         bundle.writestr("evokernels/sm120/op.py", "STAGES = 2\n")
         bundle.writestr(f"{info}/RECORD", "")
     raw = wheel.read_bytes()
@@ -101,6 +102,7 @@ def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path, version: s
     op = root / ENGINE / "op.py"
     op.parent.mkdir(parents=True)
     op.write_text("STAGES = 2\n")
+    (root / "worker/xengine_worker/__init__.py").touch()
     assert frozen_wheel(root)[path] == raw
     command = """
 set -euo pipefail
@@ -120,6 +122,67 @@ worker_python() {
     first = workspace.freeze_source(root, tmp_path / "a.tar.gz")
     second = workspace.freeze_source(root, tmp_path / "b.tar.gz")
     assert first.read_bytes() == second.read_bytes()
+    from evolith.xengine.candidate_layer import build_layer, RankObservation, require_rank_coverage
+
+    opts = dict(base_manifest_sha256="a" * 64, config_sha256="b" * 64)
+    target = tmp_path / "first.tar"
+    manifest = build_layer(first, target, **opts)
+    assert manifest == build_layer(second, tmp_path / "second.tar", **opts)
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == manifest.layer_sha256
+    with tarfile.open(target) as layer:
+        assert (
+            layer.extractfile("opt/evolith/worker/evokernels/sm120/op.py").read() == b"STAGES = 4\n"
+        )
+    with pytest.raises(FileExistsError):
+        build_layer(second, target, **opts)
+    paths = frozenset({"evokernels/sm120/op.py"})
+    observations = tuple(
+        RankObservation(
+            rank=i,
+            manifest_sha256=manifest.fingerprint(),
+            observed_worker_sha256=manifest.worker_sha256,
+            observed_wheel_sha256=manifest.wheel_sha256,
+            observed_config_sha256=manifest.config_sha256,
+            observed_layer_sha256=manifest.layer_sha256,
+            worker_origin="/opt/evolith/worker/xengine_worker/__init__.py",
+            kernels_origin="/opt/evolith/worker/evokernels/__init__.py",
+            executed_paths=tuple(paths),
+        )
+        for i in range(2)
+    )
+    require_rank_coverage(manifest, observations, layer=target, world_size=2, required_paths=paths)
+    for bad in (
+        observations[:1],
+        observations[:1] * 2,
+        (observations[0], observations[1].model_copy(update={"observed_wheel_sha256": "0" * 64})),
+        (observations[0], observations[1].model_copy(update={"manifest_sha256": "0" * 64})),
+        (observations[0], observations[1].model_copy(update={"executed_paths": ()})),
+    ):
+        with pytest.raises(ValueError):
+            require_rank_coverage(manifest, bad, layer=target, world_size=2, required_paths=paths)
+
+    from evolith.xengine.candidate_layer import verify_installed_worker
+
+    snapshot = tmp_path / "snapshot"
+    with tarfile.open(target) as stream:
+        for member in stream:
+            installed = snapshot / member.name.removeprefix("opt/evolith/worker/")
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            installed.write_bytes(stream.extractfile(member).read())
+    verify_installed_worker(manifest, target, snapshot)
+    installed_op = snapshot / "evokernels/sm120/op.py"
+    installed_op.write_text("STAGES = 2")
+    with pytest.raises(ValueError, match="Installed worker differs"):
+        verify_installed_worker(manifest, target, snapshot)
+    installed_op.unlink()
+    installed_op.symlink_to(op)
+    with pytest.raises(ValueError, match="Unexpected worker link"):
+        verify_installed_worker(manifest, target, snapshot)
+    target.write_bytes(b"")
+    with pytest.raises(ValueError, match="Layer differs"):
+        require_rank_coverage(
+            manifest, observations, layer=target, world_size=2, required_paths=paths
+        )
     plan = classify_xengine_patch_from_archive([ENGINE + "op.py"], first, root)
     assert not plan.is_hot_eligible
     assert "EvoKernels" in plan.cold_reasons[0]
