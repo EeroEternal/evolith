@@ -20,6 +20,9 @@ Correctness and measurement gates are not evolvable rewards. See
 - **Evolith RSI Evidence Archive (Google Drive)**: https://drive.google.com/drive/folders/1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0
 - **Evalith Full Benchmark Archive (Google Drive)**: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
 
+See [research and experiment feedback](docs/research-feedback.md) for offline
+technique search, public screen calibration and cross-rank diagnostics.
+
 ## Implemented scope
 
 - **L0:** separate candidate worker processes with timeouts, strict parameter
