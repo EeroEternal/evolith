@@ -231,7 +231,7 @@ uv run evolith qwen4-megakernel-evolve \
 
 Each cycle profiles pure-decode operator-family shares (`(N-tok - 1-tok)` CUDA
 Graph differential trace) on the current approved incumbent, records unsupported
-bottlenecks (`lm_head_sampling`, `qsa_sparse_attn_indexer`,
+bottlenecks (`lm_head_projection`, `greedy_argmax`, `qsa_sparse_attn_indexer`,
 `gdn_recurrence_conv`, `ple_ngram_lookup`, `other_runtime_ops`) as explicit
 `capability_gaps`, verifies persistent megakernel decompositions via fractional
 `give`/`take` permission transfers and monotonic grid-barrier / asymmetric

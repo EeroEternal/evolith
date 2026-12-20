@@ -30,6 +30,7 @@ from evolith.lab.qwen4_megakernel_worker import (
     QSA_GEMV_MODES,
     SHM_STRUCT,
     IsolatedWorkerIPC,
+    classify_kernel_family,
     compute_micro_accuracy_metrics,
     init_control_shm,
     read_control_counters,
@@ -555,6 +556,16 @@ def test_packed_component_win_does_not_replace_gen2_on_small_model_gain(tmp_path
     assert evo.model_calls == [(parent.key, child.key)]
     assert report["deployment_approved"] is False
     assert report["approved_incumbent"] == parent.model_dump()
+
+
+def test_lm_head_and_greedy_reduction_have_separate_profile_buckets() -> None:
+    gemv = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int>"
+    argmax = "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::ArgMaxOps<float>>>"
+    assert classify_kernel_family(gemv, 771.57) == "lm_head_projection"
+    assert classify_kernel_family(gemv, 17.2) == "attn_gated_outproj"
+    assert classify_kernel_family(argmax, 6.06) == "greedy_argmax"
+    assert classify_kernel_family("at::native::reduce_kernel<sum_functor<float>>", 6.06) != "greedy_argmax"
+    assert classify_kernel_family("sglang::fast_topk_detail::fast_topk_kernel", 6.06) != "greedy_argmax"
 
 
 def test_ordered_qwen4_targets_uses_measured_cost_and_excludes_unsupported() -> None:

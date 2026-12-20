@@ -4,7 +4,7 @@ Strictly follows Evolith's governing principles (AGENTS.md):
 - Observes real CUDA kernel operator-family costs on the target workload before choosing
   optimization targets; never hardcodes a permanent hotspot.
 - Explicitly records unsupported bottlenecks (`gdn_recurrence_conv`,
-  `qsa_sparse_attn_indexer`, `lm_head_and_ple`, `other_elementwise`) as `capability_gaps`.
+  `qsa_sparse_attn_indexer`, `lm_head_projection`, `greedy_argmax`) as `capability_gaps`.
 - Gates every persistent megakernel candidate through trusted compositional task-permission
   verification (`evolith.lab.megaverify`) before any GPU execution.
 - Requires both DRAM-cold isolated microbenchmark confirmation (`seed=31`, then fresh

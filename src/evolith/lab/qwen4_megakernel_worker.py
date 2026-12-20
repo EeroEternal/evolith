@@ -2809,9 +2809,11 @@ def classify_kernel_family(name: str, dur_us: float = 0.0, moe_is_stock: bool = 
         return "attn_gated_outproj"
     if "sm120_qsa_index" in low:
         return "qsa_index_proj"
+    if "at::native::argmaxops<" in low:
+        return "greedy_argmax"
     if "gemvx::kernel" in low:
         if dur_us > 250.0:
-            return "lm_head_sampling"
+            return "lm_head_projection"
         if dur_us >= 13.0:
             return "attn_gated_outproj"
         return "moe_sublayer" if moe_is_stock else "qsa_index_proj"
@@ -2956,8 +2958,9 @@ def cmd_observe(args: argparse.Namespace) -> None:
         f_us: dict[str, float] = defaultdict(float)
         f_calls: dict[str, int] = defaultdict(int)
         k_us: dict[str, float] = defaultdict(float)
+        k_calls: dict[str, int] = defaultdict(int)
         if tr_obj is None:
-            return f_us, f_calls, k_us
+            return f_us, f_calls, k_us, k_calls
         for ev in tr_obj.get("traceEvents", []):
             if ev.get("cat") == "kernel":
                 kname = str(ev.get("name", "unknown"))
@@ -2966,10 +2969,11 @@ def cmd_observe(args: argparse.Namespace) -> None:
                 f_us[fam] += dur
                 f_calls[fam] += 1
                 k_us[kname] += dur
-        return f_us, f_calls, k_us
+                k_calls[kname] += 1
+        return f_us, f_calls, k_us, k_calls
 
-    fam_us_1, fam_calls_1, top_k_1 = _accumulate_trace(data_1)
-    fam_us_n, fam_calls_n, top_k_n = _accumulate_trace(data)
+    fam_us_1, fam_calls_1, top_k_1, count_1 = _accumulate_trace(data_1)
+    fam_us_n, fam_calls_n, top_k_n, count_n = _accumulate_trace(data)
 
     fam_us: dict[str, float] = {}
     fam_calls: dict[str, int] = {}
@@ -2999,7 +3003,8 @@ def cmd_observe(args: argparse.Namespace) -> None:
         "qsa_index_proj",
     }
     unsupported_reasons = {
-        "lm_head_sampling": "248,320-vocab BF16 LM head GEMV (~84% GDDR7 peak) + greedy argmax outside current action space",
+        "lm_head_projection": "Long cuBLAS GEMV attributed to the LM head by duration, no model hook",
+        "greedy_argmax": "ATen argmax reduction on the greedy decode path, no sampler hook",
         "gdn_recurrence_conv": "Triton GDN recurrence/Conv1D has no candidate megakernel family yet",
         "qsa_sparse_attn_indexer": "TileLang/FlashInfer QSA sparse attention & indexer outside current action space",
         "ple_ngram_lookup": "Layer-2 N-gram PLE lookup outside current action space",
@@ -3030,6 +3035,10 @@ def cmd_observe(args: argparse.Namespace) -> None:
             "approx_decode_tok_s": round(tok_s, 2),
             "total_kernel_us": round(total_us, 3),
             "families": families,
+            "kernel_deltas": [
+                {"name": k, "total_us": round(v, 3), "calls": max(0, count_n[k] - count_1.get(k, 0))}
+                for k, v in sorted(top_kernels.items(), key=lambda kv: -kv[1])
+            ],
             "top_kernels": [
                 {"name": k[:120], "total_us": round(v, 3), "share": round(v / total_us, 5)}
                 for k, v in sorted(top_kernels.items(), key=lambda kv: -kv[1])[:15]
