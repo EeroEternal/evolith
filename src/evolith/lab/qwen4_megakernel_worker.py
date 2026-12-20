@@ -2803,7 +2803,27 @@ def setup_sitecustomize_env(
     )
 
 
-def classify_kernel_family(name: str, dur_us: float = 0.0, moe_is_stock: bool = True) -> str:
+def kernel_successors(events: list[dict]) -> dict[int, str]:
+    """Map trace indices to the next kernel on the same device and stream."""
+    streams = defaultdict(list)
+    for i, event in enumerate(events):
+        if event.get("cat") != "kernel" or event.get("ts") is None:
+            continue
+        args = event.get("args") or {}
+        stream = args.get("stream", event.get("tid"))
+        if stream is not None:
+            streams[(event.get("pid"), args.get("device"), stream)].append((event["ts"], i))
+    successors = {}
+    for timeline in streams.values():
+        timeline.sort()
+        for (_, i), (_, j) in zip(timeline, timeline[1:], strict=False):
+            successors[i] = str(events[j].get("name", ""))
+    return successors
+
+
+def classify_kernel_family(
+    name: str, dur_us: float = 0.0, moe_is_stock: bool = True, *, next_kernel: str = ""
+) -> str:
     low = name.lower()
     if "sm120_gated_outproj" in low or "_layer_norm_fwd_1pass_kernel" in low or "_fused_sigmoid_mul_kernel" in low:
         return "attn_gated_outproj"
@@ -2812,11 +2832,18 @@ def classify_kernel_family(name: str, dur_us: float = 0.0, moe_is_stock: bool = 
     if "at::native::argmaxops<" in low:
         return "greedy_argmax"
     if "gemvx::kernel" in low:
-        if dur_us > 250.0:
+        # Concurrent QKV work can stretch a short index GEMV past the
+        # output-projection duration threshold. Prefer its stream-local consumer.
+        consumer = next_kernel.lower()
+        if "qsa_index_q_prep_kernel" in consumer:
+            return "qsa_index_proj"
+        if "grouped_gemma_rmsnorm_kernel" in consumer:
+            return "other_runtime_ops"
+        if "softcap_inplace_logits_kernel" in consumer or dur_us > 250.0:
             return "lm_head_projection"
         if dur_us >= 13.0:
             return "attn_gated_outproj"
-        return "moe_sublayer" if moe_is_stock else "qsa_index_proj"
+        return "moe_sublayer" if moe_is_stock else "other_runtime_ops"
     if any(
         k in low
         for k in (
@@ -2961,11 +2988,15 @@ def cmd_observe(args: argparse.Namespace) -> None:
         k_calls: dict[str, int] = defaultdict(int)
         if tr_obj is None:
             return f_us, f_calls, k_us, k_calls
-        for ev in tr_obj.get("traceEvents", []):
+        events = tr_obj.get("traceEvents", [])
+        successors = kernel_successors(events)
+        for i, ev in enumerate(events):
             if ev.get("cat") == "kernel":
                 kname = str(ev.get("name", "unknown"))
                 dur = float(ev.get("dur", 0.0))
-                fam = classify_kernel_family(kname, dur_us=dur, moe_is_stock=moe_is_stock)
+                fam = classify_kernel_family(
+                    kname, dur_us=dur, moe_is_stock=moe_is_stock, next_kernel=successors.get(i, "")
+                )
                 f_us[fam] += dur
                 f_calls[fam] += 1
                 k_us[kname] += dur
@@ -3003,7 +3034,7 @@ def cmd_observe(args: argparse.Namespace) -> None:
         "qsa_index_proj",
     }
     unsupported_reasons = {
-        "lm_head_projection": "Long cuBLAS GEMV attributed to the LM head by duration, no model hook",
+        "lm_head_projection": "LM head inferred from softcap adjacency or GEMV duration, no model hook",
         "greedy_argmax": "ATen argmax reduction on the greedy decode path, no sampler hook",
         "gdn_recurrence_conv": "Triton GDN recurrence/Conv1D has no candidate megakernel family yet",
         "qsa_sparse_attn_indexer": "TileLang/FlashInfer QSA sparse attention & indexer outside current action space",

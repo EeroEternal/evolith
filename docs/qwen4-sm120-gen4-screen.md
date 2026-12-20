@@ -90,3 +90,76 @@ the checked outputs. Twelve early vectors had the highest lower bound
 full-model comparison. The archive retains the experimental patch,
 per-arm timings, verification reports and CPU replay. Gen3 remains
 unchanged after 15 Gen4 screens across four families.
+
+## Joint QSA input projection
+
+The frozen checkpoint has BF16 query, key and value widths of 8192,
+512 and 512. The index projection has 640 rows and reads the same
+2048-element input. Run `20261220T131516Z-c783cfb1e583` compared two
+stock projections on concurrent streams with a single 9856-row projection
+split into views. Weights were joined before timing. This measures the
+projections alone. The stock indexer can also overlap its downstream
+work with QKV preparation during actual decode.
+
+The synthetic ten-layer test used 19 alternating rounds of 30 CUDA
+Graph replays. Both outputs for every layer were checked after replay
+against Gen3 and FP64. Inputs and weights were unchanged. The maximum
+absolute difference from Gen3 was 0.015625.
+
+| Joint kernel | Seed | Dual stream µs | Joint µs | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| stock | 31 | 33.9104 | 33.6503 | 1.0081 | 1.0073 |
+| sm120_gemv_cg | 31 | 33.9243 | 32.3805 | 1.0479 | 1.0470 |
+| sm120_gemv_cg | 73 | 33.9475 | 32.3789 | 1.0484 | 1.0478 |
+| sm120_gemv_mlp8 | 31 | 33.9445 | 32.1211 | 1.0562 | 1.0506 |
+| sm120_gemv_mlp8 | 73 | 33.9362 | 32.1211 | 1.0561 | 1.0503 |
+
+MLP8 had the highest confirmed lower bound. The model trial therefore
+tested MLP8 alone against Gen3. Its one combined GEMV increments the
+QSA index hardware counter. The separate QSA QKV hook stays inactive.
+The combined projection runs before the alternate stream waits. Both
+views must be consumed once within the same attention call.
+
+Capture attempt `20261220T131857Z-d7d7e9b7b034` stopped before producing
+timings. The indexer slices the hidden state to the valid token count,
+so Python object identity failed even on a full-length slice. Retry
+`20261220T132102Z-c69b6c46db0a` checks storage identity, offset, shape,
+strides and dtype for both consumers.
+
+| Pair | Gen3 tok/s | Joint MLP8 tok/s |
+| --- | ---: | ---: |
+| AB | 182.66 | 180.46 |
+| BA | 182.62 | 180.33 |
+| AB | 182.63 | 180.60 |
+| BA | 182.84 | 180.49 |
+| AB | 182.34 | 180.30 |
+
+All five pairs matched on all 64 greedy tokens. The joint path dispatched
+630 times per candidate arm and zero times per incumbent arm. Throughput
+medians were 182.63 and 180.46 tok/s respectively for Gen3 and MLP8.
+Paired speedup was 0.9879 with a 99% lower bound of 0.9872. The candidate
+failed promotion. The fusion moves index preparation behind the entire
+joint projection. The trial did not isolate how much of the regression
+came from reduced overlap. Future trials should measure index preparation
+and QKV preparation together before spending a full-model evaluation.
+
+## Correction to kernel attribution
+
+Trace `20261220T131705Z-dc6b5c32ee7c` found 240 QSA index preparation
+kernels immediately following cuBLAS GEMVs on the same stream. During
+concurrent QKV projection those GEMVs could exceed 13 µs. The earlier
+12.84% gated output estimate included that work. The 24 short GEMVs
+followed by grouped RMSNorm were incorrectly counted as index projections.
+
+The profiler now sorts GPU events within each device and stream before
+subtracting the one-token trace. It uses the next kernel to distinguish
+QSA index preparation, logit softcap and grouped RMSNorm. Adjacency
+remains a heuristic. Summed kernel times include concurrent work and
+do not measure critical-path latency.
+
+Gen3 validation run `20261220T132252Z-e984c2804892` measured 240 QSA
+index projections (2.91%) and 960 gated output projections (9.90%)
+over 24 decode steps. The latter count matches the gated projection
+hardware counter. The index projection alone fell below the configured
+3% family selection floor. GDN recurrence and convolution together
+accounted for 3.46% and remain an unsupported optimization target.

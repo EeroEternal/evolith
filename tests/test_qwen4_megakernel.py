@@ -33,6 +33,7 @@ from evolith.lab.qwen4_megakernel_worker import (
     classify_kernel_family,
     compute_micro_accuracy_metrics,
     init_control_shm,
+    kernel_successors,
     read_control_counters,
     write_control_arm,
 )
@@ -556,6 +557,24 @@ def test_packed_component_win_does_not_replace_gen2_on_small_model_gain(tmp_path
     assert evo.model_calls == [(parent.key, child.key)]
     assert report["deployment_approved"] is False
     assert report["approved_incumbent"] == parent.model_dump()
+
+
+def test_qsa_projection_uses_same_stream_successor_before_duration() -> None:
+    gemv = "internal::gemvx::kernel<int>"
+    prep = "void sglang::qsa_index_q_prep_kernel<bf16>"
+    events = [
+        {"cat": "kernel", "tid": 2, "ts": 5, "name": prep},
+        {"cat": "kernel", "tid": 2, "ts": 1, "name": gemv},
+        {"cat": "kernel", "tid": 3, "ts": 2, "name": gemv},
+        {"cat": "kernel", "tid": 2, "pid": 1, "ts": 3, "name": "unrelated"},
+        {"cat": "cpu_op", "tid": 2, "ts": 4, "name": "unrelated"},
+    ]
+    assert kernel_successors(events) == {1: prep}
+    for duration in (5.0, 17.2, 260.0):
+        assert classify_kernel_family(gemv, duration, next_kernel=prep) == "qsa_index_proj"
+    assert classify_kernel_family(gemv, 10, False) == "other_runtime_ops"
+    assert classify_kernel_family(gemv, 10, next_kernel="grouped_gemma_rmsnorm_kernel") == "other_runtime_ops"
+    assert classify_kernel_family(gemv, 90, next_kernel="softcap_inplace_logits_kernel") == "lm_head_projection"
 
 
 def test_lm_head_and_greedy_reduction_have_separate_profile_buckets() -> None:
