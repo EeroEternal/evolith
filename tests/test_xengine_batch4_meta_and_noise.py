@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from evolith.xengine.gates import (
+    StockNoiseFloorReport,
     TierMetric,
     compute_three_factor_ceiling,
     evaluate_candidate,
@@ -294,3 +295,108 @@ def test_negative_controls_for_all_5_pr184_findings(tmp_path: Path) -> None:
     overrun_rep = evaluate_harness_ablation(overrun_trials)
     assert overrun_rep.verdict == "INVALID_COMPARISON"
     assert any("exceeded equal-budget cap" in e for e in overrun_rep.comparability_errors)
+
+
+def test_second_round_p1_negative_controls_noise_bypasses_and_bare_arm(tmp_path: Path) -> None:
+    parity = tmp_path / "parity.json"
+    parity.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    eval_task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "repo",
+        screen_tiers="in512_c16",
+        verify_tiers="in512_c128",
+    )
+    base_metrics = {"in512_c128": _tier_rows("in512_c128", [1000.0, 1000.0, 1000.0, 1000.0])}
+    cand_metrics = {"in512_c128": _tier_rows("in512_c128", [1100.0, 1100.0, 1100.0, 1100.0])}
+
+    # 1a. passed=False with empty reasons MUST still reject candidate.
+    empty_reason_fail = StockNoiseFloorReport(
+        passed=False,
+        shared_tiers=("in512_c128",),
+        max_abs_drift_ratio=0.05,
+        geomean_drift_ratio=0.05,
+        max_observed_cv=0.02,
+        per_tier_drift={"in512_c128": 0.05},
+        reasons=(),
+    )
+    dec_empty = evaluate_candidate(
+        base_metrics, cand_metrics, parity, eval_task, stock_noise_floor=empty_reason_fail
+    )
+    assert dec_empty.accepted is False
+    assert any("[Evolith-Noise-01]" in r for r in dec_empty.reasons)
+
+    # 1b. Calibrated tier unrelated to verify_tiers MUST reject candidate.
+    wrong_tier_noise = StockNoiseFloorReport(
+        passed=True,
+        shared_tiers=("in512_c16",),
+        max_abs_drift_ratio=0.002,
+        geomean_drift_ratio=0.002,
+        max_observed_cv=0.001,
+        per_tier_drift={"in512_c16": 0.002},
+        reasons=(),
+    )
+    dec_wrong_tier = evaluate_candidate(
+        base_metrics, cand_metrics, parity, eval_task, stock_noise_floor=wrong_tier_noise
+    )
+    assert dec_wrong_tier.accepted is False
+    assert any("[Evolith-Noise-04]" in r for r in dec_wrong_tier.reasons)
+
+    # 1c. Duplicate repeat IDs MUST fail noise floor calibration.
+    dup_a = {
+        "in512_c128": [
+            TierMetric(
+                label="in512_c128",
+                repeat=0,
+                output_throughput_tok_s=1000.0,
+                median_ttft_ms=100.0,
+                mean_tpot_ms=10.0,
+                p99_itl_ms=20.0,
+            ),
+            TierMetric(
+                label="in512_c128",
+                repeat=0,
+                output_throughput_tok_s=1001.0,
+                median_ttft_ms=100.0,
+                mean_tpot_ms=10.0,
+                p99_itl_ms=20.0,
+            ),
+        ]
+    }
+    dup_b = {
+        "in512_c128": [
+            TierMetric(
+                label="in512_c128",
+                repeat=0,
+                output_throughput_tok_s=1000.0,
+                median_ttft_ms=100.0,
+                mean_tpot_ms=10.0,
+                p99_itl_ms=20.0,
+            ),
+            TierMetric(
+                label="in512_c128",
+                repeat=1,
+                output_throughput_tok_s=1001.0,
+                median_ttft_ms=100.0,
+                mean_tpot_ms=10.0,
+                p99_itl_ms=20.0,
+            ),
+        ]
+    }
+    dup_rep = evaluate_stock_noise_floor(dup_a, dup_b)
+    assert dup_rep.passed is False
+    assert any("duplicate repeat IDs" in r for r in dup_rep.reasons)

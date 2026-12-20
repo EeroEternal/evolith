@@ -498,8 +498,11 @@ class XEngineRSILoop:
                 "edit existing operator sources under worker/xengine_worker/kernels_sm120/ "
                 "using engine identifiers. Keep engine-dependent changes explicit.\n"
             )
-        history = self.archive.research_history(context.scope) if context else []
-        research = feedback_card(history, task, phase_map, context.diagnostics if context else {})
+        if task.enable_lineage_memory and context is not None:
+            history = self.archive.research_history(context.scope)
+            research = feedback_card(history, task, phase_map, context.diagnostics)
+        else:
+            research = ""
         evalith_feedback = (
             render_evalith_feedback_section(self.archive) if task.enable_lineage_memory else ""
         )
@@ -1476,40 +1479,35 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         step_phase_map.model_dump_json(indent=2),
                         encoding="utf-8",
                     )
-                    if step_phase_map.total_step_ms > 0.0:
+                    cm = step_phase_map.ceiling_model
+                    if cm is not None and cm.step_wall_ms > 0.0 and cm.phase_estimates:
+                        _comm_tokens = ("collective", "allreduce", "comm", "p2p")
                         comp_us = (
                             sum(
-                                p.duration_ms
-                                for p in step_phase_map.phases
-                                if "compute" in p.phase_id.lower()
-                                or "gemm" in p.phase_id.lower()
-                                or "moe" in p.phase_id.lower()
+                                e.compute_floor_ms
+                                for e in cm.phase_estimates
+                                if not any(tok in e.phase_id.lower() for tok in _comm_tokens)
                             )
                             * 1000.0
                         )
                         mem_us = (
                             sum(
-                                p.duration_ms
-                                for p in step_phase_map.phases
-                                if "attn" in p.phase_id.lower()
-                                or "mla" in p.phase_id.lower()
-                                or "kv" in p.phase_id.lower()
-                                or "norm" in p.phase_id.lower()
+                                e.memory_floor_ms
+                                for e in cm.phase_estimates
+                                if not any(tok in e.phase_id.lower() for tok in _comm_tokens)
                             )
                             * 1000.0
                         )
                         comm_us = (
                             sum(
-                                p.duration_ms
-                                for p in step_phase_map.phases
-                                if "allreduce" in p.phase_id.lower()
-                                or "comm" in p.phase_id.lower()
-                                or "p2p" in p.phase_id.lower()
+                                e.floor_ms
+                                for e in cm.phase_estimates
+                                if any(tok in e.phase_id.lower() for tok in _comm_tokens)
                             )
                             * 1000.0
                         )
                         ceiling = compute_three_factor_ceiling(
-                            observed_step_us=step_phase_map.total_step_ms * 1000.0,
+                            observed_step_us=cm.step_wall_ms * 1000.0,
                             compute_floor_us=comp_us,
                             memory_floor_us=mem_us,
                             comm_floor_us=comm_us,
@@ -1523,8 +1521,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 repair_of = ""
                 composition_key = ""
                 advisor_section = ""
-                recent_rows = self.archive.recent_candidates(
-                    limit=8, exclude_candidate_id=candidate_id
+                recent_rows = (
+                    self.archive.recent_candidates(limit=8, exclude_candidate_id=candidate_id)
+                    if active_task.enable_lineage_memory
+                    else []
                 )
                 doctor = StagnationDoctor(streak_threshold=active_task.advisor_stall_trigger)
                 diag = doctor.diagnose(recent_rows)

@@ -2635,14 +2635,31 @@ def evaluate_candidate(
 
     if stock_noise_floor is not None:
         if not stock_noise_floor.passed:
-            reasons.extend(stock_noise_floor.reasons)
-        elif geomean_gain <= stock_noise_floor.max_abs_drift_ratio:
-            reasons.append(
-                f"[Evolith-Noise-03] candidate geomean gain {geomean_gain:+.2%} <= "
-                f"stock-vs-stock noise floor {stock_noise_floor.max_abs_drift_ratio:+.2%} | "
-                "measured improvement is indistinguishable from baseline host noise | "
-                "Fix: achieve gain exceeding the calibrated A/A noise floor or stabilize the host."
+            if stock_noise_floor.reasons:
+                reasons.extend(stock_noise_floor.reasons)
+            else:
+                reasons.append(
+                    "[Evolith-Noise-01] stock-vs-stock noise floor calibration failed "
+                    "(passed=False with empty reasons) | unstable host cannot authorize promotion | "
+                    "Fix: re-run host A/A noise calibration until passed=True."
+                )
+        else:
+            missing_noise_tiers = sorted(
+                set(expected_labels) - set(stock_noise_floor.shared_tiers)
             )
+            if missing_noise_tiers:
+                reasons.append(
+                    f"[Evolith-Noise-04] stock-vs-stock calibration missing verification tier(s): "
+                    f"{missing_noise_tiers} | noise floor must cover every verify tier | "
+                    "Fix: calibrate A/A noise across all configured verify_tiers."
+                )
+            elif geomean_gain <= stock_noise_floor.max_abs_drift_ratio:
+                reasons.append(
+                    f"[Evolith-Noise-03] candidate geomean gain {geomean_gain:+.2%} <= "
+                    f"stock-vs-stock noise floor {stock_noise_floor.max_abs_drift_ratio:+.2%} | "
+                    "measured improvement is indistinguishable from baseline host noise | "
+                    "Fix: achieve gain exceeding the calibrated A/A noise floor or stabilize the host."
+                )
 
     if not reasons and task.fa4_execution is not None:
         reasons.extend(check_fa4_execution(task, source_hash, fa4_probe, parity_path.parent))
@@ -2729,6 +2746,23 @@ def evaluate_stock_noise_floor(
     max_cv = 0.0
 
     for label in shared:
+        reps_a = [m.repeat for m in arm_a[label]]
+        reps_b = [m.repeat for m in arm_b[label]]
+        if len(set(reps_a)) != len(reps_a) or len(set(reps_b)) != len(reps_b):
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` contains duplicate repeat IDs "
+                f"(arm_a={reps_a}, arm_b={reps_b}) | duplicated repeats distort median/CV calibration | "
+                "Fix: ensure every repeat index is unique per arm."
+            )
+            continue
+        if set(reps_a) != set(reps_b):
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` repeat IDs do not match across arms "
+                f"(arm_a={sorted(reps_a)}, arm_b={sorted(reps_b)}) | "
+                "unpaired repeats cannot establish an A/A noise floor | "
+                "Fix: pair identical repeat indices across both arms."
+            )
+            continue
         raw_a = [m.output_throughput_tok_s for m in arm_a[label]]
         raw_b = [m.output_throughput_tok_s for m in arm_b[label]]
         invalid_a = [v for v in raw_a if not math.isfinite(v) or v <= 0.0]
