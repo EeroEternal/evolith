@@ -326,7 +326,7 @@ def find_surgical_repair_target(
         exclude_candidate_id=exclude_candidate_id,
     )
     ranked: list[tuple[float, int, SurgicalRepairTarget]] = []
-    for row in archive.list_candidates():
+    for row in archive.tree_candidates():
         cid = str(row.get("candidate_id") or "")
         if not cid or (exclude_candidate_id and cid == exclude_candidate_id):
             continue

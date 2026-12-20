@@ -173,6 +173,10 @@ def read_research_history(db: sqlite3.Connection, scope: str, limit: int) -> lis
     return result
 
 
+def is_evalith_origin(origin: object) -> bool:
+    return str(origin or "").strip().casefold().startswith("evalith")
+
+
 class XEngineArchive:
     """
     Persistent xengine candidate archive integrated directly with Evolith's
@@ -783,6 +787,10 @@ class XEngineArchive:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def tree_candidates(self) -> list[dict[str, object]]:
+        """Keep independent adjudications out of proposer patches and repair evidence."""
+        return [row for row in self.list_candidates() if not is_evalith_origin(row.get("origin"))]
+
     def set_tree_lineage(
         self,
         candidate_id: str,
@@ -911,7 +919,7 @@ class XEngineArchive:
         candidates = self.list_candidates()
         independent = {
             str(row["candidate_id"]) for row in candidates
-            if for_proposer and str(row.get("origin") or "").lower().startswith("evalith")
+            if for_proposer and is_evalith_origin(row.get("origin"))
         }
         nodes = [
             n
@@ -1014,7 +1022,7 @@ class XEngineArchive:
             cid = str(row["candidate_id"])
             if exclude_candidate_id and cid == exclude_candidate_id:
                 continue
-            independent = str(row["origin"]).lower().startswith("evalith")
+            independent = is_evalith_origin(row["origin"])
             if independent and (not upstream_sha or row["upstream_sha"] != upstream_sha):
                 continue
             niche = str(row["niche_key"] or "").strip()

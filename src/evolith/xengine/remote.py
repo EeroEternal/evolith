@@ -11,7 +11,11 @@ import time
 from typing import Callable
 
 from evolith.core.cuda_slot import build_remote_flock_slot_snippet
-from evolith.xengine.task import XEngineRSITask
+from evolith.xengine.task import (
+    XEngineRSITask,
+    matches_verification_round,
+    verification_round_order,
+)
 
 Executor = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -1195,13 +1199,15 @@ fi
     def _load_valid_checkpoint(
         path: Path,
         *,
-        expected_order: tuple[str, str] | None = None,
+        expected_repeat: int | None = None,
     ) -> list[dict[str, object]] | None:
         if not path.is_file():
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if expected_order is not None and payload.get("round_order") != list(expected_order):
+            if not isinstance(payload, dict):
+                return None
+            if expected_repeat is not None and not matches_verification_round(payload, expected_repeat):
                 return None
             tiers = payload.get("tiers")
             if isinstance(tiers, list) and tiers:
@@ -1209,11 +1215,6 @@ fi
         except (OSError, ValueError):
             pass
         return None
-
-    @staticmethod
-    def _round_order(repeat: int) -> tuple[str, str]:
-        """Alternate candidate/baseline order per round (AB/BA) to balance drift and cache bias."""
-        return ("candidate", "baseline") if repeat % 2 == 0 else ("baseline", "candidate")
 
     @staticmethod
     def _method_matches_round_orders(
@@ -1239,7 +1240,7 @@ fi
         baseline_out = evidence / "baseline-metrics.json"
         parity_local = evidence / "verify-parity.json"
         method_path = evidence / "verification-method.json"
-        expected_round_orders = [list(self._round_order(r)) for r in range(self.task.repeats)]
+        expected_round_orders = [list(verification_round_order(r)) for r in range(self.task.repeats)]
         if (
             self._load_valid_checkpoint(candidate_out) is not None
             and self._load_valid_checkpoint(baseline_out) is not None
@@ -1257,14 +1258,14 @@ fi
             combined: dict[str, list[dict[str, object]]] = {"candidate": [], "baseline": []}
             round_orders: list[list[str]] = []
             for repeat in range(self.task.repeats):
-                order = self._round_order(repeat)
+                order = verification_round_order(repeat)
                 round_orders.append(list(order))
                 for name in order:
                     output_name = f"{name}-r{repeat}.json"
                     local_round = evidence / output_name
                     need_parity = name == "candidate" and repeat == 0
                     cached_rows = self._load_valid_checkpoint(
-                        local_round, expected_order=order
+                        local_round, expected_repeat=repeat
                     )
                     if cached_rows is not None and (not need_parity or parity_local.is_file()):
                         for row in cached_rows:

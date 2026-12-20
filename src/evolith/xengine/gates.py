@@ -60,6 +60,7 @@ from evolith.xengine.task import (
     TierMetric,
     VerificationDecision,
     XEngineRSITask,
+    matches_verification_round,
 )
 
 
@@ -334,8 +335,8 @@ def verification_receipt_errors(
             tiers = raw.get("tiers")
             if (not isinstance(tiers, list) or not tiers
                     or any(not isinstance(t, dict) for t in tiers)
-                    or raw.get("repeat", index) != index):
-                errors.append(f"[Evolith-Prov-02] invalid {path.name} | missing or misordered round | "
+                    or not matches_verification_round(raw, index)):
+                errors.append(f"[Evolith-Prov-02] invalid {path.name} | invalid tiers, repeat or AB/BA round_order | "
                               "Fix: regenerate the paired benchmark.")
                 break
             # A single-run benchmark starts its local repeat counter at zero.

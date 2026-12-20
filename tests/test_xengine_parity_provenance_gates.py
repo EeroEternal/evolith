@@ -206,6 +206,7 @@ def test_all_round_receipts_match_archived_revision(tmp_path: Path) -> None:
             path = tmp_path / f"{role}-r{index}.json"
             path.write_text(json.dumps({
                 "provenance": {"git_commit": "70906ee"}, "repeat": index,
+                "round_order": ["candidate", "baseline"] if index == 0 else ["baseline", "candidate"],
                 "tiers": [{**rows[index], "repeat": 0}],
             }))
     assert not errors()
