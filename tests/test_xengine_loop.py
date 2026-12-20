@@ -903,3 +903,26 @@ def test_evokernels_baseline_before_proposal(
         assert "source drift" in str(row["failure_reason"])
         assert not proposer.prompts
         assert remote.screen_calls == 0
+
+
+def test_public_forecast_feedback_and_retry_without_changing_gates(tmp_path, monkeypatch):
+    loop, archive, proposer, remote = make_loop(
+        tmp_path, monkeypatch, generations=2, remote=FakeRemote(screen_throughput=75)
+    )
+    loop.task.screen_tiers = "in512_c1:1:8:512:64"
+    original = proposer.propose
+
+    def predict(*args, **kwargs):
+        return original(*args, **kwargs)[:-1] + ', "expected_screen_gain": 0.05}'
+
+    monkeypatch.setattr(proposer, "propose", predict)
+    assert loop.run() == [CandidateStatus.SCREEN_REJECTED] * 2
+    assert remote.verify_calls == 0
+    first = archive.list_candidates()[0]
+    plan = json.loads((Path(first["evidence_dir"]) / "research-plan.json").read_text())
+    assert plan["expected_screen_gain"] == .05
+    item = archive.research_history(plan["scope"])[0]
+    assert item["error"] == pytest.approx(75 / 90 - 1 - .05)
+    assert item["mechanism"] == "throughput"
+    assert "actual minus forecast median -21.67%" in proposer.prompts[1]
+    assert item["retry"] in proposer.prompts[1]

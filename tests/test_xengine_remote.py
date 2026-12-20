@@ -28,7 +28,7 @@ def successful_executor(calls: list[list[str]], idle_mib: int = 4) -> Executor:
         calls.append(args)
         joined = " ".join(args)
         if "nvidia-smi" in joined:
-            output = "\n".join(f"{index}, {idle_mib} MiB" for index in range(8)) + "\n"
+            output = "\n".join(f"{index}, {idle_mib} MiB, 0 %" for index in range(8)) + "\n"
         elif "config.json" in joined:
             output = "deepseek_v41\n"
         else:
@@ -58,7 +58,7 @@ def test_preflight_rejects_busy_gpu_before_docker(tmp_path: Path) -> None:
 
     def busy(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(args)
-        return subprocess.CompletedProcess(args, 0, "0, 120 MiB\n", "")
+        return subprocess.CompletedProcess(args, 0, "0, 120 MiB, 0 %\n", "")
 
     runner = XEngineRemoteRunner(make_task(tmp_path), executor=busy)
     with pytest.raises(RemotePreflightError, match="GPU 0"):
@@ -82,7 +82,7 @@ def test_preflight_reports_docker_permission_without_sudo(tmp_path: Path) -> Non
     def denied(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         joined = " ".join(args)
         if "nvidia-smi" in joined:
-            output = "\n".join(f"{index}, 0 MiB" for index in range(8)) + "\n"
+            output = "\n".join(f"{index}, 0 MiB, 0 %" for index in range(8)) + "\n"
             return subprocess.CompletedProcess(args, 0, output, "")
         return subprocess.CompletedProcess(args, 1, "", "permission denied docker.sock")
 
@@ -142,7 +142,7 @@ def test_remote_benchmark_error_cleans_up_orphan_container_and_preserves_output(
         joined = " ".join(args)
         calls.append(joined)
         if "nvidia-smi" in joined:
-            output = "\n".join(f"{index}, 0 MiB" for index in range(8)) + "\n"
+            output = "\n".join(f"{index}, 0 MiB, 0 %" for index in range(8)) + "\n"
             return subprocess.CompletedProcess(args, 0, output, "")
         if "docker rm -f" in joined:
             return subprocess.CompletedProcess(args, 0, "", "")
@@ -200,7 +200,7 @@ def test_verify_reuses_completed_round_checkpoints(tmp_path: Path) -> None:
         joined = " ".join(args)
         if "nvidia-smi" in joined:
             return subprocess.CompletedProcess(
-                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+                args, 0, "\n".join(f"{i}, 0 MiB, 0 %" for i in range(8)) + "\n", ""
             )
         if args[0] == "scp" and args[-1].endswith(".json"):
             local_dest = Path(args[-1])
@@ -282,7 +282,7 @@ def test_screen_baseline_recomputes_when_cached_file_lacks_new_c32_tier(
         joined = " ".join(args)
         if "nvidia-smi" in joined:
             return subprocess.CompletedProcess(
-                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+                args, 0, "\n".join(f"{i}, 0 MiB, 0 %" for i in range(8)) + "\n", ""
             )
         if "docker run" in joined:
             docker_runs += 1
@@ -335,7 +335,7 @@ def test_gpu_smoke_runs_fast_pytest_and_cleans_shm_on_failure(tmp_path: Path) ->
         calls.append(joined)
         if "nvidia-smi" in joined:
             return subprocess.CompletedProcess(
-                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+                args, 0, "\n".join(f"{i}, 0 MiB, 0 %" for i in range(8)) + "\n", ""
             )
         if "pytest -q" in joined:
             return subprocess.CompletedProcess(
@@ -368,7 +368,7 @@ def test_remote_runner_rejects_empty_host_and_cleans_stage_on_failed_screen(
         calls.append(joined)
         if "nvidia-smi" in joined:
             return subprocess.CompletedProcess(
-                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+                args, 0, "\n".join(f"{i}, 0 MiB, 0 %" for i in range(8)) + "\n", ""
             )
         if "docker run" in joined:
             return subprocess.CompletedProcess(args, 2, "", "cargo build failed" * 400)
@@ -429,7 +429,7 @@ def test_verify_alternates_ab_ba_round_order_and_records_method(tmp_path: Path) 
         joined = " ".join(args)
         if "nvidia-smi" in joined:
             return subprocess.CompletedProcess(
-                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+                args, 0, "\n".join(f"{i}, 0 MiB, 0 %" for i in range(8)) + "\n", ""
             )
         if "docker run" in joined:
             for repeat in range(3):
@@ -572,7 +572,7 @@ def test_verify_invalidates_stale_order_checkpoints(tmp_path: Path) -> None:
         joined = " ".join(args)
         if "nvidia-smi" in joined:
             return subprocess.CompletedProcess(
-                args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", ""
+                args, 0, "\n".join(f"{i}, 0 MiB, 0 %" for i in range(8)) + "\n", ""
             )
         if "docker run" in joined:
             for repeat in range(2):
@@ -771,3 +771,41 @@ def test_fa4_execution_cli_rejects_invalid_spec(tmp_path, command):
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 2
     assert "entrypoint" in result.output
+
+
+@pytest.mark.parametrize("sample", ["0 MiB, 100 %", "0 MiB, N/A", "0 MiB", "0 MiB, 1 %"])
+def test_gpu_activity_or_unknown_utilization_blocks_launch(tmp_path: Path, sample: str) -> None:
+    def execute(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert "index,memory.used,utilization.gpu" in " ".join(args)
+        return subprocess.CompletedProcess(args, 0, f"0, {sample}", "")
+
+    runner = XEngineRemoteRunner(make_task(tmp_path, gpu_devices="0"), executor=execute)
+    with pytest.raises(RemotePreflightError, match="GPU 0"):
+        runner.preflight()
+
+
+@pytest.mark.parametrize("version", ["3.12", "3.14", "invalid"])
+def test_overlay_mounts_follow_image_python(tmp_path: Path, version: str) -> None:
+    runner = XEngineRemoteRunner(make_task(tmp_path, hardware_profile="sm120-1x5090-tp1"))
+    script = tmp_path / "scripts" / "prepare_sm120_overlay.sh"
+    script.parent.mkdir()
+    script.write_text(
+        "#!/bin/bash\necho '-v /fi:/usr/local/lib/python3.12/dist-packages/flashinfer/jit:ro "
+        "-v /lib:/usr/local/lib/python3.12/dist-packages/b12x:ro -e FLAG=1'\n"
+    )
+    script.chmod(0o755)
+    packages = f"/usr/local/lib/python{version}/dist-packages"
+    shell = (
+        f"set -eu\ndocker() {{ echo {packages}; }}\n"
+        + runner._overlay_env_snippet("/tmp/overlay")
+        + '\nprintf "%s\\n" "${DOCKER_OVERLAY_ARGS[@]}"'
+    )
+    result = subprocess.run(["bash", "-c", shell], cwd=tmp_path, capture_output=True, text=True)
+    if version == "invalid":
+        assert result.returncode != 0
+        assert "Invalid FlashInfer" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [
+            "-v", f"/fi:{packages}/flashinfer/jit:ro", "-v", f"/lib:{packages}/b12x:ro", "-e", "FLAG=1",
+        ]

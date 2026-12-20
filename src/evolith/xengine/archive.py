@@ -10,6 +10,7 @@ from evolith.core.stepping_stones import SteppingStonesArchive
 from evolith.core.envelope import EnvelopeFailureLog, EnvelopeGap
 from evolith.models import EvolutionPlane, LineageNode
 from evolith.xengine.task import CandidateStatus
+from evolith.xengine.research import failure_lesson
 
 _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("plane", "TEXT NOT NULL DEFAULT 'l2_scheduler'"),
@@ -139,6 +140,35 @@ def _summarize_failure_reason(raw: str, max_chars: int = 360) -> str:
     return combined[:max_chars]
 
 
+def read_research_history(db: sqlite3.Connection, scope: str, limit: int) -> list[dict]:
+    rows = db.execute(
+        """SELECT c.candidate_id, c.status, c.niche_key, f.plan,
+            (SELECT detail FROM candidate_events e WHERE e.candidate_id=c.candidate_id
+             AND event_type='public_screen' ORDER BY event_id DESC LIMIT 1) AS screen,
+            (SELECT detail FROM candidate_events e WHERE e.candidate_id=c.candidate_id
+             AND event_type='retry_condition' ORDER BY event_id DESC LIMIT 1) AS lesson
+           FROM research_forecasts f JOIN candidates c USING(candidate_id)
+           WHERE f.scope=? ORDER BY c.generation DESC,c.candidate_id DESC LIMIT ?""",
+        (scope, limit),
+    )
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["plan"] = json.loads(item["plan"])
+        item.update(json.loads(item.pop("screen") or "{}"))
+        lesson = item.pop("lesson")
+        if lesson and item["status"] != "accepted":
+            item.update(json.loads(lesson))
+        expected = item["plan"].get("expected_screen_gain")
+        if expected is not None and item.get("screen_gain") is not None:
+            item["error"] = item["screen_gain"] - expected
+            aa = item["plan"].get("diagnostics", {}).get("aa")
+            if aa:
+                item["inside_aa_range"] = abs(item["screen_gain"]) <= aa["max_abs_gain"]
+        result.append(item)
+    return result
+
+
 class XEngineArchive:
     """
     Persistent xengine candidate archive integrated directly with Evolith's
@@ -194,6 +224,17 @@ class XEngineArchive:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
+        )
+        self._conn.execute(
+            """CREATE TABLE IF NOT EXISTS research_forecasts (
+                candidate_id TEXT PRIMARY KEY, scope TEXT NOT NULL, plan TEXT NOT NULL
+            )"""
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS forecast_scope ON research_forecasts(scope)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS event_lookup ON candidate_events(candidate_id,event_type,event_id)"
         )
         self._conn.execute(
             """
@@ -304,6 +345,16 @@ class XEngineArchive:
                 "SELECT * FROM candidate_events ORDER BY event_id ASC"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def record_forecast(self, candidate_id: str, scope: str, plan: dict) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO research_forecasts(candidate_id,scope,plan) VALUES (?,?,?)",
+                (candidate_id, scope, json.dumps(plan, allow_nan=False)),
+            )
+
+    def research_history(self, scope: str, limit: int = 32) -> list[dict]:
+        return read_research_history(self._conn, scope, limit)
 
     def list_accepted_for_primitive(self, primitive_id: str) -> list[dict[str, object]]:
         """Return cold-verified `ACCEPTED` candidates touching `primitive_id`, ordered by gain descending."""
@@ -583,6 +634,13 @@ class XEngineArchive:
             status=status.value,
             detail=compact_reason,
         )
+        if status not in (CandidateStatus.PROPOSED, CandidateStatus.ACCEPTED) and self._conn.execute(
+            "SELECT 1 FROM research_forecasts WHERE candidate_id=?", (candidate_id,)
+        ).fetchone():
+            self._log_event(
+                candidate_id, "retry_condition", status=status.value,
+                detail=json.dumps(failure_lesson(status, failure_reason)),
+            )
         self._conn.commit()
         self._sync_stepping_stone(candidate_id)
 

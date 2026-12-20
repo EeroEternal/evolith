@@ -64,8 +64,9 @@ class ProposalMetadata(BaseModel):
     niche_key: str = "(plane=auto,target=deepseek_v41)"
     patch_summary: str = ""
     target_segment: str = ""
-    expected_cut_us: float | None = None
-    theoretical_floor_us: float | None = None
+    expected_screen_gain: float | None = Field(default=None, allow_inf_nan=False, strict=True, ge=-1)
+    expected_cut_us: float | None = Field(default=None, allow_inf_nan=False, strict=True)
+    theoretical_floor_us: float | None = Field(default=None, allow_inf_nan=False, strict=True)
 
 
 class ScreenDecision(BaseModel):

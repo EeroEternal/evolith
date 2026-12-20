@@ -59,12 +59,13 @@ def parse_proposal_metadata(
         try:
             raw = json.loads(matches[-1])
             if isinstance(raw, dict):
-                raw_cut = raw.get("expected_cut_us")
-                raw_floor = raw.get("theoretical_floor_us")
-                expected_cut = float(raw_cut) if isinstance(raw_cut, (int, float)) else None
-                theoretical_floor = (
-                    float(raw_floor) if isinstance(raw_floor, (int, float)) else None
-                )
+                def number(key: str) -> float | None:
+                    value = raw.get(key)
+                    if type(value) not in (int, float) or not -1e308 <= value <= 1e308:
+                        return None
+                    return float(value)
+
+                gain = number("expected_screen_gain")
                 return ProposalMetadata(
                     hypothesis=str(raw.get("hypothesis") or "").strip()
                     or "Focused runtime/kernel throughput optimization",
@@ -77,8 +78,9 @@ def parse_proposal_metadata(
                         raw.get("patch_summary") or raw.get("summary") or default_summary
                     ).strip(),
                     target_segment=str(raw.get("target_segment") or "").strip(),
-                    expected_cut_us=expected_cut,
-                    theoretical_floor_us=theoretical_floor,
+                    expected_screen_gain=gain if gain is not None and gain >= -1 else None,
+                    expected_cut_us=number("expected_cut_us"),
+                    theoretical_floor_us=number("theoretical_floor_us"),
                 )
         except ValueError:
             pass
@@ -295,7 +297,7 @@ _SELF_HOSTED_SYSTEM_PROMPT = (
     "OR a clean unified git diff (`diff --git a/... b/...`) inside a ```diff``` fenced block, "
     "followed on the final line by:\n"
     'EVOLITH_PROPOSAL_JSON: {"hypothesis": "...", "niche_key": "...", "patch_summary": "...", '
-    '"target_segment": "...", "expected_cut_us": 0.0, "theoretical_floor_us": 0.0}\n'
+    '"target_segment": "...", "expected_cut_us": null, "theoretical_floor_us": null, "expected_screen_gain": null}\n'
     "When the prompt offers the Optional Stage-1 Scout Probe Protocol and you want hardware "
     "measurements first, you may instead emit ONLY a read-only Python script fenced with exact "
     "markers `EVOLITH_SCOUT_PROBE_BEGIN` and `EVOLITH_SCOUT_PROBE_END` (accepting `--output <path>`).\n"

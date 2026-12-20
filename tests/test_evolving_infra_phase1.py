@@ -213,7 +213,7 @@ def test_paired_round_se_gate_and_remote_probe_runner(tmp_path: Path) -> None:
     def fake_exec(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         joined = " ".join(args)
         if "nvidia-smi" in joined:
-            return subprocess.CompletedProcess(args, 0, "\n".join(f"{i}, 0 MiB" for i in range(8)) + "\n", "")
+            return subprocess.CompletedProcess(args, 0, "\n".join(f"{i}, 0 MiB, 0 %" for i in range(8)) + "\n", "")
         if "config.json" in joined:
             return subprocess.CompletedProcess(args, 0, "deepseek_v41\n", "")
         if args[0] == "scp" and args[-1].endswith("probe-out.json"):

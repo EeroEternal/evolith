@@ -197,14 +197,26 @@ fi"""
             return "DOCKER_OVERLAY_ARGS=()"
         ov_script = shlex.quote(f"./{hw.overlay_script.lstrip('./')}")
         q_ov_dir = shlex.quote(overlay_dir)
-        return (
-            f"if [ -x {ov_script} ]; then\n"
-            f"  {ov_script} {q_ov_dir}\n"
-            f"  DOCKER_OVERLAY_ARGS=($({ov_script} --print-docker-args {q_ov_dir}))\n"
-            f"else\n"
-            f"  DOCKER_OVERLAY_ARGS=()\n"
-            f"fi"
+        probe = (
+            "import importlib.util,pathlib; "
+            "print(pathlib.Path(importlib.util.find_spec('flashinfer').origin).parent.parent)"
         )
+        return f"""DOCKER_OVERLAY_ARGS=()
+if [ -x {ov_script} ]; then
+  overlay_flags=$({ov_script} --print-docker-args {q_ov_dir})
+  read -r -a DOCKER_OVERLAY_ARGS <<< "$overlay_flags"
+  packages=$({self._sudo_shell_prefix()}docker run --rm --network=none --pull=never --entrypoint /usr/bin/python3 {shlex.quote(self.task.image)} -c {shlex.quote(probe)})
+  if [[ ! "$packages" =~ ^/usr/local/lib/python3[.][0-9]+/(dist|site)-packages$ ]]; then
+    echo "Invalid FlashInfer package directory" >&2
+    exit 1
+  fi
+  for i in "${{!DOCKER_OVERLAY_ARGS[@]}}"; do
+    arg=${{DOCKER_OVERLAY_ARGS[i]}}
+    if [[ "$arg" =~ ^([^:]+):/usr/local/lib/python3[.][0-9]+/(dist|site)-packages/(.+):ro$ ]]; then
+      DOCKER_OVERLAY_ARGS[i]="${{BASH_REMATCH[1]}}:$packages/${{BASH_REMATCH[3]}}:ro"
+    fi
+  done
+fi"""
 
     @staticmethod
     def _parse_ppu_smi_memory_mib(output: str) -> dict[str, int]:
@@ -338,7 +350,7 @@ fi"""
         result = self._ssh(
             [
                 "nvidia-smi",
-                "--query-gpu=index,memory.used",
+                "--query-gpu=index,memory.used,utilization.gpu",
                 "--format=csv,noheader",
             ]
         )
@@ -348,17 +360,21 @@ fi"""
         rows = [line for line in result.stdout.splitlines() if line.strip()]
         wanted = self._expected_gpu_ids()
         wanted_set = set(wanted)
-        seen_wanted = 0
+        seen: set[str] = set()
         for row in rows:
-            index, memory = [part.strip() for part in row.split(",", 1)]
+            index, _, telemetry = row.partition(",")
+            index = index.strip()
             if index not in wanted_set:
                 continue
-            seen_wanted += 1
-            used_mib = int(memory.split()[0])
-            if used_mib > self.task.max_gpu_idle_mib:
-                raise RemotePreflightError(f"GPU {index} is occupied: {memory}")
-        if len(rows) < len(wanted) or seen_wanted != len(wanted):
-            raise RemotePreflightError(f"Expected {len(wanted)} GPUs, found {len(rows)}")
+            match = re.fullmatch(r" *([0-9]+) MiB, *([0-9]+) *%", telemetry)
+            if match is None or index in seen:
+                raise RemotePreflightError(f"Invalid GPU {index} telemetry: {row}")
+            seen.add(index)
+            memory_mib, utilization = map(int, match.groups())
+            if memory_mib > self.task.max_gpu_idle_mib or utilization != 0:
+                raise RemotePreflightError(f"GPU {index} is occupied: {telemetry.strip()}")
+        if seen != wanted_set or len(seen) != len(wanted):
+            raise RemotePreflightError(f"Expected {len(wanted)} GPUs, found {len(seen)}")
 
     def probe_hardware(self, *, prefer_pp2_on_dual_socket_pcie: bool = True):
         """Auto-probe remote accelerator architecture, VRAM/HBM, and interconnect topology."""

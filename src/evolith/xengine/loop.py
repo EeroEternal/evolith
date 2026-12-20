@@ -37,6 +37,7 @@ from evolith.hardware import resolve_skill_pack
 from evolith.model_families import get_model_family
 from evolith.models import EvolutionPlane
 from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.research import ResearchContext, feedback_card, forecast, scope_key, screen_result
 from evolith.xengine.campaigns import (
     CampaignSpec,
     apply_campaign_to_task,
@@ -387,6 +388,7 @@ class XEngineRSILoop:
         exclude_candidate_id: str | None = None,
         phase_map: StepPhaseMap | None = None,
         surgical_repair_section: str = "",
+        context: ResearchContext | None = None,
     ) -> str:
         task = active_task or self.task
         hw = task.resolved_hardware_profile()
@@ -411,6 +413,7 @@ class XEngineRSILoop:
             model_type=task.model_type,
             precision_track=task.precision_track,
             phase_map=phase_map,
+            cta_critical_path=context.cta if context else None,
             baseline_cache_dir=task.baseline_cache_dir,
         )
         campaign_section = f"\n{active_campaign.blueprint}\n" if active_campaign is not None else ""
@@ -478,6 +481,8 @@ class XEngineRSILoop:
                 "edit existing operator sources under worker/xengine_worker/kernels_sm120/ "
                 "using engine identifiers. Keep engine-dependent changes explicit.\n"
             )
+        history = self.archive.research_history(context.scope) if context else []
+        research = feedback_card(history, task, phase_map, context.diagnostics if context else {})
         return f"""Parent: {parent_id or "frozen-xengine-baseline"}
 Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
 
@@ -494,12 +499,15 @@ Improve {task.model_id} ({topo_desc}) serving throughput without weakening corre
 - Run relevant local checks. The public screen tiers are {task.screen_tiers}.
 {scout_section}{campaign_section}{surgical_repair_section}
 {reflection_card}
+{research}
 {memory_section}{delta_section}
 AIDE^2 Compressed Lineage Memory (Previous Candidates — Do NOT Repeat Rejected Hypotheses):
 {compressed_history}
 
+Forecast public screen geomean output TPS gain as a fraction (0.03 means +3%).
+Use null for unknowns. Only predict local microseconds for a measured CTA segment.
 At the end of your final response, include one single-line structured summary:
-EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields >=3% gain>", "niche_key": "{niche_example}", "patch_summary": "<concise summary of code change>"}}
+EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields >=3% gain>", "niche_key": "{niche_example}", "patch_summary": "<concise summary of code change>", "expected_screen_gain": null, "target_segment": "", "expected_cut_us": null, "theoretical_floor_us": null}}
 """
 
     def _write_failure(self, evidence_dir: Path, error: Exception) -> None:
@@ -670,13 +678,33 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         active_task: XEngineRSITask | None = None,
     ) -> None:
         screen_metrics = self.remote.screen(candidate_id, candidate_archive, evidence_dir)
+        self._evaluate_public_screen(
+            candidate_id, screen_metrics, baseline_screen, evidence_dir, active_task or self.task
+        )
+
+    def _evaluate_public_screen(
+        self,
+        candidate_id: str,
+        screen_metrics: Path,
+        baseline_screen: Path | None,
+        evidence_dir: Path,
+        active_task: XEngineRSITask,
+    ) -> None:
         screen_parity = evidence_dir / "screen-parity.json"
         screen_decision = evaluate_screen(
             screen_metrics,
             screen_parity if screen_parity.is_file() else None,
-            active_task or self.task,
+            active_task,
             baseline_screen,
             require_parity=True,
+        )
+        self.archive.record_event(
+            candidate_id,
+            "public_screen",
+            stage="screen",
+            detail=json.dumps(
+                screen_result(screen_decision, baseline_screen, screen_metrics, active_task)
+            ),
         )
         (evidence_dir / "screen-decision.json").write_text(
             screen_decision.model_dump_json(indent=2),
@@ -1213,6 +1241,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     candidate_dir, evidence_dir / "baseline.tar.gz"
                 )
                 baseline_hash = hashlib.sha256(baseline_archive.read_bytes()).hexdigest()
+                scope = scope_key(active_task, baseline_hash)
+                context = ResearchContext.capture(active_task, scope)
                 if hasattr(self.proposer, "task"):
                     self.proposer.task = active_task
                 if hasattr(self.remote, "task"):
@@ -1229,6 +1259,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_dir,
                         baseline_hash,
                         blocked,
+                        context=context,
                         active_task=active_task,
                         active_campaign=active_campaign,
                         allow_scout_probe=True,
@@ -1306,6 +1337,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             candidate_dir,
                             baseline_hash,
                             blocked,
+                            context=context,
                             active_task=active_task,
                             active_campaign=active_campaign,
                             scout_telemetry=scout_telemetry,
@@ -1341,6 +1373,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_dir,
                         baseline_hash,
                         blocked,
+                        context=context,
                         active_task=active_task,
                         active_campaign=active_campaign,
                         scout_telemetry=scout_telemetry,
@@ -1388,6 +1421,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             candidate_dir,
                             baseline_hash,
                             blocked,
+                            context=context,
                             active_task=active_task,
                             active_campaign=active_campaign,
                             scout_telemetry=scout_telemetry,
@@ -1435,6 +1469,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     composition_key=composition_key,
                 )
 
+                plan = forecast(proposal_meta, context, step_phase_map, active_task)
+                self.archive.record_forecast(candidate_id, scope, plan)
+                (evidence_dir / "research-plan.json").write_text(
+                    json.dumps({"scope": scope, **plan}, indent=2, allow_nan=False), encoding="utf-8"
+                )
                 stage = "local"
                 costs.begin("build_local_gates")
                 if effective_niche_key in blocked:
@@ -1906,16 +1945,13 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 )
             else:
                 stage = "screen"
-                parity_path = evidence_dir / "screen-parity.json"
-                screen_decision = evaluate_screen(
+                self._evaluate_public_screen(
+                    candidate_id,
                     screen_metrics,
-                    parity_path if parity_path.is_file() else None,
-                    active_task,
                     self._find_cached_baseline_screen(baseline_hash),
-                    require_parity=True,
+                    evidence_dir,
+                    active_task,
                 )
-                if not screen_decision.passed:
-                    raise ScreenRejectedError("; ".join(screen_decision.reasons))
 
             stage = "verify"
             self.archive.update_stage(candidate_id, "verify")
