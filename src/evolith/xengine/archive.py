@@ -31,6 +31,10 @@ _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("repair_of", "TEXT NOT NULL DEFAULT ''"),
     ("composition_key", "TEXT NOT NULL DEFAULT ''"),
     ("primitive_id", "TEXT NOT NULL DEFAULT ''"),
+    ("proposer_backend", "TEXT NOT NULL DEFAULT ''"),
+    ("target_segment", "TEXT NOT NULL DEFAULT ''"),
+    ("expected_cut_us", "REAL"),
+    ("theoretical_floor_us", "REAL"),
 )
 
 
@@ -438,6 +442,10 @@ class XEngineArchive:
         repair_of: str = "",
         composition_key: str = "",
         primitive_id: str = "",
+        proposer_backend: str = "",
+        target_segment: str = "",
+        expected_cut_us: float | None = None,
+        theoretical_floor_us: float | None = None,
     ) -> None:
         files_json = json.dumps(list(changed_files))
         self._conn.execute(
@@ -446,8 +454,9 @@ class XEngineArchive:
                 candidate_id, generation, parent_id, patch, source_hash, status,
                 evidence_dir, plane, niche_key, changed_lines, changed_files,
                 hypothesis, patch_summary, stage, baseline_hash, upstream_sha,
-                origin, gate_contract_sha256, repair_of, composition_key, primitive_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?)
+                origin, gate_contract_sha256, repair_of, composition_key, primitive_id,
+                proposer_backend, target_segment, expected_cut_us, theoretical_floor_us
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 patch = excluded.patch,
                 source_hash = excluded.source_hash,
@@ -466,7 +475,11 @@ class XEngineArchive:
                 gate_contract_sha256 = CASE WHEN excluded.gate_contract_sha256 != '' THEN excluded.gate_contract_sha256 ELSE candidates.gate_contract_sha256 END,
                 repair_of = CASE WHEN excluded.repair_of != '' THEN excluded.repair_of ELSE candidates.repair_of END,
                 composition_key = CASE WHEN excluded.composition_key != '' THEN excluded.composition_key ELSE candidates.composition_key END,
-                primitive_id = CASE WHEN excluded.primitive_id != '' THEN excluded.primitive_id ELSE candidates.primitive_id END
+                primitive_id = CASE WHEN excluded.primitive_id != '' THEN excluded.primitive_id ELSE candidates.primitive_id END,
+                proposer_backend = CASE WHEN excluded.proposer_backend != '' THEN excluded.proposer_backend ELSE candidates.proposer_backend END,
+                target_segment = CASE WHEN excluded.target_segment != '' THEN excluded.target_segment ELSE candidates.target_segment END,
+                expected_cut_us = COALESCE(excluded.expected_cut_us, candidates.expected_cut_us),
+                theoretical_floor_us = COALESCE(excluded.theoretical_floor_us, candidates.theoretical_floor_us)
             """,
             (
                 candidate_id,
@@ -489,6 +502,10 @@ class XEngineArchive:
                 repair_of,
                 composition_key,
                 primitive_id,
+                proposer_backend,
+                target_segment,
+                expected_cut_us,
+                theoretical_floor_us,
             ),
         )
         self._log_event(
@@ -1499,3 +1516,42 @@ class XEngineArchive:
             "guards": guards,
             "dead_fact_ids": dead_fact_ids,
         }
+
+    def list_proposer_backends(self) -> list[str]:
+        """Return recorded non-empty per-candidate proposer backend labels in creation order."""
+        rows = self._conn.execute(
+            """
+            SELECT proposer_backend FROM candidates
+            WHERE proposer_backend != ''
+            ORDER BY generation ASC, candidate_id ASC
+            """
+        ).fetchall()
+        return [str(r["proposer_backend"]) for r in rows]
+
+    def list_evidence_dirs(self) -> list[Path]:
+        """Return existing evidence directories recorded across candidates."""
+        rows = self._conn.execute(
+            """
+            SELECT evidence_dir FROM candidates
+            WHERE evidence_dir != ''
+            ORDER BY generation ASC, candidate_id ASC
+            """
+        ).fetchall()
+        out: list[Path] = []
+        for r in rows:
+            p = Path(str(r["evidence_dir"]))
+            if p.is_dir():
+                out.append(p)
+        return out
+
+    def recent_candidates(self, limit: int = 8) -> list[dict[str, object]]:
+        """Return the most recent `limit` candidates ordered newest-first for stagnation diagnosis."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM candidates
+            ORDER BY generation DESC, rowid DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(row) for row in rows]

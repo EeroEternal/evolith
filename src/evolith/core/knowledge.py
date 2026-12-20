@@ -785,6 +785,7 @@ class EpochCompactionReport(BaseModel):
     previous_frozen_count: int
     delta_ingested_count: int
     pruned_by_promoted_guards: int
+    pruned_by_low_roi: int = 0
     deduplicated_count: int
     final_frozen_count: int
     snapshot_sha256: str
@@ -1039,6 +1040,37 @@ class FactLedger:
                 fh.write(f.model_dump_json() + "\n")
         return accepted
 
+    def render_frozen_prefix_section_with_ids(
+        self,
+        *,
+        allowed_roots: tuple[str, ...] = (),
+        active_fingerprint: InvalidationFingerprint | None = None,
+        max_chars: int = 3500,
+        model_family: str | None = None,
+        primitive_ids: tuple[str, ...] = (),
+    ) -> tuple[str, tuple[str, ...]]:
+        """Render byte-stable epoch-frozen facts and return `(section_text, injected_fact_ids)`."""
+        if max_chars <= 0:
+            return "", ()
+        snap = self.load_frozen_snapshot()
+        if not snap.facts:
+            return "", ()
+        header = f"[Epoch-Frozen Distilled FactLedger (Epoch {snap.epoch})]\n"
+        bullet_budget = max_chars - len(header)
+        if bullet_budget <= 0:
+            return "", ()
+        bullets, injected_ids = _select_and_format_facts(
+            snap.facts,
+            allowed_roots=allowed_roots,
+            active_fingerprint=active_fingerprint,
+            max_chars=bullet_budget,
+            model_family=model_family,
+            primitive_ids=primitive_ids,
+        )
+        if not bullets:
+            return "", ()
+        return header + "\n".join(bullets), injected_ids
+
     def render_frozen_prefix_section(
         self,
         *,
@@ -1049,17 +1081,36 @@ class FactLedger:
         primitive_ids: tuple[str, ...] = (),
     ) -> str:
         """Render byte-stable epoch-frozen facts for the APC-cached prompt prefix."""
+        rendered, _ = self.render_frozen_prefix_section_with_ids(
+            allowed_roots=allowed_roots,
+            active_fingerprint=active_fingerprint,
+            max_chars=max_chars,
+            model_family=model_family,
+            primitive_ids=primitive_ids,
+        )
+        return rendered
+
+    def render_session_delta_section_with_ids(
+        self,
+        *,
+        allowed_roots: tuple[str, ...] = (),
+        active_fingerprint: InvalidationFingerprint | None = None,
+        max_chars: int = 2000,
+        model_family: str | None = None,
+        primitive_ids: tuple[str, ...] = (),
+    ) -> tuple[str, tuple[str, ...]]:
+        """Render intra-session newly distilled facts and return `(section_text, injected_fact_ids)`."""
         if max_chars <= 0:
-            return ""
-        snap = self.load_frozen_snapshot()
-        if not snap.facts:
-            return ""
-        header = f"[Epoch-Frozen Distilled FactLedger (Epoch {snap.epoch})]\n"
+            return "", ()
+        deltas = self.load_session_deltas()
+        if not deltas:
+            return "", ()
+        header = "[Intra-Session Newly Distilled Hardware/Regime Facts (Tail Delta)]\n"
         bullet_budget = max_chars - len(header)
         if bullet_budget <= 0:
-            return ""
-        bullets = _format_fact_lines(
-            snap.facts,
+            return "", ()
+        bullets, injected_ids = _select_and_format_facts(
+            deltas,
             allowed_roots=allowed_roots,
             active_fingerprint=active_fingerprint,
             max_chars=bullet_budget,
@@ -1067,8 +1118,8 @@ class FactLedger:
             primitive_ids=primitive_ids,
         )
         if not bullets:
-            return ""
-        return header + "\n".join(bullets)
+            return "", ()
+        return header + "\n".join(bullets), injected_ids
 
     def render_session_delta_section(
         self,
@@ -1080,26 +1131,14 @@ class FactLedger:
         primitive_ids: tuple[str, ...] = (),
     ) -> str:
         """Render intra-session newly distilled facts for the dynamic prompt tail (APC-safe)."""
-        if max_chars <= 0:
-            return ""
-        deltas = self.load_session_deltas()
-        if not deltas:
-            return ""
-        header = "[Intra-Session Newly Distilled Hardware/Regime Facts (Tail Delta)]\n"
-        bullet_budget = max_chars - len(header)
-        if bullet_budget <= 0:
-            return ""
-        bullets = _format_fact_lines(
-            deltas,
+        rendered, _ = self.render_session_delta_section_with_ids(
             allowed_roots=allowed_roots,
             active_fingerprint=active_fingerprint,
-            max_chars=bullet_budget,
+            max_chars=max_chars,
             model_family=model_family,
             primitive_ids=primitive_ids,
         )
-        if not bullets:
-            return ""
-        return header + "\n".join(bullets)
+        return rendered
 
     def compact_epoch(
         self,
@@ -1108,14 +1147,19 @@ class FactLedger:
         max_chars: int = 5000,
         promoted_guard_ids: Collection[str] = (),
         superseded_subjects: Collection[str] = (),
+        dead_fact_ids: Collection[str] = (),
+        fact_roi_scores: Mapping[str, float] | None = None,
     ) -> EpochCompactionReport:
         """Compact `session_delta.jsonl` into a new `frozen_snapshot.json` epoch with subtractive GC."""
         prev = self.load_frozen_snapshot()
         deltas = self.load_session_deltas()
         guard_set = set(promoted_guard_ids)
         subject_set = {s.strip() for s in superseded_subjects if s.strip()}
+        dead_set = {fid.strip() for fid in dead_fact_ids if fid.strip()}
+        roi_map = dict(fact_roi_scores) if fact_roi_scores else {}
 
         pruned_guards = 0
+        pruned_low_roi = 0
         dedup_dropped = 0
         by_key: dict[tuple[str, str, str, str], DistilledFact] = {}
 
@@ -1124,6 +1168,9 @@ class FactLedger:
                 fnmatch.fnmatchcase(f.subject_key.strip(), pat) for pat in subject_set
             ):
                 pruned_guards += 1
+                continue
+            if f.fact_id in dead_set:
+                pruned_low_roi += 1
                 continue
             dedup_key = (
                 f.kind.value,
@@ -1136,10 +1183,12 @@ class FactLedger:
             by_key[dedup_key] = f
 
         ordered = list(by_key.values())
+        if roi_map:
+            ordered.sort(key=lambda f: roi_map.get(f.fact_id, 0.0))
         if len(ordered) > max_facts:
             ordered = ordered[-max_facts:]
 
-        # Enforce total rendered character budget (keep newest entries within `max_chars`)
+        # Enforce total rendered character budget (keep newest / highest-ROI entries within `max_chars`)
         kept_rev: list[DistilledFact] = []
         char_used = 0
         for f in reversed(ordered):
@@ -1170,6 +1219,7 @@ class FactLedger:
             previous_frozen_count=len(prev.facts),
             delta_ingested_count=len(deltas),
             pruned_by_promoted_guards=pruned_guards,
+            pruned_by_low_roi=pruned_low_roi,
             deduplicated_count=dedup_dropped,
             final_frozen_count=len(final_facts),
             snapshot_sha256=snap_sha,

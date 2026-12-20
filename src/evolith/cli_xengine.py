@@ -201,6 +201,18 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
             envvar="EVOLITH_XENGINE_HOT_RELOAD_PUBLIC_URL",
             help="Optional resident `xengine serve` public URL paired with --hot-reload-admin-url.",
         ),
+        advisor_backend: str | None = typer.Option(
+            None,
+            "--advisor-backend",
+            envvar="EVOLITH_XENGINE_ADVISOR_BACKEND",
+            help="Optional heterogeneous advisor proposer backend ('kimi', 'agy', 'openai', 'gemini') invoked by StagnationDoctor.",
+        ),
+        advisor_model: str | None = typer.Option(
+            None,
+            "--advisor-model",
+            envvar="EVOLITH_XENGINE_ADVISOR_MODEL",
+            help="Optional model override for --advisor-backend.",
+        ),
         replay_contract: Path | None = typer.Option(None, "--replay-contract", exists=True),
         fa4_execution: Path | None = typer.Option(
             None, "--fa4-execution", exists=True, dir_okay=False,
@@ -210,6 +222,7 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
         """Evaluate XEngine patches and create isolated local branches without deployment."""
         from evolith.xengine.archive import XEngineArchive
         from evolith.xengine.loop import XEngineRSILoop
+        from evolith.xengine.proposer import build_proposer
 
         task = _build_xengine_task(
             source=source,
@@ -245,8 +258,26 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
                 "xengine_hot_reload_public_url": hot_reload_public_url,
             },
         )
+        advisor_proposer = None
+        if advisor_backend and advisor_backend.strip():
+            advisor_task = task.model_copy(
+                update={
+                    "proposer_backend": advisor_backend.strip(),
+                    "proposer_model": (
+                        advisor_model.strip()
+                        if advisor_model and advisor_model.strip()
+                        else task.proposer_model
+                    ),
+                }
+            )
+            advisor_proposer = build_proposer(advisor_task)
         with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
-            statuses = XEngineRSILoop(task, archive=archive).run()
+            if advisor_proposer is not None:
+                statuses = XEngineRSILoop(
+                    task, archive=archive, advisor_proposer=advisor_proposer
+                ).run()
+            else:
+                statuses = XEngineRSILoop(task, archive=archive).run()
         for status in statuses:
             console.print(f"xengine candidate: {status.value}")
 

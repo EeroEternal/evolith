@@ -223,13 +223,14 @@ def load_memory_ring_with_ids(
         header_sections.append(priors_section)
 
     # 1b. Epoch-Frozen Distilled FactLedger Snapshot (100% byte-stable within an epoch for APC prefix hits)
+    injected_frozen_ids: tuple[str, ...] = ()
     if frozen_ledger is not None and has_frozen_facts:
         eff_fp = active_fingerprint
         if eff_fp is None and hardware_arch:
             eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
         used_pack = (len(capsules_section) + 2 if capsules_section else 0) + used_by_priors
         rem_budget = max(0, fact_budget - used_pack - 2)
-        frozen_section = frozen_ledger.render_frozen_prefix_section(
+        frozen_section, injected_frozen_ids = frozen_ledger.render_frozen_prefix_section_with_ids(
             allowed_roots=allowed_roots,
             active_fingerprint=eff_fp,
             max_chars=rem_budget,
@@ -239,13 +240,15 @@ def load_memory_ring_with_ids(
         if frozen_section:
             header_sections.append(frozen_section)
 
+    all_injected_ids = tuple(dict.fromkeys((*injected_pack_ids, *injected_frozen_ids)))
+
     if not header_sections and not tail_sections:
         return "", ()
 
     header_text = "\n\n".join(header_sections)
     if tail_text and len(tail_text) <= max_chars:
         if not header_text:
-            return tail_text, injected_pack_ids
+            return tail_text, all_injected_ids
         max_header = max_chars - len(tail_text) - 2
         if len(header_text) > max_header:
             if max_header > 24:
@@ -253,12 +256,12 @@ def load_memory_ring_with_ids(
             else:
                 header_text = ""
         combined = f"{header_text}\n\n{tail_text}" if header_text else tail_text
-        return combined, injected_pack_ids
+        return combined, all_injected_ids
 
     combined = "\n\n".join([*header_sections, *tail_sections])
     if len(combined) > max_chars:
         combined = combined[: max(0, max_chars - 16)].rstrip() + "\n...[truncated]"
-    return combined, injected_pack_ids
+    return combined, all_injected_ids
 
 
 def load_memory_ring(
@@ -288,6 +291,31 @@ def load_memory_ring(
     return rendered
 
 
+def load_session_knowledge_delta_with_ids(
+    knowledge_dir: Path | None,
+    *,
+    allowed_roots: tuple[str, ...] = (),
+    hardware_arch: str | None = None,
+    active_fingerprint: InvalidationFingerprint | None = None,
+    max_chars: int = 2000,
+    model_family: str | None = None,
+    primitive_ids: tuple[str, ...] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Load intra-session newly distilled facts and return `(section_text, injected_fact_ids)`."""
+    if knowledge_dir is None or max_chars <= 0:
+        return "", ()
+    eff_fp = active_fingerprint
+    if eff_fp is None and hardware_arch:
+        eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
+    return FactLedger(knowledge_dir).render_session_delta_section_with_ids(
+        allowed_roots=allowed_roots,
+        active_fingerprint=eff_fp,
+        max_chars=max_chars,
+        model_family=model_family,
+        primitive_ids=primitive_ids,
+    )
+
+
 def load_session_knowledge_delta(
     knowledge_dir: Path | None,
     *,
@@ -299,15 +327,13 @@ def load_session_knowledge_delta(
     primitive_ids: tuple[str, ...] = (),
 ) -> str:
     """Load intra-session newly distilled facts for the dynamic prompt tail (preserving APC prefix)."""
-    if knowledge_dir is None or max_chars <= 0:
-        return ""
-    eff_fp = active_fingerprint
-    if eff_fp is None and hardware_arch:
-        eff_fp = InvalidationFingerprint(gpu_arch=hardware_arch)
-    return FactLedger(knowledge_dir).render_session_delta_section(
+    rendered, _ = load_session_knowledge_delta_with_ids(
+        knowledge_dir,
         allowed_roots=allowed_roots,
-        active_fingerprint=eff_fp,
+        hardware_arch=hardware_arch,
+        active_fingerprint=active_fingerprint,
         max_chars=max_chars,
         model_family=model_family,
         primitive_ids=primitive_ids,
     )
+    return rendered

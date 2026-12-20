@@ -687,6 +687,13 @@ class GeminiProposer:
                 f"Gemini proposer returned empty visible text (finishReason={finish_reason})"
             )
 
+        if (
+            "Optional Stage-1 Scout Probe Protocol" in prompt
+            and "EVOLITH_SCOUT_PROBE_BEGIN" in content
+            and "EVOLITH_SCOUT_PROBE_END" in content
+        ):
+            return content
+
         if apply_search_replace_blocks(candidate_dir, content) > 0:
             return content
 
