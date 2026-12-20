@@ -175,7 +175,9 @@ def _paired_deltas(
 ) -> list[float]:
     left_map = by_arm_key.get(left, {})
     right_map = by_arm_key.get(right, {})
-    shared_keys = sorted(set(left_map) & set(right_map))
+    if left_map.keys() != right_map.keys():
+        return []
+    shared_keys = sorted(left_map)
     return [
         _verified_net_gain(left_map[k]) - _verified_net_gain(right_map[k])
         for k in shared_keys
@@ -224,7 +226,13 @@ def evaluate_harness_ablation(
                 f"({t.used_gpu_hours:.4f} > {t.budget_gpu_hours:.4f} GPU-h)"
             )
 
+    arms = set(by_arm_key)
     for (task_id, seed), group in sorted(by_key.items()):
+        missing = arms.difference(t.arm for t in group)
+        if missing:
+            errors.append(
+                f"Unpaired trials for task={task_id}, seed={seed}: missing arms {sorted(missing)}"
+            )
         models = {t.base_model for t in group}
         shas = {t.source_sha for t in group}
         hws = {t.hardware_profile for t in group}

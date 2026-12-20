@@ -2191,6 +2191,12 @@ def build_gate_contract(task: XEngineRSITask) -> tuple[dict[str, object], str]:
             task.forced_replay_spec.model_dump() if task.forced_replay_spec is not None else None
         ),
     }
+    if task.stock_noise_floor_path is not None:
+        contract["stock_noise_floor_sha256"] = hashlib.sha256(
+            task.stock_noise_floor_path.read_bytes()
+        ).hexdigest()
+        contract["stock_noise_max_drift"] = STOCK_MAX_DRIFT
+        contract["stock_noise_max_cv"] = STOCK_MAX_CV
     if task.fa4_execution is not None:
         contract["fa4_execution"] = {**task.fa4_execution.model_dump(mode="json", exclude_defaults=True), "image": task.image}
     if task.fa4_inputs_sha256 is not None:
@@ -2290,8 +2296,14 @@ def validate_monotonic_gate_contract(
             if next_v > prev_v:
                 violations.append(f"gate relaxed `{key}` from {prev_v} to {next_v}")
 
+    if previous_contract.get("stock_noise_floor_sha256") and not next_contract.get("stock_noise_floor_sha256"):
+        violations.append("gate removed stock A/A calibration")
+
     # Optional hard ceilings (once set, cannot be removed or raised)
-    for key in ("max_vram_used_mib", "max_p99_itl_ms", "max_ttft_ms", "max_reduction_depth"):
+    for key in (
+        "max_vram_used_mib", "max_p99_itl_ms", "max_ttft_ms", "max_reduction_depth",
+        "stock_noise_max_drift", "stock_noise_max_cv",
+    ):
         prev_raw = previous_contract.get(key)
         next_raw = next_contract.get(key)
         if prev_raw is not None:
@@ -2495,6 +2507,7 @@ def evaluate_candidate(
     source_hash: str = "",
     fa4_probe: Probe | None = None,
     stock_noise_floor: StockNoiseFloorReport | None = None,
+    stock_noise_floor_sha256: str | None = None,
 ) -> VerificationDecision:
     reasons: list[str] = []
     if not baseline:
@@ -2693,6 +2706,20 @@ def evaluate_candidate(
                     f"paired round mean gain {mean_g:+.2%} <= {task.min_paired_se_z:.1f}*SE ({threshold:.2%})"
                 )
 
+    if task.stock_noise_floor_path is not None or stock_noise_floor_sha256 is not None:
+        try:
+            if task.stock_noise_floor_path is None or not stock_noise_floor_sha256:
+                raise ValueError("missing report path or locked digest")
+            raw = task.stock_noise_floor_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != stock_noise_floor_sha256:
+                raise ValueError("report digest differs from the locked contract")
+            stock_noise_floor = StockNoiseFloorReport.model_validate_json(raw)
+        except (OSError, ValueError):
+            reasons.append(
+                "[Evolith-Noise-05] invalid or changed A/A report | calibration must match the "
+                "pre-measurement contract | Fix: restore the locked report or restart calibration."
+            )
+            stock_noise_floor = None
     if stock_noise_floor is not None:
         if not stock_noise_floor.passed:
             if stock_noise_floor.reasons:
@@ -2704,6 +2731,7 @@ def evaluate_candidate(
                     "Fix: re-run host A/A noise calibration until passed=True."
                 )
         else:
+            reasons.extend(stock_noise_floor.admission_errors())
             missing_noise_tiers = sorted(
                 set(expected_labels) - set(stock_noise_floor.shared_tiers)
             )
@@ -2739,10 +2767,14 @@ def evaluate_candidate(
     )
 
 
+STOCK_MAX_DRIFT = 0.015
+STOCK_MAX_CV = 0.05
+
+
 class StockNoiseFloorReport(BaseModel):
     """Result of a `stock vs stock` (A vs A) baseline noise calibration gate (Issue #150 Phase A)."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
 
     passed: bool
     shared_tiers: tuple[str, ...]
@@ -2752,13 +2784,40 @@ class StockNoiseFloorReport(BaseModel):
     per_tier_drift: dict[str, float]
     reasons: tuple[str, ...] = ()
 
+    def admission_errors(self) -> list[str]:
+        """Independently check a claimed pass, including mutable per-tier data."""
+        errors = []
+        tiers = set(self.shared_tiers)
+        if not tiers or len(tiers) != len(self.shared_tiers) or tiers != self.per_tier_drift.keys():
+            errors.append("inconsistent tier coverage")
+        if self.reasons:
+            errors.append("passing report contains rejection reasons")
+        if not 0 <= self.max_observed_cv <= STOCK_MAX_CV:
+            errors.append("CV outside calibration budget")
+        values = tuple(self.per_tier_drift.values())
+        if not values or any(not math.isfinite(v) or abs(v) > STOCK_MAX_DRIFT for v in values):
+            errors.append("invalid or excessive tier drift")
+        else:
+            if self.max_abs_drift_ratio != max(map(abs, values)):
+                errors.append("maximum drift disagrees with tiers")
+            geometric = math.expm1(statistics.mean(math.log1p(v) for v in values))
+            # The producer rounds the individual and aggregate ratios separately to six decimals.
+            if not math.isclose(self.geomean_drift_ratio, geometric, rel_tol=0, abs_tol=1.01e-6):
+                errors.append("geomean drift disagrees with tiers")
+        if not errors:
+            return []
+        return [
+            f"[Evolith-Noise-06] {', '.join(errors)} | inconsistent A/A evidence cannot authorize "
+            "promotion | Fix: regenerate calibration from paired stock runs."
+        ]
+
 
 def evaluate_stock_noise_floor(
     arm_a: dict[str, list[TierMetric]],
     arm_b: dict[str, list[TierMetric]],
     *,
-    max_abs_drift_ratio: float = 0.015,
-    max_tier_cv: float = 0.05,
+    max_abs_drift_ratio: float = STOCK_MAX_DRIFT,
+    max_tier_cv: float = STOCK_MAX_CV,
     min_repeats: int = 2,
 ) -> StockNoiseFloorReport:
     """Measure host/harness noise floor from an identical-source `stock vs stock` A/A run.
