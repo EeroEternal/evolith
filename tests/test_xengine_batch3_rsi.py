@@ -130,24 +130,24 @@ def test_evalith_feedback_section_and_loop_trajectory_integration(
             )
 
     with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
-        # Seed one rejected Evalith adjudication into the archive.
-        archive.start_candidate(
-            "evalith-run-01",
-            1,
-            None,
-            b"diff --git a/x b/x\n",
-            "evsha1",
-            origin="evalith",
-            upstream_sha=sha,
-            changed_files=(rel_path,),
-        )
-        archive.finish_candidate(
-            "evalith-run-01",
-            CandidateStatus.VERIFY_REJECTED,
-            str(tmp_path / "ev-evalith"),
-            "p99 ITL regressed +12% under c128",
-            metric_delta="tps +1.2%, p99_itl +12.0%",
-        )
+        for generation in (1, 2):
+            cid = f"evalith-run-{generation:02}"
+            archive.start_candidate(
+                cid, generation, None, b"diff --git a/x b/x\n", f"evsha{generation}",
+                origin="evalith", upstream_sha=sha, changed_files=(rel_path,),
+                niche_key="independent-niche",
+            )
+            archive.finish_candidate(
+                cid, CandidateStatus.VERIFY_REJECTED, str(tmp_path / "ev-evalith"),
+                "p99 ITL regressed +12% under c128 PRIVATE_MARKER",
+                metric_delta="tps +1.2%, p99_itl +12.0%",
+            )
+        assert archive.blocked_niches(upstream_sha=sha) == {
+            "independent-niche": ["latency", "latency"]
+        }
+        assert not archive.blocked_niches(upstream_sha="another")
+        assert not archive.blocked_niches(upstream_sha=sha, parent_id="another")
+        assert "PRIVATE_MARKER" in archive.get_candidate(cid)["failure_reason"]
 
         feedback = render_evalith_feedback_section(archive, upstream_sha=sha, parent_id=None)
         assert "evalith-run-01" in feedback
@@ -164,9 +164,11 @@ def test_evalith_feedback_section_and_loop_trajectory_integration(
         assert seen_prompts and "evalith-run-01" in seen_prompts[0]
 
         assert "p99 ITL regressed" not in seen_prompts[0]
+        assert "PRIVATE_MARKER" not in seen_prompts[0]
+        assert "BLOCKED `independent-niche`" in seen_prompts[0]
 
         # Impact plan and ROI artifacts must be written into evidence_dir.
-        cands = [r for r in archive.list_candidates() if r["candidate_id"] != "evalith-run-01"]
+        cands = [r for r in archive.list_candidates() if r["origin"] != "evalith"]
         assert len(cands) == 2
         ev_dir = Path(str(cands[0]["evidence_dir"]))
         impact = json.loads((ev_dir / "change-impact-plan.json").read_text(encoding="utf-8"))

@@ -111,7 +111,7 @@ from evolith.xengine.remote import (
 )
 from evolith.xengine.shadow_calibration import evaluate_self_hosting_flywheel
 from evolith.xengine.stage_costs import StageCostLedger, summarize_stage_costs
-from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, XEngineRSITask
+from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, VerificationDecision, XEngineRSITask
 from evolith.xengine.tier0_prescreen import (
     HotScreenAgreementEntry,
     HotScreenAgreementLedger,
@@ -772,33 +772,39 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             verify_gate_contract(eff_task, evidence_dir, expected_sha256=expected_gate_sha)
         gate_contract, _ = build_gate_contract(eff_task)
         gate_contract_json = json.dumps(gate_contract, sort_keys=True, separators=(",", ":"))
-        decision = evaluate_candidate(
-            load_benchmark(baseline_json),
-            load_benchmark(candidate_json),
-            parity_json,
-            eff_task,
-            changed_lines=changed_lines,
-            source_hash=source_hash,
-            fa4_probe=(
-                partial(self.remote.run_fa4_probe, candidate_archive)
-                if eff_task.fa4_execution is not None
-                else None
-            ),
-        )
-        if (
-            eff_task.fa4_execution is not None
-            and hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash
-        ):
-            raise RuntimeError("candidate archive changed during FA4 verification")
+        aggregates = {
+            "baseline": load_benchmark(baseline_json),
+            "candidate": load_benchmark(candidate_json),
+        }
+        receipt_errors: list[str] = []
         if isinstance(self.remote, XEngineRemoteRunner) or (evidence_dir / "verification-method.json").exists():
             receipt_errors = verification_receipt_errors(
-                evidence_dir, eff_task.repeats, row_upstream,
+                evidence_dir, eff_task.repeats, row_upstream, aggregates=aggregates,
                 lossless=eff_task.precision_track == PrecisionTrack.LOSSLESS,
             )
-            if receipt_errors:
-                decision = decision.model_copy(update={
-                    "accepted": False, "reasons": [*decision.reasons, *receipt_errors],
-                })
+        if receipt_errors:
+            decision = VerificationDecision(
+                accepted=False, geomean_gain=0.0, reasons=receipt_errors,
+            )
+        else:
+            decision = evaluate_candidate(
+                aggregates["baseline"],
+                aggregates["candidate"],
+                parity_json,
+                eff_task,
+                changed_lines=changed_lines,
+                source_hash=source_hash,
+                fa4_probe=(
+                    partial(self.remote.run_fa4_probe, candidate_archive)
+                    if eff_task.fa4_execution is not None
+                    else None
+                ),
+            )
+            if (
+                eff_task.fa4_execution is not None
+                and hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash
+            ):
+                raise RuntimeError("candidate archive changed during FA4 verification")
         if parity_json.is_file():
             raw_parity = parity_json.read_text(encoding="utf-8", errors="replace")
             trace_report = verify_trace_conformance(
@@ -1075,6 +1081,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             generation = self.archive.next_generation()
             candidate_id = f"g{generation:04d}-{uuid.uuid4().hex[:8]}"
             upstream_sha = self._upstream_sha()
+            if isinstance(self.remote, XEngineRemoteRunner):
+                self.remote.pin_upstream(upstream_sha)
             lineage_ok, lineage_msg = self.archive.verify_baseline_lineage(upstream_sha)
             if not lineage_ok:
                 raise RuntimeError(lineage_msg)
@@ -1112,6 +1120,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     stage = "propose"
                 blocked = self.archive.blocked_niches(
                     strike_limit=self.task.premise_strike_limit,
+                    upstream_sha=upstream_sha,
                     parent_id=parent_id,
                     exclude_candidate_id=candidate_id,
                 )
@@ -2174,7 +2183,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             return CandidateStatus(str(row["status"]))
 
         expected_parent = row.get("parent_id") or None
-        row_upstream = str(row.get("upstream_sha") or "") or self._upstream_sha()
+        row_upstream = str(row.get("upstream_sha") or "")
+        if isinstance(self.remote, XEngineRemoteRunner):
+            self.remote.pin_upstream(row_upstream)
+        elif not row_upstream:
+            row_upstream = self._upstream_sha()
         current_parent = self.archive.current_parent(upstream_sha=row_upstream)
         if expected_parent != current_parent:
             raise RuntimeError(

@@ -809,3 +809,27 @@ def test_overlay_mounts_follow_image_python(tmp_path: Path, version: str) -> Non
         assert result.stdout.splitlines() == [
             "-v", f"/fi:{packages}/flashinfer/jit:ro", "-v", f"/lib:{packages}/b12x:ro", "-e", "FLAG=1",
         ]
+
+
+def test_benchmark_revision_follows_frozen_archive_after_checkout_moves(tmp_path: Path) -> None:
+    task = make_task(tmp_path)
+    repo = task.upstream_dir
+    repo.mkdir(parents=True)
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+            cwd=repo, text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "frozen")
+    archived = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-qm", "advanced")
+    runner = XEngineRemoteRunner(task)
+    runner.pin_upstream(archived[:7])
+    script = runner.benchmark_script("/src", "/metrics.json", "tier", 1, None)
+    assert f"XENGINE_GIT_SHA={archived} " in script
+    assert git("rev-parse", "HEAD") not in script
+    with pytest.raises(ValueError):
+        runner.pin_upstream("HEAD")

@@ -198,9 +198,26 @@ def test_all_round_receipts_match_archived_revision(tmp_path: Path) -> None:
                 chunked_vs_unchunked_exact_match=True)
     parity.write_text(json.dumps(data))
     for role in ("baseline", "candidate"):
+        aggregate = tmp_path / f"{role}-metrics.json"
+        _write_bench(aggregate, 100.0)
+        rows = json.loads(aggregate.read_text())["tiers"][:2]
+        aggregate.write_text(json.dumps({"tiers": rows}))
         for index in range(2):
             path = tmp_path / f"{role}-r{index}.json"
-            path.write_text(json.dumps({"provenance": {"git_commit": "70906ee"}}))
+            path.write_text(json.dumps({
+                "provenance": {"git_commit": "70906ee"}, "repeat": index,
+                "tiers": [{**rows[index], "repeat": 0}],
+            }))
+    assert not errors()
+    for role in ("baseline", "candidate"):
+        aggregate = tmp_path / f"{role}-metrics.json"
+        original = aggregate.read_bytes()
+        altered = json.loads(original)
+        for tier in altered["tiers"]:
+            tier["output_throughput_tok_s"] = 200.0
+        aggregate.write_text(json.dumps(altered))
+        assert any("Prov-02" in err and aggregate.name in err for err in errors())
+        aggregate.write_bytes(original)
     assert not errors()
     parity.write_text(json.dumps({**data, "chunked_vs_unchunked_exact_match": "true"}))
     assert "Parity-02" in errors()[0]

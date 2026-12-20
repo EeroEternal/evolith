@@ -46,6 +46,13 @@ class XEngineRemoteRunner:
         self.executor = executor or self._execute
         self.destination = f"{task.remote_user}@{task.remote_host}"
         self._use_sudo_docker: bool = False
+        self._upstream_sha = ""
+
+    def pin_upstream(self, revision: str) -> None:
+        """Expand the archived short SHA for XEngine's full-length parity reporter."""
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", revision):
+            raise ValueError("Missing or invalid archived upstream SHA")
+        self._upstream_sha = revision.lower()
 
     @staticmethod
     def _execute(
@@ -807,11 +814,16 @@ fi"""
             else ""
         )
         revision_env = ""
-        if self.task.upstream_dir.is_dir():
-            revision = subprocess.check_output(
-                ["git", "rev-parse", "--verify", "HEAD"], cwd=self.task.upstream_dir, text=True
-            ).strip()
-            revision_env = f"-e XENGINE_GIT_SHA={shlex.quote(revision)} "
+        if self._upstream_sha:
+            revision = self._upstream_sha
+            if len(revision) < 40:
+                revision = subprocess.check_output(
+                    ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
+                    cwd=self.task.upstream_dir, text=True,
+                ).strip()
+            if not revision.startswith(self._upstream_sha) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+                raise ValueError("Archived upstream SHA did not resolve to an exact commit")
+            revision_env = f"-e XENGINE_GIT_SHA={revision} "
         return f"""set -euo pipefail
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 {rustup_snip}
@@ -833,7 +845,7 @@ fi
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  {revision_env}{pp_env}{backend_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
+  {pp_env}{backend_env}{worker_env}{revision_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def _remote_run(self, candidate_id: str, stage: str) -> str:

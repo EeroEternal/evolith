@@ -981,6 +981,7 @@ class XEngineArchive:
         strike_limit: int = 2,
         parent_id: str | None = None,
         exclude_candidate_id: str | None = None,
+        *, upstream_sha: str = "",
     ) -> dict[str, list[str]]:
         """
         Implements vstack's 'Attack the Premise' 2-strike rule: tracks consecutive
@@ -996,7 +997,7 @@ class XEngineArchive:
         """
         rows = self._conn.execute(
             """
-            SELECT candidate_id, niche_key, status, failure_reason, patch
+            SELECT candidate_id, niche_key, status, failure_reason, patch, origin, upstream_sha
             FROM candidates
             WHERE parent_id IS ?
             ORDER BY generation ASC, candidate_id ASC
@@ -1013,23 +1014,28 @@ class XEngineArchive:
             cid = str(row["candidate_id"])
             if exclude_candidate_id and cid == exclude_candidate_id:
                 continue
+            independent = str(row["origin"]).lower().startswith("evalith")
+            if independent and (not upstream_sha or row["upstream_sha"] != upstream_sha):
+                continue
             niche = str(row["niche_key"] or "").strip()
             if not niche or niche == "(plane=auto,target=deepseek_v41)":
                 continue
             status = str(row["status"])
+            reason = str(row["failure_reason"] or status).strip()
+            visible = reason
+            if independent and status in empirical_rejected | {CandidateStatus.LOCAL_REJECTED.value}:
+                visible = failure_lesson(CandidateStatus(status), reason)["mechanism"]
             if status == CandidateStatus.ACCEPTED.value:
                 empirical_streaks[niche] = []
                 local_sig_streaks[niche] = {}
             elif not bytes(row["patch"] or b""):
                 continue
             elif status in empirical_rejected:
-                reason = str(row["failure_reason"] or status).strip()
-                empirical_streaks.setdefault(niche, []).append(reason)
+                empirical_streaks.setdefault(niche, []).append(visible)
             elif status == CandidateStatus.LOCAL_REJECTED.value:
-                reason = str(row["failure_reason"] or status).strip()
                 sig = self._local_rejection_signature(reason)
                 if sig is not None:
-                    local_sig_streaks.setdefault(niche, {}).setdefault(sig, []).append(reason)
+                    local_sig_streaks.setdefault(niche, {}).setdefault(sig, []).append(visible)
 
         blocked: dict[str, list[str]] = {}
         for niche in set(empirical_streaks) | set(local_sig_streaks):

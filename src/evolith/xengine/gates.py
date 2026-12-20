@@ -253,8 +253,12 @@ def run_local_gates(candidate_dir: Path, task: XEngineRSITask, evidence_dir: Pat
 
 def load_benchmark(path: Path) -> dict[str, list[TierMetric]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
+    return _group_metrics(payload["tiers"])
+
+
+def _group_metrics(rows: list[dict]) -> dict[str, list[TierMetric]]:
     grouped: dict[str, list[TierMetric]] = {}
-    for row in payload["tiers"]:
+    for row in rows:
         metric = TierMetric.model_validate(row)
         grouped.setdefault(metric.label, []).append(metric)
     return grouped
@@ -263,18 +267,26 @@ def load_benchmark(path: Path) -> dict[str, list[TierMetric]]:
 def check_benchmark_provenance(
     path: Path, *, require_present: bool = False, expected_sha: str = "",
 ) -> list[str]:
+    if not path.is_file() and not (require_present or expected_sha):
+        return []
+    return _receipt_errors(path, _read_receipt(path), require_present, expected_sha)
+
+
+def _read_receipt(path: Path) -> dict | None:
+    try:
+        payload = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _receipt_errors(path: Path, payload: object, require_present: bool, expected_sha: str) -> list[str]:
     from evolith.xengine.trace_conformance import commit_fields, is_valid_git_commit_provenance
 
     def reject(issue: str) -> list[str]:
         return [f"[Evolith-Prov-01] {path.name}: {issue} | source lineage unverified | "
                 "Fix: regenerate the receipt with XENGINE_GIT_SHA pinned to the upstream revision."]
 
-    if not path.is_file() and not (require_present or expected_sha):
-        return []
-    try:
-        payload = json.loads(path.read_bytes())
-    except (OSError, ValueError):
-        return reject("missing or malformed receipt")
     if not isinstance(payload, dict):
         return reject("expected a JSON object")
     fields = commit_fields(payload)
@@ -283,31 +295,61 @@ def check_benchmark_provenance(
     for key, value in fields:
         if not is_valid_git_commit_provenance(value):
             return reject(f"invalid {key}")
-        if expected_sha and not str(value).lower().startswith(expected_sha.lower()):
+        if expected_sha and not (
+            str(value).lower().startswith(expected_sha.lower())
+            or (key == "provenance.git_commit" and len(str(value)) == 7
+                and expected_sha.lower().startswith(str(value).lower()))
+        ):
             return reject(f"{key} differs from archived upstream")
     return []
 
 
-def verification_receipt_errors(evidence: Path, repeats: int, upstream: str, *, lossless: bool) -> list[str]:
+def verification_receipt_errors(
+    evidence: Path, repeats: int, upstream: str, *, lossless: bool,
+    aggregates: dict[str, dict[str, list[TierMetric]]] | None = None,
+) -> list[str]:
     from evolith.xengine.trace_conformance import is_valid_git_commit_provenance
 
     if not is_valid_git_commit_provenance(upstream):
         return ["[Evolith-Prov-01] invalid upstream | unbound run | Fix: pin a Git revision."]
     parity = evidence / "verify-parity.json"
-    errors = check_benchmark_provenance(parity, expected_sha=upstream)
-    if not errors:
-        data = json.loads(parity.read_bytes())
+    data = _read_receipt(parity)
+    errors = _receipt_errors(parity, data, True, upstream)
+    if not errors and data is not None:
         flags = ["batched_vs_single_exact_match", "chunked_vs_unchunked_exact_match"]
         if lossless:
             flags.append("all_matched")
         for idx, flag in enumerate(flags, 1):
             if data.get(flag) is not True:
                 errors.append(f"[Evolith-Parity-0{idx}] {flag} must be true | incomplete parity | Fix: rerun parity.")
-    for index in range(repeats):
-        for role in ("baseline", "candidate"):
-            errors.extend(check_benchmark_provenance(
-                evidence / f"{role}-r{index}.json", expected_sha=upstream
-            ))
+    for role in ("baseline", "candidate"):
+        rows = []
+        for index in range(repeats):
+            path = evidence / f"{role}-r{index}.json"
+            raw = _read_receipt(path)
+            issues = _receipt_errors(path, raw, True, upstream)
+            if issues or raw is None:
+                errors.extend(issues)
+                break
+            tiers = raw.get("tiers")
+            if (not isinstance(tiers, list) or not tiers
+                    or any(not isinstance(t, dict) for t in tiers)
+                    or raw.get("repeat", index) != index):
+                errors.append(f"[Evolith-Prov-02] invalid {path.name} | missing or misordered round | "
+                              "Fix: regenerate the paired benchmark.")
+                break
+            # A single-run benchmark starts its local repeat counter at zero.
+            rows.extend({**tier, "repeat": index} for tier in tiers)
+        else:
+            try:
+                aggregate = (load_benchmark(evidence / f"{role}-metrics.json")
+                             if aggregates is None else aggregates[role])
+                if _group_metrics(rows) == aggregate:
+                    continue
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+            errors.append(f"[Evolith-Prov-02] {role}-metrics.json differs from raw rounds | "
+                          "unverified aggregate could change admission | Fix: rebuild from verified rounds.")
     return errors
 
 
