@@ -241,7 +241,7 @@ alternating AB/BA 64-token CUDA-Graph pairs on frozen quantized weights with
 hardware dispatch counters. Multi-generation runs resume from an archived
 winner via `--initial-policy-path` and `--parent-run`.
 
-The [December 17–18 SM120 megakernel lineage](docs/qwen4-sm120-megakernel-2026-12-17.md)
+The [December 17–20 SM120 megakernel lineage](docs/qwen4-sm120-megakernel-2026-12-17.md)
 on one RTX 6000D first promoted Generation-1 (`20261217T121228Z-40e935e89d69`:
 `sm120_megamoe_persistent` + `sm120_hc_fused_persistent`) from `139.32` to
 `173.86 tok/s` (`1.249×`, 99% LB `1.244`), and then promoted Generation-2
@@ -255,6 +255,15 @@ catching and archiving an earlier shared-memory WAR race
 (`20261217T154307Z-b39fecf97e76`) and rejecting `gdn_wide_inproj` /
 `qsa_index_proj` candidates whose fresh-seed 99% lower bounds fell at or below
 `1.0300`.
+
+[Generation 3](docs/qwen4-sm120-megakernel-2026-12-17.md#generation-3-promotion)
+(`20261220T120134Z-3648377a867b`) combined packed MoE routing, shared-memory
+HC mixing, GDN-only CG weight loads and early gated output projection
+loads. In five alternating single-request pairs on one RTX 6000D, median
+decode throughput rose from 175.53 tok/s for Gen2 to 182.74 tok/s for
+Gen3. The paired speedup was 1.0407× with a 99% lower bound of 1.0395.
+All five 64-token greedy outputs matched. Each generation used a fresh
+paired baseline.
 
 ### Individual experimental stages
 

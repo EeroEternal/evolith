@@ -20,9 +20,15 @@ from evolith.lab.qwen4_megakernel import (
     evaluate_micro_result,
     ordered_qwen4_targets,
     qwen4_family_candidates,
+    verify_policy_dispatch_counters,
     verify_policy_megakernels,
 )
 from evolith.lab.qwen4_megakernel_worker import (
+    GATED_OUTPROJ_MODES,
+    GDN_GEMV_MODES,
+    GEMV_MODES,
+    QSA_GEMV_MODES,
+    SHM_STRUCT,
     IsolatedWorkerIPC,
     compute_micro_accuracy_metrics,
     init_control_shm,
@@ -89,7 +95,7 @@ class FakeQwen4Evolution(Qwen4MegakernelEvolution):
         self.observed_policies.append(policy.key)
         moe_us = (
             17_500.0
-            if policy.moe_backend == "sm120_megamoe_asymmetric"
+            if policy.moe_backend in ("sm120_megamoe_asymmetric", "sm120_megamoe_packed")
             else (19_000.0 if policy.moe_backend == "sm120_megamoe_persistent" else 95_000.0)
         )
         hc_us = (
@@ -182,15 +188,19 @@ class FakeQwen4Evolution(Qwen4MegakernelEvolution):
             "stock_cutlass": 98.80,
             "sm120_megamoe_persistent": 26.40,
             "sm120_megamoe_asymmetric": 24.53,
+            "sm120_megamoe_packed": 23.00,
         }
         hc_cost = {
             "stock_3kernel": 18.55,
             "sm120_hc_fused_persistent": 12.56,
             "sm120_hc_2bar_persistent": 11.81,
+            "sm120_hc_2bar_shared_mix": 11.81,
         }
         outp_cost = {
             "stock_separate": 17.04,
             "sm120_gated_outproj_v2": 14.75,
+            "sm120_gated_outproj_early4": 14.75,
+
         }
         qidx_cost = {
             "stock_cublas": 4.06,
@@ -255,6 +265,8 @@ class FakeQwen4Evolution(Qwen4MegakernelEvolution):
                 us -= 60_000.0
             elif pol.moe_backend == "sm120_megamoe_asymmetric":
                 us -= 65_000.0
+            elif pol.moe_backend == "sm120_megamoe_packed":
+                us -= 68_500.0
             if pol.hc_backend == "sm120_hc_fused_persistent":
                 us -= 29_700.0
             elif pol.hc_backend == "sm120_hc_2bar_persistent":
@@ -396,6 +408,153 @@ def test_qwen4_policy_strict_validation_and_cli_help() -> None:
         qwen4_family_candidates(pol, "qsa_sparse_attn_indexer")
 
     assert CliRunner().invoke(app, ["qwen4-megakernel-evolve", "--help"]).exit_code == 0
+
+
+def test_packed_routing_preserves_asymmetric_permissions_and_other_backends() -> None:
+    parent = Qwen4MegakernelPolicy(
+        moe_backend="sm120_megamoe_asymmetric",
+        hc_backend="sm120_hc_2bar_persistent",
+        gated_outproj_backend="sm120_gated_outproj_v2",
+    )
+    child = Qwen4MegakernelPolicy.model_validate(
+        parent.model_dump() | {"moe_backend": "sm120_megamoe_packed"}
+    )
+    assert qwen4_family_candidates(parent, "moe_sublayer").count(child) == 1
+    assert child not in qwen4_family_candidates(child, "moe_sublayer")
+    assert parent in qwen4_family_candidates(child, "moe_sublayer")
+    reports = verify_policy_megakernels(child)
+    assert "sm120_qwen4_megamoe_asymmetric_kernel" in reports
+    assert all(report.verified for report in reports.values())
+
+
+@pytest.mark.parametrize(
+    ("backend", "active", "inactive", "hook", "other"),
+    [
+        ("sm120_gemv_cg_gdn", "gdn_inproj", "qsa_qkv", GDN_GEMV_MODES, QSA_GEMV_MODES),
+        ("sm120_gemv_cg_qsa", "qsa_qkv", "gdn_inproj", QSA_GEMV_MODES, GDN_GEMV_MODES),
+    ],
+)
+def test_split_projection_requires_exclusive_dispatch(backend, active, inactive, hook, other):
+    policy = Qwen4MegakernelPolicy(wide_gemv_backend=backend)
+    assert hook[backend] == GEMV_MODES["sm120_gemv_cg"]
+    assert backend not in other
+    assert all(hook[k] == other[k] == v for k, v in GEMV_MODES.items())
+    counters = {"wide_gemv": 630, active: 630, inactive: 0}
+
+    def check(values):
+        return verify_policy_dispatch_counters(
+            policy, values, label="split", min_decode_steps=63
+        )[0]
+
+    assert check(counters)
+    assert not check({"wide_gemv": 630})
+    assert not check(counters | {active: 0, inactive: 630})
+    assert not check(counters | {active: 629, inactive: 1})
+    assert not check(counters | {"wide_gemv": 629})
+    assert not check(counters | {active: 62, "wide_gemv": 62})
+
+
+def test_projection_counters_preserve_aggregate_and_reset_together(tmp_path: Path):
+    path = tmp_path / "control"
+    init_control_shm(str(path))
+    with path.open("r+b") as control:
+        control.write(SHM_STRUCT.pack(0, 1, 2, 3, 4, 1890, 5, 6, 7, 630))
+    write_control_arm(str(path), 1, reset_counters=False)
+    values = read_control_counters(str(path))
+    assert (values["gdn_inproj"], values["qsa_qkv"], values["wide_gemv"]) == (1890, 630, 2520)
+    assert values["graph_recaptures"] == 7
+    write_control_arm(str(path), 0, reset_counters=True)
+    cleared = read_control_counters(str(path))
+    assert all(cleared[k] == 0 for k in ("wide_gemv", "gdn_inproj", "qsa_qkv"))
+    assert cleared["graph_recaptures"] == 7
+
+
+def test_wide_gemv_search_and_worker_modes_match() -> None:
+    parent = Qwen4MegakernelPolicy(
+        moe_backend="sm120_megamoe_packed",
+        hc_backend="sm120_hc_2bar_shared_mix",
+        gated_outproj_backend="sm120_gated_outproj_v2",
+    )
+    choices = qwen4_family_candidates(parent, "gdn_wide_inproj")
+    modes = {p.wide_gemv_backend for p in choices}
+    assert modes == set(GDN_GEMV_MODES) - {"sm120_gemv_cg"}
+    assert "sm120_gemv_cg_gdn" in modes
+    assert "sm120_gemv_cg_qsa" not in modes
+    assert {GDN_GEMV_MODES[name] for name in modes} == set(GEMV_MODES.values())
+    assert len(set(GEMV_MODES.values())) == len(choices)
+    assert GEMV_MODES["sm120_gemv_cg"] == 3
+    for policy in choices:
+        assert Qwen4MegakernelPolicy.model_validate(policy.model_dump()) == policy
+        assert policy.model_copy(update={"wide_gemv_backend": "stock_cublas"}) == parent
+        assert parent in qwen4_family_candidates(policy, "gdn_wide_inproj")
+
+
+def test_early_gated_outproj_is_a_verified_successor_of_v2() -> None:
+    parent = Qwen4MegakernelPolicy(
+        moe_backend="sm120_megamoe_asymmetric",
+        hc_backend="sm120_hc_2bar_persistent",
+        gated_outproj_backend="sm120_gated_outproj_v2",
+    )
+    child = Qwen4MegakernelPolicy.model_validate(
+        parent.model_dump() | {"gated_outproj_backend": "sm120_gated_outproj_early4"}
+    )
+    family = "attn_gated_outproj"
+    assert qwen4_family_candidates(parent, family).count(child) == 1
+    assert child not in qwen4_family_candidates(child, family)
+    assert parent in qwen4_family_candidates(child, family)
+    assert GATED_OUTPROJ_MODES[parent.gated_outproj_backend] == 0
+    assert GATED_OUTPROJ_MODES[child.gated_outproj_backend] == 1
+    reports = verify_policy_megakernels(child)
+    assert reports["sm120_gated_outproj_k4096_kernel"].verified
+    counters = {"megamoe": 2520, "hc_fused": 5103, "gated_outproj": 0}
+    assert not verify_policy_dispatch_counters(child, counters, label="early")[0]
+    counters["gated_outproj"] = 2520
+    assert verify_policy_dispatch_counters(child, counters, label="early")[0]
+
+
+def test_shared_mix_composes_with_packed_routing_on_gen2() -> None:
+    parent = Qwen4MegakernelPolicy(
+        moe_backend="sm120_megamoe_asymmetric",
+        hc_backend="sm120_hc_2bar_persistent",
+        gated_outproj_backend="sm120_gated_outproj_v2",
+    )
+    hc = parent.model_copy(update={"hc_backend": "sm120_hc_2bar_shared_mix"})
+    moe = parent.model_copy(update={"moe_backend": "sm120_megamoe_packed"})
+    assert qwen4_family_candidates(parent, "hyperconnection").count(hc) == 1
+    assert hc not in qwen4_family_candidates(hc, "hyperconnection")
+    assert parent in qwen4_family_candidates(hc, "hyperconnection")
+    combined = hc.model_copy(update={"moe_backend": moe.moe_backend})
+    proposals = compose_qwen4_proposals(
+        parent,
+        [
+            {"family": "hyperconnection", "policy": hc.model_dump(), "predicted_saving_us": 1},
+            {"family": "moe_sublayer", "policy": moe.model_dump(), "predicted_saving_us": 2},
+        ],
+    )
+    assert proposals == [combined, moe, hc]
+    reports = verify_policy_megakernels(combined)
+    assert "sm120_hc_2bar_kernel" in reports
+    assert "sm120_qwen4_megamoe_asymmetric_kernel" in reports
+    assert all(report.verified for report in reports.values())
+
+
+def test_packed_component_win_does_not_replace_gen2_on_small_model_gain(tmp_path: Path) -> None:
+    parent = Qwen4MegakernelPolicy(
+        moe_backend="sm120_megamoe_asymmetric",
+        hc_backend="sm120_hc_2bar_persistent",
+        gated_outproj_backend="sm120_gated_outproj_v2",
+    )
+    path = tmp_path / "parent.json"
+    path.write_text(parent.model_dump_json())
+    evo = FakeQwen4Evolution(
+        make_qwen4_cfg(tmp_path, cycles=1, initial_policy_path=path, parent_run="gen2")
+    )
+    report = evo.run()
+    child = parent.model_copy(update={"moe_backend": "sm120_megamoe_packed"})
+    assert [seed for _, _, key, seed in evo.micro_calls if key == child.key] == [31, 73]
+    assert evo.model_calls == [(parent.key, child.key)]
+    assert report["deployment_approved"] is False
+    assert report["approved_incumbent"] == parent.model_dump()
 
 
 def test_ordered_qwen4_targets_uses_measured_cost_and_excludes_unsupported() -> None:
@@ -779,7 +938,7 @@ def test_p1_container_and_shm_ipc_isolation(tmp_path: Path) -> None:
 def test_sm120_grid_barrier_epoch_enforces_gpu_scope_producer_and_consumer_fences() -> None:
     from evolith.lab.qwen4_megakernel_worker import CUDA_EXTENSION_NAME, CUDA_SOURCE
 
-    assert CUDA_EXTENSION_NAME == "evolith_sm120_qwen4_ext_v10"
+    assert CUDA_EXTENSION_NAME == "evolith_sm120_qwen4_ext_v18"
     start = CUDA_SOURCE.index("void grid_barrier_epoch(")
     end = CUDA_SOURCE.index("\n}", start) + 2
     body = CUDA_SOURCE[start:end]
@@ -787,3 +946,17 @@ def test_sm120_grid_barrier_epoch_enforces_gpu_scope_producer_and_consumer_fence
     second_sync = body.rindex("__syncthreads();")
     assert 'fence.acq_rel.gpu' in body[:first_sync]
     assert 'fence.acq_rel.gpu' in body[second_sync:]
+
+
+def test_gen3_published_pair_evidence_replays_against_gen2() -> None:
+    root = Path(__file__).resolve().parents[1] / "docs/benchmarks/qwen4-sm120-megakernel-gen3"
+    parent = Qwen4MegakernelPolicy.model_validate_json((root / "gen2-policy.json").read_text())
+    child = Qwen4MegakernelPolicy.model_validate_json((root / "gen3-policy.json").read_text())
+    pairs = json.loads((root / "abba.json").read_text())
+    assert pairs["incumbent_policy"] == parent.model_dump()
+    assert pairs["candidate_policy"] == child.model_dump()
+    assert [p["order"] for p in pairs["pairs"]] == ["AB", "BA", "AB", "BA", "AB"]
+    result = evaluate_full_model_abba(pairs, parent, child, model_pairs=5, decode_tokens=64)
+    assert result["approved"] and result["tokens_identical"] and result["dispatched"]
+    assert result["timing"] == pairs["timing"]
+    assert result["timing"]["lower_bound"] == pytest.approx(1.03952, abs=1e-5)

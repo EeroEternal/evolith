@@ -238,3 +238,369 @@ across `2.74 GB` of weights so routed expert sets do not repeat inside L2.)*
 | 2 | AB | 0.365057 | 172.58 | 0.354230 | 177.85 | yes (`64/64`) |
 | 3 | BA | 0.364853 | 172.67 | 0.354044 | 177.94 | yes (`64/64`) |
 | 4 | AB | 0.365192 | 172.51 | 0.354311 | 177.81 | yes (`64/64`) |
+
+## Generation 3 experiments (December 20)
+
+Parent policy `20261218T003711Z-7fb1be400f43` ran on one RTX 6000D in the
+offline SGLang v0.5.23 container. The 25-token minus 1-token trace
+`20261220T084338Z-7fd409370753` recorded 960 MegaMoE, 1,944 fused HC and
+960 gated projection dispatches with zero graph recaptures. Wide input
+projection accounted for 27.37% of kernel time, HC for 17.94% and MoE for
+17.30%. All three previous wide GEMV variants lost to cuBLAS, so the next
+experiments targeted HC. The LM head (12.71%) remains outside this search.
+
+The Gen2 profile log includes TileLang warnings about concurrent writes to
+`Logits`. Their effect is unresolved. The isolated HC tests use generated
+inputs and do not exercise that logits path. Profiling throughput is excluded
+from promotion evidence.
+
+Each focused trial used the two-barrier permission model and the controller's
+paired cold-weight CUDA Graph measurement on 64 layers, 19 rounds of 30
+replays. The table gives median microseconds per call and the paired 99%
+bootstrap lower bound. Each run directory retains its worker source,
+candidate policy, permission reports and measurements.
+
+| Run | Weight schedule | Seed | Gen2 µs | Trial µs | Lower bound | Decision |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `20261220T084723Z-df423e05f1e1` | L2 hints for down weights | 31 | 12.9043 | 13.0355 | 0.9889 | Reject |
+| `20261220T084857Z-2bbd109947e4` | Load half the down weights before barrier 1 | 31 | 12.9054 | 13.0441 | 0.9891 | Reject |
+| `20261220T085031Z-663951c1341b` | Load all up weights alongside down projection | 31 | 12.9128 | 12.6099 | 1.0236 | Reject |
+| `20261220T085150Z-a3c5458dd816` | Load half the up weights alongside down projection | 31 | 12.9053 | 12.8244 | 1.0061 | Reject |
+
+All four trials passed component correctness on seed 31 with zero maximum
+absolute difference from Gen2 and 0.006022 against FP64. The strongest
+schedule gained 2.40% on HC. Its lower bound of 1.0236 fell short of the
+required 1.0300, so no trial proceeded to seed 73 or model AB/BA. Gen2
+remains the incumbent. Local `results/<run>/experiment.patch` files preserve
+each schedule separately against the original Gen2 workspace. No rejected
+schedule was added to the default search.
+
+### MegaMoE routing and down projection
+
+The same Gen2 trace attributed 17.30% of kernel time to MoE. In SGLang's
+Qwen4 decode path, the attention result passes through HC combine,
+normalization and mixing before it reaches MoE. These experiments keep
+that dependency and optimize the existing asymmetric MoE kernel.
+
+Run `20261220T091215Z-5fd004dd23ce` used a packed integer key for each
+BF16-rounded router logit and its expert ID. Warp-wide maximum reduction
+selects the winner, with signed zeros treated equally and smaller expert IDs
+winning ties. The original softmax and selected-weight normalization remain
+in place. A separate ordering check covered 65,280 finite BF16 encodings.
+A GPU harness extracted the two routing branches and compared 4,096
+synthetic input vectors against a stable CPU sort and the Gen2 GPU branch.
+All IDs agreed and the normalized weights were bitwise equal.
+
+The cold-weight MoE component took 25.8893 → 24.3021 µs (seed 31) and
+25.8765 → 24.2947 µs (seed 73). Both trials had zero maximum absolute
+difference from Gen2. Five alternating model pairs gave median throughput
+175.50 → 177.47 tok/s. The paired speedup was 1.0104× with a 99% lower
+bound of 1.0099. All five 64-token sequences and dispatch checks passed.
+The throughput gate rejected this candidate. Medians are local to this
+pairing and should not be compared directly to the December 18 run.
+
+Run `20261220T091542Z-c449ba0a2e18` paired the packed router with four
+warp-private NVFP4 tiles, issuing both expert down-projection reads before
+the first matrix multiply. Against Gen2, the component took 25.8935 →
+24.4087 µs (seed 31) and 25.8946 → 24.4107 µs (seed 73), again with zero
+maximum absolute difference. The five model pairs passed token and dispatch
+checks at 175.43 → 177.21 median tok/s. The paired speedup was 1.0112×
+with a 99% lower bound of 1.0087. This also failed the 1.0300 gate.
+
+Only the packed router remains available for search from the asymmetric
+backend. It had the stronger component result on both seeds and used two
+shared-memory tiles per warp. The paired model results do not establish a
+winner between the two schedules. Neither supersedes Gen2. The controller
+must measure the packed router again before composing it with other changes.
+
+### Gen3 combined search on December 20
+
+Run `20261220T092219Z-7d6e16b3dbba` started from approved Gen2
+`20261218T003711Z-7fb1be400f43`. The controller profiled a fresh
+25-token minus 1-token trace and selected GDN wide projection (27.28%),
+HC (17.85%) and MoE (17.24%). It spent 12 of 14 component evaluations
+and one model evaluation. Four GDN candidates failed the first timing gate.
+The four-warp experiment had a 1.0237 lower bound and remains in the
+archived patch only.
+
+The HC candidate loads up weights during the down projection and stores
+the 256 BF16 activations separately so the final mix can reuse normalized
+residuals in shared memory. It retains the two original barriers. The two
+confirmed changes each matched Gen2 exactly on their component samples.
+
+| Component | Seed | Gen2 µs | Candidate µs | Paired speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HC shared mix | 31 | 12.9107 | 12.5139 | 1.0317 | 1.0314 |
+| HC shared mix | 73 | 12.8960 | 12.5065 | 1.0312 | 1.0310 |
+| Packed MoE | 31 | 25.8935 | 24.2978 | 1.0655 | 1.0646 |
+| Packed MoE | 73 | 25.8807 | 24.2957 | 1.0651 | 1.0648 |
+
+| Pair | Order | Gen2 tok/s | Combined tok/s | Matching tokens |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | AB | 175.44 | 178.88 | 64/64 |
+| 1 | BA | 175.68 | 178.62 | 64/64 |
+| 2 | AB | 175.31 | 179.01 | 64/64 |
+| 3 | BA | 175.53 | 178.65 | 64/64 |
+| 4 | AB | 175.34 | 179.05 | 64/64 |
+
+Each combined arm recorded 2,520 MegaMoE, 5,103 HC and 2,520 gated
+projection dispatches. Median throughput rose from 175.44 to 178.88 tok/s.
+The paired speedup was 1.0196× and its 99% bootstrap lower bound was
+1.0167, below the required 1.0300. Gen2 remains approved. The controller
+and worker snapshots in the run directory include the rejected GDN branch
+for reproducibility. The combined policy used stock cuBLAS for that operation.
+
+### GDN weight streaming and three-family search
+
+The preceding profile put wide input projection first at 27.28% of decode
+kernel time. The best previous 8-warp, one-row-per-warp implementation
+read 50,593,792 weight bytes in 39.3826 µs on the component input, about
+1.28 TB/s of effective weight bandwidth. Its 99% lower bound was 1.0292.
+Run `20261220T105241Z-6629b9c4f731` screened three schedules against Gen2.
+
+| Schedule | Seed | Gen2 µs | Candidate µs | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: |
+| 256-bit weight loads | 31 | 40.6159 | 39.4380 | 1.0297 |
+| L2-only weight loads | 31 | 40.6263 | 39.3246 | 1.0330 |
+| L2-only weight loads | 73 | 40.6278 | 39.3185 | 1.0330 |
+| 16 warps per block | 31 | 40.6285 | 39.4167 | 1.0281 |
+
+Only `sm120_gemv_cg` passed both stages. It uses `ld.global.cg.v4.u32`
+for streaming weights and keeps the activation staging and FP32 dot order
+of the one-row kernel. The worker shares its mode mapping across the
+component benchmark and both model projection hooks. The other variants
+remain in the screen archive.
+
+Run `20261220T105520Z-e0afabec2f72` restarted the full controller from
+Gen2 `20261218T003711Z-7fb1be400f43` with the documented offline container.
+Its measured targets were wide projection (27.28%), HC (17.84%) and MoE
+(17.25%). The following confirmed candidates were eligible for composition.
+
+| Component | Seed 31 speedup | Seed 73 speedup | Seed 73 lower bound | Seed 73 max absolute difference vs Gen2 |
+| --- | ---: | ---: | ---: | ---: |
+| Wide GEMV, L2-only | 1.0330 | 1.0334 | 1.0332 | 0.007812 |
+| HC shared mix | 1.0314 | 1.0312 | 1.0310 | 0 |
+| Packed MoE | 1.0653 | 1.0655 | 1.0650 | 0 |
+
+| Pair | Order | Gen2 tok/s | Three-family tok/s | Matching tokens |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | AB | 175.33 | 178.54 | 64/64 |
+| 1 | BA | 175.60 | 178.44 | 64/64 |
+| 2 | AB | 175.26 | 178.39 | 64/64 |
+| 3 | BA | 175.52 | 178.02 | 64/64 |
+| 4 | AB | 175.17 | 178.28 | 64/64 |
+
+Median throughput rose from 175.33 to 178.39 tok/s. Paired speedup was
+1.0178× with a 99% lower bound of 1.0142. Each candidate arm recorded
+2,520 wide GEMV dispatches and each incumbent arm recorded zero.
+All ten arms passed dispatch checks and all five output sequences matched.
+The throughput gate rejected the combination. Gen2 remains approved.
+
+The synthetic wide component covers one 12,352 × 2,048 matrix per layer.
+In the model the policy also applies to eligible QSA QKV projections.
+The aggregate wide GEMV counter cannot separate those paths. The two-
+and three-family runs used separate pairings against Gen2 and cannot
+establish the marginal effect of adding this backend.
+
+Diagnostic run `20261220T110418Z-6058f792c3d9` profiled the rejected
+candidate followed by Gen2 using the same worker. The 25-token minus
+1-token traces gave these aggregate CUDA kernel durations per decode step.
+
+| Family | Gen2 µs | Candidate µs |
+| --- | ---: | ---: |
+| Wide projection | 1662.89 | 1597.71 |
+| HC | 1088.08 | 1047.91 |
+| MoE | 1050.96 | 986.05 |
+
+These separate profiler captures cannot replace paired wall-clock timing.
+The unmodified sparse attention/indexer family also varied by 116 µs per
+step, more than any one targeted family. No causal attribution or promotion
+is justified by those traces alone. A separate GDN-only policy would let a
+future experiment isolate the shared projection hook's contribution.
+
+### Isolating the two wide projection hooks
+
+Two diagnostic policies change only the wide projection mode relative to
+Gen2 `20261218T003711Z-7fb1be400f43`. The other projection remains on
+its stock path. The isolated QSA mode is diagnostic only. The GDN-only CG mode is now
+the search candidate for the GDN component, with joint CG retained for replay.
+
+The checkpoint tensor headers gave these BF16 widths at input size 2,048.
+The component harness uses the corresponding 16-layer cold weight set.
+
+| Policy | Layers | Output width | Hook |
+| --- | ---: | --- | --- |
+| `sm120_gemv_cg_gdn` | 30 | 8,192 + 4,096 + 32 + 32 = 12,352 | GDN QKV, Z, B and A |
+| `sm120_gemv_cg_qsa` | 10 | 8,192 + 512 + 512 = 9,216 | QSA QKV |
+
+The worker records separate hardware counts for `gdn_inproj` and `qsa_qkv`.
+Their sum remains available as `wide_gemv`. A scoped policy requires its
+selected hook to run, the other count to be zero, and the aggregate to agree.
+
+Run `20261220T111301Z-a4e4df834b7c` screened both scopes and completed
+the GDN model trial. The launcher stopped before a second model trial
+because the run allowed one. The `model-qsa` file in that directory
+records the stop. Run `20261220T111612Z-f1b287d85b50` independently
+repeated QSA screening for the QSA model trial.
+
+| Scope | Seed | Gen2 µs | Candidate µs | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GDN only | 31 | 40.6369 | 39.3228 | 1.0332 | 1.0330 |
+| GDN only | 73 | 40.6349 | 39.3229 | 1.0333 | 1.0329 |
+| QSA only | 31 | 31.1877 | 29.8556 | 1.0446 | 1.0444 |
+| QSA only | 73 | 31.1949 | 29.8445 | 1.0455 | 1.0450 |
+
+| Scope | Pair | Order | Gen2 tok/s | Candidate tok/s |
+| --- | ---: | --- | ---: | ---: |
+| GDN | 0 | AB | 175.88 | 177.05 |
+| GDN | 1 | BA | 175.49 | 176.76 |
+| GDN | 2 | AB | 175.40 | 177.12 |
+| GDN | 3 | BA | 175.38 | 176.77 |
+| GDN | 4 | AB | 175.27 | 176.89 |
+| QSA | 0 | AB | 175.45 | 173.50 |
+| QSA | 1 | BA | 175.52 | 173.51 |
+| QSA | 2 | AB | 175.38 | 173.67 |
+| QSA | 3 | BA | 175.68 | 173.23 |
+| QSA | 4 | AB | 175.23 | 173.69 |
+
+All ten pairs matched on every greedy token. Each GDN-only candidate arm
+recorded 1,890 GDN and zero QSA dispatches. Each QSA-only candidate arm
+recorded zero GDN and 630 QSA dispatches. Stock arms recorded zero for both.
+
+- GDN alone increased median throughput from 175.40 to 176.89 tok/s.
+  The paired speedup was 1.0080× with a 1.0066 lower bound.
+- QSA alone reduced median throughput from 175.45 to 173.51 tok/s.
+  The paired speedup was 0.9889× with a 0.9861 lower bound.
+
+Both failed the 1.0300 promotion gate. The QSA-only regression occurred
+in every pair despite the positive component result. These comparisons
+isolate the two changes on Gen2. They do not measure their interaction
+with HC shared mix or packed routing.
+
+### GDN-only CG combined with HC and MoE
+
+Focused follow-up `20261220T111936Z-3086faac6dc5` used the three targets
+from `20261220T105520Z-e0afabec2f72` and the isolated model results above.
+All three components passed new seed 31 and 73 trials against Gen2. Seed 73
+speedups were 1.0332× for GDN, 1.0316× for HC and 1.0657× for MoE.
+The controller composed the confirmed policies while leaving QSA QKV stock.
+
+| Pair | Order | Gen2 tok/s | Combined tok/s |
+| ---: | --- | ---: | ---: |
+| 0 | AB | 175.45 | 180.60 |
+| 1 | BA | 175.54 | 180.20 |
+| 2 | AB | 175.20 | 180.51 |
+| 3 | BA | 175.58 | 180.32 |
+| 4 | AB | 175.30 | 180.34 |
+
+Median throughput rose from 175.45 to 180.34 tok/s. The paired speedup
+was 1.0287× with a 99% bootstrap lower bound of 1.0266. All five 64-token
+sequences matched. Each candidate arm recorded 1,890 GDN, zero QSA QKV,
+2,520 MegaMoE, 5,103 HC and 2,520 gated projection dispatches.
+The timing gate rejected the candidate. The approved policy remains Gen2.
+The per-run worker snapshot matches the tested code. The subsequent
+controller change selects GDN-only CG for future wide projection searches.
+
+### Overlapping output projection reads with gating
+
+The Gen2 observation in `20261220T105520Z-e0afabec2f72` attributed
+13.66% of decode kernel time to the gated output projection family.
+The fused V2 kernel waited for the CTA barrier before starting its
+projection weight loads. The candidates move only immutable weight
+reads ahead of the independent gate computation. All shared activation
+reads still follow the original barrier. The FP32 dot-product order and
+the GDN normalization and QSA sigmoid contracts are unchanged.
+
+Two setup failures remain in the archive. Run
+`20261220T115618Z-5dddc201883e` failed CUDA compilation due to a missing
+closing brace. Run `20261220T115659Z-38be18a706c4` stopped when PyTorch
+refused to convert a gradient-tracked FP64 reference to NumPy. The
+component harness now freezes the synthetic RMSNormGated parameters
+before initialization. Both arms still use identical weights and the
+same input immutability and FP64 gates.
+
+Screen `20261220T115828Z-832a7e73227d` used the 30 GDN / 10 QSA cold
+component mix. All six comparisons had zero maximum absolute difference
+against V2 for both paths. Each early vector is a 16-byte load per lane.
+
+| Schedule | Seed | V2 µs | Trial µs | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Four early vectors | 31 | 15.6743 | 13.9790 | 1.1213 | 1.1210 |
+| Four early vectors | 73 | 15.6738 | 13.9790 | 1.1214 | 1.1208 |
+| Eight early vectors | 31 | 15.6737 | 14.0455 | 1.1159 | 1.1154 |
+| Eight early vectors | 73 | 15.6737 | 14.0472 | 1.1157 | 1.1154 |
+| Eight early vectors, L2-only | 31 | 15.6387 | 14.3348 | 1.0916 | 1.0902 |
+| Eight early vectors, L2-only | 73 | 15.6404 | 14.3416 | 1.0909 | 1.0901 |
+
+The four-vector schedule had the strongest lower bound on both seeds.
+The search can propose it from V2 when the observed cost selects this
+family. The two eight-vector schedules remain in the screen archive.
+
+### Generation 3 promotion
+
+The [five raw timing pairs, token IDs and dispatch counts](benchmarks/qwen4-sm120-megakernel-gen3/abba.json)
+are replayed by the CPU test suite. The [Gen2](benchmarks/qwen4-sm120-megakernel-gen3/gen2-policy.json)
+and [Gen3](benchmarks/qwen4-sm120-megakernel-gen3/gen3-policy.json) policy files
+can also be used without a local results archive.
+
+Run `20261220T120134Z-3648377a867b` promoted the following policy from
+Gen2 `20261218T003711Z-7fb1be400f43` on one RTX 6000D. The checkpoint
+remained read-only. No running service was changed.
+
+```json
+{
+  "version": 1,
+  "moe_backend": "sm120_megamoe_packed",
+  "hc_backend": "sm120_hc_2bar_shared_mix",
+  "wide_gemv_backend": "sm120_gemv_cg_gdn",
+  "gated_outproj_backend": "sm120_gated_outproj_early4",
+  "qsa_index_backend": "stock_cublas"
+}
+```
+
+The full controller took a new differential profile, ran 16 component
+evaluations out of 18 allowed, then evaluated one combined policy.
+All four components passed the seed 31 and seed 73 gates. The QSA QKV
+projection stayed on its stock path. The early output projection ran on
+both GDN and QSA layers.
+
+| Family | Profile share | Seed 73 speedup | Seed 73 lower bound |
+| --- | ---: | ---: | ---: |
+| GDN wide input projection | 27.28% | 1.0331 | 1.0329 |
+| HyperConnection | 17.85% | 1.0315 | 1.0313 |
+| MoE | 17.24% | 1.0655 | 1.0652 |
+| Gated output projection | 13.65% | 1.1208 | 1.1205 |
+
+| Pair | Order | Gen2 tok/s | Gen3 tok/s | Greedy match |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | AB | 175.60 | 182.74 | 64/64 |
+| 1 | BA | 175.56 | 182.57 | 64/64 |
+| 2 | AB | 175.51 | 183.02 | 64/64 |
+| 3 | BA | 175.53 | 182.47 | 64/64 |
+| 4 | AB | 175.41 | 182.94 | 64/64 |
+
+The paired speedup was **1.0407×** with a **1.0395** one-sided 99%
+bootstrap lower bound, above 1.0300. Decode time CV was 0.040% for Gen2
+and 0.128% for Gen3. Each Gen3 arm recorded 1,890 GDN inputs, zero custom
+QSA QKV projections, 2,520 MoE, 5,103 HC and 2,520 gated output dispatches.
+Re-evaluating the raw worker payload yielded the same verdict as the
+archived report. This result covers the fixed binary-search prompt, batch
+size one and 64-token greedy generation in offline SGLang v0.5.23.
+
+To repeat the search against the archived Gen2 policy on an idle device,
+set `SM120_HOST` to the SSH host with the documented container and checkpoint.
+
+```bash
+parent=20261218T003711Z-7fb1be400f43
+uv run evolith qwen4-megakernel-evolve \
+  --remote "$SM120_HOST" --gpu 0 --output results \
+  --parent-run "$parent" \
+  --initial-policy-path docs/benchmarks/qwen4-sm120-megakernel-gen3/gen2-policy.json \
+  --cycles 1 --families-per-cycle 4 --observe-tokens 25 \
+  --evaluations 18 --model-evaluations 1 --rounds 19 --iterations 30 \
+  --model-pairs 5 --time-budget 1800
+```
+
+For successor experiments use `20261220T120134Z-3648377a867b` as the
+parent and its archived policy as the initial incumbent. The new profile
+determines the next targets.
