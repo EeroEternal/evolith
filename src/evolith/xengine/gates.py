@@ -2434,6 +2434,7 @@ def evaluate_candidate(
     changed_lines: int = 0,
     source_hash: str = "",
     fa4_probe: Probe | None = None,
+    stock_noise_floor: StockNoiseFloorReport | None = None,
 ) -> VerificationDecision:
     reasons: list[str] = []
     if not baseline:
@@ -2632,6 +2633,17 @@ def evaluate_candidate(
                     f"paired round mean gain {mean_g:+.2%} <= {task.min_paired_se_z:.1f}*SE ({threshold:.2%})"
                 )
 
+    if stock_noise_floor is not None:
+        if not stock_noise_floor.passed:
+            reasons.extend(stock_noise_floor.reasons)
+        elif geomean_gain <= stock_noise_floor.max_abs_drift_ratio:
+            reasons.append(
+                f"[Evolith-Noise-03] candidate geomean gain {geomean_gain:+.2%} <= "
+                f"stock-vs-stock noise floor {stock_noise_floor.max_abs_drift_ratio:+.2%} | "
+                "measured improvement is indistinguishable from baseline host noise | "
+                "Fix: achieve gain exceeding the calibrated A/A noise floor or stabilize the host."
+            )
+
     if not reasons and task.fa4_execution is not None:
         reasons.extend(check_fa4_execution(task, source_hash, fa4_probe, parity_path.parent))
 
@@ -2670,10 +2682,37 @@ def evaluate_stock_noise_floor(
     *,
     max_abs_drift_ratio: float = 0.015,
     max_tier_cv: float = 0.05,
+    min_repeats: int = 2,
 ) -> StockNoiseFloorReport:
-    """Measure host/harness noise floor from an identical-source `stock vs stock` A/A run."""
-    shared = tuple(sorted(set(arm_a) & set(arm_b)))
+    """Measure host/harness noise floor from an identical-source `stock vs stock` A/A run.
+
+    Fails closed on unmatched tiers, non-positive/non-finite throughput samples,
+    unequal arm sample counts, or fewer than `min_repeats` valid samples per arm.
+    """
+    keys_a = set(arm_a)
+    keys_b = set(arm_b)
+    shared = tuple(sorted(keys_a & keys_b))
+    missing_in_b = sorted(keys_a - keys_b)
+    missing_in_a = sorted(keys_b - keys_a)
+    reasons: list[str] = []
+    if missing_in_b:
+        reasons.append(
+            f"[Evolith-Noise-01] stock-vs-stock tier mismatch: missing in arm_b={missing_in_b} | "
+            "unmatched tiers cannot be silently discarded during noise calibration | "
+            "Fix: run identical tier suites on both arms."
+        )
+    if missing_in_a:
+        reasons.append(
+            f"[Evolith-Noise-01] stock-vs-stock tier mismatch: missing in arm_a={missing_in_a} | "
+            "unmatched tiers cannot be silently discarded during noise calibration | "
+            "Fix: run identical tier suites on both arms."
+        )
     if not shared:
+        reasons.append(
+            "[Evolith-Noise-01] stock-vs-stock calibration has 0 shared tiers | "
+            "cannot bound measurement noise floor without paired tiers | "
+            "Fix: run identical tier labels on both arms."
+        )
         return StockNoiseFloorReport(
             passed=False,
             shared_tiers=(),
@@ -2681,41 +2720,52 @@ def evaluate_stock_noise_floor(
             geomean_drift_ratio=1.0,
             max_observed_cv=1.0,
             per_tier_drift={},
-            reasons=(
-                "[Evolith-Noise-01] stock-vs-stock calibration has 0 shared tiers | "
-                "cannot bound measurement noise floor without paired tiers | "
-                "Fix: run identical tier labels on both arms.",
-            ),
+            reasons=tuple(reasons),
         )
 
+    req_repeats = max(2, int(min_repeats))
     per_tier: dict[str, float] = {}
     ratios: list[float] = []
     max_cv = 0.0
-    reasons: list[str] = []
 
     for label in shared:
-        a_vals = [m.output_throughput_tok_s for m in arm_a[label] if m.output_throughput_tok_s > 0.0]
-        b_vals = [m.output_throughput_tok_s for m in arm_b[label] if m.output_throughput_tok_s > 0.0]
-        if not a_vals or not b_vals:
-            reasons.append(f"[Evolith-Noise-01] tier `{label}` missing positive throughput samples")
+        raw_a = [m.output_throughput_tok_s for m in arm_a[label]]
+        raw_b = [m.output_throughput_tok_s for m in arm_b[label]]
+        invalid_a = [v for v in raw_a if not math.isfinite(v) or v <= 0.0]
+        invalid_b = [v for v in raw_b if not math.isfinite(v) or v <= 0.0]
+        if invalid_a or invalid_b:
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` contains non-positive or non-finite "
+                f"throughput samples (arm_a_invalid={len(invalid_a)}, arm_b_invalid={len(invalid_b)}) | "
+                "invalid samples cannot be silently dropped | "
+                "Fix: investigate failed benchmark repeats before calibration."
+            )
             continue
-        med_a = statistics.median(a_vals)
-        med_b = statistics.median(b_vals)
+        if len(raw_a) < req_repeats or len(raw_b) < req_repeats or len(raw_a) != len(raw_b):
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` has insufficient or unbalanced "
+                f"repeats (arm_a={len(raw_a)}, arm_b={len(raw_b)}, required>={req_repeats}) | "
+                "cannot estimate CV or paired drift reliably | "
+                f"Fix: collect at least {req_repeats} equal repeats per arm."
+            )
+            continue
+
+        med_a = statistics.median(raw_a)
+        med_b = statistics.median(raw_b)
         drift = (med_b - med_a) / med_a
         per_tier[label] = round(drift, 6)
         ratios.append(med_b / med_a)
 
-        for tag, vals in (("arm_a", a_vals), ("arm_b", b_vals)):
-            if len(vals) >= 2:
-                mean_v = statistics.mean(vals)
-                cv = statistics.pstdev(vals) / mean_v if mean_v > 0.0 else 0.0
-                max_cv = max(max_cv, cv)
-                if cv > max_tier_cv:
-                    reasons.append(
-                        f"[Evolith-Noise-02] stock-vs-stock tier `{label}` {tag} CV={cv:.2%} > {max_tier_cv:.2%} | "
-                        "host jitter exceeds calibration budget | "
-                        "Fix: check thermal throttling, background jobs, or clock locks."
-                    )
+        for tag, vals in (("arm_a", raw_a), ("arm_b", raw_b)):
+            mean_v = statistics.mean(vals)
+            cv = statistics.pstdev(vals) / mean_v if mean_v > 0.0 else 0.0
+            max_cv = max(max_cv, cv)
+            if cv > max_tier_cv:
+                reasons.append(
+                    f"[Evolith-Noise-02] stock-vs-stock tier `{label}` {tag} CV={cv:.2%} > {max_tier_cv:.2%} | "
+                    "host jitter exceeds calibration budget | "
+                    "Fix: check thermal throttling, background jobs, or clock locks."
+                )
         if abs(drift) > max_abs_drift_ratio:
             reasons.append(
                 f"[Evolith-Noise-01] stock-vs-stock tier `{label}` drift={drift:+.2%} exceeds "

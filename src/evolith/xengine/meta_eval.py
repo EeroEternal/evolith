@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
+from pathlib import Path
 import statistics
 from typing import Literal
 
@@ -92,11 +93,29 @@ class MetaEvalComparisonReport(BaseModel):
     summary: str = ""
 
 
-def build_ablation_task_variant(base_task: XEngineRSITask, arm: HarnessArm) -> XEngineRSITask:
-    """Map an A/B/C/D ablation arm onto a frozen `XEngineRSITask` configuration."""
+def build_ablation_task_variant(
+    base_task: XEngineRSITask,
+    arm: HarnessArm,
+    *,
+    run_root: Path | None = None,
+    task_id: str = "default",
+    seed: int = 0,
+) -> XEngineRSITask:
+    """Map an A/B/C/D ablation arm onto a physically isolated `XEngineRSITask` configuration.
+
+    Each `(arm, task_id, seed)` receives its own `state_dir_override` so arms never share
+    `archive.sqlite3`, distilled `knowledge/`, or evidence directories.
+    """
+    root = run_root if run_root is not None else (base_task.state_dir / "ablation")
+    safe_task = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in task_id.strip()) or "default"
+    isolated_state_dir = root / arm / f"{safe_task}_s{int(seed)}"
+
     if arm == "A_bare":
         return base_task.model_copy(
             update={
+                "state_dir_override": isolated_state_dir,
+                "enable_lineage_memory": False,
+                "enable_knowledge_packs": False,
                 "enable_second_order_distillation": False,
                 "enable_tree_search": False,
                 "enable_scout_probe": False,
@@ -108,6 +127,9 @@ def build_ablation_task_variant(base_task: XEngineRSITask, arm: HarnessArm) -> X
     if arm == "B_failure_memory":
         return base_task.model_copy(
             update={
+                "state_dir_override": isolated_state_dir,
+                "enable_lineage_memory": True,
+                "enable_knowledge_packs": False,
                 "enable_second_order_distillation": False,
                 "enable_tree_search": False,
                 "enable_scout_probe": False,
@@ -118,6 +140,9 @@ def build_ablation_task_variant(base_task: XEngineRSITask, arm: HarnessArm) -> X
     if arm == "C_knowledge_packs":
         return base_task.model_copy(
             update={
+                "state_dir_override": isolated_state_dir,
+                "enable_lineage_memory": True,
+                "enable_knowledge_packs": True,
                 "enable_second_order_distillation": True,
                 "enable_tree_search": False,
                 "enable_scout_probe": False,
@@ -127,12 +152,20 @@ def build_ablation_task_variant(base_task: XEngineRSITask, arm: HarnessArm) -> X
         )
     return base_task.model_copy(
         update={
+            "state_dir_override": isolated_state_dir,
+            "enable_lineage_memory": True,
+            "enable_knowledge_packs": True,
             "enable_second_order_distillation": True,
             "enable_tree_search": True,
             "enable_scout_probe": True,
             "campaign": "auto",
         }
     )
+
+
+def _verified_net_gain(trial: MetaEvalTrialReceipt) -> float:
+    """Only independently accepted trials contribute verified net gain; rejected trials yield 0.0."""
+    return trial.net_geomean_gain if trial.accepted else 0.0
 
 
 def _paired_deltas(
@@ -143,7 +176,10 @@ def _paired_deltas(
     left_map = by_arm_key.get(left, {})
     right_map = by_arm_key.get(right, {})
     shared_keys = sorted(set(left_map) & set(right_map))
-    return [left_map[k].net_geomean_gain - right_map[k].net_geomean_gain for k in shared_keys]
+    return [
+        _verified_net_gain(left_map[k]) - _verified_net_gain(right_map[k])
+        for k in shared_keys
+    ]
 
 
 def evaluate_harness_ablation(
@@ -182,10 +218,10 @@ def evaluate_harness_ablation(
                 f"Trial ({t.arm}, {t.task_id}, seed={t.seed}) had {t.manual_interventions} "
                 "manual intervention(s); cannot claim autonomous RSI gain"
             )
-        if t.used_gpu_hours > t.budget_gpu_hours * 1.05:
+        if t.used_gpu_hours > t.budget_gpu_hours + 1e-9:
             errors.append(
-                f"Trial ({t.arm}, {t.task_id}, seed={t.seed}) exceeded budget "
-                f"({t.used_gpu_hours:.2f} > {t.budget_gpu_hours:.2f} GPU-h)"
+                f"Trial ({t.arm}, {t.task_id}, seed={t.seed}) exceeded equal-budget cap "
+                f"({t.used_gpu_hours:.4f} > {t.budget_gpu_hours:.4f} GPU-h)"
             )
 
     for (task_id, seed), group in sorted(by_key.items()):
@@ -201,7 +237,7 @@ def evaluate_harness_ablation(
 
     summaries: dict[str, HarnessArmSummary] = {}
     for arm, items in sorted(by_arm.items()):
-        gains = [i.net_geomean_gain for i in items]
+        gains = [_verified_net_gain(i) for i in items]
         total_gpu_h = sum(i.used_gpu_hours for i in items)
         accepted_cnt = sum(1 for i in items if i.accepted)
         worst_reg = min((i.worst_tier_regression for i in items), default=0.0)

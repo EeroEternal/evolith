@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from evolith.xengine.gates import (
     TierMetric,
     compute_three_factor_ceiling,
+    evaluate_candidate,
     evaluate_stock_noise_floor,
 )
 from evolith.xengine.meta_eval import (
@@ -89,10 +91,10 @@ def test_meta_eval_ablation_task_variants_and_strict_comparability(tmp_path: Pat
     assert arm_d.enable_tree_search is True
     assert arm_d.campaign == "auto"
 
-    # Valid equal-budget paired unseen trials showing monotonic A < B < C < D.
+    # Valid equal-budget paired unseen trials showing monotonic A < B < C < D (only accepted gains count).
     trials = []
     for seed, (ga, gb, gc, gd) in enumerate(
-        [(0.00, 0.015, 0.025, 0.045), (0.005, 0.018, 0.030, 0.052), (0.002, 0.012, 0.028, 0.048)]
+        [(0.00, 0.031, 0.042, 0.058), (0.005, 0.033, 0.045, 0.062), (0.002, 0.030, 0.040, 0.055)]
     ):
         for arm, gain in (
             ("A_bare", ga),
@@ -162,3 +164,133 @@ def test_meta_eval_ablation_task_variants_and_strict_comparability(tmp_path: Pat
     manual_rep = evaluate_harness_ablation(manual_trials, require_zero_manual=True)
     assert manual_rep.verdict == "INVALID_COMPARISON"
     assert any("manual intervention" in err for err in manual_rep.comparability_errors)
+
+
+def test_negative_controls_for_all_5_pr184_findings(tmp_path: Path) -> None:
+    # 1. P1: Rejected trials MUST count as 0.0 verified gain (cannot yield PROVEN_HARNESS_GAIN).
+    rejected_trials = []
+    for seed in (0, 1, 2):
+        rejected_trials.append(
+            MetaEvalTrialReceipt(
+                task_id="unseen-t",
+                arm="A_bare",
+                seed=seed,
+                base_model="m1",
+                source_sha="a829a4e",
+                hardware_profile="sm120",
+                budget_gpu_hours=8.0,
+                used_gpu_hours=8.0,
+                net_geomean_gain=0.0,
+                accepted=False,
+            )
+        )
+        rejected_trials.append(
+            MetaEvalTrialReceipt(
+                task_id="unseen-t",
+                arm="D_full_adaptive",
+                seed=seed,
+                base_model="m1",
+                source_sha="a829a4e",
+                hardware_profile="sm120",
+                budget_gpu_hours=8.0,
+                used_gpu_hours=8.0,
+                net_geomean_gain=0.10,
+                accepted=False,
+            )
+        )
+    rej_rep = evaluate_harness_ablation(rejected_trials)
+    assert rej_rep.verdict == "NO_SIGNIFICANT_GAIN"
+    assert rej_rep.d_minus_a_mean_gain == 0.0
+    assert rej_rep.arm_summaries["D_full_adaptive"].mean_net_gain == 0.0
+
+    # 2. P1: Ablation arms MUST have physically isolated state_dir & distinct memory/pack flags.
+    base = XEngineRSITask(project_root=tmp_path, source_repo=tmp_path / "repo")
+    va = build_ablation_task_variant(base, "A_bare", task_id="t1", seed=0)
+    vb = build_ablation_task_variant(base, "B_failure_memory", task_id="t1", seed=0)
+    vc = build_ablation_task_variant(base, "C_knowledge_packs", task_id="t1", seed=0)
+    vd = build_ablation_task_variant(base, "D_full_adaptive", task_id="t1", seed=0)
+    assert len({va.state_dir, vb.state_dir, vc.state_dir, vd.state_dir}) == 4
+    assert va.enable_lineage_memory is False and va.enable_knowledge_packs is False
+    assert vb.enable_lineage_memory is True and vb.enable_knowledge_packs is False
+    assert vc.enable_lineage_memory is True and vc.enable_knowledge_packs is True
+
+    # 3. P1: Stock noise floor gate fails closed on unmatched tiers, zero throughput, or <2 samples.
+    unmatched_a = {
+        "in512_c16": _tier_rows("in512_c16", [1000.0, 1001.0]),
+        "in512_c128": _tier_rows("in512_c128", [1000.0, 1001.0]),
+    }
+    unmatched_b = {"in512_c16": _tier_rows("in512_c16", [1000.0, 1001.0])}
+    assert evaluate_stock_noise_floor(unmatched_a, unmatched_b).passed is False
+
+    zero_sample_b = {"in512_c16": _tier_rows("in512_c16", [0.0, 1000.0])}
+    assert evaluate_stock_noise_floor(unmatched_b, zero_sample_b).passed is False
+
+    single_a = {"in512_c16": _tier_rows("in512_c16", [1000.0])}
+    single_b = {"in512_c16": _tier_rows("in512_c16", [1000.0])}
+    assert evaluate_stock_noise_floor(single_a, single_b).passed is False
+
+    # 4. P1: evaluate_candidate integrates stock_noise_floor and rejects unstable hosts.
+    parity = tmp_path / "parity.json"
+    parity.write_text(
+        json.dumps(
+            {
+                "triton_recompilations": 0,
+                "cases": [
+                    {
+                        "name": "prime_squares_table",
+                        "single_match": {"exact_token_match_rate": 1.0},
+                        "batched_match": {"exact_token_match_rate": 1.0},
+                        "chunked_match": {"exact_token_match_rate": 1.0},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    eval_task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path / "repo",
+        screen_tiers="in512_c16",
+        verify_tiers="in512_c128",
+    )
+    failed_noise = evaluate_stock_noise_floor(unmatched_a, unmatched_b)
+    dec = evaluate_candidate(
+        {"in512_c128": _tier_rows("in512_c128", [1000.0, 1000.0, 1000.0, 1000.0])},
+        {"in512_c128": _tier_rows("in512_c128", [1100.0, 1100.0, 1100.0, 1100.0])},
+        parity,
+        eval_task,
+        stock_noise_floor=failed_noise,
+    )
+    assert dec.accepted is False
+    assert any("[Evolith-Noise-01]" in r for r in dec.reasons)
+
+    # 5. P2: 4% budget overrun (104% of budget) MUST be rejected as INVALID_COMPARISON.
+    overrun_trials = [
+        MetaEvalTrialReceipt(
+            task_id="unseen-t",
+            arm="A_bare",
+            seed=0,
+            base_model="m1",
+            source_sha="a829a4e",
+            hardware_profile="sm120",
+            budget_gpu_hours=10.0,
+            used_gpu_hours=10.0,
+            net_geomean_gain=0.0,
+            accepted=False,
+        ),
+        MetaEvalTrialReceipt(
+            task_id="unseen-t",
+            arm="D_full_adaptive",
+            seed=0,
+            base_model="m1",
+            source_sha="a829a4e",
+            hardware_profile="sm120",
+            budget_gpu_hours=10.0,
+            used_gpu_hours=10.4,
+            net_geomean_gain=0.08,
+            accepted=True,
+        ),
+    ]
+    overrun_rep = evaluate_harness_ablation(overrun_trials)
+    assert overrun_rep.verdict == "INVALID_COMPARISON"
+    assert any("exceeded equal-budget cap" in e for e in overrun_rep.comparability_errors)

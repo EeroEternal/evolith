@@ -251,6 +251,10 @@ class XEngineRSITask(BaseModel):
     advisor_stall_trigger: int = Field(default=3, ge=1)
     mean_cold_verify_sec_estimate: float = Field(default=2700.0, gt=0.0)
     time_budget_sec: float | None = Field(default=None, gt=0.0)
+    enable_lineage_memory: bool = True
+    enable_knowledge_packs: bool = True
+    state_dir_override: Path | None = None
+    stock_noise_floor_path: Path | None = None
     sandbox_root: Path | None = None
     campaign: str = "none"
     propose_only: bool = False
@@ -306,6 +310,8 @@ class XEngineRSITask(BaseModel):
 
     @property
     def state_dir(self) -> Path:
+        if self.state_dir_override is not None:
+            return self.state_dir_override
         base = self.project_root / ".evolith/xengine-rsi"
         if self.isolate_hw_state and self.hardware_profile.strip().lower() not in ("", "auto"):
             from evolith.xengine.hardware import resolve_hardware_profile
