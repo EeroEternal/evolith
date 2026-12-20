@@ -17,7 +17,7 @@ from evolith.xengine.critical_path import (
 )
 from evolith.xengine.gates import load_benchmark
 from evolith.xengine.research_catalog import CARDS, Card, recommend
-from evolith.xengine.research_diagnostics import Diagnostics
+from evolith.xengine.research_diagnostics import Diagnostics, counter_experiments
 from evolith.xengine.task import CandidateStatus, ProposalMetadata, ScreenDecision, XEngineRSITask
 
 if TYPE_CHECKING:
@@ -154,6 +154,10 @@ def forecast(
         diagnostics=diagnostics,
         critical_path="unmeasured",
     )
+    plan["counter_experiments"] = counter_experiments(
+        diagnostics, task.min_geomean_gain, expected_gain=meta.expected_screen_gain,
+        fixed_work=plan["fixed_work_probe"],
+    )
     if meta.expected_screen_gain is not None and "aa" in diagnostics:
         plan["forecast_inside_aa_range"] = (
             abs(meta.expected_screen_gain) <= diagnostics["aa"]["max_abs_gain"]
@@ -257,9 +261,15 @@ def feedback_card(
         lines.append(
             f"Observed public A/A max absolute variation {observed['aa']['max_abs_gain']:.2%}."
         )
-    for kind in ("collective", "sequential_speculation"):
-        if kind in observed:
-            lines.append(f"Offline diagnostic {kind} suggests {observed[kind]['next_probe']}.")
+    for experiment in counter_experiments(observed, task.min_geomean_gain):
+        rank_hint = ""
+        if experiment["test"] == "advance_last_rank":
+            ranks = experiment["ranks"]
+            rank_hint = f" last arrivals {ranks[:8]} of {len(ranks)}, entry cut {experiment['entry_cut_ns']} ns."
+        lines.append(
+            f"Offline {experiment['test']} {experiment['outcome']}.{rank_hint} "
+            f"Next: {experiment['next_probe']}."
+        )
     for card in phase_cards(task, phases):
         lines.append(f"External hypothesis only [{card.key}] {card.probe} {card.stop}")
     errors = {}

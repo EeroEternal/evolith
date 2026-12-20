@@ -15,6 +15,10 @@ from evolith.xengine.gates import (
     evaluate_stock_noise_floor,
 )
 from evolith.xengine.loop import XEngineRSILoop
+from evolith.xengine.profiling import (
+    attach_step_ceiling_model,
+    build_step_phase_map,
+)
 from evolith.xengine.meta_eval import (
     MetaEvalTrialReceipt,
     build_ablation_task_variant,
@@ -494,3 +498,66 @@ def test_loop_emits_physical_ceiling_from_roofline_workloads_and_collectives(
     )
     assert low_cov.coverage_sufficient is False
     assert low_cov.physical_wall_reached is False
+
+
+def test_dimensionless_multi_regime_profile_does_not_attach_ceiling_model(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True)
+    # Multi-regime profile with dimensionless cost_share only (no measured step wall time).
+    (cache_dir / "multi-regime-profile.json").write_text(
+        json.dumps(
+            {
+                "regimes": [{"regime_id": "short_batch", "weight": 1.0}],
+                "entries": [
+                    {"regime_id": "short_batch", "operator_name": "moe_gemm", "cost_share": 0.65},
+                    {"regime_id": "short_batch", "operator_name": "allreduce", "cost_share": 0.35},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pm = build_step_phase_map(tmp_path, baseline_cache_dir=cache_dir)
+    assert pm is not None
+    assert pm.source == "multi_regime_profile"
+    assert pm.ceiling_model is None
+
+
+def test_attach_step_ceiling_model_recomputes_when_observed_tau_changes(tmp_path: Path) -> None:
+    bench_dir = tmp_path / "docs" / "benchmarks"
+    bench_dir.mkdir(parents=True)
+    (bench_dir / "step_phase_map.json").write_text(
+        json.dumps(
+            {
+                "total_step_ms": 5.0,
+                "phases": [
+                    {"phase_id": "moe_gemm", "duration_ms": 3.0},
+                    {"phase_id": "mla_attention", "duration_ms": 2.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bench_dir / "step_roofline_workloads.json").write_text(
+        json.dumps(
+            {
+                "target_tau": 3.0,
+                "phases": [
+                    {"phase_id": "moe_gemm", "bytes_moved": 4.0e8, "flops": 2.0e11},
+                    {"phase_id": "mla_attention", "bytes_moved": 3.0e8, "flops": 2.0e10},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # First build caches observed_tau=1.0 (algorithm_factor=3.0).
+    pm_initial = build_step_phase_map(tmp_path, hardware_arch="sm120")
+    assert pm_initial is not None and pm_initial.ceiling_model is not None
+    assert pm_initial.ceiling_model.algorithm_factor == pytest.approx(3.0)
+
+    # Updating with measured observed_tau=2.50 MUST recompute algorithm_factor=3.0/2.5=1.20.
+    pm_updated = attach_step_ceiling_model(
+        pm_initial, tmp_path, hardware_arch="sm120", observed_tau=2.50
+    )
+    assert pm_updated.ceiling_model is not None
+    assert pm_updated.ceiling_model.observed_tau == pytest.approx(2.50)
+    assert pm_updated.ceiling_model.algorithm_factor == pytest.approx(1.20)

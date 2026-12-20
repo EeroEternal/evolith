@@ -33,6 +33,20 @@ _FORBIDDEN_ENV_KEYS = frozenset(
 ) | BANNED_SIMULATION_ENV_KEYS
 
 
+def verification_round_order(repeat: int) -> tuple[str, str]:
+    """Alternate candidate and baseline first to balance order bias."""
+    return ("candidate", "baseline") if repeat % 2 == 0 else ("baseline", "candidate")
+
+
+def matches_verification_round(receipt: dict, repeat: int) -> bool:
+    recorded = receipt.get("repeat")
+    return (
+        type(recorded) is int
+        and recorded == repeat
+        and receipt.get("round_order") == list(verification_round_order(repeat))
+    )
+
+
 class CandidateStatus(str, Enum):
     PROPOSED = "proposed"
     LOCAL_REJECTED = "local_rejected"

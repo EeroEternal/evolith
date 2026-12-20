@@ -311,3 +311,66 @@ def test_watch_recovers_after_incomplete_tree(monkeypatch, tmp_path):
     CliRunner().invoke(app, ["research", "sync", "--interval-seconds", "300", "--index", str(db)])
     assert sleeps == [300, 300]
     assert search(db, "warp study", 1)
+
+
+def test_rank_counterfactuals_are_order_invariant_and_account_for_error(tmp_path):
+    from evolith.xengine.research_diagnostics import counter_experiments
+
+    data = observations()
+    collective = data["collective"]
+    result = diagnose(data)
+    assert result["collective"]["attribution"] == "arrival_skew"
+    assert result["collective"]["single_rank_entry_cut_ns"] == [107, 111]
+    assert result["collective"]["last_exit_ranks"] == [0, 1]
+    assert result["collective"]["rank_offsets"][0]["until_last_arrival_ns"] == 109
+    collective["ranks"].reverse()
+    assert diagnose(data) == result
+    experiments = counter_experiments(result, 0.03, expected_gain=0.005)
+    by_test = {e["test"]: e for e in experiments}
+    assert by_test["aa_resolution"]["outcome"] == "unresolved"
+    assert by_test["accept_all_drafts"]["outcome"] == "below_target"
+    assert by_test["advance_last_rank"]["ranks"] == [1]
+    assert by_test["replace_collective_tail"]["excess_ns"] == [0, 2]
+    collective["world_size"] = 3
+    collective["ranks"].append(dict(rank=2, aligned_enter_ns=109, aligned_exit_ns=127))
+    tied = diagnose(data)["collective"]
+    assert tied["last_ranks"] == [1, 2]
+    assert tied["single_rank_entry_cut_ns"] == [0, 3]
+    assert tied["last_exit_ranks"] == [0, 1]
+    obs = tmp_path / "obs.json"
+    obs.write_text(json.dumps(data))
+    out = CliRunner().invoke(app, ["research", "diagnose", str(obs), "--target-gain", "0.03"])
+    assert json.loads(out.stdout)["counter_experiments"] == counter_experiments(diagnose(data), 0.03)
+
+
+def test_automatic_counter_experiments_follow_public_scope(tmp_path):
+    from evolith.xengine.research import feedback_card
+    from evolith.xengine.profiling import PhaseSlice, StepPhaseMap
+
+    task = XEngineRSITask(
+        project_root=tmp_path, source_repo=tmp_path, hardware_profile="sm120-8x6000d-tp8",
+        model_id="DeepSeek-V4.1-Flash", image="vllm/vllm-openai:v0.35.0",
+    )
+    scope = scope_key(task, "b" * 64)
+    task.baseline_cache_dir.mkdir(parents=True)
+    path = task.baseline_cache_dir / f"{scope}-diagnostics.json"
+    data = dict(observations(), scope=scope, aa=[])
+    collective = data["collective"]
+    collective["world_size"] = task.resolved_hardware_profile().world_size
+    for i in range(2, collective["world_size"]):
+        collective["ranks"].append(dict(rank=i, aligned_enter_ns=10, aligned_exit_ns=130))
+    path.write_text(json.dumps(data))
+    ctx = ResearchContext.capture(task, scope)
+    phases = StepPhaseMap(source="test", total_step_ms=10, phases=(
+        PhaseSlice(phase_id="launch_gap", duration_ms=0.01, cost_share=0.001, niche_key="launch"),
+    ))
+    plan = forecast(ProposalMetadata(), ctx, phases, task)
+    assert not plan["admission_authority"]
+    checks = {e["test"]: e for e in plan["counter_experiments"]}
+    assert checks["advance_last_rank"]["entry_cut_ns"] == [98, 102]
+    assert checks["remove_largest_serial_phase"]["outcome"] == "below_target"
+    assert "last arrivals [1]" in feedback_card([], task, phases, ctx.diagnostics)
+    assert scope_key(task.model_copy(update={"image": "vllm/vllm-openai:v0.31.0"}), "b" * 64) != scope
+    path.write_text(json.dumps(dict(data, origin="synthetic")))
+    untrusted = ResearchContext.capture(task, scope)
+    assert forecast(ProposalMetadata(), untrusted, None, task)["counter_experiments"] == []

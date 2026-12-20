@@ -926,3 +926,66 @@ def test_public_forecast_feedback_and_retry_without_changing_gates(tmp_path, mon
     assert item["mechanism"] == "throughput"
     assert "actual minus forecast median -21.67%" in proposer.prompts[1]
     assert item["retry"] in proposer.prompts[1]
+
+
+@pytest.mark.parametrize("fault", ["aggregate", "all_candidate_first", "missing_order", "missing_repeat", "wrong_repeat", "bool_repeat"])
+def test_resume_rejects_invalid_cached_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from evolith.xengine.remote import XEngineRemoteRunner
+
+    loop, archive, _, _ = make_loop(tmp_path, monkeypatch)
+    runner = XEngineRemoteRunner(loop.task, executor=lambda *a, **kw: pytest.fail("unexpected GPU run"))
+    loop.remote = runner
+    cid = "g0001-cache"
+    evidence = loop.task.state_dir / "evidence" / cid
+    evidence.mkdir(parents=True)
+    revision = "abcdef12" * 5
+    (evidence / "baseline.tar.gz").write_bytes(b"base")
+    (evidence / "candidate.tar.gz").write_bytes(b"candidate")
+    archive.start_candidate(
+        cid, 1, None, b"patch", hashlib.sha256(b"candidate").hexdigest(),
+        upstream_sha=revision, evidence_dir=str(evidence),
+    )
+    FakeRemote._benchmark(evidence / "screen-metrics.json", 100, labels=("in512_c1", "in512_c32"))
+    FakeRemote._parity(evidence / "screen-parity.json", 0)
+    parity = FakeRemote._parity(evidence / "verify-parity.json", 0)
+    parity.write_text(json.dumps(dict(
+        json.loads(parity.read_bytes()), git_sha=revision, all_matched=True,
+        batched_vs_single_exact_match=True, chunked_vs_unchunked_exact_match=True,
+    )))
+    repeats = loop.task.repeats
+    orders = [["candidate", "baseline"] if i % 2 == 0 else ["baseline", "candidate"] for i in range(repeats)]
+    (evidence / "verification-method.json").write_text(json.dumps({"round_orders": orders}))
+    labels = tuple(spec.split(":")[0] for spec in loop.task.verify_tiers.split(";"))
+    for role, reported in (("candidate", 200.0), ("baseline", 100.0)):
+        FakeRemote._benchmark(
+            evidence / f"{role}-metrics.json", reported, labels=labels, repeats=repeats,
+        )
+        for i in range(repeats):
+            actual = 100.0 if fault == "aggregate" else reported
+            path = FakeRemote._benchmark(evidence / f"{role}-r{i}.json", actual, labels=labels)
+            receipt = dict(
+                json.loads(path.read_bytes()), provenance={"git_commit": revision[:7]},
+                repeat=i, round_order=orders[i],
+            )
+            if fault == "all_candidate_first":
+                receipt["round_order"] = ["candidate", "baseline"]
+            elif i == 1 and role == "baseline":
+                if fault == "missing_order":
+                    del receipt["round_order"]
+                elif fault == "missing_repeat":
+                    del receipt["repeat"]
+                elif fault == "wrong_repeat":
+                    receipt["repeat"] = 3
+                elif fault == "bool_repeat":
+                    receipt["repeat"] = True
+            path.write_text(json.dumps(receipt))
+    assert loop.resume(cid) == CandidateStatus.VERIFY_REJECTED
+    decision = json.loads((evidence / "decision.json").read_bytes())
+    assert any("Prov-02" in reason for reason in decision["reasons"])
+    assert not decision["metric_delta"] and decision["geomean_gain"] == 0.0
+    assert archive.current_parent(upstream_sha=revision) is None
+    assert f"XENGINE_GIT_SHA={revision} " in runner.benchmark_script(
+        "/src", "/metrics.json", "tier", 1, None
+    )

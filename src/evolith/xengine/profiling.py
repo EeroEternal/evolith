@@ -1318,16 +1318,34 @@ def attach_step_ceiling_model(
     skill_pack: HardwareSkillPack | None = None,
     observed_tau: float = 1.0,
 ) -> StepPhaseMap:
-    """Attach a unified `StepCeilingModel` to a measured `StepPhaseMap` for both loop and prompts."""
-    if phase_map.ceiling_model is not None or not phase_map.phases:
+    """Attach a unified `StepCeilingModel` to a measured `StepPhaseMap` for both loop and prompts.
+
+    Refuses dimensionless cost-share-only maps (`multi_regime:*` without measured wall/GPU time)
+    and recomputes whenever a newer `observed_tau` or `hardware_arch` is supplied.
+    """
+    if not phase_map.phases:
         return phase_map
     if phase_map.source == "fallback_surface" or phase_map.total_step_ms <= 0.0:
+        return phase_map
+    if (
+        phase_map.source.startswith("multi_regime")
+        and phase_map.gpu_active_ms is None
+        and phase_map.cpu_wall_ms is None
+    ):
         return phase_map
 
     pack_arch = ""
     if skill_pack is not None:
         pack_arch = skill_pack.arch_aliases[0] if skill_pack.arch_aliases else skill_pack.pack_id
     arch_tag = (hardware_arch or "").strip() or pack_arch or "sm120"
+
+    existing = phase_map.ceiling_model
+    if (
+        existing is not None
+        and existing.hardware_arch == arch_tag
+        and abs(existing.observed_tau - float(observed_tau)) <= 1e-6
+    ):
+        return phase_map
     workload_specs: list[PhaseWorkloadSpec] = []
     workload_json: dict[str, Any] | None = None
     candidates_to_check: list[Path] = [

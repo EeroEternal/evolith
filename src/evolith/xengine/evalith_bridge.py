@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -32,6 +33,7 @@ from evolith.xengine.promotion import (
     promote_patch,
 )
 from evolith.xengine.gdrive_sync import GDriveBenchmarkSync
+from evolith.xengine.research import failure_lesson
 from evolith.xengine.task import CandidateStatus
 
 DEFAULT_EVOLITH_GDRIVE_FOLDER_ID = "1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0"
@@ -548,55 +550,39 @@ def _require_xengine(verdict: EvalithVerdictV1, engine: str | None) -> EvalithVe
 
 
 def render_evalith_feedback_section(
-    archive: XEngineArchive,
-    *,
-    limit: int = 4,
-    max_chars: int = 1600,
+    archive: XEngineArchive, *, upstream_sha: str, parent_id: str | None,
+    limit: int = 4, max_chars: int = 1600,
 ) -> str:
-    """Render recent independent Evalith adjudication outcomes for next-round proposal feedback.
-
-    Surfaces only high-level status, metric deltas, changed files, and sanitized failure causes
-    from `origin='evalith'` archive entries — never leaking hidden verification test fixtures.
-    """
-    if limit <= 0 or max_chars <= 0:
+    """Only expose bounded, classified feedback for the same incumbent."""
+    if not upstream_sha or limit <= 0:
         return ""
-    evalith_rows = [
-        row
-        for row in archive.list_candidates()
-        if str(row.get("origin") or "").strip().lower() == "evalith"
-        and str(row.get("status") or "").strip().lower() != CandidateStatus.PROPOSED.value
-    ]
-    if not evalith_rows:
-        return ""
-
-    # Take most recent `limit` rows, rendered oldest -> newest so latest lessons stay at tail.
-    recent = evalith_rows[-limit:]
-    header = (
-        "[Independent Evalith Adjudication Feedback (Do NOT Repeat Rejected Mechanisms)]:\n"
-    )
+    header = "[Independent Evalith Adjudication Feedback]\n"
     lines: list[str] = []
     used = len(header)
-    for row in recent:
-        cid = str(row.get("candidate_id") or "?")
-        status = str(row.get("status") or "?")
-        delta = str(row.get("metric_delta") or "").strip()
-        reason = str(row.get("failure_reason") or "").strip()
-        files_raw = row.get("changed_files")
-        files_str = ""
-        if isinstance(files_raw, str) and files_raw.strip():
-            files_str = files_raw.strip()[:120]
-        parts = [f"- `{cid}` [{status}]"]
-        if delta:
-            parts.append(f"delta=({delta[:120]})")
-        if files_str and files_str != "[]":
-            parts.append(f"files={files_str}")
-        if reason:
-            parts.append(f"cause={reason[:200]}")
-        bullet = " ".join(parts)
+    for row in reversed(archive.list_candidates()):
+        if (row.get("origin") != "evalith" or row.get("upstream_sha") != upstream_sha
+                or (row.get("parent_id") or None) != parent_id):
+            continue
+        try:
+            status = CandidateStatus(row.get("status"))
+        except ValueError:
+            continue
+        if status == CandidateStatus.PROPOSED:
+            continue
+        cid = str(row.get("candidate_id") or "")
+        if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", cid):
+            continue
+        bullet = f"- {cid} [{status.value}]"
+        delta = str(row.get("metric_delta") or "")
+        if re.fullmatch(r"(?:tps|geomean)=[+-][0-9]{1,5}\.[0-9]{2}%(?:, geomean=[+-][0-9]{1,5}\.[0-9]{2}%)?(?:, cold_jit=[0-9]+)?", delta):
+            bullet += f" {delta}"
+        if status != CandidateStatus.ACCEPTED:
+            lesson = failure_lesson(status, str(row.get("failure_reason") or ""))
+            bullet += f" {lesson['mechanism']}: {lesson['retry']}"
         if used + len(bullet) + 1 > max_chars:
             break
         lines.append(bullet)
         used += len(bullet) + 1
-    if not lines:
-        return ""
-    return header + "\n".join(lines)
+        if len(lines) == limit:
+            break
+    return header + "\n".join(reversed(lines)) if lines else ""

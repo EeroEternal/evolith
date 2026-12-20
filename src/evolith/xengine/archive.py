@@ -173,6 +173,10 @@ def read_research_history(db: sqlite3.Connection, scope: str, limit: int) -> lis
     return result
 
 
+def is_evalith_origin(origin: object) -> bool:
+    return str(origin or "").strip().casefold().startswith("evalith")
+
+
 class XEngineArchive:
     """
     Persistent xengine candidate archive integrated directly with Evolith's
@@ -783,6 +787,10 @@ class XEngineArchive:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def tree_candidates(self) -> list[dict[str, object]]:
+        """Keep independent adjudications out of proposer patches and repair evidence."""
+        return [row for row in self.list_candidates() if not is_evalith_origin(row.get("origin"))]
+
     def set_tree_lineage(
         self,
         candidate_id: str,
@@ -897,6 +905,7 @@ class XEngineArchive:
         self,
         limit: int = 8,
         *,
+        for_proposer: bool = False,
         hidden_tier_labels: set[str] | frozenset[str] = frozenset(),
         exclude_candidate_id: str | None = None,
     ) -> str:
@@ -907,16 +916,21 @@ class XEngineArchive:
         Excludes ``exclude_candidate_id`` and unpopulated in-flight ``register_attempt``
         placeholders so the current generation's empty shell never leaks into its own prompt.
         """
+        candidates = self.list_candidates()
+        independent = {
+            str(row["candidate_id"]) for row in candidates
+            if for_proposer and is_evalith_origin(row.get("origin"))
+        }
         nodes = [
             n
             for n in self.stepping_stones.list_nodes(target_name="xengine_deepseek_v41")
-            if not (exclude_candidate_id and n.node_id == exclude_candidate_id)
+            if n.node_id not in independent and not (exclude_candidate_id and n.node_id == exclude_candidate_id)
         ][-limit:]
         synced_ids = {n.node_id for n in nodes}
         lines = [n.to_compressed_4tuple() for n in nodes]
-        for row in self.list_candidates()[-limit:]:
+        for row in candidates[-limit:]:
             cid = str(row["candidate_id"])
-            if cid in synced_ids or (exclude_candidate_id and cid == exclude_candidate_id):
+            if cid in independent or cid in synced_ids or (exclude_candidate_id and cid == exclude_candidate_id):
                 continue
             status = str(row["status"])
             raw_hyp = str(row.get("hypothesis") or "").strip()
@@ -975,6 +989,7 @@ class XEngineArchive:
         strike_limit: int = 2,
         parent_id: str | None = None,
         exclude_candidate_id: str | None = None,
+        *, upstream_sha: str = "",
     ) -> dict[str, list[str]]:
         """
         Implements vstack's 'Attack the Premise' 2-strike rule: tracks consecutive
@@ -990,7 +1005,7 @@ class XEngineArchive:
         """
         rows = self._conn.execute(
             """
-            SELECT candidate_id, niche_key, status, failure_reason, patch
+            SELECT candidate_id, niche_key, status, failure_reason, patch, origin, upstream_sha
             FROM candidates
             WHERE parent_id IS ?
             ORDER BY generation ASC, candidate_id ASC
@@ -1007,23 +1022,28 @@ class XEngineArchive:
             cid = str(row["candidate_id"])
             if exclude_candidate_id and cid == exclude_candidate_id:
                 continue
+            independent = is_evalith_origin(row["origin"])
+            if independent and (not upstream_sha or row["upstream_sha"] != upstream_sha):
+                continue
             niche = str(row["niche_key"] or "").strip()
             if not niche or niche == "(plane=auto,target=deepseek_v41)":
                 continue
             status = str(row["status"])
+            reason = str(row["failure_reason"] or status).strip()
+            visible = reason
+            if independent and status in empirical_rejected | {CandidateStatus.LOCAL_REJECTED.value}:
+                visible = failure_lesson(CandidateStatus(status), reason)["mechanism"]
             if status == CandidateStatus.ACCEPTED.value:
                 empirical_streaks[niche] = []
                 local_sig_streaks[niche] = {}
             elif not bytes(row["patch"] or b""):
                 continue
             elif status in empirical_rejected:
-                reason = str(row["failure_reason"] or status).strip()
-                empirical_streaks.setdefault(niche, []).append(reason)
+                empirical_streaks.setdefault(niche, []).append(visible)
             elif status == CandidateStatus.LOCAL_REJECTED.value:
-                reason = str(row["failure_reason"] or status).strip()
                 sig = self._local_rejection_signature(reason)
                 if sig is not None:
-                    local_sig_streaks.setdefault(niche, {}).setdefault(sig, []).append(reason)
+                    local_sig_streaks.setdefault(niche, {}).setdefault(sig, []).append(visible)
 
         blocked: dict[str, list[str]] = {}
         for niche in set(empirical_streaks) | set(local_sig_streaks):

@@ -72,12 +72,20 @@ _INVALID_COMMIT_SENTINELS: frozenset[str] = frozenset({"", "unknown", "none", "n
 
 def is_valid_git_commit_provenance(raw: object) -> bool:
     """Return True iff `raw` is a real 7-40 hex git commit SHA (optional `-dirty` suffix)."""
-    if raw is None or isinstance(raw, bool):
+    if not isinstance(raw, str):
         return False
     val_str = str(raw).strip()
-    return val_str.lower() not in _INVALID_COMMIT_SENTINELS and bool(
+    return bool(val_str.removesuffix("-dirty").strip("0")) and val_str.lower() not in _INVALID_COMMIT_SENTINELS and bool(
         _VALID_GIT_COMMIT_RE.fullmatch(val_str)
     )
+
+
+def commit_fields(payload: dict) -> list[tuple[str, object]]:
+    fields = [(key, payload[key]) for key in ("git_commit", "git_sha") if key in payload]
+    if "provenance" in payload:
+        nested = payload["provenance"]
+        fields.append(("provenance.git_commit", nested.get("git_commit") if isinstance(nested, dict) else None))
+    return fields
 
 
 def verify_trace_conformance(
@@ -242,12 +250,12 @@ def verify_trace_conformance(
                             break
 
                     if inv_err is None and incomplete_err is None:
-                        if payload.get("batched_vs_single_exact_match") is False:
+                        if payload.get("batched_vs_single_exact_match", True) is not True:
                             inv_err = (
                                 "[Evolith-Parity-01] batched_vs_single_exact_match=false "
                                 "(single and batched modes produced divergent tokens)"
                             )
-                        elif payload.get("chunked_vs_unchunked_exact_match") is False:
+                        elif payload.get("chunked_vs_unchunked_exact_match", True) is not True:
                             inv_err = (
                                 "[Evolith-Parity-02] chunked_vs_unchunked_exact_match=false "
                                 "(chunked and unchunked prefill modes produced divergent tokens)"
@@ -414,10 +422,8 @@ def verify_trace_conformance(
     )
     # 5a. Provenance git_commit integrity guard (blocks `git_commit="unknown"` / empty placeholders).
     prov_entries: list[tuple[str, object]] = []
-    if "git_commit" in m_dict:
-        prov_entries.append(("metrics", m_dict.get("git_commit")))
-    if "git_commit" in p_dict:
-        prov_entries.append(("parity", p_dict.get("git_commit")))
+    for label, receipt in (("metrics", m_dict), ("parity", p_dict)):
+        prov_entries.extend((f"{label}.{key}", value) for key, value in commit_fields(receipt))
     if not prov_entries:
         clauses.append(
             TraceCheckClause(
@@ -441,7 +447,7 @@ def verify_trace_conformance(
         bad_prov: list[str] = []
         for src_label, raw_val in prov_entries:
             if not is_valid_git_commit_provenance(raw_val):
-                bad_prov.append(f"{src_label}.git_commit={str(raw_val or '').strip()!r}")
+                bad_prov.append(f"{src_label}={str(raw_val or '').strip()!r}")
         clauses.append(
             TraceCheckClause(
                 clause_id="TRACE_PROVENANCE_GIT_COMMIT",

@@ -164,7 +164,7 @@ def find_orthogonal_stepping_stone_pairs(
     """Return ranked orthogonal near-miss positive candidate pairs from `archive`."""
     active_surface = surface or default_xengine_surface()
     eligible: list[_EligibleSteppingStone] = []
-    for row in archive.list_candidates():
+    for row in archive.tree_candidates():
         if str(row.get("status")) != CandidateStatus.VERIFY_REJECTED.value:
             continue
         row_up = str(row.get("upstream_sha") or "")
@@ -347,7 +347,7 @@ def select_and_compose_best_stepping_stone_pair(
         return None
 
     patch_by_id: dict[str, bytes] = {}
-    for row in archive.list_candidates():
+    for row in archive.tree_candidates():
         cid = str(row.get("candidate_id") or "")
         raw_patch = row.get("patch")
         if cid and isinstance(raw_patch, (bytes, bytearray)) and raw_patch:
