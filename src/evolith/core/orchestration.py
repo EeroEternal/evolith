@@ -9,12 +9,70 @@ indefinitely starving cold verifications.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 import threading
 import time
 from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+
+class CandidateROIEstimate(BaseModel):
+    """Expected net gain per GPU-hour used strictly for candidate ordering (Issue #151 §2.2).
+
+    Never substitutes for Ring-0 correctness or cold-verification admission gates.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate_id: str
+    expected_gain: float
+    success_probability: float
+    estimated_gpu_sec: float
+    world_size: int
+    estimated_gpu_hours: float
+    expected_gain_per_gpu_hour: float
+    reload_action: str = ""
+
+
+def compute_candidate_roi_score(
+    candidate_id: str,
+    *,
+    expected_gain: float,
+    success_probability: float,
+    estimated_gpu_sec: float,
+    world_size: int = 1,
+    reload_action: str = "",
+) -> CandidateROIEstimate:
+    """Compute `(expected_gain * success_probability) / estimated_gpu_hours` for scheduling priority."""
+    gain = max(0.0, float(expected_gain))
+    prob = min(1.0, max(0.0, float(success_probability)))
+    gpu_sec = max(1.0, float(estimated_gpu_sec))
+    ws = max(1, int(world_size))
+    gpu_hours = (gpu_sec * float(ws)) / 3600.0
+    roi = (gain * prob) / max(1e-6, gpu_hours)
+    return CandidateROIEstimate(
+        candidate_id=candidate_id,
+        expected_gain=round(gain, 6),
+        success_probability=round(prob, 6),
+        estimated_gpu_sec=round(gpu_sec, 3),
+        world_size=ws,
+        estimated_gpu_hours=round(gpu_hours, 6),
+        expected_gain_per_gpu_hour=round(roi, 6),
+        reload_action=reload_action,
+    )
+
+
+def rank_candidates_by_roi(
+    estimates: Sequence[CandidateROIEstimate],
+) -> list[CandidateROIEstimate]:
+    """Deterministically rank candidate ROI estimates descending by expected gain per GPU-hour."""
+    return sorted(
+        estimates,
+        key=lambda e: (-e.expected_gain_per_gpu_hour, e.estimated_gpu_sec, e.candidate_id),
+    )
 
 
 @dataclass(frozen=True)
@@ -28,6 +86,7 @@ class QueuedGpuJob:
     enqueued_at: float
     payload: Any = None
     cpu_wall_s: float = 0.0
+    roi_score: float = 0.0
 
 
 @dataclass(frozen=True)

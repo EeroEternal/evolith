@@ -545,3 +545,58 @@ def _require_xengine(verdict: EvalithVerdictV1, engine: str | None) -> EvalithVe
             ],
         )
     return verdict
+
+
+def render_evalith_feedback_section(
+    archive: XEngineArchive,
+    *,
+    limit: int = 4,
+    max_chars: int = 1600,
+) -> str:
+    """Render recent independent Evalith adjudication outcomes for next-round proposal feedback.
+
+    Surfaces only high-level status, metric deltas, changed files, and sanitized failure causes
+    from `origin='evalith'` archive entries — never leaking hidden verification test fixtures.
+    """
+    if limit <= 0 or max_chars <= 0:
+        return ""
+    evalith_rows = [
+        row
+        for row in archive.list_candidates()
+        if str(row.get("origin") or "").strip().lower() == "evalith"
+        and str(row.get("status") or "").strip().lower() != CandidateStatus.PROPOSED.value
+    ]
+    if not evalith_rows:
+        return ""
+
+    # Take most recent `limit` rows, rendered oldest -> newest so latest lessons stay at tail.
+    recent = evalith_rows[-limit:]
+    header = (
+        "[Independent Evalith Adjudication Feedback (Do NOT Repeat Rejected Mechanisms)]:\n"
+    )
+    lines: list[str] = []
+    used = len(header)
+    for row in recent:
+        cid = str(row.get("candidate_id") or "?")
+        status = str(row.get("status") or "?")
+        delta = str(row.get("metric_delta") or "").strip()
+        reason = str(row.get("failure_reason") or "").strip()
+        files_raw = row.get("changed_files")
+        files_str = ""
+        if isinstance(files_raw, str) and files_raw.strip():
+            files_str = files_raw.strip()[:120]
+        parts = [f"- `{cid}` [{status}]"]
+        if delta:
+            parts.append(f"delta=({delta[:120]})")
+        if files_str and files_str != "[]":
+            parts.append(f"files={files_str}")
+        if reason:
+            parts.append(f"cause={reason[:200]}")
+        bullet = " ".join(parts)
+        if used + len(bullet) + 1 > max_chars:
+            break
+        lines.append(bullet)
+        used += len(bullet) + 1
+    if not lines:
+        return ""
+    return header + "\n".join(lines)

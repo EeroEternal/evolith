@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
-import os
-from collections.abc import Iterator
-from pathlib import Path, PurePosixPath
+from collections.abc import Iterator, Sequence
 from hashlib import sha256
+import os
+from pathlib import Path, PurePosixPath
 import tarfile
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
 
 
 def _sources(root: Path, package: str) -> Iterator[tuple[str, bytes]]:
@@ -145,3 +148,139 @@ def check_composition(base: Path, candidate: Path, groups: list[tuple[str, ...]]
         if overlap:
             raise ValueError(f"Shared Python dependency closure: {sorted(overlap)}")
         previous.update(closure)
+
+
+ReloadAction = Literal[
+    "config_update",
+    "module_reload",
+    "cuda_graph_recapture",
+    "state_rebuild",
+    "full_cold_restart",
+]
+
+_ACTION_DEFAULT_GPU_SEC: dict[ReloadAction, float] = {
+    "config_update": 15.0,
+    "module_reload": 30.0,
+    "cuda_graph_recapture": 180.0,
+    "state_rebuild": 360.0,
+    "full_cold_restart": 900.0,
+}
+
+
+class ChangeImpactPlan(BaseModel):
+    """Dual-version static dependency impact & minimum safe reload action (Issue #151 §2.1)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    changed_files: tuple[str, ...]
+    affected_modules: tuple[str, ...]
+    recommended_action: ReloadAction
+    hot_reload_eligible: bool
+    estimated_gpu_sec: float
+    rationale: str
+
+
+def analyze_dual_version_impact(
+    base: Path,
+    candidate: Path,
+    changed_files: Sequence[str],
+    *,
+    cold_verify_sec_estimate: float = 900.0,
+) -> ChangeImpactPlan:
+    """Derive minimum safe reload/verification action from dual-version (base + candidate) import closure.
+
+    Inspects both `base` and `candidate` trees/archives so deleted imports in `candidate`
+    still surface old live consumers in `base`, and new imports in `candidate` surface
+    new transitive dependencies. Fail-closed to `full_cold_restart` on graph parse errors.
+    """
+    clean_changed = tuple(sorted({f.strip().lstrip("./") for f in changed_files if f and f.strip()}))
+    if not clean_changed:
+        return ChangeImpactPlan(
+            changed_files=(),
+            affected_modules=(),
+            recommended_action="config_update",
+            hot_reload_eligible=True,
+            estimated_gpu_sec=_ACTION_DEFAULT_GPU_SEC["config_update"],
+            rationale="no changed files",
+        )
+
+    # 1. Compiled Rust / C++ / CUDA / wire / build-manifest changes require full cold restart.
+    cold_triggers = [
+        f
+        for f in clean_changed
+        if f.startswith("crates/")
+        or f.endswith((".rs", ".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp", ".toml", ".sh"))
+        or "wire" in f.lower()
+        or "ipc" in f.lower()
+        or "p2p" in f.lower()
+    ]
+    if cold_triggers:
+        return ChangeImpactPlan(
+            changed_files=clean_changed,
+            affected_modules=clean_changed,
+            recommended_action="full_cold_restart",
+            hot_reload_eligible=False,
+            estimated_gpu_sec=max(_ACTION_DEFAULT_GPU_SEC["full_cold_restart"], float(cold_verify_sec_estimate)),
+            rationale=f"compiled/wire/topology boundary touched: {cold_triggers[:3]}",
+        )
+
+    # 2. Pure config data files (JSON/YAML) outside compiled/worker code.
+    if all(f.endswith((".json", ".yaml", ".yml")) for f in clean_changed):
+        return ChangeImpactPlan(
+            changed_files=clean_changed,
+            affected_modules=clean_changed,
+            recommended_action="config_update",
+            hot_reload_eligible=True,
+            estimated_gpu_sec=_ACTION_DEFAULT_GPU_SEC["config_update"],
+            rationale="configuration-only diff",
+        )
+
+    # 3. Dual-version Python import closure over `worker/`.
+    py_worker_files = tuple(f for f in clean_changed if f.startswith("worker/") and f.endswith(".py"))
+    affected: set[str] = set(clean_changed)
+    if py_worker_files:
+        try:
+            graph = revision_graph(base, candidate, py_worker_files)
+            affected |= reachable(graph, py_worker_files)
+        except (ValueError, OSError, SyntaxError, EOFError, tarfile.TarError) as exc:
+            return ChangeImpactPlan(
+                changed_files=clean_changed,
+                affected_modules=tuple(sorted(affected)),
+                recommended_action="full_cold_restart",
+                hot_reload_eligible=False,
+                estimated_gpu_sec=max(_ACTION_DEFAULT_GPU_SEC["full_cold_restart"], float(cold_verify_sec_estimate)),
+                rationale=f"fail-closed cold restart: dual-version graph unavailable ({exc})",
+            )
+
+    affected_sorted = tuple(sorted(affected))
+    # 4. Classify minimum safe action from transitive affected closure.
+    state_tokens = ("kv_dram", "kv_cache", "allocator", "memory_ring", "state_keeper", "page_table")
+    if any(any(tok in mod.lower() for tok in state_tokens) for mod in affected_sorted):
+        return ChangeImpactPlan(
+            changed_files=clean_changed,
+            affected_modules=affected_sorted,
+            recommended_action="state_rebuild",
+            hot_reload_eligible=False,
+            estimated_gpu_sec=_ACTION_DEFAULT_GPU_SEC["state_rebuild"],
+            rationale="transitive closure touches persistent KV/allocator state",
+        )
+
+    kernel_or_graph_tokens = ("kernels_", "models/", "cuda_graph", "runtime_loop")
+    if any(any(tok in mod.lower() for tok in kernel_or_graph_tokens) for mod in affected_sorted):
+        return ChangeImpactPlan(
+            changed_files=clean_changed,
+            affected_modules=affected_sorted,
+            recommended_action="cuda_graph_recapture",
+            hot_reload_eligible=True,
+            estimated_gpu_sec=_ACTION_DEFAULT_GPU_SEC["cuda_graph_recapture"],
+            rationale="transitive closure touches kernel/model/CUDA-graph execution path",
+        )
+
+    return ChangeImpactPlan(
+        changed_files=clean_changed,
+        affected_modules=affected_sorted,
+        recommended_action="module_reload",
+        hot_reload_eligible=True,
+        estimated_gpu_sec=_ACTION_DEFAULT_GPU_SEC["module_reload"],
+        rationale="scoped Python logic reload without kernel or persistent state changes",
+    )
