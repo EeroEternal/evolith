@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-import re
 
 import pytest
 
 from evolith.core.guard_dsl import (
     DeclarativeGuardSpec,
     evaluate_guard_on_patch,
+    extract_guard_rule_ids,
     load_distilled_guards,
     verify_guard_mutant_suite,
     verify_guard_pack_mutants,
@@ -318,9 +318,124 @@ def test_whitespace_and_sample_order_preserve_exact_call_regex_and_rule_id() -> 
 
 
 def test_dynamic_guard_rule_id_matches_loop_roi_extraction_regex() -> None:
-    # Matches the exact extraction regex in `loop.py` for `RedTeamRejectedError`.
-    roi_re = re.compile(r"\bDG-[A-Z0-9_-]+\b")
     msg = (
-        "[DG-DYN-KV-LEAK-ADECAB] and [DG-DYN-KV_LEAK-ADECAB] blocked candidate"
+        "[DG-DYN-KV-LEAK-ADECAB] and [DG-DYN-KV_LEAK-ADECAB] and "
+        "[DG-EDGE-CASE_] blocked; ignore too-long "
+        f"[DG-{'A' * 50}] and duplicate [DG-DYN-KV-LEAK-ADECAB]"
     )
-    assert roi_re.findall(msg) == ["DG-DYN-KV-LEAK-ADECAB", "DG-DYN-KV_LEAK-ADECAB"]
+    assert extract_guard_rule_ids(msg) == [
+        "DG-DYN-KV-LEAK-ADECAB",
+        "DG-DYN-KV_LEAK-ADECAB",
+        "DG-EDGE-CASE_",
+    ]
+
+
+def test_cross_cluster_hits_cannot_satisfy_dynamic_guard_min_cluster_size() -> None:
+    target_file = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    patch_shared = (
+        f"diff --git a/{target_file} b/{target_file}\n"
+        f"--- a/{target_file}\n"
+        f"+++ b/{target_file}\n"
+        "@@ -1,1 +1,2 @@\n"
+        "+shared_helper(x)\n"
+    )
+    samples = [
+        # Cluster A (`kv_leak`): only 1 sample actually calls `shared_helper(x)`.
+        HistoricalPatchSample(
+            candidate_id="g0001-kv",
+            status="verify_failed",
+            failure_reason="idle_kv_cache_usage=0.1 > 0",
+            patch_text=patch_shared,
+            changed_files=(target_file,),
+        ),
+        # Cluster B (`cuda_oom`): unrelated cluster happens to also call `shared_helper(x)`.
+        HistoricalPatchSample(
+            candidate_id="g0002-oom",
+            status="screen_failed",
+            failure_reason="CUDA out of memory",
+            patch_text=patch_shared,
+            changed_files=(target_file,),
+        ),
+    ]
+    spec = DeclarativeGuardSpec(
+        rule_id="DG-DYN-KV-LEAK-CROSS1",
+        category="async_lifetime",
+        file_globs=("worker/xengine_worker/**/*.py",),
+        scope="added_lines",
+        matcher_kind="stripped_regex",
+        forbidden_pattern=r"\bshared_helper\s*\(",
+        violated_invariant="shared_helper call leaks KV",
+        why_it_fails="causes idle KV cache leak",
+        canonical_fix="remove shared_helper call",
+        positive_bad_file=target_file,
+        positive_bad_snippet="shared_helper(x)",
+        negative_good_snippet="safe_helper(x)",
+        source_failure_ids=("g0001-kv",),
+    )
+    verdict = evaluate_declarative_guard_promotion(
+        spec,
+        samples,
+        min_failures_caught=2,
+        required_source_failure_ids=spec.source_failure_ids,
+    )
+    assert verdict.promoted is False
+    assert verdict.failures_caught == ("g0001-kv", "g0002-oom")
+    assert "within its source cluster" in verdict.reason
+    duplicate = evaluate_declarative_guard_promotion(
+        spec,
+        [samples[0], samples[0]],
+        min_failures_caught=2,
+        required_source_failure_ids=spec.source_failure_ids,
+    )
+    assert not duplicate.promoted
+    with pytest.raises(ValueError, match="GuardDSL-04"):
+        DeclarativeGuardSpec.model_validate({**spec.model_dump(), "rule_id": "DG-OK\n"})
+
+
+@pytest.mark.parametrize("claimed", [(), ("kv-a", "oom")])
+def test_callback_cannot_pool_unrelated_hits(tmp_path: Path, claimed: tuple[str, ...]) -> None:
+    target = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    spec = DeclarativeGuardSpec(
+        rule_id="DG-CUSTOM-CLUSTER",
+        category="async_lifetime",
+        file_globs=("worker/xengine_worker/**/*.py",),
+        scope="added_lines",
+        matcher_kind="stripped_regex",
+        forbidden_pattern=r"\bshared_helper\s*\(",
+        violated_invariant="shared_helper leaks KV",
+        why_it_fails="causes an idle KV cache leak",
+        canonical_fix="call safe_helper",
+        positive_bad_file=target,
+        positive_bad_snippet="shared_helper(x)",
+        negative_good_snippet="safe_helper(x)",
+        source_failure_ids=claimed,
+    )
+    registry = tmp_path / "guards.json"
+    with XEngineArchive(tmp_path / "archive.sqlite3") as archive:
+        for i, (cid, reason) in enumerate(
+            [("kv-a", "KV leak"), ("oom", "CUDA out of memory"), ("kv-b", "KV leak")], 1
+        ):
+            patch = f"--- a/{target}\n+++ b/{target}\n@@ -0,0 +1 @@\n+shared_helper({i})\n"
+            archive.start_candidate(cid, i, None, patch.encode(), f"sha-{i}", changed_files=(target,))
+            archive.finish_candidate(cid, CandidateStatus.VERIFY_REJECTED, str(tmp_path / cid), reason)
+            if i < 2:
+                continue
+            report = run_evening_gate_promotion(
+                archive,
+                registry_path=registry,
+                dynamic_synthesizer=lambda cluster, _: [spec] if cluster.signature == "kv_leak" else [],
+            )
+            if i == 2:
+                assert spec.rule_id in report.rejected_rule_ids
+            else:
+                assert spec.rule_id in report.promoted_rule_ids
+    saved = next(g for g in load_distilled_guards(registry).guards if g.rule_id == spec.rule_id)
+    assert set(saved.source_failure_ids) == {"kv-a", "kv-b"}
+
+
+def test_roi_only_extracts_complete_rule_tokens() -> None:
+    longest = "DG-" + "A" * 45
+    assert extract_guard_rule_ids(
+        f"[DG-] prefixDG-BAD DG-BADsuffix DG-A_foo {longest}Z [DG-OK-] [{longest}]"
+    ) == ["DG-OK-", longest]
+    assert extract_guard_rule_ids("DG-A; RT-FOO; RT-FOO", prefix="RT-") == ["RT-FOO"]

@@ -41,7 +41,20 @@ GuardCategory = Literal[
 GuardScope = Literal["added_lines", "hotpath_py_fn", "py_module_ast"]
 GuardMatcherKind = Literal["stripped_regex", "stripped_block_regex", "py_ast_call", "py_ast_attr"]
 
-_RULE_ID_RE = re.compile(r"^[A-Z][A-Z0-9_-]{2,47}$")
+RULE_ID_PATTERN = r"[A-Z][A-Z0-9_-]{2,47}"
+_RULE_ID_RE = re.compile(RULE_ID_PATTERN)
+_RULE_ID_TOKEN_RE = re.compile(rf"(?<![\w-]){RULE_ID_PATTERN}(?![\w-])")
+
+
+def extract_guard_rule_ids(text: str, *, prefix: str = "DG-") -> list[str]:
+    """Return distinct complete guard IDs in first-occurrence order."""
+    tokens = (
+        m.group() for m in _RULE_ID_TOKEN_RE.finditer(text)
+        if m.group().startswith(prefix) and m.group() != prefix
+    )
+    return list(dict.fromkeys(tokens))
+
+
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*[+*][^()]*\)[+*]")
 _DEFAULT_HOTPATH_FN_PREFIXES: tuple[str, ...] = (
     "execute",
@@ -189,10 +202,10 @@ class DeclarativeGuardSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_spec(self) -> DeclarativeGuardSpec:
-        if not _RULE_ID_RE.match(self.rule_id):
+        if not _RULE_ID_RE.fullmatch(self.rule_id):
             raise ValueError(
                 f"[Evolith-GuardDSL-04] Invalid `rule_id` `{self.rule_id}` | "
-                "rule IDs must match `^[A-Z][A-Z0-9_-]{2,47}$` for deterministic audit logs | "
+                f"rule IDs must match `^{RULE_ID_PATTERN}$` for deterministic audit logs | "
                 "Fix: use an uppercase rule identifier such as `DG-SM120-001`."
             )
         if not self.file_globs or not any(g.strip() for g in self.file_globs):
