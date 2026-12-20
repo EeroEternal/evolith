@@ -1,0 +1,11 @@
+{
+  "card": "0",
+  "verify_bucket3_calls": 147,
+  "phases": {
+    "verify": {"gen29_stream_ms": 4722.67, "gen30_stream_ms": 4498.14},
+    "prefill": {"gen29_stream_ms": 3941.65, "gen30_stream_ms": 3939.34},
+    "draft": {"gen29_stream_ms": 2190.24, "gen30_stream_ms": 2214.85},
+    "decision_rollback": {"gen29_stream_ms": 168.31, "gen30_stream_ms": 175.03},
+    "decode": {"gen29_stream_ms": 53.58, "gen30_stream_ms": 51.24}
+  }
+}
