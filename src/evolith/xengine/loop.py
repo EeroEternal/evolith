@@ -1671,7 +1671,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     }.get(stage, CandidateStatus.FAILED)
                 costs.finish(status.value, error=str(error))
                 if isinstance(error, RedTeamRejectedError):
-                    fired_guards = re.findall(r"\bDG-[A-Z0-9-]+\b", str(error))
+                    fired_guards = re.findall(r"\bDG-[A-Z0-9_-]+\b", str(error))
                     if fired_guards:
                         self.archive.record_guard_blocks(fired_guards)
                 if isinstance(error, RedTeamRejectedError) and (
@@ -1818,6 +1818,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             registry_path=self.task.distilled_guards_path,
             report_path=self.task.state_dir / "evening-gate-promotion-report.json",
             upstream_dir=self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
+            gpu_arch=hw.gpu_arch,
         )
         compaction = ledger.compact_epoch(
             promoted_guard_ids=promo_report.promoted_rule_ids,

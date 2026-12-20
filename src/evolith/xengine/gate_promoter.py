@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -29,10 +30,13 @@ from pydantic import BaseModel, ConfigDict
 from evolith.core.guard_dsl import (
     DeclarativeGuardSpec,
     DistilledGuardRegistry,
+    GuardCategory,
     evaluate_guard_on_patch,
     evaluate_guard_on_source_tree,
     load_distilled_guards,
     save_distilled_guards,
+    strip_comments_preserving_lines,
+    verify_guard_mutant_suite,
     verify_guard_self_test,
 )
 from evolith.xengine.task import CandidateStatus
@@ -78,6 +82,7 @@ class DeclarativePromotionVerdict(BaseModel):
     rule_id: str
     promoted: bool
     self_test_passed: bool
+    mutant_check_passed: bool = True
     failures_caught: tuple[str, ...] = ()
     accepted_false_positives: tuple[str, ...] = ()
     near_miss_false_positives: tuple[str, ...] = ()
@@ -290,15 +295,27 @@ def evaluate_declarative_guard_promotion(
     upstream_dir: Path | None = None,
     near_miss_min_gain: float = 0.015,
     max_per_sample_ms: float = 10.0,
+    min_failures_caught: int = 1,
 ) -> DeclarativePromotionVerdict:
-    """Validate a zero-exec `DeclarativeGuardSpec` against all 4 Ring-1 promotion gates."""
+    """Validate a zero-exec `DeclarativeGuardSpec` against all 5 Ring-1 promotion gates (including Bug Mutant kill)."""
     ok_self, self_msg = verify_guard_self_test(spec)
     if not ok_self:
         return DeclarativePromotionVerdict(
             rule_id=spec.rule_id,
             promoted=False,
             self_test_passed=False,
+            mutant_check_passed=False,
             reason=self_msg,
+        )
+
+    mutant_res = verify_guard_mutant_suite(spec)
+    if not mutant_res.passed:
+        return DeclarativePromotionVerdict(
+            rule_id=spec.rule_id,
+            promoted=False,
+            self_test_passed=True,
+            mutant_check_passed=False,
+            reason=mutant_res.detail,
         )
 
     caught: list[str] = []
@@ -373,13 +390,19 @@ def evaluate_declarative_guard_promotion(
                 f"{baseline_fps}"
             ),
         )
-    if not caught:
+    required_catches = max(1, int(min_failures_caught))
+    if len(caught) < required_catches:
         return DeclarativePromotionVerdict(
             rule_id=spec.rule_id,
             promoted=False,
             self_test_passed=True,
+            failures_caught=tuple(caught),
+            saved_gpu_hours=round(saved_gpu_h, 6),
             mean_eval_ms=mean_ms,
-            reason=f"[AV-4-REJECT] Guard `{spec.rule_id}` caught 0 historical remote failures (vacuous guard)",
+            reason=(
+                f"[AV-4-REJECT] Guard `{spec.rule_id}` caught {len(caught)} historical remote failure(s), "
+                f"below required minimum {required_catches}"
+            ),
         )
     if mean_ms > max_per_sample_ms:
         return DeclarativePromotionVerdict(
@@ -520,6 +543,253 @@ def synthesize_builtin_candidate_guards(
     return proposals
 
 
+_BUILTIN_COVERED_SIGNATURES: frozenset[str] = frozenset(
+    {"green_ctx_coop_split", "triton_recomp", "int32_index", "where_scalar_out"}
+)
+_SIGNATURE_TO_CATEGORY: dict[str, GuardCategory] = {
+    "cuda_oom": "value_ranges",
+    "parity_drift": "overwrite_war",
+    "kv_leak": "async_lifetime",
+    "rust_panic": "indices_offsets",
+    "other_remote_failure": "execution_context",
+}
+_COMMON_DIFF_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "return",
+        "import",
+        "assert",
+        "continue",
+        "lambda",
+        "global",
+        "nonlocal",
+        "finally",
+        "except",
+        "default",
+        "struct",
+        "public",
+        "private",
+        "static",
+        "extern",
+        "inline",
+        "const",
+        "torch",
+        "tensor",
+        "shape",
+        "dtype",
+        "device",
+        "range",
+        "float",
+        "bytes",
+        "tuple",
+        "print",
+        "super",
+        "value",
+        "result",
+        "output",
+        "input",
+        "index",
+        "count",
+        "batch",
+        "state",
+        "cache",
+        "model",
+        "layer",
+        "token",
+        "tokens",
+        "stream",
+        "hidden",
+    }
+)
+_ANCHOR_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{5,48})\s*\(")
+_ATTR_ANCHOR_RE = re.compile(r"\b(self\.[A-Za-z_][A-Za-z0-9_]{4,48})\b")
+
+
+AnchorKey = tuple[Literal["call", "attr"], str]
+
+
+def _extract_added_code_by_file(patch_text: str, fallback_file: str) -> dict[str, list[str]]:
+    raw_by_file: dict[str, list[str]] = {}
+    cur_file = fallback_file
+    for raw in patch_text.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:].strip()
+            continue
+        if raw.startswith("+++") or raw.startswith("---"):
+            continue
+        if raw.startswith("+"):
+            raw_by_file.setdefault(cur_file, []).append(raw[1:])
+
+    by_file: dict[str, list[str]] = {}
+    for fpath, raw_lines in raw_by_file.items():
+        stripped_lines = strip_comments_preserving_lines(
+            "\n".join(raw_lines),
+            is_python=fpath.endswith(".py"),
+        )
+        cleaned = [ln.strip() for ln in stripped_lines if ln.strip()]
+        if cleaned:
+            by_file[fpath] = cleaned
+    return by_file
+
+
+def _extract_candidate_anchors(added_lines: Sequence[str]) -> dict[AnchorKey, str]:
+    """Return `{(anchor_kind, token): sample_code_line}` preserving call vs attr semantics."""
+    anchors: dict[AnchorKey, str] = {}
+    for line in added_lines:
+        for kind, pat in (("call", _ANCHOR_TOKEN_RE), ("attr", _ATTR_ANCHOR_RE)):
+            for match in pat.finditer(line):
+                tok = match.group(1)
+                low = tok.lower()
+                if low in _COMMON_DIFF_IDENTIFIERS:
+                    continue
+                anchors.setdefault((kind, tok), line)
+    return anchors
+
+
+def _infer_file_glob(rel_path: str) -> str:
+    clean = rel_path.strip().lstrip("./")
+    if clean.endswith(".py"):
+        if clean.startswith("worker/xengine_worker/"):
+            return "worker/xengine_worker/**/*.py"
+        return "**/*.py"
+    if clean.endswith(".rs"):
+        if clean.startswith("crates/"):
+            return "crates/**/*.rs"
+        return "**/*.rs"
+    if clean.endswith((".cu", ".cuh", ".cpp", ".h")):
+        return f"**/*{Path(clean).suffix}"
+    return clean or "**/*.py"
+
+
+DynamicGuardSynthesizer = Callable[
+    [FailureCluster, Sequence[HistoricalPatchSample]],
+    Sequence[DeclarativeGuardSpec],
+]
+
+
+def synthesize_dynamic_candidate_guards(
+    clusters: Sequence[FailureCluster],
+    samples: Sequence[HistoricalPatchSample],
+    *,
+    gpu_arch: str | None = None,
+    min_cluster_size: int = 2,
+    synthesizer: DynamicGuardSynthesizer | None = None,
+) -> list[DeclarativeGuardSpec]:
+    """Synthesize zero-exec `DeclarativeGuardSpec` proposals for novel recurring failure clusters.
+
+    Combines:
+      1. Optional caller-supplied `synthesizer` callback (e.g. LLM-proposed pure-data specs).
+      2. Deterministic diff-anchor extraction over clusters with `>= min_cluster_size` failures
+         not already covered by builtin templates, filtering out any anchor present in historical
+         `accepted` patches.
+    Every proposal must still pass the full 5-gate `evaluate_declarative_guard_promotion()` check.
+    """
+    sample_by_id = {s.candidate_id: s for s in samples}
+    accepted_anchors: set[AnchorKey] = set()
+    for s in samples:
+        if s.status != "accepted":
+            continue
+        fallback = s.changed_files[0] if s.changed_files else "worker/xengine_worker/models/unknown.py"
+        for lines in _extract_added_code_by_file(s.patch_text, fallback).values():
+            accepted_anchors.update(_extract_candidate_anchors(lines).keys())
+
+    proposals: list[DeclarativeGuardSpec] = []
+    seen_ids: set[str] = set()
+
+    for cluster in clusters:
+        cluster_samples = sorted(
+            (sample_by_id[cid] for cid in cluster.candidate_ids if cid in sample_by_id),
+            key=lambda item: item.candidate_id,
+        )
+        if synthesizer is not None and cluster_samples:
+            for spec in synthesizer(cluster, cluster_samples):
+                if spec.rule_id not in seen_ids:
+                    proposals.append(spec)
+                    seen_ids.add(spec.rule_id)
+
+        if cluster.signature in _BUILTIN_COVERED_SIGNATURES:
+            continue
+        if len(cluster_samples) < max(1, int(min_cluster_size)):
+            continue
+
+        # Find anchors common across ALL failing samples in the cluster that never appeared in accepted patches.
+        common_anchors: set[AnchorKey] | None = None
+        anchor_example: dict[AnchorKey, tuple[str, str]] = {}
+        for s in cluster_samples:
+            fallback = (
+                s.changed_files[0]
+                if s.changed_files
+                else "worker/xengine_worker/models/deepseek_v41_sm120.py"
+            )
+            file_map = _extract_added_code_by_file(s.patch_text, fallback)
+            sample_anchors: dict[AnchorKey, tuple[str, str]] = {}
+            for fpath in sorted(file_map):
+                for key, code_line in _extract_candidate_anchors(file_map[fpath]).items():
+                    sample_anchors.setdefault(key, (fpath, code_line))
+            if common_anchors is None:
+                common_anchors = set(sample_anchors.keys())
+            else:
+                common_anchors &= set(sample_anchors.keys())
+            for key, pair in sample_anchors.items():
+                anchor_example.setdefault(key, pair)
+
+        if not common_anchors:
+            continue
+        eligible = sorted(
+            (key for key in common_anchors if key not in accepted_anchors),
+            key=lambda k: (0 if k[0] == "call" else 1, -len(k[1]), k[1]),
+        )
+        if not eligible:
+            continue
+
+        chosen_kind, chosen_tok = eligible[0]
+        bad_file, bad_line = anchor_example[(chosen_kind, chosen_tok)]
+        sig_tag = re.sub(r"[^A-Z0-9]+", "-", cluster.signature.upper()).strip("-")[:18] or "NOVEL"
+        digest = (
+            hashlib.sha256(
+                f"{cluster.signature}:{chosen_kind}:{chosen_tok}:{bad_file}".encode()
+            )
+            .hexdigest()[:6]
+            .upper()
+        )
+        rule_id = f"DG-DYN-{sig_tag}-{digest}"[:48]
+        if rule_id in seen_ids:
+            continue
+
+        pattern = (
+            rf"\b{re.escape(chosen_tok)}\s*\("
+            if chosen_kind == "call"
+            else rf"\b{re.escape(chosen_tok)}\b"
+        )
+        good_snippet = (
+            "result = safe_baseline_step()" if bad_file.endswith(".py") else "let result = safe_baseline_step();"
+        )
+        reason_snippet = cluster.sample_reason[:180] or cluster.signature
+        try:
+            spec = DeclarativeGuardSpec(
+                rule_id=rule_id,
+                category=_SIGNATURE_TO_CATEGORY.get(cluster.signature, "execution_context"),
+                gpu_arch=gpu_arch,
+                file_globs=(_infer_file_glob(bad_file),),
+                scope="added_lines",
+                matcher_kind="stripped_regex",
+                forbidden_pattern=pattern,
+                violated_invariant=f"Recurring `{cluster.signature}` failure anchor `{chosen_tok}`",
+                why_it_fails=f"Caused {cluster.count} remote failure(s): {reason_snippet}",
+                canonical_fix=f"Remove or replace `{chosen_tok}` with a verified incumbent-safe path",
+                positive_bad_file=bad_file,
+                positive_bad_snippet=bad_line[:240],
+                negative_good_snippet=good_snippet,
+                source_failure_ids=tuple(s.candidate_id for s in cluster_samples),
+                saved_gpu_hours_estimate=cluster.wasted_gpu_hours,
+            )
+        except ValueError:
+            continue
+        proposals.append(spec)
+        seen_ids.add(rule_id)
+
+    return proposals
+
+
 def run_evening_gate_promotion(
     archive: XEngineArchive,
     *,
@@ -528,6 +798,10 @@ def run_evening_gate_promotion(
     upstream_dir: Path | None = None,
     extra_candidates: Sequence[DeclarativeGuardSpec] = (),
     near_miss_min_gain: float = 0.015,
+    enable_dynamic_synthesis: bool = True,
+    dynamic_synthesizer: DynamicGuardSynthesizer | None = None,
+    dynamic_min_cluster_size: int = 2,
+    gpu_arch: str | None = None,
 ) -> EveningPromotionReport:
     """Cluster remote archive failures, validate declarative guards, and atomically persist winners."""
     samples = extract_historical_samples_from_archive(archive)
@@ -536,9 +810,21 @@ def run_evening_gate_promotion(
     existing_ids = {g.rule_id for g in existing.guards}
 
     synthesized = synthesize_builtin_candidate_guards(clusters)
+    dynamic_synthesized = (
+        synthesize_dynamic_candidate_guards(
+            clusters,
+            samples,
+            gpu_arch=gpu_arch,
+            min_cluster_size=dynamic_min_cluster_size,
+            synthesizer=dynamic_synthesizer,
+        )
+        if enable_dynamic_synthesis
+        else []
+    )
+    dynamic_ids = {s.rule_id for s in dynamic_synthesized}
     candidate_pool: list[DeclarativeGuardSpec] = []
     seen_pool: set[str] = set(existing_ids)
-    for spec in (*extra_candidates, *synthesized):
+    for spec in (*extra_candidates, *synthesized, *dynamic_synthesized):
         if spec.rule_id not in seen_pool:
             candidate_pool.append(spec)
             seen_pool.add(spec.rule_id)
@@ -549,11 +835,15 @@ def run_evening_gate_promotion(
     rejected_ids: list[str] = []
 
     for spec in candidate_pool:
+        min_catches = (
+            max(1, int(dynamic_min_cluster_size)) if spec.rule_id in dynamic_ids else 1
+        )
         verdict = evaluate_declarative_guard_promotion(
             spec,
             samples,
             upstream_dir=upstream_dir,
             near_miss_min_gain=near_miss_min_gain,
+            min_failures_caught=min_catches,
         )
         verdicts.append(verdict)
         if verdict.promoted:
