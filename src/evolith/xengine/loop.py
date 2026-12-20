@@ -1512,7 +1512,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 step_phase_map = build_step_phase_map(
                     candidate_dir,
                     baseline_cache_dir=self.task.baseline_cache_dir,
-                    baseline_screen_metrics=latest_baseline_screen,
+                    baseline_screen_metrics=self._find_cached_baseline_screen(baseline_hash),
                     allowed_roots=active_task.allowed_roots,
                     kernel_backend_dir=hw.kernel_backend_dir,
                     skill_pack=skill_pack,

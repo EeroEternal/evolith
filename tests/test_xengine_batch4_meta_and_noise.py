@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -699,3 +701,117 @@ def test_persisted_phase_map_uses_measured_tau_and_a_bare_blocks_historical_cand
     assert "tau=2.70" not in seen_prompts[0]
     assert "high_tau_stalled" not in seen_prompts[0]
     assert "Latest Candidate Screen" not in seen_prompts[0]
+
+
+def test_multi_baseline_cache_keeps_persisted_phase_map_and_prompt_tau_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *_a, **_kw: None)
+    repo = tmp_path / "xengine"
+    rel_path = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    (repo / rel_path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel_path).write_text("VALUE = 1\n", encoding="utf-8")
+
+    bench_dir = repo / "docs" / "benchmarks"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    (bench_dir / "step_phase_map.json").write_text(
+        json.dumps(
+            {
+                "total_step_ms": 5.0,
+                "phases": [
+                    {"phase_id": "moe_gemm", "duration_ms": 3.0},
+                    {"phase_id": "mla_attention", "duration_ms": 2.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bench_dir / "step_roofline_workloads.json").write_text(
+        json.dumps(
+            {
+                "target_tau": 3.0,
+                "phases": [
+                    {"phase_id": "moe_gemm", "bytes_moved": 4.0e8, "flops": 2.0e11},
+                    {"phase_id": "mla_attention", "bytes_moved": 3.0e8, "flops": 2.0e10},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@evolith.local"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Evolith Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True).strip()
+
+    task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=repo,
+        baseline_sha=sha,
+        allowed_roots=(rel_path,),
+        screen_tiers="in512_c16",
+        verify_tiers="in512_c128",
+        max_generations=1,
+        propose_only=True,
+        enable_tree_search=False,
+    )
+    seen_prompts: list[str] = []
+
+    class _Proposer:
+        def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
+            seen_prompts.append(prompt)
+            (candidate_dir / rel_path).write_text("VALUE = 2\n", encoding="utf-8")
+            return (
+                'EVOLITH_PROPOSAL_JSON: {"hypothesis": "Multi-baseline tau test", '
+                '"niche_key": "(plane=l1_kernel,focus=tau)", '
+                '"patch_summary": "VALUE 1->2"}\n'
+            )
+
+    def _screen_payload(tau_val: float) -> str:
+        return json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c16",
+                        "repeat": 0,
+                        "output_throughput_tok_s": 1000.0,
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                        "mean_acceptance_length": tau_val,
+                    }
+                ]
+            }
+        )
+
+    with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
+        loop = XEngineRSILoop(task, archive=archive, proposer=_Proposer())
+        # Intercept freeze_source to plant BOTH the exact current baseline cache (tau=2.50)
+        # AND a newer-mtime unrelated baseline cache (tau=1.50).
+        orig_freeze = loop.workspace.freeze_source
+
+        def _freeze_and_seed(src_dir: Path, out_archive: Path) -> Path:
+            res = orig_freeze(src_dir, out_archive)
+            if out_archive.name == "baseline.tar.gz":
+                bhash = hashlib.sha256(res.read_bytes()).hexdigest()
+                task.baseline_cache_dir.mkdir(parents=True, exist_ok=True)
+                exact_cache = task.baseline_cache_dir / f"{bhash[:16]}-screen-metrics.json"
+                other_cache = task.baseline_cache_dir / "deadbeef12345678-screen-metrics.json"
+                exact_cache.write_text(_screen_payload(2.50), encoding="utf-8")
+                other_cache.write_text(_screen_payload(1.50), encoding="utf-8")
+                os.utime(exact_cache, (1_700_000_000, 1_700_000_000))
+                os.utime(other_cache, (1_800_000_000, 1_800_000_000))
+            return res
+
+        monkeypatch.setattr(loop.workspace, "freeze_source", _freeze_and_seed)
+        loop.run()
+
+        rows = archive.list_candidates()
+        assert len(rows) == 1
+        ev_dir = Path(str(rows[0]["evidence_dir"]))
+        persisted = json.loads((ev_dir / "step-phase-map.json").read_text(encoding="utf-8"))
+        assert persisted["ceiling_model"]["observed_tau"] == pytest.approx(2.50)
+        assert persisted["ceiling_model"]["algorithm_factor"] == pytest.approx(1.20)
+        assert seen_prompts and "1.20" in seen_prompts[0]
+        assert "2.00×" not in seen_prompts[0]
