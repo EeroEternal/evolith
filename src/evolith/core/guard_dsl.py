@@ -616,6 +616,112 @@ def verify_guard_self_test(spec: DeclarativeGuardSpec) -> tuple[bool, str]:
     return True, "ok"
 
 
+class MutantVerificationResult(BaseModel):
+    """Result of Bug Mutant verification for a `DeclarativeGuardSpec` (Issue #150 Phase A)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rule_id: str
+    passed: bool
+    mutants_killed: int = 0
+    mutants_survived: tuple[str, ...] = ()
+    false_positives: tuple[str, ...] = ()
+    detail: str = "ok"
+
+
+def _wrap_in_context(rel_path: str, snippet: str, *, hotpath_prefix: str = "_step") -> str:
+    lines = snippet.splitlines() or [snippet]
+    if rel_path.endswith(".py"):
+        first_stripped = next((ln.lstrip() for ln in lines if ln.strip()), "")
+        if first_stripped.startswith(("def ", "async def ", "class ")):
+            return "\n".join(["_MUTANT_SENTINEL = 0", *lines, "_MUTANT_TAIL = 1"])
+        indented = "\n".join(f"    {ln}" if ln.strip() else "" for ln in lines)
+        return f"def {hotpath_prefix}_mutant(self, x):\n    _ok = 1\n{indented}\n    return _ok"
+    return "\n".join(["int _mutant_head = 0;", *lines, "int _mutant_tail = 1;"])
+
+
+def _comment_out_snippet(rel_path: str, snippet: str) -> str:
+    lines = snippet.splitlines() or [snippet]
+    if rel_path.endswith(".py"):
+        commented = "\n".join(f"    # {ln}" for ln in lines)
+        return f"def _step_comment_control(self):\n{commented}\n    return 0"
+    commented = "\n".join(f"// {ln}" for ln in lines)
+    return f"{commented}\nint _control_ok = 1;"
+
+
+def verify_guard_mutant_suite(spec: DeclarativeGuardSpec) -> MutantVerificationResult:
+    """Verify `spec` kills contextual bug mutants while rejecting comment-spoof & benign controls."""
+    ok_self, self_msg = verify_guard_self_test(spec)
+    if not ok_self:
+        return MutantVerificationResult(
+            rule_id=spec.rule_id,
+            passed=False,
+            mutants_killed=0,
+            mutants_survived=("self_test_positive",),
+            detail=self_msg,
+        )
+
+    prefix = spec.hotpath_fn_prefixes[0] if spec.hotpath_fn_prefixes else "_step"
+    survived: list[str] = []
+    false_positives: list[str] = []
+    killed = 0
+
+    # 1. Contextual injected bug mutant (snippet embedded inside realistic surrounding code).
+    ctx_bad = _wrap_in_context(spec.positive_bad_file, spec.positive_bad_snippet, hotpath_prefix=prefix)
+    if evaluate_guard_on_patch(spec, _synthesize_snippet_diff(spec.positive_bad_file, ctx_bad)):
+        killed += 1
+    else:
+        survived.append("contextual_injected_mutant")
+
+    # 2. Comment-spoof control (the forbidden snippet commented out must NEVER trigger the guard).
+    comment_ctrl = _comment_out_snippet(spec.positive_bad_file, spec.positive_bad_snippet)
+    if evaluate_guard_on_patch(spec, _synthesize_snippet_diff(spec.positive_bad_file, comment_ctrl)):
+        false_positives.append("comment_spoof_control")
+
+    # 3. Contextual benign control (negative_good_snippet embedded inside surrounding code).
+    ctx_good = _wrap_in_context(spec.positive_bad_file, spec.negative_good_snippet, hotpath_prefix=prefix)
+    if evaluate_guard_on_patch(spec, _synthesize_snippet_diff(spec.positive_bad_file, ctx_good)):
+        false_positives.append("contextual_benign_control")
+
+    if survived or false_positives:
+        parts: list[str] = []
+        if survived:
+            parts.append(f"survived mutants={survived}")
+        if false_positives:
+            parts.append(f"control false positives={false_positives}")
+        return MutantVerificationResult(
+            rule_id=spec.rule_id,
+            passed=False,
+            mutants_killed=killed,
+            mutants_survived=tuple(survived),
+            false_positives=tuple(false_positives),
+            detail=(
+                f"[Evolith-GuardDSL-12] Mutant verification failed for `{spec.rule_id}`: "
+                + "; ".join(parts)
+            ),
+        )
+
+    return MutantVerificationResult(
+        rule_id=spec.rule_id,
+        passed=True,
+        mutants_killed=killed,
+        detail=f"killed {killed} contextual mutant(s) with 0 control false positives",
+    )
+
+
+def verify_guard_pack_mutants(project_root: Path) -> list[MutantVerificationResult]:
+    """Run Bug Mutant verification across every guard in `knowledge_packs/*/guards.json`."""
+    packs_dir = project_root / "knowledge_packs"
+    if not packs_dir.is_dir():
+        return []
+    results: list[MutantVerificationResult] = []
+    for guards_file in sorted(packs_dir.glob("*/guards.json")):
+        registry = load_distilled_guards(guards_file)
+        for guard in registry.guards:
+            results.append(verify_guard_mutant_suite(guard))
+    return results
+
+
 class DistilledGuardRegistry(BaseModel):
     """Append-only, SHA-256 verifiable registry of promoted `DeclarativeGuardSpec` rules."""
 

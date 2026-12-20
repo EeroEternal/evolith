@@ -1818,6 +1818,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             registry_path=self.task.distilled_guards_path,
             report_path=self.task.state_dir / "evening-gate-promotion-report.json",
             upstream_dir=self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
+            gpu_arch=hw.gpu_arch,
         )
         compaction = ledger.compact_epoch(
             promoted_guard_ids=promo_report.promoted_rule_ids,
