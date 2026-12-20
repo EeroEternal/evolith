@@ -70,7 +70,9 @@ from evolith.xengine.evokernels import ENGINE, check_sources
 from evolith.xengine.evalith_bridge import render_evalith_feedback_section
 from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
+    StockNoiseFloorReport,
     build_gate_contract,
+    compute_three_factor_ceiling,
     evaluate_candidate,
     verification_receipt_errors,
     evaluate_hot_prescreen,
@@ -408,18 +410,26 @@ class XEngineRSILoop:
             else f"TP={hw.tp_size}, {hw.gpu_arch.upper()}, {hw.world_size}×{hw.gpu_name}"
         )
         hidden_labels = {item.split(":", 1)[0] for item in task.verify_tiers.split(";") if item}
-        compressed_history = self.archive.compressed_lineage_memory(
-            for_proposer=True,
-            limit=8,
-            hidden_tier_labels=hidden_labels,
-            exclude_candidate_id=exclude_candidate_id,
+        compressed_history = (
+            self.archive.compressed_lineage_memory(
+                for_proposer=True,
+                limit=8,
+                hidden_tier_labels=hidden_labels,
+                exclude_candidate_id=exclude_candidate_id,
+            )
+            if task.enable_lineage_memory
+            else "(Lineage memory disabled for ablation arm)"
         )
         allowed_list = "\n".join(f"  - {root}" for root in task.allowed_roots)
         reflection_card = build_hardware_reflection_card(
             candidate_dir,
             self._find_cached_baseline_screen(baseline_hash),
-            blocked_niches=blocked_niches,
-            candidate_screen_metrics=self._find_latest_candidate_screen(parent_id),
+            blocked_niches=(blocked_niches if task.enable_lineage_memory else None),
+            candidate_screen_metrics=(
+                self._find_latest_candidate_screen(parent_id)
+                if task.enable_lineage_memory
+                else None
+            ),
             hardware_profile=hw,
             model_type=task.model_type,
             precision_track=task.precision_track,
@@ -440,16 +450,19 @@ class XEngineRSILoop:
             mf_prims = get_model_family(task.model_type).primitive_ids
         except KeyError:
             mf_prims = ()
-        memory_ring, injected_ring_ids = load_memory_ring_with_ids(
-            task.project_root,
-            allowed_roots=task.allowed_roots,
-            hardware_arch=hw.gpu_arch,
-            knowledge_dir=task.knowledge_dir if task.enable_second_order_distillation else None,
-            active_fingerprint=active_fp,
-            model_family=task.model_type,
-            model=task.model_id,
-            primitive_ids=mf_prims,
-        )
+        if task.enable_knowledge_packs:
+            memory_ring, injected_ring_ids = load_memory_ring_with_ids(
+                task.project_root,
+                allowed_roots=task.allowed_roots,
+                hardware_arch=hw.gpu_arch,
+                knowledge_dir=task.knowledge_dir if task.enable_second_order_distillation else None,
+                active_fingerprint=active_fp,
+                model_family=task.model_type,
+                model=task.model_id,
+                primitive_ids=mf_prims,
+            )
+        else:
+            memory_ring, injected_ring_ids = "", ()
         memory_section = f"\n{memory_ring}\n" if memory_ring else ""
         delta_text, injected_delta_ids = (
             load_session_knowledge_delta_with_ids(
@@ -493,10 +506,17 @@ class XEngineRSILoop:
                 "edit existing operator sources under worker/xengine_worker/kernels_sm120/ "
                 "using engine identifiers. Keep engine-dependent changes explicit.\n"
             )
-        history = self.archive.research_history(context.scope) if context else []
-        research = feedback_card(history, task, phase_map, context.diagnostics if context else {})
-        evalith_feedback = render_evalith_feedback_section(
-            self.archive, upstream_sha=upstream_sha, parent_id=parent_id
+        if task.enable_lineage_memory and context is not None:
+            history = self.archive.research_history(context.scope)
+            research = feedback_card(history, task, phase_map, context.diagnostics)
+        else:
+            research = ""
+        evalith_feedback = (
+            render_evalith_feedback_section(
+                self.archive, upstream_sha=upstream_sha, parent_id=parent_id
+            )
+            if task.enable_lineage_memory
+            else ""
         )
         evalith_section = f"\n{evalith_feedback}\n" if evalith_feedback else ""
         return f"""Parent: {parent_id or "frozen-xengine-baseline"}
@@ -787,6 +807,25 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 accepted=False, geomean_gain=0.0, reasons=receipt_errors,
             )
         else:
+            stock_noise_report: StockNoiseFloorReport | None = None
+            if eff_task.stock_noise_floor_path is not None:
+                if eff_task.stock_noise_floor_path.is_file():
+                    stock_noise_report = StockNoiseFloorReport.model_validate_json(
+                        eff_task.stock_noise_floor_path.read_text(encoding="utf-8")
+                    )
+                else:
+                    stock_noise_report = StockNoiseFloorReport(
+                        passed=False,
+                        shared_tiers=(),
+                        max_abs_drift_ratio=1.0,
+                        geomean_drift_ratio=1.0,
+                        max_observed_cv=1.0,
+                        per_tier_drift={},
+                        reasons=(
+                            f"[Evolith-Noise-01] configured stock_noise_floor_path missing: "
+                            f"{eff_task.stock_noise_floor_path}",
+                        ),
+                    )
             decision = evaluate_candidate(
                 aggregates["baseline"],
                 aggregates["candidate"],
@@ -799,6 +838,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     if eff_task.fa4_execution is not None
                     else None
                 ),
+                stock_noise_floor=stock_noise_report,
             )
             if (
                 eff_task.fa4_execution is not None
@@ -1472,23 +1512,64 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 step_phase_map = build_step_phase_map(
                     candidate_dir,
                     baseline_cache_dir=self.task.baseline_cache_dir,
-                    baseline_screen_metrics=latest_baseline_screen,
+                    baseline_screen_metrics=self._find_cached_baseline_screen(baseline_hash),
                     allowed_roots=active_task.allowed_roots,
                     kernel_backend_dir=hw.kernel_backend_dir,
                     skill_pack=skill_pack,
+                    hardware_arch=hw.gpu_arch,
                 )
                 if step_phase_map is not None:
                     (evidence_dir / "step-phase-map.json").write_text(
                         step_phase_map.model_dump_json(indent=2),
                         encoding="utf-8",
                     )
+                    cm = step_phase_map.ceiling_model
+                    if cm is not None and cm.step_wall_ms > 0.0 and cm.phase_estimates:
+                        _comm_tokens = ("collective", "allreduce", "comm", "p2p")
+                        comp_us = (
+                            sum(
+                                e.compute_floor_ms
+                                for e in cm.phase_estimates
+                                if not any(tok in e.phase_id.lower() for tok in _comm_tokens)
+                            )
+                            * 1000.0
+                        )
+                        mem_us = (
+                            sum(
+                                e.memory_floor_ms
+                                for e in cm.phase_estimates
+                                if not any(tok in e.phase_id.lower() for tok in _comm_tokens)
+                            )
+                            * 1000.0
+                        )
+                        comm_us = (
+                            sum(
+                                e.floor_ms
+                                for e in cm.phase_estimates
+                                if any(tok in e.phase_id.lower() for tok in _comm_tokens)
+                            )
+                            * 1000.0
+                        )
+                        ceiling = compute_three_factor_ceiling(
+                            observed_step_us=cm.step_wall_ms * 1000.0,
+                            compute_floor_us=comp_us,
+                            memory_floor_us=mem_us,
+                            comm_floor_us=comm_us,
+                            modeled_kernel_coverage=cm.modeled_kernel_coverage,
+                        )
+                        (evidence_dir / "physical-ceiling.json").write_text(
+                            ceiling.model_dump_json(indent=2) + "\n",
+                            encoding="utf-8",
+                        )
 
                 candidate_origin = "proposer"
                 repair_of = ""
                 composition_key = ""
                 advisor_section = ""
-                recent_rows = self.archive.recent_candidates(
-                    limit=8, exclude_candidate_id=candidate_id
+                recent_rows = (
+                    self.archive.recent_candidates(limit=8, exclude_candidate_id=candidate_id)
+                    if active_task.enable_lineage_memory
+                    else []
                 )
                 doctor = StagnationDoctor(streak_threshold=active_task.advisor_stall_trigger)
                 diag = doctor.diagnose(recent_rows)

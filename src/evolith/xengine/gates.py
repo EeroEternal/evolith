@@ -15,7 +15,10 @@ import shutil
 import statistics
 import subprocess
 import sys
+from typing import Literal
 from zipfile import ZipFile
+
+from pydantic import BaseModel, ConfigDict
 
 from evolith.core.adversarial_parity import CanaryAuditReport
 from evolith.core.formal_replay import (
@@ -2491,6 +2494,7 @@ def evaluate_candidate(
     changed_lines: int = 0,
     source_hash: str = "",
     fa4_probe: Probe | None = None,
+    stock_noise_floor: StockNoiseFloorReport | None = None,
 ) -> VerificationDecision:
     reasons: list[str] = []
     if not baseline:
@@ -2689,6 +2693,34 @@ def evaluate_candidate(
                     f"paired round mean gain {mean_g:+.2%} <= {task.min_paired_se_z:.1f}*SE ({threshold:.2%})"
                 )
 
+    if stock_noise_floor is not None:
+        if not stock_noise_floor.passed:
+            if stock_noise_floor.reasons:
+                reasons.extend(stock_noise_floor.reasons)
+            else:
+                reasons.append(
+                    "[Evolith-Noise-01] stock-vs-stock noise floor calibration failed "
+                    "(passed=False with empty reasons) | unstable host cannot authorize promotion | "
+                    "Fix: re-run host A/A noise calibration until passed=True."
+                )
+        else:
+            missing_noise_tiers = sorted(
+                set(expected_labels) - set(stock_noise_floor.shared_tiers)
+            )
+            if missing_noise_tiers:
+                reasons.append(
+                    f"[Evolith-Noise-04] stock-vs-stock calibration missing verification tier(s): "
+                    f"{missing_noise_tiers} | noise floor must cover every verify tier | "
+                    "Fix: calibrate A/A noise across all configured verify_tiers."
+                )
+            elif geomean_gain <= stock_noise_floor.max_abs_drift_ratio:
+                reasons.append(
+                    f"[Evolith-Noise-03] candidate geomean gain {geomean_gain:+.2%} <= "
+                    f"stock-vs-stock noise floor {stock_noise_floor.max_abs_drift_ratio:+.2%} | "
+                    "measured improvement is indistinguishable from baseline host noise | "
+                    "Fix: achieve gain exceeding the calibrated A/A noise floor or stabilize the host."
+                )
+
     if not reasons and task.fa4_execution is not None:
         reasons.extend(check_fa4_execution(task, source_hash, fa4_probe, parity_path.parent))
 
@@ -2704,4 +2736,205 @@ def evaluate_candidate(
         paired_lcb_2se=paired_lcb_2se,
         metric_delta=metric_delta,
         reasons=reasons,
+    )
+
+
+class StockNoiseFloorReport(BaseModel):
+    """Result of a `stock vs stock` (A vs A) baseline noise calibration gate (Issue #150 Phase A)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    passed: bool
+    shared_tiers: tuple[str, ...]
+    max_abs_drift_ratio: float
+    geomean_drift_ratio: float
+    max_observed_cv: float
+    per_tier_drift: dict[str, float]
+    reasons: tuple[str, ...] = ()
+
+
+def evaluate_stock_noise_floor(
+    arm_a: dict[str, list[TierMetric]],
+    arm_b: dict[str, list[TierMetric]],
+    *,
+    max_abs_drift_ratio: float = 0.015,
+    max_tier_cv: float = 0.05,
+    min_repeats: int = 2,
+) -> StockNoiseFloorReport:
+    """Measure host/harness noise floor from an identical-source `stock vs stock` A/A run.
+
+    Fails closed on unmatched tiers, non-positive/non-finite throughput samples,
+    unequal arm sample counts, or fewer than `min_repeats` valid samples per arm.
+    """
+    keys_a = set(arm_a)
+    keys_b = set(arm_b)
+    shared = tuple(sorted(keys_a & keys_b))
+    missing_in_b = sorted(keys_a - keys_b)
+    missing_in_a = sorted(keys_b - keys_a)
+    reasons: list[str] = []
+    if missing_in_b:
+        reasons.append(
+            f"[Evolith-Noise-01] stock-vs-stock tier mismatch: missing in arm_b={missing_in_b} | "
+            "unmatched tiers cannot be silently discarded during noise calibration | "
+            "Fix: run identical tier suites on both arms."
+        )
+    if missing_in_a:
+        reasons.append(
+            f"[Evolith-Noise-01] stock-vs-stock tier mismatch: missing in arm_a={missing_in_a} | "
+            "unmatched tiers cannot be silently discarded during noise calibration | "
+            "Fix: run identical tier suites on both arms."
+        )
+    if not shared:
+        reasons.append(
+            "[Evolith-Noise-01] stock-vs-stock calibration has 0 shared tiers | "
+            "cannot bound measurement noise floor without paired tiers | "
+            "Fix: run identical tier labels on both arms."
+        )
+        return StockNoiseFloorReport(
+            passed=False,
+            shared_tiers=(),
+            max_abs_drift_ratio=1.0,
+            geomean_drift_ratio=1.0,
+            max_observed_cv=1.0,
+            per_tier_drift={},
+            reasons=tuple(reasons),
+        )
+
+    req_repeats = max(2, int(min_repeats))
+    per_tier: dict[str, float] = {}
+    ratios: list[float] = []
+    max_cv = 0.0
+
+    for label in shared:
+        reps_a = [m.repeat for m in arm_a[label]]
+        reps_b = [m.repeat for m in arm_b[label]]
+        if len(set(reps_a)) != len(reps_a) or len(set(reps_b)) != len(reps_b):
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` contains duplicate repeat IDs "
+                f"(arm_a={reps_a}, arm_b={reps_b}) | duplicated repeats distort median/CV calibration | "
+                "Fix: ensure every repeat index is unique per arm."
+            )
+            continue
+        if set(reps_a) != set(reps_b):
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` repeat IDs do not match across arms "
+                f"(arm_a={sorted(reps_a)}, arm_b={sorted(reps_b)}) | "
+                "unpaired repeats cannot establish an A/A noise floor | "
+                "Fix: pair identical repeat indices across both arms."
+            )
+            continue
+        raw_a = [m.output_throughput_tok_s for m in arm_a[label]]
+        raw_b = [m.output_throughput_tok_s for m in arm_b[label]]
+        invalid_a = [v for v in raw_a if not math.isfinite(v) or v <= 0.0]
+        invalid_b = [v for v in raw_b if not math.isfinite(v) or v <= 0.0]
+        if invalid_a or invalid_b:
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` contains non-positive or non-finite "
+                f"throughput samples (arm_a_invalid={len(invalid_a)}, arm_b_invalid={len(invalid_b)}) | "
+                "invalid samples cannot be silently dropped | "
+                "Fix: investigate failed benchmark repeats before calibration."
+            )
+            continue
+        if len(raw_a) < req_repeats or len(raw_b) < req_repeats or len(raw_a) != len(raw_b):
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` has insufficient or unbalanced "
+                f"repeats (arm_a={len(raw_a)}, arm_b={len(raw_b)}, required>={req_repeats}) | "
+                "cannot estimate CV or paired drift reliably | "
+                f"Fix: collect at least {req_repeats} equal repeats per arm."
+            )
+            continue
+
+        med_a = statistics.median(raw_a)
+        med_b = statistics.median(raw_b)
+        drift = (med_b - med_a) / med_a
+        per_tier[label] = round(drift, 6)
+        ratios.append(med_b / med_a)
+
+        for tag, vals in (("arm_a", raw_a), ("arm_b", raw_b)):
+            mean_v = statistics.mean(vals)
+            cv = statistics.pstdev(vals) / mean_v if mean_v > 0.0 else 0.0
+            max_cv = max(max_cv, cv)
+            if cv > max_tier_cv:
+                reasons.append(
+                    f"[Evolith-Noise-02] stock-vs-stock tier `{label}` {tag} CV={cv:.2%} > {max_tier_cv:.2%} | "
+                    "host jitter exceeds calibration budget | "
+                    "Fix: check thermal throttling, background jobs, or clock locks."
+                )
+        if abs(drift) > max_abs_drift_ratio:
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` drift={drift:+.2%} exceeds "
+                f"+/-{max_abs_drift_ratio:.2%} | identical builds drifted beyond noise floor | "
+                "Fix: stabilize host environment before accepting candidate speedups."
+            )
+
+    max_abs = max((abs(v) for v in per_tier.values()), default=1.0)
+    geomean_drift = (
+        math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1.0 if ratios else 1.0
+    )
+    return StockNoiseFloorReport(
+        passed=not reasons,
+        shared_tiers=shared,
+        max_abs_drift_ratio=round(max_abs, 6),
+        geomean_drift_ratio=round(geomean_drift, 6),
+        max_observed_cv=round(max_cv, 6),
+        per_tier_drift=per_tier,
+        reasons=tuple(reasons),
+    )
+
+
+class PhysicalCeilingBreakdown(BaseModel):
+    """SpecPilot-style 3-factor physical ceiling breakdown (Issue #150 Phase A)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    observed_step_us: float
+    compute_floor_us: float
+    memory_floor_us: float
+    comm_floor_us: float
+    physical_floor_us: float
+    overhead_us: float
+    remaining_headroom_pct: float
+    dominant_factor: Literal["compute", "memory", "communication"]
+    modeled_kernel_coverage: float = 1.0
+    coverage_sufficient: bool = True
+    physical_wall_reached: bool
+
+
+def compute_three_factor_ceiling(
+    *,
+    observed_step_us: float,
+    compute_floor_us: float,
+    memory_floor_us: float,
+    comm_floor_us: float = 0.0,
+    wall_headroom_threshold: float = 0.03,
+    modeled_kernel_coverage: float = 1.0,
+    min_coverage_for_wall: float = 0.5,
+) -> PhysicalCeilingBreakdown:
+    """Decompose observed latency into compute / memory / communication floors and remaining headroom."""
+    obs = max(1e-6, float(observed_step_us))
+    comp = max(0.0, float(compute_floor_us))
+    mem = max(0.0, float(memory_floor_us))
+    comm = max(0.0, float(comm_floor_us))
+    cov = min(1.0, max(0.0, float(modeled_kernel_coverage)))
+    cov_ok = cov >= max(0.0, float(min_coverage_for_wall))
+    factors: tuple[tuple[Literal["compute", "memory", "communication"], float], ...] = (
+        ("compute", comp),
+        ("memory", mem),
+        ("communication", comm),
+    )
+    dominant_name, floor_us = max(factors, key=lambda kv: kv[1])
+    overhead = max(0.0, obs - floor_us)
+    headroom = overhead / obs
+    return PhysicalCeilingBreakdown(
+        observed_step_us=round(obs, 3),
+        compute_floor_us=round(comp, 3),
+        memory_floor_us=round(mem, 3),
+        comm_floor_us=round(comm, 3),
+        physical_floor_us=round(floor_us, 3),
+        overhead_us=round(overhead, 3),
+        remaining_headroom_pct=round(headroom, 6),
+        dominant_factor=dominant_name,
+        modeled_kernel_coverage=round(cov, 4),
+        coverage_sufficient=cov_ok,
+        physical_wall_reached=cov_ok and (headroom < max(0.0, float(wall_headroom_threshold))),
     )
