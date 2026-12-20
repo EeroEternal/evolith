@@ -16,7 +16,7 @@ Ring-0 Verify admission gates (`AGENTS.md`).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -296,6 +296,7 @@ def evaluate_declarative_guard_promotion(
     near_miss_min_gain: float = 0.015,
     max_per_sample_ms: float = 10.0,
     min_failures_caught: int = 1,
+    required_source_failure_ids: Collection[str] | None = None,
 ) -> DeclarativePromotionVerdict:
     """Validate a zero-exec `DeclarativeGuardSpec` against all 5 Ring-1 promotion gates (including Bug Mutant kill)."""
     ok_self, self_msg = verify_guard_self_test(spec)
@@ -391,7 +392,24 @@ def evaluate_declarative_guard_promotion(
             ),
         )
     required_catches = max(1, int(min_failures_caught))
-    if len(caught) < required_catches:
+    if required_source_failure_ids is not None:
+        source_set = {cid.strip() for cid in required_source_failure_ids if cid.strip()}
+        scoped_caught = [cid for cid in caught if cid in source_set]
+        if len(scoped_caught) < required_catches:
+            return DeclarativePromotionVerdict(
+                rule_id=spec.rule_id,
+                promoted=False,
+                self_test_passed=True,
+                failures_caught=tuple(caught),
+                saved_gpu_hours=round(saved_gpu_h, 6),
+                mean_eval_ms=mean_ms,
+                reason=(
+                    f"[AV-4-REJECT] Guard `{spec.rule_id}` caught {len(scoped_caught)} failure(s) "
+                    f"within its source cluster (total={len(caught)}), below required minimum "
+                    f"{required_catches}"
+                ),
+            )
+    elif len(caught) < required_catches:
         return DeclarativePromotionVerdict(
             rule_id=spec.rule_id,
             promoted=False,
@@ -835,15 +853,16 @@ def run_evening_gate_promotion(
     rejected_ids: list[str] = []
 
     for spec in candidate_pool:
-        min_catches = (
-            max(1, int(dynamic_min_cluster_size)) if spec.rule_id in dynamic_ids else 1
-        )
+        is_dynamic = spec.rule_id in dynamic_ids
+        min_catches = max(1, int(dynamic_min_cluster_size)) if is_dynamic else 1
+        scoped_sources = spec.source_failure_ids if is_dynamic and spec.source_failure_ids else None
         verdict = evaluate_declarative_guard_promotion(
             spec,
             samples,
             upstream_dir=upstream_dir,
             near_miss_min_gain=near_miss_min_gain,
             min_failures_caught=min_catches,
+            required_source_failure_ids=scoped_sources,
         )
         verdicts.append(verdict)
         if verdict.promoted:

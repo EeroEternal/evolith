@@ -5,7 +5,6 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import time
 from typing import Any
@@ -17,6 +16,7 @@ from evolith.core.envelope import (
     save_capability_unlock_rfcs,
     synthesize_capability_unlock_rfcs,
 )
+from evolith.core.guard_dsl import extract_guard_rule_ids
 from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
 from evolith.core.xengine_hot_reload import (
     DeadSymbolBlacklist,
@@ -1671,7 +1671,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     }.get(stage, CandidateStatus.FAILED)
                 costs.finish(status.value, error=str(error))
                 if isinstance(error, RedTeamRejectedError):
-                    fired_guards = re.findall(r"\bDG-[A-Z0-9_-]+\b", str(error))
+                    fired_guards = extract_guard_rule_ids(str(error))
                     if fired_guards:
                         self.archive.record_guard_blocks(fired_guards)
                 if isinstance(error, RedTeamRejectedError) and (

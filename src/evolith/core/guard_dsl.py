@@ -41,7 +41,23 @@ GuardCategory = Literal[
 GuardScope = Literal["added_lines", "hotpath_py_fn", "py_module_ast"]
 GuardMatcherKind = Literal["stripped_regex", "stripped_block_regex", "py_ast_call", "py_ast_attr"]
 
-_RULE_ID_RE = re.compile(r"^[A-Z][A-Z0-9_-]{2,47}$")
+RULE_ID_PATTERN = r"[A-Z][A-Z0-9_-]{2,47}"
+_RULE_ID_RE = re.compile(rf"^{RULE_ID_PATTERN}$")
+
+
+def extract_guard_rule_ids(text: str, *, prefix: str = "DG-") -> list[str]:
+    """Extract canonical guard rule IDs matching `RULE_ID_PATTERN` without `\\b` word-boundary bugs."""
+    if not text:
+        return []
+    pat = re.compile(rf"(?<![A-Z0-9_-])({re.escape(prefix)}[A-Z0-9_-]+)(?![A-Z0-9_-])")
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in pat.finditer(text):
+        rule_id = match.group(1)
+        if _RULE_ID_RE.match(rule_id) and rule_id not in seen:
+            found.append(rule_id)
+            seen.add(rule_id)
+    return found
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*[+*][^()]*\)[+*]")
 _DEFAULT_HOTPATH_FN_PREFIXES: tuple[str, ...] = (
     "execute",
