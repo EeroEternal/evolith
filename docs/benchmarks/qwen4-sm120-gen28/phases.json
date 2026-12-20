@@ -1,0 +1,12 @@
+{
+  "card": "0",
+  "steps": 609,
+  "digest_mismatches": 0,
+  "phases": {
+    "verify": {"n": 532, "gen27_stream_ms": 4892.37, "gen28_stream_ms": 4717.98},
+    "prefill": {"n": 68, "gen27_stream_ms": 3972.52, "gen28_stream_ms": 3969.87},
+    "draft": {"n": 600, "gen27_stream_ms": 3270.33, "gen28_stream_ms": 2793.97},
+    "decision_rollback": {"n": 600, "gen27_stream_ms": 163.48, "gen28_stream_ms": 173.61},
+    "decode": {"n": 9, "gen27_stream_ms": 55.60, "gen28_stream_ms": 54.20}
+  }
+}
