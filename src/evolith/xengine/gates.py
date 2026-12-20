@@ -2835,6 +2835,8 @@ class PhysicalCeilingBreakdown(BaseModel):
     overhead_us: float
     remaining_headroom_pct: float
     dominant_factor: Literal["compute", "memory", "communication"]
+    modeled_kernel_coverage: float = 1.0
+    coverage_sufficient: bool = True
     physical_wall_reached: bool
 
 
@@ -2845,12 +2847,16 @@ def compute_three_factor_ceiling(
     memory_floor_us: float,
     comm_floor_us: float = 0.0,
     wall_headroom_threshold: float = 0.03,
+    modeled_kernel_coverage: float = 1.0,
+    min_coverage_for_wall: float = 0.5,
 ) -> PhysicalCeilingBreakdown:
     """Decompose observed latency into compute / memory / communication floors and remaining headroom."""
     obs = max(1e-6, float(observed_step_us))
     comp = max(0.0, float(compute_floor_us))
     mem = max(0.0, float(memory_floor_us))
     comm = max(0.0, float(comm_floor_us))
+    cov = min(1.0, max(0.0, float(modeled_kernel_coverage)))
+    cov_ok = cov >= max(0.0, float(min_coverage_for_wall))
     factors: tuple[tuple[Literal["compute", "memory", "communication"], float], ...] = (
         ("compute", comp),
         ("memory", mem),
@@ -2868,5 +2874,7 @@ def compute_three_factor_ceiling(
         overhead_us=round(overhead, 3),
         remaining_headroom_pct=round(headroom, 6),
         dominant_factor=dominant_name,
-        physical_wall_reached=headroom < max(0.0, float(wall_headroom_threshold)),
+        modeled_kernel_coverage=round(cov, 4),
+        coverage_sufficient=cov_ok,
+        physical_wall_reached=cov_ok and (headroom < max(0.0, float(wall_headroom_threshold))),
     )

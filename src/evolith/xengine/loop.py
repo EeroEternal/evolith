@@ -1473,6 +1473,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     allowed_roots=active_task.allowed_roots,
                     kernel_backend_dir=hw.kernel_backend_dir,
                     skill_pack=skill_pack,
+                    hardware_arch=hw.gpu_arch,
                 )
                 if step_phase_map is not None:
                     (evidence_dir / "step-phase-map.json").write_text(
@@ -1511,6 +1512,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             compute_floor_us=comp_us,
                             memory_floor_us=mem_us,
                             comm_floor_us=comm_us,
+                            modeled_kernel_coverage=cm.modeled_kernel_coverage,
                         )
                         (evidence_dir / "physical-ceiling.json").write_text(
                             ceiling.model_dump_json(indent=2) + "\n",

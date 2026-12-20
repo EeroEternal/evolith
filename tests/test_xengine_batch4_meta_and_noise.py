@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 
 import pytest
 
+from evolith.xengine.archive import XEngineArchive
 from evolith.xengine.gates import (
     StockNoiseFloorReport,
     TierMetric,
@@ -12,6 +14,7 @@ from evolith.xengine.gates import (
     evaluate_candidate,
     evaluate_stock_noise_floor,
 )
+from evolith.xengine.loop import XEngineRSILoop
 from evolith.xengine.meta_eval import (
     MetaEvalTrialReceipt,
     build_ablation_task_variant,
@@ -400,3 +403,94 @@ def test_second_round_p1_negative_controls_noise_bypasses_and_bare_arm(tmp_path:
     dup_rep = evaluate_stock_noise_floor(dup_a, dup_b)
     assert dup_rep.passed is False
     assert any("duplicate repeat IDs" in r for r in dup_rep.reasons)
+
+
+def test_loop_emits_physical_ceiling_from_roofline_workloads_and_collectives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *_a, **_kw: None)
+    repo = tmp_path / "xengine"
+    rel_path = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    (repo / rel_path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel_path).write_text("VALUE = 1\n", encoding="utf-8")
+
+    # Provide a measured step_phase_map.json + step_roofline_workloads.json with `collectives` & `moe_gemm`.
+    bench_dir = repo / "docs" / "benchmarks"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    (bench_dir / "step_phase_map.json").write_text(
+        json.dumps(
+            {
+                "total_step_ms": 5.0,
+                "phases": [
+                    {"phase_id": "moe_gemm", "duration_ms": 3.0},
+                    {"phase_id": "collectives", "duration_ms": 1.2},
+                    {"phase_id": "mla_attention", "duration_ms": 0.8},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bench_dir / "step_roofline_workloads.json").write_text(
+        json.dumps(
+            {
+                "phases": [
+                    {"phase_id": "moe_gemm", "bytes_moved": 4.0e8, "flops": 2.0e11},
+                    {"phase_id": "collectives", "bytes_moved": 2.0e8, "flops": 0.0},
+                    {"phase_id": "mla_attention", "bytes_moved": 3.0e8, "flops": 2.0e10},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@evolith.local"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Evolith Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True).strip()
+
+    class _StubProposer:
+        def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
+            (candidate_dir / rel_path).write_text("VALUE = 2\n", encoding="utf-8")
+            return (
+                'EVOLITH_PROPOSAL_JSON: {"hypothesis": "Optimize MoE", '
+                '"niche_key": "(plane=l1_kernel,focus=moe)", '
+                '"patch_summary": "VALUE 1->2"}\n'
+            )
+
+    task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=repo,
+        baseline_sha=sha,
+        allowed_roots=(rel_path,),
+        screen_tiers="in512_c16",
+        verify_tiers="in512_c128",
+        max_generations=1,
+        propose_only=True,
+        enable_tree_search=False,
+    )
+    with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
+        loop = XEngineRSILoop(task, archive=archive, proposer=_StubProposer())
+        loop.run()
+        rows = archive.list_candidates()
+        assert len(rows) == 1
+        ev_dir = Path(str(rows[0]["evidence_dir"]))
+        ceiling_path = ev_dir / "physical-ceiling.json"
+        assert ceiling_path.is_file()
+        ceiling = json.loads(ceiling_path.read_text(encoding="utf-8"))
+        assert ceiling["observed_step_us"] == pytest.approx(5000.0)
+        assert ceiling["compute_floor_us"] > 0.0
+        assert ceiling["memory_floor_us"] > 0.0
+        assert ceiling["comm_floor_us"] > 0.0
+        assert ceiling["physical_floor_us"] < ceiling["observed_step_us"]
+        assert ceiling["coverage_sufficient"] is True
+
+    # Missing workload coverage must mark coverage_sufficient=False and never claim physical_wall_reached.
+    low_cov = compute_three_factor_ceiling(
+        observed_step_us=1000.0,
+        compute_floor_us=990.0,
+        memory_floor_us=100.0,
+        modeled_kernel_coverage=0.0,
+    )
+    assert low_cov.coverage_sufficient is False
+    assert low_cov.physical_wall_reached is False

@@ -1309,6 +1309,57 @@ def _infer_profile_num_steps(
     return None
 
 
+def attach_step_ceiling_model(
+    phase_map: StepPhaseMap,
+    candidate_dir: Path,
+    *,
+    baseline_cache_dir: Path | None = None,
+    hardware_arch: str | None = None,
+    skill_pack: HardwareSkillPack | None = None,
+    observed_tau: float = 1.0,
+) -> StepPhaseMap:
+    """Attach a unified `StepCeilingModel` to a measured `StepPhaseMap` for both loop and prompts."""
+    if phase_map.ceiling_model is not None or not phase_map.phases:
+        return phase_map
+    if phase_map.source == "fallback_surface" or phase_map.total_step_ms <= 0.0:
+        return phase_map
+
+    pack_arch = ""
+    if skill_pack is not None:
+        pack_arch = skill_pack.arch_aliases[0] if skill_pack.arch_aliases else skill_pack.pack_id
+    arch_tag = (hardware_arch or "").strip() or pack_arch or "sm120"
+    workload_specs: list[PhaseWorkloadSpec] = []
+    workload_json: dict[str, Any] | None = None
+    candidates_to_check: list[Path] = [
+        candidate_dir / "docs/benchmarks/step_roofline_workloads.json",
+    ]
+    if baseline_cache_dir is not None and baseline_cache_dir.is_dir():
+        candidates_to_check.insert(0, baseline_cache_dir / "step_roofline_workloads.json")
+    for wpath in candidates_to_check:
+        loaded = _safe_load_json(wpath)
+        if loaded and isinstance(loaded.get("phases"), list):
+            workload_json = loaded
+            break
+    if workload_json and isinstance(workload_json.get("phases"), list):
+        for item in workload_json["phases"]:
+            if isinstance(item, dict):
+                try:
+                    workload_specs.append(PhaseWorkloadSpec.model_validate(item))
+                except ValueError:
+                    continue
+
+    raw_target_tau = workload_json.get("target_tau") if isinstance(workload_json, dict) else None
+    target_tau_val = float(raw_target_tau) if isinstance(raw_target_tau, (int, float)) else None
+    ceiling_model = compute_step_ceiling_model(
+        phase_map,
+        hardware_arch=arch_tag,
+        phase_workloads=workload_specs or None,
+        observed_tau=observed_tau,
+        target_tau=target_tau_val,
+    )
+    return phase_map.model_copy(update={"ceiling_model": ceiling_model})
+
+
 def build_step_phase_map(
     candidate_dir: Path,
     *,
@@ -1317,6 +1368,7 @@ def build_step_phase_map(
     allowed_roots: tuple[str, ...] = (),
     kernel_backend_dir: str = "worker/xengine_worker/kernels_sm120",
     skill_pack: HardwareSkillPack | None = None,
+    hardware_arch: str | None = None,
 ) -> StepPhaseMap | None:
     """
     Build a measured whole-step Phase Map (TKCC-4) from (in priority order):
@@ -1324,6 +1376,15 @@ def build_step_phase_map(
       2. Cached `multi-regime-profile.json` in `baseline_cache_dir`.
       3. Audited subsystem microbenches + baseline screen overlap telemetry.
     """
+    def _with_ceiling(pm: StepPhaseMap) -> StepPhaseMap:
+        return attach_step_ceiling_model(
+            pm,
+            candidate_dir,
+            baseline_cache_dir=baseline_cache_dir,
+            hardware_arch=hardware_arch,
+            skill_pack=skill_pack,
+        )
+
     eff_kdir = (
         skill_pack.kernel_backend_dir
         if skill_pack is not None and skill_pack.kernel_backend_dir
@@ -1357,7 +1418,7 @@ def build_step_phase_map(
                 skill_pack=skill_pack,
             )
             if parsed is not None:
-                return parsed
+                return _with_ceiling(parsed)
 
     csv_search_files: list[Path] = []
     if baseline_cache_dir is not None and baseline_cache_dir.is_dir():
@@ -1391,7 +1452,7 @@ def build_step_phase_map(
             inferred_num_steps=inferred_steps,
         )
         if parsed_csv is not None:
-            return parsed_csv
+            return _with_ceiling(parsed_csv)
 
     if baseline_cache_dir is not None:
         regime_file = baseline_cache_dir / "multi-regime-profile.json"
@@ -1426,7 +1487,7 @@ def build_step_phase_map(
                 skill_pack=skill_pack,
             )
             if parsed_mr is not None:
-                return parsed_mr
+                return _with_ceiling(parsed_mr)
 
     phase_map = _build_phase_map_from_subsystem_audits(
         candidate_dir,
@@ -1434,7 +1495,7 @@ def build_step_phase_map(
         kernel_backend_dir=eff_kdir,
     )
     if phase_map is not None:
-        return phase_map
+        return _with_ceiling(phase_map)
 
     # Explicit surface fallback only when caller supplied allowed_roots and zero telemetry exists:
     # map allowed_roots to canonical phases with uniform weight so divide-and-conquer can still
@@ -1886,36 +1947,18 @@ def build_hardware_reflection_card(
         )
     if effective_phase_map is not None and effective_phase_map.phases:
         lines.append(format_phase_map_card(effective_phase_map))
-        ceiling_model = effective_phase_map.ceiling_model
-        if ceiling_model is None:
-            workload_specs: list[PhaseWorkloadSpec] = []
-            workload_json = _safe_load_json(
-                candidate_dir / "docs/benchmarks/step_roofline_workloads.json"
-            )
-            if workload_json and isinstance(workload_json.get("phases"), list):
-                for item in workload_json["phases"]:
-                    if isinstance(item, dict):
-                        try:
-                            workload_specs.append(PhaseWorkloadSpec.model_validate(item))
-                        except ValueError:
-                            continue
-            mean_obs_tau = (
-                sum(observed_tau_vals) / len(observed_tau_vals) if observed_tau_vals else 1.0
-            )
-            raw_target_tau = (
-                workload_json.get("target_tau") if isinstance(workload_json, dict) else None
-            )
-            target_tau_val = (
-                float(raw_target_tau) if isinstance(raw_target_tau, (int, float)) else None
-            )
-            ceiling_model = compute_step_ceiling_model(
-                effective_phase_map,
-                hardware_arch=arch_tag,
-                phase_workloads=workload_specs or None,
-                observed_tau=mean_obs_tau,
-                target_tau=target_tau_val,
-            )
-        lines.append(format_ceiling_model_card(ceiling_model))
+        mean_obs_tau = (
+            sum(observed_tau_vals) / len(observed_tau_vals) if observed_tau_vals else 1.0
+        )
+        effective_phase_map = attach_step_ceiling_model(
+            effective_phase_map,
+            candidate_dir,
+            baseline_cache_dir=baseline_cache_dir,
+            hardware_arch=arch_tag,
+            observed_tau=mean_obs_tau,
+        )
+        if effective_phase_map.ceiling_model is not None:
+            lines.append(format_ceiling_model_card(effective_phase_map.ceiling_model))
 
     effective_cta_map = cta_critical_path
     if effective_cta_map is None:
