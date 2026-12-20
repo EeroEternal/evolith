@@ -260,6 +260,40 @@ def load_benchmark(path: Path) -> dict[str, list[TierMetric]]:
     return grouped
 
 
+def check_benchmark_provenance(
+    path: Path,
+    *,
+    require_present: bool = False,
+) -> list[str]:
+    """Validate `git_commit` provenance on a benchmark or parity JSON receipt."""
+    from evolith.xengine.trace_conformance import is_valid_git_commit_provenance
+
+    if not path.is_file():
+        return [f"[Evolith-Prov-01] provenance target missing at {path.name}"] if require_present else []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"[Evolith-Prov-01] malformed JSON at {path.name}: {exc}"]
+    if not isinstance(payload, dict):
+        return []
+    if "git_commit" not in payload:
+        if require_present:
+            return [
+                f"[Evolith-Prov-01] `{path.name}` missing `git_commit` provenance | "
+                "benchmark results must trace to an exact source commit | "
+                "Fix: record `git rev-parse HEAD` in the benchmark artifact."
+            ]
+        return []
+    raw_commit = payload.get("git_commit")
+    if not is_valid_git_commit_provenance(raw_commit):
+        return [
+            f"[Evolith-Prov-01] `{path.name}` recorded invalid `git_commit={str(raw_commit or '').strip()!r}` | "
+            "unknown or placeholder commit IDs break measurement provenance | "
+            "Fix: populate `git_commit` with a real 7-40 hex git SHA before verification."
+        ]
+    return []
+
+
 def load_parity(path: Path) -> tuple[int, dict[str, float]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     prime = next(
@@ -1457,6 +1491,24 @@ def _check_parity_guards(
                 reasons.append(f"prime_squares_table {mode} exact match is not 100%")
 
     payload = json.loads(parity_path.read_text(encoding="utf-8"))
+    if payload.get("batched_vs_single_exact_match") is False:
+        reasons.append(
+            "[Evolith-Parity-01] batched_vs_single_exact_match=false | "
+            "candidate diverged between single and batched execution modes | "
+            "Fix: restore deterministic batch-composition invariance before promotion."
+        )
+    if payload.get("chunked_vs_unchunked_exact_match") is False:
+        reasons.append(
+            "[Evolith-Parity-02] chunked_vs_unchunked_exact_match=false | "
+            "candidate diverged between chunked and unchunked prefill modes | "
+            "Fix: fix chunked prefill schedule/state parity before promotion."
+        )
+    if require_lossless_reference and payload.get("all_matched") is False:
+        reasons.append(
+            "[Evolith-Parity-03] all_matched=false under LOSSLESS precision track | "
+            "one or more parity cases failed reference or cross-mode matching | "
+            "Fix: resolve every failing parity case or declare an explicit CALIBRATED_LOSSY track."
+        )
     if "chunked_schedule" in payload or "unchunked_schedule" in payload:
         chunked_sched = payload.get("chunked_schedule")
         if not isinstance(chunked_sched, dict):

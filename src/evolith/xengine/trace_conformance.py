@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -65,6 +66,20 @@ def _coerce_int(value: object, default: int) -> int:
     return int(value)
 
 
+_VALID_GIT_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}(?:-dirty)?$")
+_INVALID_COMMIT_SENTINELS: frozenset[str] = frozenset({"", "unknown", "none", "null", "n/a", "na"})
+
+
+def is_valid_git_commit_provenance(raw: object) -> bool:
+    """Return True iff `raw` is a real 7-40 hex git commit SHA (optional `-dirty` suffix)."""
+    if raw is None or isinstance(raw, bool):
+        return False
+    val_str = str(raw).strip()
+    return val_str.lower() not in _INVALID_COMMIT_SENTINELS and bool(
+        _VALID_GIT_COMMIT_RE.fullmatch(val_str)
+    )
+
+
 def verify_trace_conformance(
     parity_path: Path | None,
     metrics_path: Path | None = None,
@@ -74,6 +89,7 @@ def verify_trace_conformance(
     require_schedule_exposure: bool = True,
     require_cuda_graph: bool = False,
     require_seis_checks: bool = False,
+    require_git_commit_provenance: bool = False,
     expected_vocab_size: int | None = None,
     raise_on_failure: bool = True,
 ) -> TraceConformanceReport:
@@ -226,7 +242,17 @@ def verify_trace_conformance(
                             break
 
                     if inv_err is None and incomplete_err is None:
-                        if (
+                        if payload.get("batched_vs_single_exact_match") is False:
+                            inv_err = (
+                                "[Evolith-Parity-01] batched_vs_single_exact_match=false "
+                                "(single and batched modes produced divergent tokens)"
+                            )
+                        elif payload.get("chunked_vs_unchunked_exact_match") is False:
+                            inv_err = (
+                                "[Evolith-Parity-02] chunked_vs_unchunked_exact_match=false "
+                                "(chunked and unchunked prefill modes produced divergent tokens)"
+                            )
+                        elif (
                             prime_case.get("single_vs_batched_first_mismatch") is not None
                             or prime_case.get("batched_vs_chunked_first_mismatch") is not None
                         ):
@@ -386,6 +412,50 @@ def verify_trace_conformance(
         if (metrics_path and metrics_path.is_file() and isinstance(m_payload, dict))
         else {}
     )
+    # 5a. Provenance git_commit integrity guard (blocks `git_commit="unknown"` / empty placeholders).
+    prov_entries: list[tuple[str, object]] = []
+    if "git_commit" in m_dict:
+        prov_entries.append(("metrics", m_dict.get("git_commit")))
+    if "git_commit" in p_dict:
+        prov_entries.append(("parity", p_dict.get("git_commit")))
+    if not prov_entries:
+        clauses.append(
+            TraceCheckClause(
+                clause_id="TRACE_PROVENANCE_GIT_COMMIT",
+                pillar="Provenance",
+                verdict=(
+                    "INCONCLUSIVE_INCOMPLETE_TRACE"
+                    if require_git_commit_provenance
+                    else "NOT_APPLICABLE"
+                ),
+                passed=not require_git_commit_provenance,
+                detail="No `git_commit` field recorded in trace artifacts",
+                witness=(
+                    "[Evolith-Prov-01] Missing `git_commit` provenance field"
+                    if require_git_commit_provenance
+                    else None
+                ),
+            )
+        )
+    else:
+        bad_prov: list[str] = []
+        for src_label, raw_val in prov_entries:
+            if not is_valid_git_commit_provenance(raw_val):
+                bad_prov.append(f"{src_label}.git_commit={str(raw_val or '').strip()!r}")
+        clauses.append(
+            TraceCheckClause(
+                clause_id="TRACE_PROVENANCE_GIT_COMMIT",
+                pillar="Provenance",
+                verdict="VIOLATION" if bad_prov else "CONFORMANT",
+                passed=not bad_prov,
+                detail="Verified git_commit provenance SHA format",
+                witness=(
+                    f"[Evolith-Prov-01] Invalid provenance commit ({', '.join(bad_prov)})"
+                    if bad_prov
+                    else None
+                ),
+            )
+        )
     eager_fb = m_dict.get("eager_fallback_steps", p_dict.get("eager_fallback_steps"))
     guard_fail = m_dict.get("graph_guard_failures", p_dict.get("graph_guard_failures"))
     if eager_fb is None and guard_fail is None:
