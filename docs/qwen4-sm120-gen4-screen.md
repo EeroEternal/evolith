@@ -311,3 +311,101 @@ All thirteen HC and MoE trials matched the checked Gen3 output exactly.
 None advanced to seed 73. One evaluation remained, insufficient to
 reserve both search and confirmation for another candidate. No combined
 model pair ran. The approved policy remains Gen3.
+
+## Gate/up scales and pipeline completion
+
+Run `20261220T162636Z-bcff0d51caad` built on the prior unrolled
+schedule. Every comparison used Gen3 directly, including its stock
+GDN recurrence. The early scale reads precede the first gate/up tile
+wait. The drain variant omits the final zero-byte source copy and
+waits for all outstanding copies before consuming the last tile.
+The shared expert variant unrolls the four-row loop on the 24 shared
+expert CTAs. The combined variant applies all three changes.
+
+The synthetic 16-layer MoE benchmark ran on one RTX 6000D with
+19 alternating rounds of 30 CUDA Graph replays per arm. Times are
+median µs. Speedups and bounds use the paired samples.
+
+| Schedule | Seed | Gen3 | Trial | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Read all 32 scale words early | 31 | 24.2743 | 23.7581 | 1.0218 | 1.0208 |
+| Read first eight scale words early | 31 | 24.2914 | 23.6891 | 1.0253 | 1.0245 |
+| Drain without zero fill | 31 | 24.2885 | 23.8114 | 1.0200 | 1.0196 |
+| Unroll shared expert loop | 31 | 24.2935 | 23.7111 | 1.0245 | 1.0239 |
+| All 32, drain and shared unroll | 31 | 24.2977 | 23.8157 | 1.0204 | 1.0195 |
+
+All five schedules matched the checked Gen3 output exactly. None
+passed the seed 31 threshold. The next run retained the earlier
+unrolled gate/up schedule and changed the work split at routing.
+
+## Parallel input staging during expert selection
+
+Run `20261220T162930Z-02aa20b696fd` left the packed router on warp 0.
+Warps 1 and 2 each staged 128 quantized input words. Warp 3 staged
+128 scale bytes. Every consumer still waits at the CTA barrier. The
+vector schedule copies 16 bytes per input lane and four bytes per
+scale lane. Two further variants either keep selected weights in
+registers until normalization or read router logits as float4 vectors.
+All comparisons used the same synthetic MoE protocol against Gen3.
+
+| Schedule | Seed | Gen3 | Trial | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scalar copies | 31 | 24.3083 | 23.8825 | 1.0173 | 1.0171 |
+| Vector copies | 31 | 24.2863 | 23.8754 | 1.0171 | 1.0167 |
+| Vector copies and register weights | 31 | 24.2893 | 23.8606 | 1.0181 | 1.0176 |
+| Vector copies and vector logit reads | 31 | 24.2967 | 23.8664 | 1.0181 | 1.0175 |
+
+All four variants matched the checked Gen3 output exactly and failed
+the speed threshold. The register variant was fastest by paired ratio.
+
+## Shared expert L2 prefetch
+
+Run `20261220T163208Z-e356aa381caf` used the prior unrolled gate/up
+loop without changing the routing work split. Each of 128 threads in
+a routed CTA issues one L2 prefetch hint for a distinct 128-byte line
+in its 16-row shared expert down projection. The 24 shared expert
+CTAs do not execute this code. These hints leave the actual reads,
+activation dependencies and synchronization intact. The benchmark
+uses the same Gen3 reference, synthetic MoE workload and timing protocol.
+
+| Prefetch point | Seed | Gen3 µs | Trial µs | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before route barrier | 31 | 24.2947 | 23.3186 | 1.0420 | 1.0417 |
+| Before route barrier | 73 | 24.2845 | 23.3099 | 1.0422 | 1.0415 |
+| After first gate/up copies | 31 | 24.2752 | 24.1613 | 1.0044 | 1.0041 |
+| After down scale reads | 31 | 24.2844 | 23.1908 | 1.0472 | 1.0470 |
+| After down scale reads | 73 | 24.2970 | 23.1906 | 1.0480 | 1.0467 |
+
+Both the route and down prefetch points passed both seeds. The down
+variant had the higher confirmation lower bound. All twelve candidates
+in the three screens above matched the checked output exactly.
+Two fresh-seed confirmations brought the total to 14 evaluations.
+
+### Joint MoE and GDN comparison
+
+Run `20261220T163454Z-927046f0e02c` paired `sm120_megamoe_shl2_down`
+with the separate BV8 GDN implementation using Z/B/A views from
+`20261220T133312Z-a6bb762344e1`. Both arms used the frozen Qwen4
+checkpoint, one RTX 6000D and SGLang v0.5.23. The comparison measures
+the combination against Gen3. It does not isolate the effect of the
+MoE change alone.
+
+| Order | Gen3 tok/s | MoE and GDN tok/s |
+| --- | ---: | ---: |
+| AB | 182.66 | 185.71 |
+| BA | 182.55 | 185.49 |
+| AB | 182.68 | 185.40 |
+| BA | 182.77 | 185.45 |
+| AB | 182.48 | 185.59 |
+
+All five pairs matched all 64 token IDs. Both arms recorded 2,520
+MegaMoE calls per pair. This counter is shared by the MoE schedules.
+The GDN candidate counter recorded 1,890 calls per candidate arm and
+zero per Gen3 arm. Median throughput was 182.66 tok/s for Gen3 and
+185.49 tok/s for the combination. Paired speedup was 1.0161 with
+a 99% lower bound of 1.0147.
+The combination fell short of the 1.0300 admission threshold. Gen3
+remains the approved incumbent. The remote worker matched the archived
+screen worker byte for byte. The policy selects mode 4, which maps to
+the packed kernel with the late L2 prefetch. The shared counter alone
+cannot independently identify that specialization.
