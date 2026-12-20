@@ -397,6 +397,7 @@ class XEngineRSILoop:
         phase_map: StepPhaseMap | None = None,
         surgical_repair_section: str = "",
         advisor_section: str = "",
+        upstream_sha: str = "",
         context: ResearchContext | None = None,
     ) -> str:
         task = active_task or self.task
@@ -408,6 +409,7 @@ class XEngineRSILoop:
         )
         hidden_labels = {item.split(":", 1)[0] for item in task.verify_tiers.split(";") if item}
         compressed_history = self.archive.compressed_lineage_memory(
+            for_proposer=True,
             limit=8,
             hidden_tier_labels=hidden_labels,
             exclude_candidate_id=exclude_candidate_id,
@@ -493,7 +495,9 @@ class XEngineRSILoop:
             )
         history = self.archive.research_history(context.scope) if context else []
         research = feedback_card(history, task, phase_map, context.diagnostics if context else {})
-        evalith_feedback = render_evalith_feedback_section(self.archive)
+        evalith_feedback = render_evalith_feedback_section(
+            self.archive, upstream_sha=upstream_sha, parent_id=parent_id
+        )
         evalith_section = f"\n{evalith_feedback}\n" if evalith_feedback else ""
         return f"""Parent: {parent_id or "frozen-xengine-baseline"}
 Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
@@ -991,6 +995,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         """Append one structured trajectory record without ever disturbing candidate status."""
         try:
             row = self.archive.get_candidate(candidate_id)
+            if roi_score is None and (evidence_dir / "candidate-roi.json").is_file():
+                saved = json.loads((evidence_dir / "candidate-roi.json").read_bytes())
+                if saved.get("candidate_id") == candidate_id:
+                    roi_score = saved["expected_gain_per_gpu_hour"]
+                    reload_action = saved["reload_action"]
             record = {
                 "schema_version": "evolith.loop_trajectory.v1",
                 "candidate_id": candidate_id,
@@ -1076,6 +1085,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             evidence_dir = self.task.state_dir / "evidence" / candidate_id
             evidence_dir.mkdir(parents=True, exist_ok=False)
             self._last_injected_fact_ids = ()
+            impact_plan = None
+            roi_est = None
             self.archive.register_attempt(candidate_id, generation, parent_id, str(evidence_dir))
             stage = "propose"
             try:
@@ -1311,6 +1322,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                                 str(evidence_dir),
                                 campaign_decision.rationale,
                             )
+                            self._safe_record_loop_trajectory(
+                                candidate_id=candidate_id, parent_id=parent_id,
+                                upstream_sha=upstream_sha, status=CandidateStatus.FAILED,
+                                evidence_dir=evidence_dir,
+                            )
                             statuses.append(CandidateStatus.FAILED)
                         else:
                             shutil.rmtree(candidate_dir, ignore_errors=True)
@@ -1411,6 +1427,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_dir,
                         baseline_hash,
                         blocked,
+                        upstream_sha=upstream_sha,
                         context=context,
                         active_task=active_task,
                         active_campaign=active_campaign,
@@ -1535,6 +1552,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             candidate_dir,
                             baseline_hash,
                             blocked,
+                            upstream_sha=upstream_sha,
                             context=context,
                             active_task=active_task,
                             active_campaign=active_campaign,
@@ -1571,6 +1589,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_dir,
                         baseline_hash,
                         blocked,
+                        upstream_sha=upstream_sha,
                         context=context,
                         active_task=active_task,
                         active_campaign=active_campaign,
@@ -1619,6 +1638,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             candidate_dir,
                             baseline_hash,
                             blocked,
+                            upstream_sha=upstream_sha,
                             context=context,
                             active_task=active_task,
                             active_campaign=active_campaign,
@@ -1733,6 +1753,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 if self.task.propose_only:
                     self.archive.update_stage(candidate_id, "preflight")
                     costs.finish(CandidateStatus.PROPOSED.value)
+                    self._safe_record_loop_trajectory(
+                        candidate_id=candidate_id, parent_id=parent_id, upstream_sha=upstream_sha,
+                        status=CandidateStatus.PROPOSED, evidence_dir=evidence_dir,
+                        reload_action=impact_plan.recommended_action,
+                        roi_score=roi_est.expected_gain_per_gpu_hour,
+                    )
                     statuses.append(CandidateStatus.PROPOSED)
                     continue
                 if active_task.enable_xengine_hot_reload or self.hot_reload_client is not None:
@@ -1960,10 +1986,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     status=status,
                     evidence_dir=evidence_dir,
                     reload_action=(
-                        impact_plan.recommended_action if "impact_plan" in locals() else ""
+                        impact_plan.recommended_action if impact_plan is not None else ""
                     ),
                     roi_score=(
-                        roi_est.expected_gain_per_gpu_hour if "roi_est" in locals() else None
+                        roi_est.expected_gain_per_gpu_hour if roi_est is not None else None
                     ),
                     error=str(error),
                 )
@@ -2293,5 +2319,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             costs.finish(status.value, error=str(error))
             self._write_failure(evidence_dir, error)
             self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
+            self._safe_record_loop_trajectory(
+                candidate_id=candidate_id, parent_id=expected_parent, upstream_sha=row_upstream,
+                status=status, evidence_dir=evidence_dir, error=str(error),
+            )
             self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
             return status

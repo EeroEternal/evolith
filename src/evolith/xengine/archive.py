@@ -897,6 +897,7 @@ class XEngineArchive:
         self,
         limit: int = 8,
         *,
+        for_proposer: bool = False,
         hidden_tier_labels: set[str] | frozenset[str] = frozenset(),
         exclude_candidate_id: str | None = None,
     ) -> str:
@@ -907,16 +908,21 @@ class XEngineArchive:
         Excludes ``exclude_candidate_id`` and unpopulated in-flight ``register_attempt``
         placeholders so the current generation's empty shell never leaks into its own prompt.
         """
+        candidates = self.list_candidates()
+        independent = {
+            str(row["candidate_id"]) for row in candidates
+            if for_proposer and str(row.get("origin") or "").lower().startswith("evalith")
+        }
         nodes = [
             n
             for n in self.stepping_stones.list_nodes(target_name="xengine_deepseek_v41")
-            if not (exclude_candidate_id and n.node_id == exclude_candidate_id)
+            if n.node_id not in independent and not (exclude_candidate_id and n.node_id == exclude_candidate_id)
         ][-limit:]
         synced_ids = {n.node_id for n in nodes}
         lines = [n.to_compressed_4tuple() for n in nodes]
-        for row in self.list_candidates()[-limit:]:
+        for row in candidates[-limit:]:
             cid = str(row["candidate_id"])
-            if cid in synced_ids or (exclude_candidate_id and cid == exclude_candidate_id):
+            if cid in independent or cid in synced_ids or (exclude_candidate_id and cid == exclude_candidate_id):
                 continue
             status = str(row["status"])
             raw_hyp = str(row.get("hypothesis") or "").strip()
