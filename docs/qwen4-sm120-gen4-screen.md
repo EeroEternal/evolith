@@ -163,3 +163,75 @@ over 24 decode steps. The latter count matches the gated projection
 hardware counter. The index projection alone fell below the configured
 3% family selection floor. GDN recurrence and convolution together
 accounted for 3.46% and remain an unsupported optimization target.
+
+## GDN convolution and recurrence
+
+Gen3 trace `20261220T132252Z-e984c2804892` attributed 3.46% of summed
+kernel time to these operations. For each of 16 key heads, two value
+heads consume the same Q and K history. Each recurrence tile owns
+distinct V rows. The fusion trials kept Q/K history updates in the
+first kernel and moved only the corresponding V updates into recurrence.
+Separate trials kept convolution and recurrence in their original order.
+BV is the number of value rows per recurrence program. Stock uses 32.
+
+These are offline synthetic component tests on one RTX 6000D. Each arm
+cycled through 64 independent BF16 width-four convolution histories and
+FP32 recurrent matrices. The active state footprint exceeded L2. The
+first step used an independent FP64 output reference. After the first
+step and again after graph replay, each candidate had to match stock
+exactly on output, Z/B/A, both state tensors and the untouched slot.
+The synthetic test uses a single valid request and contiguous history.
+It does not establish support for padding, other layouts or batching.
+Times are medians over 19 paired rounds of 30 replays per arm.
+
+Run `20261220T132805Z-a63dd2c6de89` screened tile sizes and V fusion.
+
+| Variant | Seed | Gen3 µs | Trial µs | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Separate, BV16 | 31 | 8.6558 | 8.9062 | 0.9719 | 0.9718 |
+| Fuse V, BV16 | 31 | 8.6621 | 8.4669 | 1.0230 | 1.0228 |
+| Fuse V, BV32 | 31 | 8.6609 | 9.1520 | 0.9465 | 0.9458 |
+| Separate, BV8 | 31 | 8.6579 | 7.2579 | 1.1930 | 1.1921 |
+| Separate, BV8 | 73 | 8.6616 | 7.2622 | 1.1924 | 1.1918 |
+| Fuse V, BV8 | 31 | 8.6578 | 7.8185 | 1.1076 | 1.1070 |
+| Fuse V, BV8 | 73 | 8.6611 | 7.8108 | 1.1091 | 1.1086 |
+
+Run `20261220T133049Z-4f7e9b2805ac` used a hardware dispatch counter in each candidate.
+Views take Z/B/A directly from the input projections. All use BV8.
+
+| Variant | Seed | Gen3 µs | Trial µs | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Separate | 31 | 8.6643 | 7.3068 | 1.1859 | 1.1854 |
+| Separate | 73 | 8.6643 | 7.3120 | 1.1851 | 1.1847 |
+| Separate with views | 31 | 8.6664 | 7.0158 | 1.2348 | 1.2344 |
+| Separate with views | 73 | 8.6664 | 7.0040 | 1.2373 | 1.2370 |
+| Fuse V with views | 31 | 8.6589 | 7.4538 | 1.1617 | 1.1610 |
+| Fuse V with views | 73 | 8.6667 | 7.4542 | 1.1627 | 1.1619 |
+
+The separate BV8 implementation with views had the highest confirmed
+lower bound. It uses a 128-channel Conv1D block and reads Z/B/A from
+the original projections. The recurrent kernel uses 512 programs for
+the measured geometry, compared with 128 at BV32. The counter increments
+in the convolution kernel. The component comparison includes both
+convolution and recurrence.
+
+### Frozen-model comparison against Gen3
+
+Run `20261220T133312Z-a6bb762344e1` used the same single-request
+64-token greedy decode on one RTX 6000D with SGLang v0.5.23.
+
+| Order | Gen3 tok/s | Separate BV8 with views tok/s |
+| --- | ---: | ---: |
+| AB | 182.64 | 183.71 |
+| BA | 182.80 | 183.64 |
+| AB | 182.60 | 183.70 |
+| BA | 182.58 | 183.44 |
+| AB | 182.56 | 183.63 |
+
+All five token sequences matched exactly. The new convolution path
+dispatched 1,890 times per candidate arm and zero times per Gen3 arm.
+Medians rose from 182.60 to 183.64 tok/s. Paired speedup was 1.0058
+with a 99% lower bound of 1.0046, below the required 1.0300.
+The isolated patch remains a candidate for composition. Gen3 remains
+the approved incumbent. No GDN state backend was enabled in the
+production policy or added to the controller's automatic search.
