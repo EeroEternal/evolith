@@ -15,7 +15,10 @@ import shutil
 import statistics
 import subprocess
 import sys
+from typing import Literal
 from zipfile import ZipFile
+
+from pydantic import BaseModel, ConfigDict
 
 from evolith.core.adversarial_parity import CanaryAuditReport
 from evolith.core.formal_replay import (
@@ -2644,4 +2647,142 @@ def evaluate_candidate(
         paired_lcb_2se=paired_lcb_2se,
         metric_delta=metric_delta,
         reasons=reasons,
+    )
+
+
+class StockNoiseFloorReport(BaseModel):
+    """Result of a `stock vs stock` (A vs A) baseline noise calibration gate (Issue #150 Phase A)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    passed: bool
+    shared_tiers: tuple[str, ...]
+    max_abs_drift_ratio: float
+    geomean_drift_ratio: float
+    max_observed_cv: float
+    per_tier_drift: dict[str, float]
+    reasons: tuple[str, ...] = ()
+
+
+def evaluate_stock_noise_floor(
+    arm_a: dict[str, list[TierMetric]],
+    arm_b: dict[str, list[TierMetric]],
+    *,
+    max_abs_drift_ratio: float = 0.015,
+    max_tier_cv: float = 0.05,
+) -> StockNoiseFloorReport:
+    """Measure host/harness noise floor from an identical-source `stock vs stock` A/A run."""
+    shared = tuple(sorted(set(arm_a) & set(arm_b)))
+    if not shared:
+        return StockNoiseFloorReport(
+            passed=False,
+            shared_tiers=(),
+            max_abs_drift_ratio=1.0,
+            geomean_drift_ratio=1.0,
+            max_observed_cv=1.0,
+            per_tier_drift={},
+            reasons=(
+                "[Evolith-Noise-01] stock-vs-stock calibration has 0 shared tiers | "
+                "cannot bound measurement noise floor without paired tiers | "
+                "Fix: run identical tier labels on both arms.",
+            ),
+        )
+
+    per_tier: dict[str, float] = {}
+    ratios: list[float] = []
+    max_cv = 0.0
+    reasons: list[str] = []
+
+    for label in shared:
+        a_vals = [m.output_throughput_tok_s for m in arm_a[label] if m.output_throughput_tok_s > 0.0]
+        b_vals = [m.output_throughput_tok_s for m in arm_b[label] if m.output_throughput_tok_s > 0.0]
+        if not a_vals or not b_vals:
+            reasons.append(f"[Evolith-Noise-01] tier `{label}` missing positive throughput samples")
+            continue
+        med_a = statistics.median(a_vals)
+        med_b = statistics.median(b_vals)
+        drift = (med_b - med_a) / med_a
+        per_tier[label] = round(drift, 6)
+        ratios.append(med_b / med_a)
+
+        for tag, vals in (("arm_a", a_vals), ("arm_b", b_vals)):
+            if len(vals) >= 2:
+                mean_v = statistics.mean(vals)
+                cv = statistics.pstdev(vals) / mean_v if mean_v > 0.0 else 0.0
+                max_cv = max(max_cv, cv)
+                if cv > max_tier_cv:
+                    reasons.append(
+                        f"[Evolith-Noise-02] stock-vs-stock tier `{label}` {tag} CV={cv:.2%} > {max_tier_cv:.2%} | "
+                        "host jitter exceeds calibration budget | "
+                        "Fix: check thermal throttling, background jobs, or clock locks."
+                    )
+        if abs(drift) > max_abs_drift_ratio:
+            reasons.append(
+                f"[Evolith-Noise-01] stock-vs-stock tier `{label}` drift={drift:+.2%} exceeds "
+                f"+/-{max_abs_drift_ratio:.2%} | identical builds drifted beyond noise floor | "
+                "Fix: stabilize host environment before accepting candidate speedups."
+            )
+
+    max_abs = max((abs(v) for v in per_tier.values()), default=1.0)
+    geomean_drift = (
+        math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1.0 if ratios else 1.0
+    )
+    return StockNoiseFloorReport(
+        passed=not reasons,
+        shared_tiers=shared,
+        max_abs_drift_ratio=round(max_abs, 6),
+        geomean_drift_ratio=round(geomean_drift, 6),
+        max_observed_cv=round(max_cv, 6),
+        per_tier_drift=per_tier,
+        reasons=tuple(reasons),
+    )
+
+
+class PhysicalCeilingBreakdown(BaseModel):
+    """SpecPilot-style 3-factor physical ceiling breakdown (Issue #150 Phase A)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    observed_step_us: float
+    compute_floor_us: float
+    memory_floor_us: float
+    comm_floor_us: float
+    physical_floor_us: float
+    overhead_us: float
+    remaining_headroom_pct: float
+    dominant_factor: Literal["compute", "memory", "communication"]
+    physical_wall_reached: bool
+
+
+def compute_three_factor_ceiling(
+    *,
+    observed_step_us: float,
+    compute_floor_us: float,
+    memory_floor_us: float,
+    comm_floor_us: float = 0.0,
+    wall_headroom_threshold: float = 0.03,
+) -> PhysicalCeilingBreakdown:
+    """Decompose observed latency into compute / memory / communication floors and remaining headroom."""
+    obs = max(1e-6, float(observed_step_us))
+    comp = max(0.0, float(compute_floor_us))
+    mem = max(0.0, float(memory_floor_us))
+    comm = max(0.0, float(comm_floor_us))
+    factors: tuple[tuple[Literal["compute", "memory", "communication"], float], ...] = (
+        ("compute", comp),
+        ("memory", mem),
+        ("communication", comm),
+    )
+    dominant_name, floor_us = max(factors, key=lambda kv: kv[1])
+    overhead = max(0.0, obs - floor_us)
+    headroom = overhead / obs
+    return PhysicalCeilingBreakdown(
+        observed_step_us=round(obs, 3),
+        compute_floor_us=round(comp, 3),
+        memory_floor_us=round(mem, 3),
+        comm_floor_us=round(comm, 3),
+        physical_floor_us=round(floor_us, 3),
+        overhead_us=round(overhead, 3),
+        remaining_headroom_pct=round(headroom, 6),
+        dominant_factor=dominant_name,
+        physical_wall_reached=headroom < max(0.0, float(wall_headroom_threshold)),
     )
