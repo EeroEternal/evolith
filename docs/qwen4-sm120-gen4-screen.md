@@ -235,3 +235,79 @@ with a 99% lower bound of 1.0046, below the required 1.0300.
 The isolated patch remains a candidate for composition. Gen3 remains
 the approved incumbent. No GDN state backend was enabled in the
 production policy or added to the controller's automatic search.
+
+## HyperConnection weight reads before the first grid barrier
+
+Gen3 trace `20261220T132252Z-e984c2804892` attributed 17.87% of kernel
+time to HyperConnection. Earlier staging trials moved reads within the
+interval between the two grid barriers. Run `20261220T161229Z-4a01b4046bde`
+moved immutable weight reads ahead of the first barrier. Four of 128 CTAs
+produce normalized residuals. Unless indicated, only the other 124 CTAs
+issued early loads or L2 prefetches. All normalized residual reads still
+followed the first grid barrier and activation reads followed the second.
+
+The synthetic 64-layer comparison used one RTX 6000D, 19 alternating
+rounds and 30 CUDA Graph replays per arm. Each candidate was measured
+against Gen3 with the stock GDN state backend. Times are median µs.
+
+| Early reads | Seed | Gen3 | Trial | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Down | 31 | 12.4728 | 13.1273 | 0.9501 | 0.9499 |
+| Down and up | 31 | 12.4707 | 13.2222 | 0.9433 | 0.9430 |
+| Down, all CTAs | 31 | 12.4659 | 12.8388 | 0.9710 | 0.9708 |
+| L2 prefetch down | 31 | 12.4649 | 12.4382 | 1.0022 | 1.0018 |
+| L2 prefetch down and up | 31 | 12.4679 | 12.5275 | 0.9953 | 0.9951 |
+| Up | 31 | 12.4659 | 13.8158 | 0.9022 | 0.9021 |
+
+All six passed the compositional checks and matched the checked Gen3
+output exactly. No lower bound exceeded 1.0300. The GDN state candidate
+therefore remained separate from these schedules.
+
+## Routed NVFP4 weight loads
+
+The same Gen3 trace attributed 16.76% of summed kernel time to the MoE
+sublayer. Earlier trials moved shared-expert reads. This screen targeted
+the routed experts. Each warp consumes two expert down projections,
+with two asynchronous copies of 256 input channels per expert. The
+early schedules start those copies after the gate/up copies drain and
+before the activation barrier. Only immutable weights move across
+the barrier. A separate schedule doubles the gate/up copy pipeline
+from two stages to four. Each warp waits for each tile before reading it.
+
+Run `20261220T161624Z-6ffed78219e7` used the 16-layer synthetic MoE
+benchmark on one RTX 6000D, 19 alternating rounds and 30 CUDA Graph
+replays per arm. Times are median µs against Gen3 with stock GDN state.
+
+| Schedule | Seed | Gen3 | Trial | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Early first down tile pair | 31 | 24.2849 | 24.1427 | 1.0060 | 1.0054 |
+| Early both down tile pairs | 31 | 24.2915 | 24.0972 | 1.0081 | 1.0079 |
+| Four-stage gate/up | 31 | 24.2893 | 25.3758 | 0.9572 | 0.9567 |
+| Four-stage gate/up and both down pairs early | 31 | 24.2868 | 24.7287 | 0.9825 | 0.9821 |
+
+All four passed compositional checks and matched the checked output
+exactly. Four stages regressed, so run `20261220T161916Z-89040a5d29ba`
+kept two gate/up stages and tested early down scale factors and expert
+multipliers. The second variant also issued both down weight tile
+pairs early. The same component protocol and Gen3 reference apply.
+
+| Early loads | Seed | Gen3 | Trial | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scales only | 31 | 24.2924 | 24.2245 | 1.0028 | 1.0024 |
+| Scales and down weights | 31 | 24.2985 | 23.8029 | 1.0207 | 1.0198 |
+
+Early scales and weights together had a higher lower bound than
+either alone. Run `20261220T162111Z-a088117f004b` used the remaining
+search and confirmation allowance to test that schedule with the
+gate/up loop fully unrolled. The incumbent kept the original loop.
+
+| Schedule | Seed | Gen3 | Trial | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Early scales and weights, unrolled gate/up | 31 | 24.3084 | 23.7026 | 1.0256 | 1.0247 |
+
+The unrolled schedule had the highest paired speedup of all seven
+routed MoE variants. Its 99% lower bound was 1.0247, below 1.0300.
+All thirteen HC and MoE trials matched the checked Gen3 output exactly.
+None advanced to seed 73. One evaluation remained, insufficient to
+reserve both search and confirmation for another candidate. No combined
+model pair ran. The approved policy remains Gen3.
