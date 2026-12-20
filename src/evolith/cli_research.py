@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from pathlib import Path
 import time
@@ -11,7 +12,7 @@ from zipfile import BadZipFile
 import typer
 
 from evolith.xengine.research_catalog import read_tree, search, sync
-from evolith.xengine.research_diagnostics import Diagnostics
+from evolith.xengine.research_diagnostics import Diagnostics, counter_experiments
 
 app = typer.Typer(no_args_is_help=True)
 INDEX = Path(".evolith/research/catalog.sqlite3")
@@ -52,13 +53,21 @@ def lookup(query: str, index: Path = INDEX, limit: int = typer.Option(10, min=1,
 
 
 @app.command("diagnose")
-def diagnose(observations: Path):
+def diagnose(
+    observations: Path,
+    target_gain: float | None = typer.Option(None, min=0.0),
+):
     """Evaluate paired A/A, aligned rank or speculative decoding observations offline."""
     try:
         data = Diagnostics.model_validate_json(observations.read_bytes())
     except (ValueError, OSError) as error:
         raise typer.BadParameter(str(error)) from error
-    emit(data.analyze())
+    result = data.analyze()
+    if target_gain is not None:
+        if not math.isfinite(target_gain) or target_gain <= 0:
+            raise typer.BadParameter("Expected a positive fractional target gain.")
+        result["counter_experiments"] = counter_experiments(result, target_gain)
+    emit(result)
 
 
 @app.command("schema")
