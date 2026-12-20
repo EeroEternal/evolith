@@ -381,3 +381,61 @@ def test_cross_cluster_hits_cannot_satisfy_dynamic_guard_min_cluster_size() -> N
     assert verdict.promoted is False
     assert verdict.failures_caught == ("g0001-kv", "g0002-oom")
     assert "within its source cluster" in verdict.reason
+    duplicate = evaluate_declarative_guard_promotion(
+        spec,
+        [samples[0], samples[0]],
+        min_failures_caught=2,
+        required_source_failure_ids=spec.source_failure_ids,
+    )
+    assert not duplicate.promoted
+    with pytest.raises(ValueError, match="GuardDSL-04"):
+        DeclarativeGuardSpec.model_validate({**spec.model_dump(), "rule_id": "DG-OK\n"})
+
+
+@pytest.mark.parametrize("claimed", [(), ("kv-a", "oom")])
+def test_callback_cannot_pool_unrelated_hits(tmp_path: Path, claimed: tuple[str, ...]) -> None:
+    target = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    spec = DeclarativeGuardSpec(
+        rule_id="DG-CUSTOM-CLUSTER",
+        category="async_lifetime",
+        file_globs=("worker/xengine_worker/**/*.py",),
+        scope="added_lines",
+        matcher_kind="stripped_regex",
+        forbidden_pattern=r"\bshared_helper\s*\(",
+        violated_invariant="shared_helper leaks KV",
+        why_it_fails="causes an idle KV cache leak",
+        canonical_fix="call safe_helper",
+        positive_bad_file=target,
+        positive_bad_snippet="shared_helper(x)",
+        negative_good_snippet="safe_helper(x)",
+        source_failure_ids=claimed,
+    )
+    registry = tmp_path / "guards.json"
+    with XEngineArchive(tmp_path / "archive.sqlite3") as archive:
+        for i, (cid, reason) in enumerate(
+            [("kv-a", "KV leak"), ("oom", "CUDA out of memory"), ("kv-b", "KV leak")], 1
+        ):
+            patch = f"--- a/{target}\n+++ b/{target}\n@@ -0,0 +1 @@\n+shared_helper({i})\n"
+            archive.start_candidate(cid, i, None, patch.encode(), f"sha-{i}", changed_files=(target,))
+            archive.finish_candidate(cid, CandidateStatus.VERIFY_REJECTED, str(tmp_path / cid), reason)
+            if i < 2:
+                continue
+            report = run_evening_gate_promotion(
+                archive,
+                registry_path=registry,
+                dynamic_synthesizer=lambda cluster, _: [spec] if cluster.signature == "kv_leak" else [],
+            )
+            if i == 2:
+                assert spec.rule_id in report.rejected_rule_ids
+            else:
+                assert spec.rule_id in report.promoted_rule_ids
+    saved = next(g for g in load_distilled_guards(registry).guards if g.rule_id == spec.rule_id)
+    assert set(saved.source_failure_ids) == {"kv-a", "kv-b"}
+
+
+def test_roi_only_extracts_complete_rule_tokens() -> None:
+    longest = "DG-" + "A" * 45
+    assert extract_guard_rule_ids(
+        f"[DG-] prefixDG-BAD DG-BADsuffix DG-A_foo {longest}Z [DG-OK-] [{longest}]"
+    ) == ["DG-OK-", longest]
+    assert extract_guard_rule_ids("DG-A; RT-FOO; RT-FOO", prefix="RT-") == ["RT-FOO"]

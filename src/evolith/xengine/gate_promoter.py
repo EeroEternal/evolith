@@ -394,7 +394,7 @@ def evaluate_declarative_guard_promotion(
     required_catches = max(1, int(min_failures_caught))
     if required_source_failure_ids is not None:
         source_set = {cid.strip() for cid in required_source_failure_ids if cid.strip()}
-        scoped_caught = [cid for cid in caught if cid in source_set]
+        scoped_caught = source_set.intersection(caught)
         if len(scoped_caught) < required_catches:
             return DeclarativePromotionVerdict(
                 rule_id=spec.rule_id,
@@ -721,7 +721,7 @@ def synthesize_dynamic_candidate_guards(
         if synthesizer is not None and cluster_samples:
             for spec in synthesizer(cluster, cluster_samples):
                 if spec.rule_id not in seen_ids:
-                    proposals.append(spec)
+                    proposals.append(spec.model_copy(update={"source_failure_ids": cluster.candidate_ids}))
                     seen_ids.add(spec.rule_id)
 
         if cluster.signature in _BUILTIN_COVERED_SIGNATURES:
@@ -839,7 +839,7 @@ def run_evening_gate_promotion(
         if enable_dynamic_synthesis
         else []
     )
-    dynamic_ids = {s.rule_id for s in dynamic_synthesized}
+    dynamic_sources = {s.rule_id: frozenset(s.source_failure_ids) for s in dynamic_synthesized}
     candidate_pool: list[DeclarativeGuardSpec] = []
     seen_pool: set[str] = set(existing_ids)
     for spec in (*extra_candidates, *synthesized, *dynamic_synthesized):
@@ -853,9 +853,8 @@ def run_evening_gate_promotion(
     rejected_ids: list[str] = []
 
     for spec in candidate_pool:
-        is_dynamic = spec.rule_id in dynamic_ids
-        min_catches = max(1, int(dynamic_min_cluster_size)) if is_dynamic else 1
-        scoped_sources = spec.source_failure_ids if is_dynamic and spec.source_failure_ids else None
+        scoped_sources = dynamic_sources.get(spec.rule_id)
+        min_catches = max(1, int(dynamic_min_cluster_size)) if scoped_sources is not None else 1
         verdict = evaluate_declarative_guard_promotion(
             spec,
             samples,
@@ -868,7 +867,10 @@ def run_evening_gate_promotion(
         if verdict.promoted:
             updated_spec = spec.model_copy(
                 update={
-                    "source_failure_ids": verdict.failures_caught,
+                    "source_failure_ids": tuple(
+                        cid for cid in verdict.failures_caught
+                        if scoped_sources is None or cid in scoped_sources
+                    ),
                     "saved_gpu_hours_estimate": verdict.saved_gpu_hours,
                 }
             )
