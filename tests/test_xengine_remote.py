@@ -833,3 +833,80 @@ def test_benchmark_revision_follows_frozen_archive_after_checkout_moves(tmp_path
     assert git("rev-parse", "HEAD") not in script
     with pytest.raises(ValueError):
         runner.pin_upstream("HEAD")
+
+
+@pytest.mark.parametrize(
+    ("repeat", "fault", "interrupt"),
+    [
+        (1, "missing_first", False),
+        (1, "missing_second", False),
+        (0, "missing_first", False),
+        (0, "missing_parity", False),
+        (1, "wrong_order", False),
+        (0, "malformed", False),
+        (1, "missing_first", True),
+        (1, "stale_aggregate", False),
+    ],
+)
+def test_partial_resume_replays_whole_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repeat: int, fault: str, interrupt: bool,
+) -> None:
+    evidence = tmp_path / "receipts"
+    evidence.mkdir()
+    runner = XEngineRemoteRunner(make_task(tmp_path, repeats=2), executor=successful_executor([]))
+    calls: list[str] = []
+    orders = [["candidate", "baseline"], ["baseline", "candidate"]]
+    first, second = [f"{role}-r{repeat}.json" for role in orders[repeat]]
+    interrupted = False
+
+    def benchmark(source: str, output: str, *args: object) -> None:
+        nonlocal interrupted
+        calls.append(Path(output).name)
+        if interrupt and not interrupted and calls[-1] == second:
+            interrupted = True
+            raise RuntimeError("interrupted pair")
+
+    def download(source: str, path: Path) -> Path:
+        if path.name == "verify-parity.json":
+            path.write_text('{"triton_recompilations": 0}')
+        else:
+            path.write_text(json.dumps({"tiers": [{
+                "label": "in512_c16", "repeat": 0, "output_throughput_tok_s": 810.0,
+                "median_ttft_ms": 50.0, "mean_tpot_ms": 18.0, "p99_itl_ms": 22.0,
+            }]}))
+        return path
+
+    monkeypatch.setattr(runner, "_run_benchmark", benchmark)
+    monkeypatch.setattr(runner, "_download", download)
+    monkeypatch.setattr(runner, "_upload_and_extract", lambda archive, stage, role: role)
+    for i, order in enumerate(orders):
+        for role in order:
+            path = download("", evidence / f"{role}-r{i}.json")
+            raw = json.loads(path.read_bytes())
+            raw["tiers"][0]["output_throughput_tok_s"] = 700.0
+            path.write_text(json.dumps(dict(raw, repeat=i, round_order=order)))
+    parity = download("", evidence / "verify-parity.json")
+    if fault == "stale_aggregate":
+        runner.verify("paired", tmp_path, tmp_path, evidence)
+        assert not calls
+    if fault == "missing_parity":
+        parity.unlink()
+    elif fault == "malformed":
+        (evidence / second).write_text("{")
+    elif fault == "wrong_order":
+        path = evidence / first
+        raw = json.loads(path.read_bytes())
+        path.write_text(json.dumps(dict(raw, round_order=orders[1 - repeat])))
+    else:
+        (evidence / (second if fault == "missing_second" else first)).unlink()
+    if interrupt:
+        with pytest.raises(RuntimeError, match="interrupted pair"):
+            runner.verify("paired", tmp_path, tmp_path, evidence)
+        calls.clear()
+    candidate, baseline, _ = runner.verify("paired", tmp_path, tmp_path, evidence)
+    assert calls == [first, second]
+    for path in (candidate, baseline):
+        rows = json.loads(path.read_bytes())["tiers"]
+        assert rows[repeat]["output_throughput_tok_s"] == 810.0
+        assert rows[1 - repeat]["output_throughput_tok_s"] == 700.0
+    assert json.loads((evidence / "verification-method.json").read_bytes())["round_orders"] == orders

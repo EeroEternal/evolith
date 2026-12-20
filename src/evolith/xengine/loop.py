@@ -2250,9 +2250,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             screen_metrics = evidence_dir / "screen-metrics.json"
             all_verify_cached = (
                 screen_metrics.is_file()
-                and (evidence_dir / "candidate-metrics.json").is_file()
-                and (evidence_dir / "baseline-metrics.json").is_file()
-                and (evidence_dir / "verify-parity.json").is_file()
+                and isinstance(self.remote, XEngineRemoteRunner)
+                and self.remote.has_cached_verification(evidence_dir)
             )
             if not all_verify_cached:
                 self.remote.preflight()
