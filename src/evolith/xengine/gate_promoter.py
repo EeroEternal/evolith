@@ -35,6 +35,7 @@ from evolith.core.guard_dsl import (
     evaluate_guard_on_source_tree,
     load_distilled_guards,
     save_distilled_guards,
+    strip_comments_preserving_lines,
     verify_guard_mutant_suite,
     verify_guard_self_test,
 )
@@ -294,6 +295,7 @@ def evaluate_declarative_guard_promotion(
     upstream_dir: Path | None = None,
     near_miss_min_gain: float = 0.015,
     max_per_sample_ms: float = 10.0,
+    min_failures_caught: int = 1,
 ) -> DeclarativePromotionVerdict:
     """Validate a zero-exec `DeclarativeGuardSpec` against all 5 Ring-1 promotion gates (including Bug Mutant kill)."""
     ok_self, self_msg = verify_guard_self_test(spec)
@@ -388,13 +390,19 @@ def evaluate_declarative_guard_promotion(
                 f"{baseline_fps}"
             ),
         )
-    if not caught:
+    required_catches = max(1, int(min_failures_caught))
+    if len(caught) < required_catches:
         return DeclarativePromotionVerdict(
             rule_id=spec.rule_id,
             promoted=False,
             self_test_passed=True,
+            failures_caught=tuple(caught),
+            saved_gpu_hours=round(saved_gpu_h, 6),
             mean_eval_ms=mean_ms,
-            reason=f"[AV-4-REJECT] Guard `{spec.rule_id}` caught 0 historical remote failures (vacuous guard)",
+            reason=(
+                f"[AV-4-REJECT] Guard `{spec.rule_id}` caught {len(caught)} historical remote failure(s), "
+                f"below required minimum {required_catches}"
+            ),
         )
     if mean_ms > max_per_sample_ms:
         return DeclarativePromotionVerdict(
@@ -596,8 +604,11 @@ _ANCHOR_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{5,48})\s*\(")
 _ATTR_ANCHOR_RE = re.compile(r"\b(self\.[A-Za-z_][A-Za-z0-9_]{4,48})\b")
 
 
+AnchorKey = tuple[Literal["call", "attr"], str]
+
+
 def _extract_added_code_by_file(patch_text: str, fallback_file: str) -> dict[str, list[str]]:
-    by_file: dict[str, list[str]] = {}
+    raw_by_file: dict[str, list[str]] = {}
     cur_file = fallback_file
     for raw in patch_text.splitlines():
         if raw.startswith("+++ b/"):
@@ -606,24 +617,31 @@ def _extract_added_code_by_file(patch_text: str, fallback_file: str) -> dict[str
         if raw.startswith("+++") or raw.startswith("---"):
             continue
         if raw.startswith("+"):
-            code = raw[1:].strip()
-            if not code or code.startswith(("#", "//", "/*", "*")):
-                continue
-            by_file.setdefault(cur_file, []).append(code)
+            raw_by_file.setdefault(cur_file, []).append(raw[1:])
+
+    by_file: dict[str, list[str]] = {}
+    for fpath, raw_lines in raw_by_file.items():
+        stripped_lines = strip_comments_preserving_lines(
+            "\n".join(raw_lines),
+            is_python=fpath.endswith(".py"),
+        )
+        cleaned = [ln.strip() for ln in stripped_lines if ln.strip()]
+        if cleaned:
+            by_file[fpath] = cleaned
     return by_file
 
 
-def _extract_candidate_anchors(added_lines: Sequence[str]) -> dict[str, str]:
-    """Return `{anchor_token: sample_code_line}` for high-signal call/attr anchors."""
-    anchors: dict[str, str] = {}
+def _extract_candidate_anchors(added_lines: Sequence[str]) -> dict[AnchorKey, str]:
+    """Return `{(anchor_kind, token): sample_code_line}` preserving call vs attr semantics."""
+    anchors: dict[AnchorKey, str] = {}
     for line in added_lines:
-        for pat in (_ANCHOR_TOKEN_RE, _ATTR_ANCHOR_RE):
+        for kind, pat in (("call", _ANCHOR_TOKEN_RE), ("attr", _ATTR_ANCHOR_RE)):
             for match in pat.finditer(line):
                 tok = match.group(1)
                 low = tok.lower()
                 if low in _COMMON_DIFF_IDENTIFIERS:
                     continue
-                anchors.setdefault(tok, line)
+                anchors.setdefault((kind, tok), line)
     return anchors
 
 
@@ -666,7 +684,7 @@ def synthesize_dynamic_candidate_guards(
     Every proposal must still pass the full 5-gate `evaluate_declarative_guard_promotion()` check.
     """
     sample_by_id = {s.candidate_id: s for s in samples}
-    accepted_anchors: set[str] = set()
+    accepted_anchors: set[AnchorKey] = set()
     for s in samples:
         if s.status != "accepted":
             continue
@@ -678,9 +696,10 @@ def synthesize_dynamic_candidate_guards(
     seen_ids: set[str] = set()
 
     for cluster in clusters:
-        cluster_samples = [
-            sample_by_id[cid] for cid in cluster.candidate_ids if cid in sample_by_id
-        ]
+        cluster_samples = sorted(
+            (sample_by_id[cid] for cid in cluster.candidate_ids if cid in sample_by_id),
+            key=lambda item: item.candidate_id,
+        )
         if synthesizer is not None and cluster_samples:
             for spec in synthesizer(cluster, cluster_samples):
                 if spec.rule_id not in seen_ids:
@@ -693,8 +712,8 @@ def synthesize_dynamic_candidate_guards(
             continue
 
         # Find anchors common across ALL failing samples in the cluster that never appeared in accepted patches.
-        common_anchors: set[str] | None = None
-        anchor_example: dict[str, tuple[str, str]] = {}
+        common_anchors: set[AnchorKey] | None = None
+        anchor_example: dict[AnchorKey, tuple[str, str]] = {}
         for s in cluster_samples:
             fallback = (
                 s.changed_files[0]
@@ -702,36 +721,45 @@ def synthesize_dynamic_candidate_guards(
                 else "worker/xengine_worker/models/deepseek_v41_sm120.py"
             )
             file_map = _extract_added_code_by_file(s.patch_text, fallback)
-            sample_anchors: dict[str, tuple[str, str]] = {}
-            for fpath, lines in file_map.items():
-                for tok, code_line in _extract_candidate_anchors(lines).items():
-                    sample_anchors.setdefault(tok, (fpath, code_line))
+            sample_anchors: dict[AnchorKey, tuple[str, str]] = {}
+            for fpath in sorted(file_map):
+                for key, code_line in _extract_candidate_anchors(file_map[fpath]).items():
+                    sample_anchors.setdefault(key, (fpath, code_line))
             if common_anchors is None:
                 common_anchors = set(sample_anchors.keys())
             else:
                 common_anchors &= set(sample_anchors.keys())
-            for tok, pair in sample_anchors.items():
-                anchor_example.setdefault(tok, pair)
+            for key, pair in sample_anchors.items():
+                anchor_example.setdefault(key, pair)
 
         if not common_anchors:
             continue
         eligible = sorted(
-            (tok for tok in common_anchors if tok not in accepted_anchors),
-            key=lambda t: (-len(t), t),
+            (key for key in common_anchors if key not in accepted_anchors),
+            key=lambda k: (0 if k[0] == "call" else 1, -len(k[1]), k[1]),
         )
         if not eligible:
             continue
 
-        chosen = eligible[0]
-        bad_file, bad_line = anchor_example[chosen]
-        sig_tag = re.sub(r"[^A-Z0-9]+", "_", cluster.signature.upper()).strip("_")[:18] or "NOVEL"
-        digest = hashlib.sha256(f"{cluster.signature}:{chosen}:{bad_file}".encode()).hexdigest()[:6].upper()
+        chosen_kind, chosen_tok = eligible[0]
+        bad_file, bad_line = anchor_example[(chosen_kind, chosen_tok)]
+        sig_tag = re.sub(r"[^A-Z0-9]+", "-", cluster.signature.upper()).strip("-")[:18] or "NOVEL"
+        digest = (
+            hashlib.sha256(
+                f"{cluster.signature}:{chosen_kind}:{chosen_tok}:{bad_file}".encode()
+            )
+            .hexdigest()[:6]
+            .upper()
+        )
         rule_id = f"DG-DYN-{sig_tag}-{digest}"[:48]
         if rule_id in seen_ids:
             continue
 
-        is_call = f"{chosen}(" in bad_line
-        pattern = rf"\b{re.escape(chosen)}\s*\(" if is_call else rf"\b{re.escape(chosen)}\b"
+        pattern = (
+            rf"\b{re.escape(chosen_tok)}\s*\("
+            if chosen_kind == "call"
+            else rf"\b{re.escape(chosen_tok)}\b"
+        )
         good_snippet = (
             "result = safe_baseline_step()" if bad_file.endswith(".py") else "let result = safe_baseline_step();"
         )
@@ -745,13 +773,13 @@ def synthesize_dynamic_candidate_guards(
                 scope="added_lines",
                 matcher_kind="stripped_regex",
                 forbidden_pattern=pattern,
-                violated_invariant=f"Recurring `{cluster.signature}` failure anchor `{chosen}`",
+                violated_invariant=f"Recurring `{cluster.signature}` failure anchor `{chosen_tok}`",
                 why_it_fails=f"Caused {cluster.count} remote failure(s): {reason_snippet}",
-                canonical_fix=f"Remove or replace `{chosen}` with a verified incumbent-safe path",
+                canonical_fix=f"Remove or replace `{chosen_tok}` with a verified incumbent-safe path",
                 positive_bad_file=bad_file,
                 positive_bad_snippet=bad_line[:240],
                 negative_good_snippet=good_snippet,
-                source_failure_ids=cluster.candidate_ids,
+                source_failure_ids=tuple(s.candidate_id for s in cluster_samples),
                 saved_gpu_hours_estimate=cluster.wasted_gpu_hours,
             )
         except ValueError:
@@ -793,6 +821,7 @@ def run_evening_gate_promotion(
         if enable_dynamic_synthesis
         else []
     )
+    dynamic_ids = {s.rule_id for s in dynamic_synthesized}
     candidate_pool: list[DeclarativeGuardSpec] = []
     seen_pool: set[str] = set(existing_ids)
     for spec in (*extra_candidates, *synthesized, *dynamic_synthesized):
@@ -806,11 +835,15 @@ def run_evening_gate_promotion(
     rejected_ids: list[str] = []
 
     for spec in candidate_pool:
+        min_catches = (
+            max(1, int(dynamic_min_cluster_size)) if spec.rule_id in dynamic_ids else 1
+        )
         verdict = evaluate_declarative_guard_promotion(
             spec,
             samples,
             upstream_dir=upstream_dir,
             near_miss_min_gain=near_miss_min_gain,
+            min_failures_caught=min_catches,
         )
         verdicts.append(verdict)
         if verdict.promoted:

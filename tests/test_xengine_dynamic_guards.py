@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import pytest
 
 from evolith.core.guard_dsl import (
     DeclarativeGuardSpec,
+    evaluate_guard_on_patch,
     load_distilled_guards,
     verify_guard_mutant_suite,
     verify_guard_pack_mutants,
@@ -13,8 +15,10 @@ from evolith.core.guard_dsl import (
 from evolith.xengine.archive import XEngineArchive
 from evolith.xengine.gate_promoter import (
     HistoricalPatchSample,
+    cluster_remote_failures,
     evaluate_declarative_guard_promotion,
     run_evening_gate_promotion,
+    synthesize_dynamic_candidate_guards,
 )
 from evolith.xengine.redteam import RedTeamRejectedError, run_redteam_gate
 from evolith.xengine.task import CandidateStatus, PatchStats, XEngineRSITask
@@ -101,7 +105,8 @@ def test_dynamic_guard_synthesis_promotes_novel_failure_cluster_and_blocks_redte
 
     assert len(report.promoted_rule_ids) == 1
     rule_id = report.promoted_rule_ids[0]
-    assert rule_id.startswith("DG-DYN-KV_LEAK-")
+    assert rule_id.startswith("DG-DYN-KV-LEAK-")
+    assert "_" not in rule_id
     assert report.total_saved_gpu_hours == pytest.approx(3.0)
     assert report_path.is_file()
 
@@ -198,3 +203,124 @@ def test_dynamic_synthesizer_callback_still_enforces_5_gate_zero_fp_and_mutant_k
     v_bad = evaluate_declarative_guard_promotion(bad_fp_spec, samples)
     assert v_bad.promoted is False
     assert v_bad.accepted_false_positives == ("g0001-acc",)
+
+
+def test_inline_comment_cannot_bypass_min_cluster_size_threshold() -> None:
+    target_file = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    samples = [
+        HistoricalPatchSample(
+            candidate_id="g0001-real",
+            status="verify_failed",
+            failure_reason="idle_kv_cache_usage=0.1 > 0",
+            patch_text=(
+                f"diff --git a/{target_file} b/{target_file}\n"
+                f"--- a/{target_file}\n"
+                f"+++ b/{target_file}\n"
+                "@@ -1,1 +1,2 @@\n"
+                "+shared_helper(x)\n"
+            ),
+            changed_files=(target_file,),
+        ),
+        HistoricalPatchSample(
+            candidate_id="g0002-comment-only",
+            status="verify_failed",
+            failure_reason="idle_kv_cache_usage=0.1 > 0",
+            patch_text=(
+                f"diff --git a/{target_file} b/{target_file}\n"
+                f"--- a/{target_file}\n"
+                f"+++ b/{target_file}\n"
+                "@@ -1,1 +1,2 @@\n"
+                "+x = 1  # shared_helper(x)\n"
+            ),
+            changed_files=(target_file,),
+        ),
+    ]
+    clusters = cluster_remote_failures(samples)
+    synthesized = synthesize_dynamic_candidate_guards(clusters, samples, min_cluster_size=2)
+    assert synthesized == []
+
+    # Even if a guard is constructed externally, min_failures_caught=2 must reject a single real hit.
+    spec = DeclarativeGuardSpec(
+        rule_id="DG-DYN-KV-LEAK-TEST01",
+        category="async_lifetime",
+        file_globs=("worker/xengine_worker/**/*.py",),
+        scope="added_lines",
+        matcher_kind="stripped_regex",
+        forbidden_pattern=r"\bshared_helper\s*\(",
+        violated_invariant="shared_helper call leaks KV",
+        why_it_fails="causes idle KV cache leak",
+        canonical_fix="remove shared_helper call",
+        positive_bad_file=target_file,
+        positive_bad_snippet="shared_helper(x)",
+        negative_good_snippet="safe_helper(x)",
+    )
+    verdict = evaluate_declarative_guard_promotion(spec, samples, min_failures_caught=2)
+    assert verdict.promoted is False
+    assert verdict.failures_caught == ("g0001-real",)
+
+
+def test_whitespace_and_sample_order_preserve_exact_call_regex_and_rule_id() -> None:
+    target_file = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    s_tight = HistoricalPatchSample(
+        candidate_id="g0001-tight",
+        status="verify_failed",
+        failure_reason="idle_kv_cache_usage=0.1 > 0",
+        patch_text=(
+            f"diff --git a/{target_file} b/{target_file}\n"
+            f"--- a/{target_file}\n"
+            f"+++ b/{target_file}\n"
+            "@@ -1,1 +1,2 @@\n"
+            "+shared_helper(x)\n"
+        ),
+        changed_files=(target_file,),
+    )
+    s_spaced = HistoricalPatchSample(
+        candidate_id="g0002-spaced",
+        status="verify_failed",
+        failure_reason="idle_kv_cache_usage=0.1 > 0",
+        patch_text=(
+            f"diff --git a/{target_file} b/{target_file}\n"
+            f"--- a/{target_file}\n"
+            f"+++ b/{target_file}\n"
+            "@@ -1,1 +1,2 @@\n"
+            "+shared_helper (x)\n"
+        ),
+        changed_files=(target_file,),
+    )
+
+    fwd = synthesize_dynamic_candidate_guards(
+        cluster_remote_failures([s_tight, s_spaced]),
+        [s_tight, s_spaced],
+        min_cluster_size=2,
+    )
+    rev = synthesize_dynamic_candidate_guards(
+        cluster_remote_failures([s_spaced, s_tight]),
+        [s_spaced, s_tight],
+        min_cluster_size=2,
+    )
+    assert len(fwd) == 1 and len(rev) == 1
+    assert fwd[0].rule_id == rev[0].rule_id
+    assert fwd[0].forbidden_pattern == rev[0].forbidden_pattern == r"\bshared_helper\s*\("
+    assert fwd[0].positive_bad_snippet == rev[0].positive_bad_snippet
+
+    # Must NOT false-positive on non-call assignment `shared_helper = None`.
+    assign_diff = (
+        f"diff --git a/{target_file} b/{target_file}\n"
+        f"--- a/{target_file}\n"
+        f"+++ b/{target_file}\n"
+        "@@ -1,1 +1,2 @@\n"
+        "+shared_helper = None\n"
+    )
+    assert evaluate_guard_on_patch(fwd[0], assign_diff) == []
+    # Must still catch both spaced and unspaced calls.
+    assert len(evaluate_guard_on_patch(fwd[0], s_spaced.patch_text)) == 1
+    assert len(evaluate_guard_on_patch(fwd[0], s_tight.patch_text)) == 1
+
+
+def test_dynamic_guard_rule_id_matches_loop_roi_extraction_regex() -> None:
+    # Matches the exact extraction regex in `loop.py` for `RedTeamRejectedError`.
+    roi_re = re.compile(r"\bDG-[A-Z0-9_-]+\b")
+    msg = (
+        "[DG-DYN-KV-LEAK-ADECAB] and [DG-DYN-KV_LEAK-ADECAB] blocked candidate"
+    )
+    assert roi_re.findall(msg) == ["DG-DYN-KV-LEAK-ADECAB", "DG-DYN-KV_LEAK-ADECAB"]

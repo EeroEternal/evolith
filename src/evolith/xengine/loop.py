@@ -1671,7 +1671,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     }.get(stage, CandidateStatus.FAILED)
                 costs.finish(status.value, error=str(error))
                 if isinstance(error, RedTeamRejectedError):
-                    fired_guards = re.findall(r"\bDG-[A-Z0-9-]+\b", str(error))
+                    fired_guards = re.findall(r"\bDG-[A-Z0-9_-]+\b", str(error))
                     if fired_guards:
                         self.archive.record_guard_blocks(fired_guards)
                 if isinstance(error, RedTeamRejectedError) and (
