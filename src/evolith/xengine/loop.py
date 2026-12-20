@@ -945,9 +945,52 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             return self.task.mean_cold_verify_sec_estimate
         return sum(observed) / len(observed)
 
+    def _safe_run_distillation(self, *, evidence_dir: Path | None = None) -> None:
+        """Run second-order distillation without ever clobbering an already-finalized candidate verdict."""
+        try:
+            self._run_post_campaign_distillation()
+        except Exception as exc:
+            err_payload = {
+                "type": type(exc).__name__,
+                "error": str(exc),
+            }
+            target_dir = evidence_dir if evidence_dir is not None else self.task.state_dir
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (target_dir / "distillation-error.json").write_text(
+                    json.dumps(err_payload, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
     def run(self) -> list[CandidateStatus]:
         statuses: list[CandidateStatus] = []
+        campaign_started_at = time.monotonic()
         for _ in range(self.task.max_generations):
+            if self.task.time_budget_sec is not None:
+                elapsed_s = time.monotonic() - campaign_started_at
+                est_verify_s = self._estimate_cold_verify_sec()
+                remaining_s = self.task.time_budget_sec - elapsed_s
+                cutoff_reached = remaining_s < est_verify_s
+                self.task.state_dir.mkdir(parents=True, exist_ok=True)
+                (self.task.state_dir / "source-search-cutoff.json").write_text(
+                    json.dumps(
+                        {
+                            "elapsed_sec": round(elapsed_s, 3),
+                            "time_budget_sec": self.task.time_budget_sec,
+                            "estimated_cold_verify_sec": round(est_verify_s, 3),
+                            "remaining_sec": round(remaining_s, 3),
+                            "cutoff_reached": cutoff_reached,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if cutoff_reached:
+                    break
             generation = self.archive.next_generation()
             candidate_id = f"g{generation:04d}-{uuid.uuid4().hex[:8]}"
             upstream_sha = self._upstream_sha()
@@ -1754,7 +1797,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     and not self.task.propose_only
                     and (final_status == CandidateStatus.ACCEPTED or len(statuses) % 4 == 0)
                 ):
-                    self._run_post_campaign_distillation()
+                    self._safe_run_distillation(evidence_dir=evidence_dir)
             except Exception as error:
                 is_fail_stop = isinstance(
                     error, (RemotePreflightError, RemoteInfraError, MonotonicGateViolation)
@@ -1807,7 +1850,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 }:
                     break
         if self.task.enable_second_order_distillation and not self.task.propose_only:
-            self._run_post_campaign_distillation()
+            self._safe_run_distillation()
         return statuses
 
     def _distill_scout_probe_facts(
@@ -1944,6 +1987,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 self.task.state_dir / "capability-unlock-rfcs.json",
             )
         stage_summary = summarize_stage_costs(self.archive.list_evidence_dirs())
+        stage_summary["estimated_cold_verify_sec"] = round(self._estimate_cold_verify_sec(), 3)
         (self.task.state_dir / "stage-costs-summary.json").write_text(
             json.dumps(stage_summary, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -2102,7 +2146,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             )
             costs.finish(resumed_status.value)
             if self.task.enable_second_order_distillation and not self.task.propose_only:
-                self._run_post_campaign_distillation()
+                self._safe_run_distillation(evidence_dir=evidence_dir)
             self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
             return resumed_status
         except Exception as error:

@@ -401,3 +401,121 @@ def test_compact_epoch_preserves_unobserved_new_delta_fact_over_low_roi_old_fact
     ledger.compact_epoch(max_facts=1, fact_roi_scores={f_low.fact_id: 0.05})
     snap = ledger.load_frozen_snapshot()
     assert [f.fact_id for f in snap.facts] == [f_fresh.fact_id]
+
+
+class _AcceptingRemote(_ViolationRemote):
+    def verify(
+        self,
+        candidate_id: str,
+        baseline_archive: Path,
+        candidate_archive: Path,
+        evidence_dir: Path,
+    ) -> tuple[Path, Path, Path]:
+        base = self._bench(evidence_dir / "baseline-metrics.json", "in512_c128", 1000.0, repeats=4)
+        cand = self._bench(evidence_dir / "candidate-metrics.json", "in512_c128", 1200.0, repeats=4)
+        parity = evidence_dir / "verify-parity.json"
+        parity.write_text(
+            json.dumps(
+                {
+                    "triton_recompilations": 0,
+                    "cases": [
+                        {
+                            "name": "prime_squares_table",
+                            "single_match": {"exact_token_match_rate": 1.0},
+                            "batched_match": {"exact_token_match_rate": 1.0},
+                            "chunked_match": {"exact_token_match_rate": 1.0},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cand, base, parity
+
+
+def test_distillation_exception_does_not_overwrite_accepted_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *_a, **_kw: None)
+    repo = tmp_path / "xengine"
+    sha = _init_mini_repo(repo)
+    rel_path = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=repo,
+        baseline_sha=sha,
+        allowed_roots=(rel_path,),
+        screen_tiers="in512_c16",
+        verify_tiers="in512_c128",
+        max_generations=1,
+        proposer_backend="openai",
+        enable_tree_search=False,
+    )
+    with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
+        loop = XEngineRSILoop(
+            task,
+            archive=archive,
+            proposer=_StubProposer(rel_path),
+            remote=_AcceptingRemote(),
+        )
+
+        def _boom() -> None:
+            raise RuntimeError("simulated distillation failure")
+
+        monkeypatch.setattr(loop, "_run_post_campaign_distillation", _boom)
+        statuses = loop.run()
+        assert statuses == [CandidateStatus.ACCEPTED]
+        rows = archive.list_candidates()
+        assert len(rows) == 1
+        assert rows[0]["status"] == CandidateStatus.ACCEPTED.value
+        ev_dir = Path(str(rows[0]["evidence_dir"]))
+        assert (ev_dir / "distillation-error.json").is_file()
+
+
+def test_time_budget_uses_observed_cold_verify_sec_for_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *_a, **_kw: None)
+    repo = tmp_path / "xengine"
+    sha = _init_mini_repo(repo)
+    rel_path = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=repo,
+        baseline_sha=sha,
+        allowed_roots=(rel_path,),
+        screen_tiers="in512_c16",
+        verify_tiers="in512_c128",
+        max_generations=2,
+        time_budget_sec=300.0,
+        enable_tree_search=False,
+    )
+    with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
+        ev = task.state_dir / "evidence" / "g0001-seed"
+        ev.mkdir(parents=True)
+        (ev / "stage-costs.json").write_text(
+            json.dumps({"wall_s_by_stage": {"cold_verify": 420.0}}),
+            encoding="utf-8",
+        )
+        archive.start_candidate(
+            "g0001-seed",
+            1,
+            None,
+            b"diff --git a/a b/a\n",
+            "h1",
+            evidence_dir=str(ev),
+            upstream_sha=sha,
+        )
+        archive.finish_candidate("g0001-seed", CandidateStatus.VERIFY_REJECTED, str(ev), "miss")
+
+        loop = XEngineRSILoop(
+            task,
+            archive=archive,
+            proposer=_StubProposer(rel_path),
+            remote=_AcceptingRemote(),
+        )
+        statuses = loop.run()
+        assert statuses == []
+        cutoff = json.loads((task.state_dir / "source-search-cutoff.json").read_text(encoding="utf-8"))
+        assert cutoff["cutoff_reached"] is True
+        assert cutoff["estimated_cold_verify_sec"] == 420.0
