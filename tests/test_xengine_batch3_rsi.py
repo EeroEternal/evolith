@@ -55,6 +55,8 @@ def test_dual_version_impact_detects_deleted_import_consumer_and_classifies_acti
     assert rust_plan.recommended_action == "full_cold_restart"
     assert rust_plan.hot_reload_eligible is False
 
+    assert not analyze_dual_version_impact(base, cand, ["worker/third_party/op.whl"]).hot_reload_eligible
+
     # Pure JSON config change stays at config_update.
     cfg_plan = analyze_dual_version_impact(base, cand, ["profiles/sm120.json"])
     assert cfg_plan.recommended_action == "config_update"
@@ -107,7 +109,7 @@ def test_evalith_feedback_section_and_loop_trajectory_integration(
         allowed_roots=(rel_path,),
         screen_tiers="in512_c16",
         verify_tiers="in512_c128",
-        max_generations=1,
+        max_generations=2,
         propose_only=True,
         enable_tree_search=False,
     )
@@ -116,6 +118,8 @@ def test_evalith_feedback_section_and_loop_trajectory_integration(
 
     class _Proposer:
         def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
+            if seen_prompts:
+                raise ValueError("stop before impact analysis")
             seen_prompts.append(prompt)
             (candidate_dir / rel_path).write_text("THRESHOLD = 24\n", encoding="utf-8")
             return (
@@ -126,39 +130,46 @@ def test_evalith_feedback_section_and_loop_trajectory_integration(
             )
 
     with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
-        # Seed one rejected Evalith adjudication into the archive.
-        archive.start_candidate(
-            "evalith-run-01",
-            1,
-            None,
-            b"diff --git a/x b/x\n",
-            "evsha1",
-            origin="evalith",
-            upstream_sha=sha,
-            changed_files=(rel_path,),
-        )
-        archive.finish_candidate(
-            "evalith-run-01",
-            CandidateStatus.VERIFY_REJECTED,
-            str(tmp_path / "ev-evalith"),
-            "p99 ITL regressed +12% under c128",
-            metric_delta="tps +1.2%, p99_itl +12.0%",
-        )
+        for generation in (1, 2):
+            cid = f"evalith-run-{generation:02}"
+            archive.start_candidate(
+                cid, generation, None, b"diff --git a/x b/x\n", f"evsha{generation}",
+                origin="evalith", upstream_sha=sha, changed_files=(rel_path,),
+                niche_key="independent-niche",
+            )
+            archive.finish_candidate(
+                cid, CandidateStatus.VERIFY_REJECTED, str(tmp_path / "ev-evalith"),
+                "p99 ITL regressed +12% under c128 PRIVATE_MARKER",
+                metric_delta="tps +1.2%, p99_itl +12.0%",
+            )
+        assert archive.blocked_niches(upstream_sha=sha) == {
+            "independent-niche": ["latency", "latency"]
+        }
+        assert not archive.blocked_niches(upstream_sha="another")
+        assert not archive.blocked_niches(upstream_sha=sha, parent_id="another")
+        assert "PRIVATE_MARKER" in archive.get_candidate(cid)["failure_reason"]
 
-        feedback = render_evalith_feedback_section(archive)
+        feedback = render_evalith_feedback_section(archive, upstream_sha=sha, parent_id=None)
         assert "evalith-run-01" in feedback
-        assert "p99 ITL regressed" in feedback
+        assert "latency" in feedback
+        assert "c128" not in feedback and "p99 ITL regressed" not in feedback
+        assert not render_evalith_feedback_section(archive, upstream_sha="another", parent_id=None)
+        assert not render_evalith_feedback_section(archive, upstream_sha=sha, parent_id="new")
 
         loop = XEngineRSILoop(task, archive=archive, proposer=_Proposer())
         statuses = loop.run()
-        assert statuses == [CandidateStatus.PROPOSED]
+        assert statuses == [CandidateStatus.PROPOSED, CandidateStatus.LOCAL_REJECTED]
 
         # Prompt must have received Evalith rejection feedback.
         assert seen_prompts and "evalith-run-01" in seen_prompts[0]
 
+        assert "p99 ITL regressed" not in seen_prompts[0]
+        assert "PRIVATE_MARKER" not in seen_prompts[0]
+        assert "BLOCKED `independent-niche`" in seen_prompts[0]
+
         # Impact plan and ROI artifacts must be written into evidence_dir.
-        cands = [r for r in archive.list_candidates() if r["candidate_id"] != "evalith-run-01"]
-        assert len(cands) == 1
+        cands = [r for r in archive.list_candidates() if r["origin"] != "evalith"]
+        assert len(cands) == 2
         ev_dir = Path(str(cands[0]["evidence_dir"]))
         impact = json.loads((ev_dir / "change-impact-plan.json").read_text(encoding="utf-8"))
         assert impact["recommended_action"] == "module_reload"
@@ -166,20 +177,12 @@ def test_evalith_feedback_section_and_loop_trajectory_integration(
         assert roi["reload_action"] == "module_reload"
         assert roi["expected_gain_per_gpu_hour"] > 0.0
 
-        # Verify `_safe_record_loop_trajectory` writes valid JSONL with ROI & reload_action.
-        loop._safe_record_loop_trajectory(
-            candidate_id=str(cands[0]["candidate_id"]),
-            parent_id=None,
-            upstream_sha=sha,
-            status=CandidateStatus.ACCEPTED,
-            evidence_dir=ev_dir,
-            reload_action=impact["recommended_action"],
-            roi_score=roi["expected_gain_per_gpu_hour"],
-        )
         traj_file = task.state_dir / "trajectories" / "loop_trajectories.jsonl"
         assert traj_file.is_file()
         lines = [json.loads(line) for line in traj_file.read_text(encoding="utf-8").splitlines() if line]
-        assert len(lines) == 1
+        assert len(lines) == 2
+        assert lines[1]["roi_score"] is None and not lines[1]["reload_action"]
+        assert lines[0]["status"] == "proposed"
         assert lines[0]["schema_version"] == "evolith.loop_trajectory.v1"
         assert lines[0]["reload_action"] == "module_reload"
         assert lines[0]["roi_score"] == roi["expected_gain_per_gpu_hour"]

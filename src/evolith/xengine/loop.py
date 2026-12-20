@@ -35,6 +35,7 @@ from evolith.core.knowledge import (
     distill_facts_from_two_strike_niches,
     distill_recipe_from_accepted_candidate,
 )
+from evolith.core.regime import PrecisionTrack
 from evolith.core.stagnation_doctor import StagnationDoctor
 from evolith.hardware import resolve_skill_pack
 from evolith.model_families import get_model_family
@@ -71,6 +72,7 @@ from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
     build_gate_contract,
     evaluate_candidate,
+    verification_receipt_errors,
     evaluate_hot_prescreen,
     evaluate_screen,
     evaluate_secondary_guard,
@@ -109,7 +111,7 @@ from evolith.xengine.remote import (
 )
 from evolith.xengine.shadow_calibration import evaluate_self_hosting_flywheel
 from evolith.xengine.stage_costs import StageCostLedger, summarize_stage_costs
-from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, XEngineRSITask
+from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, VerificationDecision, XEngineRSITask
 from evolith.xengine.tier0_prescreen import (
     HotScreenAgreementEntry,
     HotScreenAgreementLedger,
@@ -395,6 +397,7 @@ class XEngineRSILoop:
         phase_map: StepPhaseMap | None = None,
         surgical_repair_section: str = "",
         advisor_section: str = "",
+        upstream_sha: str = "",
         context: ResearchContext | None = None,
     ) -> str:
         task = active_task or self.task
@@ -406,6 +409,7 @@ class XEngineRSILoop:
         )
         hidden_labels = {item.split(":", 1)[0] for item in task.verify_tiers.split(";") if item}
         compressed_history = self.archive.compressed_lineage_memory(
+            for_proposer=True,
             limit=8,
             hidden_tier_labels=hidden_labels,
             exclude_candidate_id=exclude_candidate_id,
@@ -491,7 +495,9 @@ class XEngineRSILoop:
             )
         history = self.archive.research_history(context.scope) if context else []
         research = feedback_card(history, task, phase_map, context.diagnostics if context else {})
-        evalith_feedback = render_evalith_feedback_section(self.archive)
+        evalith_feedback = render_evalith_feedback_section(
+            self.archive, upstream_sha=upstream_sha, parent_id=parent_id
+        )
         evalith_section = f"\n{evalith_feedback}\n" if evalith_feedback else ""
         return f"""Parent: {parent_id or "frozen-xengine-baseline"}
 Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
@@ -766,24 +772,39 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             verify_gate_contract(eff_task, evidence_dir, expected_sha256=expected_gate_sha)
         gate_contract, _ = build_gate_contract(eff_task)
         gate_contract_json = json.dumps(gate_contract, sort_keys=True, separators=(",", ":"))
-        decision = evaluate_candidate(
-            load_benchmark(baseline_json),
-            load_benchmark(candidate_json),
-            parity_json,
-            eff_task,
-            changed_lines=changed_lines,
-            source_hash=source_hash,
-            fa4_probe=(
-                partial(self.remote.run_fa4_probe, candidate_archive)
-                if eff_task.fa4_execution is not None
-                else None
-            ),
-        )
-        if (
-            eff_task.fa4_execution is not None
-            and hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash
-        ):
-            raise RuntimeError("candidate archive changed during FA4 verification")
+        aggregates = {
+            "baseline": load_benchmark(baseline_json),
+            "candidate": load_benchmark(candidate_json),
+        }
+        receipt_errors: list[str] = []
+        if isinstance(self.remote, XEngineRemoteRunner) or (evidence_dir / "verification-method.json").exists():
+            receipt_errors = verification_receipt_errors(
+                evidence_dir, eff_task.repeats, row_upstream, aggregates=aggregates,
+                lossless=eff_task.precision_track == PrecisionTrack.LOSSLESS,
+            )
+        if receipt_errors:
+            decision = VerificationDecision(
+                accepted=False, geomean_gain=0.0, reasons=receipt_errors,
+            )
+        else:
+            decision = evaluate_candidate(
+                aggregates["baseline"],
+                aggregates["candidate"],
+                parity_json,
+                eff_task,
+                changed_lines=changed_lines,
+                source_hash=source_hash,
+                fa4_probe=(
+                    partial(self.remote.run_fa4_probe, candidate_archive)
+                    if eff_task.fa4_execution is not None
+                    else None
+                ),
+            )
+            if (
+                eff_task.fa4_execution is not None
+                and hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash
+            ):
+                raise RuntimeError("candidate archive changed during FA4 verification")
         if parity_json.is_file():
             raw_parity = parity_json.read_text(encoding="utf-8", errors="replace")
             trace_report = verify_trace_conformance(
@@ -980,6 +1001,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         """Append one structured trajectory record without ever disturbing candidate status."""
         try:
             row = self.archive.get_candidate(candidate_id)
+            if roi_score is None and (evidence_dir / "candidate-roi.json").is_file():
+                saved = json.loads((evidence_dir / "candidate-roi.json").read_bytes())
+                if saved.get("candidate_id") == candidate_id:
+                    roi_score = saved["expected_gain_per_gpu_hour"]
+                    reload_action = saved["reload_action"]
             record = {
                 "schema_version": "evolith.loop_trajectory.v1",
                 "candidate_id": candidate_id,
@@ -1055,6 +1081,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             generation = self.archive.next_generation()
             candidate_id = f"g{generation:04d}-{uuid.uuid4().hex[:8]}"
             upstream_sha = self._upstream_sha()
+            if isinstance(self.remote, XEngineRemoteRunner):
+                self.remote.pin_upstream(upstream_sha)
             lineage_ok, lineage_msg = self.archive.verify_baseline_lineage(upstream_sha)
             if not lineage_ok:
                 raise RuntimeError(lineage_msg)
@@ -1065,6 +1093,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             evidence_dir = self.task.state_dir / "evidence" / candidate_id
             evidence_dir.mkdir(parents=True, exist_ok=False)
             self._last_injected_fact_ids = ()
+            impact_plan = None
+            roi_est = None
             self.archive.register_attempt(candidate_id, generation, parent_id, str(evidence_dir))
             stage = "propose"
             try:
@@ -1090,6 +1120,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     stage = "propose"
                 blocked = self.archive.blocked_niches(
                     strike_limit=self.task.premise_strike_limit,
+                    upstream_sha=upstream_sha,
                     parent_id=parent_id,
                     exclude_candidate_id=candidate_id,
                 )
@@ -1300,6 +1331,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                                 str(evidence_dir),
                                 campaign_decision.rationale,
                             )
+                            self._safe_record_loop_trajectory(
+                                candidate_id=candidate_id, parent_id=parent_id,
+                                upstream_sha=upstream_sha, status=CandidateStatus.FAILED,
+                                evidence_dir=evidence_dir,
+                            )
                             statuses.append(CandidateStatus.FAILED)
                         else:
                             shutil.rmtree(candidate_dir, ignore_errors=True)
@@ -1400,6 +1436,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_dir,
                         baseline_hash,
                         blocked,
+                        upstream_sha=upstream_sha,
                         context=context,
                         active_task=active_task,
                         active_campaign=active_campaign,
@@ -1524,6 +1561,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             candidate_dir,
                             baseline_hash,
                             blocked,
+                            upstream_sha=upstream_sha,
                             context=context,
                             active_task=active_task,
                             active_campaign=active_campaign,
@@ -1560,6 +1598,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_dir,
                         baseline_hash,
                         blocked,
+                        upstream_sha=upstream_sha,
                         context=context,
                         active_task=active_task,
                         active_campaign=active_campaign,
@@ -1608,6 +1647,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             candidate_dir,
                             baseline_hash,
                             blocked,
+                            upstream_sha=upstream_sha,
                             context=context,
                             active_task=active_task,
                             active_campaign=active_campaign,
@@ -1722,6 +1762,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 if self.task.propose_only:
                     self.archive.update_stage(candidate_id, "preflight")
                     costs.finish(CandidateStatus.PROPOSED.value)
+                    self._safe_record_loop_trajectory(
+                        candidate_id=candidate_id, parent_id=parent_id, upstream_sha=upstream_sha,
+                        status=CandidateStatus.PROPOSED, evidence_dir=evidence_dir,
+                        reload_action=impact_plan.recommended_action,
+                        roi_score=roi_est.expected_gain_per_gpu_hour,
+                    )
                     statuses.append(CandidateStatus.PROPOSED)
                     continue
                 if active_task.enable_xengine_hot_reload or self.hot_reload_client is not None:
@@ -1949,10 +1995,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     status=status,
                     evidence_dir=evidence_dir,
                     reload_action=(
-                        impact_plan.recommended_action if "impact_plan" in locals() else ""
+                        impact_plan.recommended_action if impact_plan is not None else ""
                     ),
                     roi_score=(
-                        roi_est.expected_gain_per_gpu_hour if "roi_est" in locals() else None
+                        roi_est.expected_gain_per_gpu_hour if roi_est is not None else None
                     ),
                     error=str(error),
                 )
@@ -2137,7 +2183,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             return CandidateStatus(str(row["status"]))
 
         expected_parent = row.get("parent_id") or None
-        row_upstream = str(row.get("upstream_sha") or "") or self._upstream_sha()
+        row_upstream = str(row.get("upstream_sha") or "")
+        if isinstance(self.remote, XEngineRemoteRunner):
+            self.remote.pin_upstream(row_upstream)
+        elif not row_upstream:
+            row_upstream = self._upstream_sha()
         current_parent = self.archive.current_parent(upstream_sha=row_upstream)
         if expected_parent != current_parent:
             raise RuntimeError(
@@ -2200,9 +2250,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             screen_metrics = evidence_dir / "screen-metrics.json"
             all_verify_cached = (
                 screen_metrics.is_file()
-                and (evidence_dir / "candidate-metrics.json").is_file()
-                and (evidence_dir / "baseline-metrics.json").is_file()
-                and (evidence_dir / "verify-parity.json").is_file()
+                and isinstance(self.remote, XEngineRemoteRunner)
+                and self.remote.has_cached_verification(evidence_dir)
             )
             if not all_verify_cached:
                 self.remote.preflight()
@@ -2282,5 +2331,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             costs.finish(status.value, error=str(error))
             self._write_failure(evidence_dir, error)
             self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
+            self._safe_record_loop_trajectory(
+                candidate_id=candidate_id, parent_id=expected_parent, upstream_sha=row_upstream,
+                status=status, evidence_dir=evidence_dir, error=str(error),
+            )
             self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
             return status

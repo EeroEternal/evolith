@@ -484,3 +484,52 @@ def test_parity_and_spec_pin_failures_never_qualify_for_repair_or_compose(
         )
         plan = select_next_tree_branch(archive, repo_dir)
         assert plan.kind == TreeBranchKind.EXPLORE
+
+
+@pytest.mark.parametrize("origin", ["evalith", "evalith_endurance"])
+def test_independent_rejection_never_enters_tree_repair_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    _disable_subprocess_local_gates(monkeypatch)
+    repo = tmp_path / "source"
+    sha = _init_git_xengine_repo(repo)
+    task = XEngineRSITask(
+        project_root=tmp_path, source_repo=repo, baseline_sha=sha, campaign="none",
+        enable_tree_search=True, max_generations=1, enable_second_order_distillation=False,
+    )
+    rel = "worker/xengine_worker/runtime_loop.py"
+    patch = (
+        f"diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n"
+        "@@ -1 +1 @@\n-HOST_STAGE_DEPTH = 2\n+HOST_STAGE_DEPTH = 7\n"
+    ).encode()
+    prompts = []
+
+    class Proposer:
+        def propose(self, sandbox_dir: Path, prompt: str, evidence_dir: Path) -> str:
+            prompts.append((prompt, (sandbox_dir / rel).read_text()))
+            (sandbox_dir / rel).write_text("HOST_STAGE_DEPTH = 4\n")
+            return 'EVOLITH_PROPOSAL_JSON: {"hypothesis": "Stage depth 4", "niche_key": "stage"}'
+
+    with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
+        archive.start_candidate(
+            "independent-01", 1, None, patch, "frozen", origin=origin,
+            niche_key="depth", upstream_sha=sha[:7], changed_files=(rel,), changed_lines=2,
+        )
+        archive.finish_candidate(
+            "independent-01", CandidateStatus.VERIFY_REJECTED, str(tmp_path / "history"),
+            "PRIVATE_MARKER: TTFT regressed +12.00%", geomean_gain=0.02,
+        )
+        loop = XEngineRSILoop(
+            task, archive=archive, workspace=XEngineWorkspace(task),
+            proposer=Proposer(), remote=_ContentInspectingRemote(tmp_path),
+        )
+        loop.run()
+        assert len(prompts) == 1
+        prompt, source = prompts[0]
+        assert "PRIVATE_MARKER" not in prompt
+        assert "SURGICAL REPAIR BRANCH" not in prompt
+        assert source == "HOST_STAGE_DEPTH = 2\n"
+        row = archive.list_candidates()[-1]
+        branch = json.loads((Path(str(row["evidence_dir"])) / "tree-branch.json").read_bytes())
+        assert branch["kind"] == TreeBranchKind.EXPLORE.value
+        assert "repair_target" not in branch

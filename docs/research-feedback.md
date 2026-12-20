@@ -106,3 +106,28 @@ To use observations in a subsequent generation, place the **input** file at
 Only matching public data can inform proposals. A mismatched rank count,
 synthetic origin or invalid input produces a gap. Keep synthetic diagnostics
 separate from real evidence. No command turns diagnostic results into admission.
+
+### Replay low-cost counter-experiments
+
+Run `evolith research diagnose observations.json --target-gain 0.03` for a
+3% throughput target. Each public forecast also records applicable checks in
+`research-plan.json` under `counter_experiments`. They use the task's current
+target, the proposal's screen forecast when available and scoped observations.
+They do not dispatch GPU work or change admission thresholds.
+
+- **Arrival skew** compares aligned entry times. Moving the last arrival up
+  to the runner-up bounds the entry cut from advancing one rank. The bounds
+  include twice the per-clock error. A zero lower bound leaves the responsible
+  rank unresolved. Earlier entry does not guarantee earlier step completion.
+- **Post-arrival excess** compares the last exit minus the last entry with
+  matched collective time. Inspect the last exit ranks separately. This
+  cannot identify the network, a particular kernel or expert imbalance as
+  the cause. Overlapping uncertainty intervals require better observations.
+- **A/A variation** checks resolution against observed fluctuations. A
+  forecast outside the observed range still needs independent paired runs.
+- **Serial speculation and fixed work** test idealized cost ceilings. A
+  below-target result applies only to the stated assumptions.
+
+For an eight-rank DeepSeek-V4.1 run on RTX 6000D, supply eight aligned
+windows from the same collective. A TPS table alone cannot identify a late
+rank. Changing the image or the incumbent changes the evidence scope.

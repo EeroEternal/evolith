@@ -64,7 +64,32 @@ class Collective(Observation):
             next_probe = "replay_matched_collective"
         else:
             next_probe = "unresolved"
+        entries = sorted(r.aligned_enter_ns for r in self.ranks)
+        final_exit = max(r.aligned_exit_ns for r in self.ranks)
+        isolated_gap = last - entries[-2]
+        attribution = {
+            "compare_pre_collective_rank_work": "arrival_skew",
+            "replay_matched_collective": "post_arrival_excess",
+            "unresolved": "unresolved",
+        }[next_probe]
+        # Advancing one rank can only move the last entry as far as the runner-up.
+        # These bounds concern entry time, without assuming earlier completion.
         return dict(
+            attribution=attribution,
+            alignment_sha256=self.alignment_sha256,
+            reference_sha256=self.reference_sha256,
+            payload_bytes=self.payload_bytes,
+            matched_reference_ns=self.matched_reference_ns,
+            rank_offsets=[
+                dict(rank=r.rank, arrival_lag_ns=r.aligned_enter_ns - entries[0],
+                     until_last_arrival_ns=last - r.aligned_enter_ns,
+                     exit_lag_from_last_entry_ns=r.aligned_exit_ns - last)
+                for r in sorted(self.ranks, key=lambda r: r.rank)
+            ],
+            last_exit_ranks=sorted(
+                r.rank for r in self.ranks if final_exit - r.aligned_exit_ns <= uncertainty
+            ),
+            single_rank_entry_cut_ns=[max(0, isolated_gap - uncertainty), isolated_gap + uncertainty],
             arrival_spread_ns=spread,
             post_arrival_ns=tail,
             post_arrival_excess_ns=excess,
@@ -130,3 +155,50 @@ class Diagnostics(Observation):
                 else "replay_accepted_lengths",
             )
         return result
+
+
+def counter_experiments(observed: dict, target_gain: float, *, expected_gain: float | None = None,
+                        fixed_work: dict | None = None) -> list[dict]:
+    """Replay bounded counterfactuals without scheduling hardware or deciding admission."""
+    results = []
+
+    def record(test: str, outcome: str, action: str, **values: object) -> None:
+        results.append(dict(test=test, outcome=outcome, next_probe=action, **values))
+
+    if "aa" in observed:
+        bound = observed["aa"]["max_abs_gain"]
+        gain = target_gain if expected_gain is None else expected_gain
+        inside = abs(gain) <= bound
+        record("aa_resolution", "unresolved" if inside else "outside_observed_range",
+               "repeat_paired_public_screen" if inside else "check_paired_screen",
+               gain=gain, max_abs_gain=bound)
+    if "collective" in observed:
+        c = observed["collective"]
+        uncertainty = c["interval_error_ns"]
+        spread = c["arrival_spread_ns"]
+        excess = c["post_arrival_excess_ns"]
+        lower, upper = c["single_rank_entry_cut_ns"]
+        ranks = c["last_ranks"]
+        # Replay a single-rank advance against the runner-up, then separately
+        # replace the post-entry tail with the matched reference.
+        record("advance_last_rank", "isolated" if lower > 0 else "unresolved",
+               "measure_pre_collective_work" if lower > 0 else "resolve_last_rank_group",
+               ranks=ranks, entry_cut_ns=[lower, upper])
+        record("replace_collective_tail", c["attribution"], c["next_probe"],
+               excess_ns=[max(0, excess - uncertainty),
+                          max(0, c["post_arrival_ns"] + uncertainty - c["matched_reference_ns"])],
+               arrival_spread_ns=[max(0, spread - uncertainty), spread + uncertainty],
+               last_exit_ranks=c["last_exit_ranks"])
+    if "sequential_speculation" in observed:
+        ceiling = observed["sequential_speculation"]["max_gain"]
+        feasible = ceiling >= target_gain
+        record("accept_all_drafts", "unresolved" if feasible else "below_target",
+               "replay_accepted_lengths" if feasible else "revise_serial_costs",
+               max_gain=ceiling, target_gain=target_gain)
+    if fixed_work and "phase" in fixed_work:
+        feasible = fixed_work["removable_upper_ms"] >= fixed_work["required_cut_ms"]
+        record("remove_largest_serial_phase", "unresolved" if feasible else "below_target",
+               fixed_work["next_probe"], phase=fixed_work["phase"],
+               required_cut_ms=fixed_work["required_cut_ms"],
+               removable_upper_ms=fixed_work["removable_upper_ms"])
+    return results

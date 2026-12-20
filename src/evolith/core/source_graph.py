@@ -193,7 +193,7 @@ def analyze_dual_version_impact(
     still surface old live consumers in `base`, and new imports in `candidate` surface
     new transitive dependencies. Fail-closed to `full_cold_restart` on graph parse errors.
     """
-    clean_changed = tuple(sorted({f.strip().lstrip("./") for f in changed_files if f and f.strip()}))
+    clean_changed = tuple(sorted({f.strip().removeprefix("./") for f in changed_files if f and f.strip()}))
     if not clean_changed:
         return ChangeImpactPlan(
             changed_files=(),
@@ -208,8 +208,10 @@ def analyze_dual_version_impact(
     cold_triggers = [
         f
         for f in clean_changed
-        if f.startswith("crates/")
-        or f.endswith((".rs", ".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp", ".toml", ".sh"))
+        if not (f.startswith("worker/xengine_worker/") and f.endswith(".py")
+                or f.endswith((".json", ".yaml", ".yml")))
+        or f.startswith("crates/")
+        or ".." in f.split("/") or f.startswith("/")
         or "wire" in f.lower()
         or "ipc" in f.lower()
         or "p2p" in f.lower()

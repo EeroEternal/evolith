@@ -11,7 +11,13 @@ import time
 from typing import Callable
 
 from evolith.core.cuda_slot import build_remote_flock_slot_snippet
-from evolith.xengine.task import XEngineRSITask
+from evolith.xengine.gates import check_benchmark_provenance
+from evolith.xengine.task import (
+    TierMetric,
+    XEngineRSITask,
+    matches_verification_round,
+    verification_round_order,
+)
 
 Executor = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -46,6 +52,13 @@ class XEngineRemoteRunner:
         self.executor = executor or self._execute
         self.destination = f"{task.remote_user}@{task.remote_host}"
         self._use_sudo_docker: bool = False
+        self._upstream_sha = ""
+
+    def pin_upstream(self, revision: str) -> None:
+        """Expand the archived short SHA for XEngine's full-length parity reporter."""
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", revision):
+            raise ValueError("Missing or invalid archived upstream SHA")
+        self._upstream_sha = revision.lower()
 
     @staticmethod
     def _execute(
@@ -806,6 +819,17 @@ fi"""
             if self.task.enable_cuda_init_slot and not is_non_nvidia
             else ""
         )
+        revision_env = ""
+        if self._upstream_sha:
+            revision = self._upstream_sha
+            if len(revision) < 40:
+                revision = subprocess.check_output(
+                    ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
+                    cwd=self.task.upstream_dir, text=True,
+                ).strip()
+            if not revision.startswith(self._upstream_sha) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+                raise ValueError("Archived upstream SHA did not resolve to an exact commit")
+            revision_env = f"-e XENGINE_GIT_SHA={revision} "
         return f"""set -euo pipefail
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 {rustup_snip}
@@ -827,7 +851,7 @@ fi
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  {pp_env}{backend_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
+  {pp_env}{backend_env}{worker_env}{revision_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def _remote_run(self, candidate_id: str, stage: str) -> str:
@@ -1177,13 +1201,15 @@ fi
     def _load_valid_checkpoint(
         path: Path,
         *,
-        expected_order: tuple[str, str] | None = None,
+        expected_repeat: int | None = None,
     ) -> list[dict[str, object]] | None:
         if not path.is_file():
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if expected_order is not None and payload.get("round_order") != list(expected_order):
+            if not isinstance(payload, dict):
+                return None
+            if expected_repeat is not None and not matches_verification_round(payload, expected_repeat):
                 return None
             tiers = payload.get("tiers")
             if isinstance(tiers, list) and tiers:
@@ -1191,11 +1217,6 @@ fi
         except (OSError, ValueError):
             pass
         return None
-
-    @staticmethod
-    def _round_order(repeat: int) -> tuple[str, str]:
-        """Alternate candidate/baseline order per round (AB/BA) to balance drift and cache bias."""
-        return ("candidate", "baseline") if repeat % 2 == 0 else ("baseline", "candidate")
 
     @staticmethod
     def _method_matches_round_orders(
@@ -1206,9 +1227,51 @@ fi
             return False
         try:
             payload = json.loads(method_path.read_text(encoding="utf-8"))
-            return payload.get("round_orders") == expected_round_orders
+            return isinstance(payload, dict) and payload.get("round_orders") == expected_round_orders
         except (OSError, ValueError):
             return False
+
+    def has_cached_verification(self, evidence: Path) -> bool:
+        orders = [list(verification_round_order(i)) for i in range(self.task.repeats)]
+        return (
+            self._load_valid_checkpoint(evidence / "candidate-metrics.json") is not None
+            and self._load_valid_checkpoint(evidence / "baseline-metrics.json") is not None
+            and (evidence / "verify-parity.json").is_file()
+            and self._method_matches_round_orders(evidence / "verification-method.json", orders)
+            and all(
+                (evidence / f"{role}-r{i}.json").is_file()
+                for i, order in enumerate(orders) for role in order
+            )
+        )
+
+    def _cached_pair(
+        self, evidence: Path, repeat: int,
+    ) -> dict[str, list[dict[str, object]]] | None:
+        pair = {}
+        if repeat == 0:
+            parity = evidence / "verify-parity.json"
+            if not parity.is_file() or check_benchmark_provenance(parity, expected_sha=self._upstream_sha):
+                return None
+        for role in verification_round_order(repeat):
+            path = evidence / f"{role}-r{repeat}.json"
+            rows = self._load_valid_checkpoint(path, expected_repeat=repeat)
+            if not rows or check_benchmark_provenance(path, expected_sha=self._upstream_sha):
+                return None
+            try:
+                for row in rows:
+                    TierMetric.model_validate(row)
+            except ValueError:
+                return None
+            pair[role] = rows
+        return pair
+
+    @staticmethod
+    def _retire_checkpoints(evidence: Path, paths: list[Path]) -> None:
+        existing = [path for path in paths if path.is_file()]
+        if existing:
+            previous = Path(tempfile.mkdtemp(prefix="superseded-", dir=evidence))
+            for path in existing:
+                path.rename(previous / path.name)
 
     def verify(
         self,
@@ -1221,40 +1284,37 @@ fi
         baseline_out = evidence / "baseline-metrics.json"
         parity_local = evidence / "verify-parity.json"
         method_path = evidence / "verification-method.json"
-        expected_round_orders = [list(self._round_order(r)) for r in range(self.task.repeats)]
-        if (
-            self._load_valid_checkpoint(candidate_out) is not None
-            and self._load_valid_checkpoint(baseline_out) is not None
-            and parity_local.is_file()
-            and self._method_matches_round_orders(method_path, expected_round_orders)
-        ):
+        if self.has_cached_verification(evidence):
             return candidate_out, baseline_out, parity_local
         stage = self._remote_run(candidate_id, "verify")
         lock = f"{stage}/.lock"
         self._require_success(self._ssh(["mkdir", "-p", stage]), "create verify stage")
         self._require_success(self._ssh(["mkdir", lock]), "acquire verify lock")
         try:
+            self._retire_checkpoints(evidence, [method_path, candidate_out, baseline_out])
             baseline_dir: str | None = None
             candidate_dir: str | None = None
             combined: dict[str, list[dict[str, object]]] = {"candidate": [], "baseline": []}
             round_orders: list[list[str]] = []
             for repeat in range(self.task.repeats):
-                order = self._round_order(repeat)
+                order = verification_round_order(repeat)
                 round_orders.append(list(order))
+                pair = self._cached_pair(evidence, repeat)
+                if pair is not None:
+                    for name, rows in pair.items():
+                        combined[name].extend({**row, "repeat": repeat} for row in rows)
+                    continue
+
+                # Retire both arms before the first write so an interruption cannot
+                # join one new measurement to an old peer on the next resume.
+                prior = [evidence / f"{name}-r{repeat}.json" for name in order]
+                if repeat == 0:
+                    prior.append(parity_local)
+                self._retire_checkpoints(evidence, prior)
                 for name in order:
                     output_name = f"{name}-r{repeat}.json"
                     local_round = evidence / output_name
                     need_parity = name == "candidate" and repeat == 0
-                    cached_rows = self._load_valid_checkpoint(
-                        local_round, expected_order=order
-                    )
-                    if cached_rows is not None and (not need_parity or parity_local.is_file()):
-                        for row in cached_rows:
-                            row_copy = dict(row)
-                            row_copy["repeat"] = repeat
-                            combined[name].append(row_copy)
-                        continue
-
                     if name == "candidate":
                         if candidate_dir is None:
                             candidate_dir = self._upload_and_extract(
