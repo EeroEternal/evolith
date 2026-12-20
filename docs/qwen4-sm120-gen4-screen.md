@@ -57,3 +57,36 @@ approved incumbent.
 Validation run `20261220T125012Z-06096f244abf` with the split classifier
 recorded 24 calls per bucket. The projection took 771.45 µs per step
 (13.14% of measured kernel time) and argmax took 6.09 µs (0.10%).
+
+## Gated output projection
+
+The Gen3 profile in `20261220T125012Z-06096f244abf` attributed 12.84%
+of measured kernel time to the attention output family. The earlier
+[Gen3 screen](qwen4-sm120-megakernel-2026-12-17.md#generation-3-promotion)
+favored four early weight vectors over eight. Run
+`20261220T125452Z-a6e1b24ec6ca` compared six new schedules directly
+with Gen3, which reads four 16-byte vectors per lane ahead of the gate
+and processes eight vectors per batch. The last two variants changed
+the batch size or specialized the kernel for GDN and QSA while keeping
+the four early reads. The activation barrier and accumulation order
+stayed fixed.
+
+Each pair used synthetic tensors in the 30 GDN / 10 QSA layer mix,
+19 alternating rounds and 30 graph replays per arm on one RTX 6000D.
+The table reports median component times and paired speedups.
+
+| Schedule | Seed | Gen3 µs | Trial µs | Speedup | 99% lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two early vectors | 31 | 13.9738 | 14.6598 | 0.9532 | 0.9529 |
+| Six early vectors | 31 | 13.9812 | 14.0020 | 0.9985 | 0.9982 |
+| Twelve early vectors | 31 | 13.9841 | 13.8637 | 1.0087 | 1.0084 |
+| Sixteen early vectors | 31 | 13.9823 | 15.4494 | 0.9051 | 0.9048 |
+| Four early, four per batch | 31 | 13.9807 | 13.9807 | 1.0000 | 0.9997 |
+| Four early, specialized gate | 31 | 13.9826 | 14.2768 | 0.9795 | 0.9791 |
+
+All six passed the compositional checks and matched Gen3 exactly on
+the checked outputs. Twelve early vectors had the highest lower bound
+(1.0084), below the required 1.0300. None advanced to seed 73 or a
+full-model comparison. The archive retains the experimental patch,
+per-arm timings, verification reports and CPU replay. Gen3 remains
+unchanged after 15 Gen4 screens across four families.
