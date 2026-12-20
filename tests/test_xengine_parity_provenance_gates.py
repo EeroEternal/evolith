@@ -185,3 +185,30 @@ def test_git_commit_provenance_blocks_unknown_and_accepts_real_sha(tmp_path: Pat
         raise_on_failure=False,
     )
     assert rep_valid.gate_verdict == "CONFORMANT"
+
+
+def test_all_round_receipts_match_archived_revision(tmp_path: Path) -> None:
+    from evolith.xengine.gates import verification_receipt_errors
+
+    def errors() -> list[str]:
+        return verification_receipt_errors(tmp_path, 2, "70906ee", lossless=True)
+
+    parity = tmp_path / "verify-parity.json"
+    data = dict(git_sha="70906ee", all_matched=True, batched_vs_single_exact_match=True,
+                chunked_vs_unchunked_exact_match=True)
+    parity.write_text(json.dumps(data))
+    for role in ("baseline", "candidate"):
+        for index in range(2):
+            path = tmp_path / f"{role}-r{index}.json"
+            path.write_text(json.dumps({"provenance": {"git_commit": "70906ee"}}))
+    assert not errors()
+    parity.write_text(json.dumps({**data, "chunked_vs_unchunked_exact_match": "true"}))
+    assert "Parity-02" in errors()[0]
+    parity.write_text(json.dumps({**data, "git_sha": "unknown"}))
+    assert "Prov-01" in errors()[0]
+    parity.write_text(json.dumps(data))
+    for invalid in ("unknown", "deadbee", 7090622, None):
+        path.write_text(json.dumps({"provenance": {"git_commit": invalid}}))
+        assert "candidate-r1" in errors()[0]
+    path.unlink()
+    assert errors()

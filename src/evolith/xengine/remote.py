@@ -806,6 +806,12 @@ fi"""
             if self.task.enable_cuda_init_slot and not is_non_nvidia
             else ""
         )
+        revision_env = ""
+        if self.task.upstream_dir.is_dir():
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=self.task.upstream_dir, text=True
+            ).strip()
+            revision_env = f"-e XENGINE_GIT_SHA={shlex.quote(revision)} "
         return f"""set -euo pipefail
 trap 'rm -rf {shlex.quote(overlay_dir)} >/dev/null 2>&1 || true' EXIT
 {rustup_snip}
@@ -827,7 +833,7 @@ fi
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \\
   -e OMP_NUM_THREADS=1 -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\
   -e VLLM_HOST_IP=127.0.0.1 -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \\
-  {pp_env}{backend_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
+  {revision_env}{pp_env}{backend_env}{worker_env}"${{DOCKER_OVERLAY_ARGS[@]}}" {self.task.image} {shell_cmd_prefix} {shlex.quote(inner_cmd)}
 """
 
     def _remote_run(self, candidate_id: str, stage: str) -> str:

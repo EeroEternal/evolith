@@ -35,6 +35,7 @@ from evolith.core.knowledge import (
     distill_facts_from_two_strike_niches,
     distill_recipe_from_accepted_candidate,
 )
+from evolith.core.regime import PrecisionTrack
 from evolith.core.stagnation_doctor import StagnationDoctor
 from evolith.hardware import resolve_skill_pack
 from evolith.model_families import get_model_family
@@ -71,6 +72,7 @@ from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
     build_gate_contract,
     evaluate_candidate,
+    verification_receipt_errors,
     evaluate_hot_prescreen,
     evaluate_screen,
     evaluate_secondary_guard,
@@ -784,6 +786,15 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             and hashlib.sha256(candidate_archive.read_bytes()).hexdigest() != source_hash
         ):
             raise RuntimeError("candidate archive changed during FA4 verification")
+        if isinstance(self.remote, XEngineRemoteRunner) or (evidence_dir / "verification-method.json").exists():
+            receipt_errors = verification_receipt_errors(
+                evidence_dir, eff_task.repeats, row_upstream,
+                lossless=eff_task.precision_track == PrecisionTrack.LOSSLESS,
+            )
+            if receipt_errors:
+                decision = decision.model_copy(update={
+                    "accepted": False, "reasons": [*decision.reasons, *receipt_errors],
+                })
         if parity_json.is_file():
             raw_parity = parity_json.read_text(encoding="utf-8", errors="replace")
             trace_report = verify_trace_conformance(
