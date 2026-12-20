@@ -18,6 +18,8 @@ from evolith.core.envelope import (
 )
 from evolith.core.guard_dsl import extract_guard_rule_ids
 from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
+from evolith.core.orchestration import compute_candidate_roi_score
+from evolith.core.source_graph import analyze_dual_version_impact
 from evolith.core.xengine_hot_reload import (
     DeadSymbolBlacklist,
     XEngineHotReloadClient,
@@ -64,6 +66,7 @@ from evolith.xengine.promotion import (
     promote_patch,
 )
 from evolith.xengine.evokernels import ENGINE, check_sources
+from evolith.xengine.evalith_bridge import render_evalith_feedback_section
 from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
     build_gate_contract,
@@ -488,6 +491,8 @@ class XEngineRSILoop:
             )
         history = self.archive.research_history(context.scope) if context else []
         research = feedback_card(history, task, phase_map, context.diagnostics if context else {})
+        evalith_feedback = render_evalith_feedback_section(self.archive)
+        evalith_section = f"\n{evalith_feedback}\n" if evalith_feedback else ""
         return f"""Parent: {parent_id or "frozen-xengine-baseline"}
 Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
 
@@ -505,7 +510,7 @@ Improve {task.model_id} ({topo_desc}) serving throughput without weakening corre
 {scout_section}{campaign_section}{surgical_repair_section}{advisor_section}
 {reflection_card}
 {research}
-{memory_section}{delta_section}
+{memory_section}{delta_section}{evalith_section}
 AIDE^2 Compressed Lineage Memory (Previous Candidates — Do NOT Repeat Rejected Hypotheses):
 {compressed_history}
 
@@ -944,6 +949,62 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         if not observed:
             return self.task.mean_cold_verify_sec_estimate
         return sum(observed) / len(observed)
+
+    def _estimate_plane_success_probability(self, plane_value: str) -> float:
+        """Laplace-smoothed historical acceptance probability for `plane_value`."""
+        completed = 0
+        accepted = 0
+        for row in self.archive.list_candidates():
+            if str(row.get("plane") or "") != plane_value:
+                continue
+            st = str(row.get("status") or "")
+            if st == CandidateStatus.PROPOSED.value:
+                continue
+            completed += 1
+            if st == CandidateStatus.ACCEPTED.value:
+                accepted += 1
+        return (accepted + 1.0) / (completed + 2.0)
+
+    def _safe_record_loop_trajectory(
+        self,
+        *,
+        candidate_id: str,
+        parent_id: str | None,
+        upstream_sha: str,
+        status: CandidateStatus,
+        evidence_dir: Path,
+        reload_action: str = "",
+        roi_score: float | None = None,
+        error: str = "",
+    ) -> None:
+        """Append one structured trajectory record without ever disturbing candidate status."""
+        try:
+            row = self.archive.get_candidate(candidate_id)
+            record = {
+                "schema_version": "evolith.loop_trajectory.v1",
+                "candidate_id": candidate_id,
+                "parent_id": parent_id,
+                "upstream_sha": upstream_sha,
+                "status": status.value,
+                "geomean_gain": float(row.get("geomean_gain") or 0.0),
+                "proposer_backend": str(row.get("proposer_backend") or self.task.proposer_backend),
+                "target_segment": str(row.get("target_segment") or ""),
+                "expected_cut_us": row.get("expected_cut_us"),
+                "plane": str(row.get("plane") or ""),
+                "niche_key": str(row.get("niche_key") or ""),
+                "changed_files": str(row.get("changed_files") or "[]"),
+                "failure_reason": str(row.get("failure_reason") or error)[:400],
+                "injected_fact_ids": list(getattr(self, "_last_injected_fact_ids", ())),
+                "reload_action": reload_action,
+                "roi_score": roi_score,
+                "evidence_dir": str(evidence_dir),
+            }
+            traj_path = self.task.state_dir / "trajectories" / "loop_trajectories.jsonl"
+            traj_path.parent.mkdir(parents=True, exist_ok=True)
+            with traj_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+        except Exception:
+            pass
 
     def _safe_run_distillation(self, *, evidence_dir: Path | None = None) -> None:
         """Run second-order distillation without ever clobbering an already-finalized candidate verdict."""
@@ -1606,6 +1667,36 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     theoretical_floor_us=proposal_meta.theoretical_floor_us,
                 )
 
+                impact_plan = analyze_dual_version_impact(
+                    baseline_archive,
+                    candidate_archive,
+                    patch_stats.changed_files,
+                    cold_verify_sec_estimate=self._estimate_cold_verify_sec(),
+                )
+                (evidence_dir / "change-impact-plan.json").write_text(
+                    impact_plan.model_dump_json(indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                exp_gain = (
+                    float(proposal_meta.expected_screen_gain)
+                    if getattr(proposal_meta, "expected_screen_gain", None) is not None
+                    else float(active_task.min_geomean_gain)
+                )
+                roi_est = compute_candidate_roi_score(
+                    candidate_id,
+                    expected_gain=exp_gain,
+                    success_probability=self._estimate_plane_success_probability(
+                        patch_stats.plane.value
+                    ),
+                    estimated_gpu_sec=impact_plan.estimated_gpu_sec,
+                    world_size=_ws,
+                    reload_action=impact_plan.recommended_action,
+                )
+                (evidence_dir / "candidate-roi.json").write_text(
+                    roi_est.model_dump_json(indent=2) + "\n",
+                    encoding="utf-8",
+                )
+
                 plan = forecast(proposal_meta, context, step_phase_map, active_task)
                 self.archive.record_forecast(candidate_id, scope, plan)
                 (evidence_dir / "research-plan.json").write_text(
@@ -1790,6 +1881,15 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         candidate_id
                     )
                 costs.finish(final_status.value)
+                self._safe_record_loop_trajectory(
+                    candidate_id=candidate_id,
+                    parent_id=parent_id,
+                    upstream_sha=upstream_sha,
+                    status=final_status,
+                    evidence_dir=evidence_dir,
+                    reload_action=impact_plan.recommended_action,
+                    roi_score=roi_est.expected_gain_per_gpu_hour,
+                )
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(final_status)
                 if (
@@ -1842,6 +1942,20 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     )
                 self._write_failure(evidence_dir, error)
                 self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
+                self._safe_record_loop_trajectory(
+                    candidate_id=candidate_id,
+                    parent_id=parent_id,
+                    upstream_sha=upstream_sha,
+                    status=status,
+                    evidence_dir=evidence_dir,
+                    reload_action=(
+                        impact_plan.recommended_action if "impact_plan" in locals() else ""
+                    ),
+                    roi_score=(
+                        roi_est.expected_gain_per_gpu_hour if "roi_est" in locals() else None
+                    ),
+                    error=str(error),
+                )
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(status)
                 if is_fail_stop or stage in {
@@ -2146,6 +2260,13 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 expected_baseline_hash=baseline_hash,
             )
             costs.finish(resumed_status.value)
+            self._safe_record_loop_trajectory(
+                candidate_id=candidate_id,
+                parent_id=expected_parent,
+                upstream_sha=row_upstream,
+                status=resumed_status,
+                evidence_dir=evidence_dir,
+            )
             if self.task.enable_second_order_distillation and not self.task.propose_only:
                 self._safe_run_distillation(evidence_dir=evidence_dir)
             self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
