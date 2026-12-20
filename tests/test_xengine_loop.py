@@ -989,3 +989,39 @@ def test_resume_rejects_invalid_cached_rounds(
     assert f"XENGINE_GIT_SHA={revision} " in runner.benchmark_script(
         "/src", "/metrics.json", "tier", 1, None
     )
+
+
+def test_resume_rejects_substituted_noise_report_before_gpu_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evolith.xengine.gates import evaluate_stock_noise_floor, load_benchmark, write_gate_contract
+
+    loop, archive, _, remote = make_loop(tmp_path, monkeypatch)
+    noise = tmp_path / "stock.json"
+    loop.task.stock_noise_floor_path = noise
+    loop.task.campaign = "none"
+    cid = "frozen-calibration"
+    evidence = loop.task.state_dir / "evidence" / cid
+    evidence.mkdir(parents=True)
+    (evidence / "baseline.tar.gz").write_bytes(b"base")
+    (evidence / "candidate.tar.gz").write_bytes(b"candidate")
+    labels = tuple(spec.split(":")[0] for spec in loop.task.verify_tiers.split(";"))
+
+    def stock(tps: float):
+        return load_benchmark(remote._benchmark(
+            tmp_path / f"{tps}.json", tps, labels=labels, repeats=4,
+        ))
+
+    calibration = evaluate_stock_noise_floor(stock(1000), stock(1005))
+    noise.write_text(calibration.model_dump_json())
+    digest = write_gate_contract(loop.task, evidence)
+    archive.start_candidate(
+        cid, 1, None, b"patch", hashlib.sha256(b"candidate").hexdigest(),
+        evidence_dir=str(evidence), gate_contract_sha256=digest,
+    )
+    noise.write_text(evaluate_stock_noise_floor(stock(1000), stock(1001)).model_dump_json())
+    with pytest.raises(RuntimeError, match="do not match pre-measurement"):
+        loop.resume(cid)
+    assert remote.screen_calls == remote.verify_calls == 0
+    noise.write_text(calibration.model_dump_json())
+    assert loop.resume(cid) == CandidateStatus.ACCEPTED

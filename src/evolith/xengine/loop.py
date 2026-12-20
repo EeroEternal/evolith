@@ -70,7 +70,6 @@ from evolith.xengine.evokernels import ENGINE, check_sources
 from evolith.xengine.evalith_bridge import render_evalith_feedback_section
 from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
-    StockNoiseFloorReport,
     build_gate_contract,
     compute_three_factor_ceiling,
     evaluate_candidate,
@@ -788,9 +787,15 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             )
         eff_task = active_task or self.task
         expected_gate_sha = str(cand_row.get("gate_contract_sha256") or "")
-        if expected_gate_sha or (evidence_dir / "gate-contract.json").is_file():
-            verify_gate_contract(eff_task, evidence_dir, expected_sha256=expected_gate_sha)
-        gate_contract, _ = build_gate_contract(eff_task)
+        gate_contract, active_sha = build_gate_contract(eff_task)
+        if (
+            expected_gate_sha
+            or (evidence_dir / "gate-contract.json").is_file()
+            or eff_task.stock_noise_floor_path is not None
+        ):
+            verified_sha = verify_gate_contract(eff_task, evidence_dir, expected_sha256=expected_gate_sha)
+            if active_sha != verified_sha:
+                raise RuntimeError("gate contract changed during verification")
         gate_contract_json = json.dumps(gate_contract, sort_keys=True, separators=(",", ":"))
         aggregates = {
             "baseline": load_benchmark(baseline_json),
@@ -807,25 +812,6 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 accepted=False, geomean_gain=0.0, reasons=receipt_errors,
             )
         else:
-            stock_noise_report: StockNoiseFloorReport | None = None
-            if eff_task.stock_noise_floor_path is not None:
-                if eff_task.stock_noise_floor_path.is_file():
-                    stock_noise_report = StockNoiseFloorReport.model_validate_json(
-                        eff_task.stock_noise_floor_path.read_text(encoding="utf-8")
-                    )
-                else:
-                    stock_noise_report = StockNoiseFloorReport(
-                        passed=False,
-                        shared_tiers=(),
-                        max_abs_drift_ratio=1.0,
-                        geomean_drift_ratio=1.0,
-                        max_observed_cv=1.0,
-                        per_tier_drift={},
-                        reasons=(
-                            f"[Evolith-Noise-01] configured stock_noise_floor_path missing: "
-                            f"{eff_task.stock_noise_floor_path}",
-                        ),
-                    )
             decision = evaluate_candidate(
                 aggregates["baseline"],
                 aggregates["candidate"],
@@ -838,7 +824,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     if eff_task.fa4_execution is not None
                     else None
                 ),
-                stock_noise_floor=stock_noise_report,
+                stock_noise_floor_sha256=(
+                    str(gate_contract["stock_noise_floor_sha256"])
+                    if eff_task.stock_noise_floor_path is not None else None
+                ),
             )
             if (
                 eff_task.fa4_execution is not None
@@ -2307,7 +2296,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         active_campaign = resolve_campaign(campaign_selector)
         active_task = apply_campaign_to_task(self.task, active_campaign)
         expected_gate_sha = str(row.get("gate_contract_sha256") or "")
-        if expected_gate_sha or (evidence_dir / "gate-contract.json").is_file():
+        if (
+            expected_gate_sha
+            or (evidence_dir / "gate-contract.json").is_file()
+            or active_task.stock_noise_floor_path is not None
+        ):
             verify_gate_contract(active_task, evidence_dir, expected_sha256=expected_gate_sha)
 
         changed_lines = int(row.get("changed_lines") or 0)
