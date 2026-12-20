@@ -24,7 +24,7 @@ from evolith.xengine.meta_eval import (
     build_ablation_task_variant,
     evaluate_harness_ablation,
 )
-from evolith.xengine.task import XEngineRSITask
+from evolith.xengine.task import CandidateStatus, XEngineRSITask
 
 
 def _tier_rows(label: str, values: list[float]) -> list[TierMetric]:
@@ -561,3 +561,141 @@ def test_attach_step_ceiling_model_recomputes_when_observed_tau_changes(tmp_path
     assert pm_updated.ceiling_model is not None
     assert pm_updated.ceiling_model.observed_tau == pytest.approx(2.50)
     assert pm_updated.ceiling_model.algorithm_factor == pytest.approx(1.20)
+
+
+def test_persisted_phase_map_uses_measured_tau_and_a_bare_blocks_historical_candidate_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("evolith.xengine.loop.run_local_gates", lambda *_a, **_kw: None)
+    repo = tmp_path / "xengine"
+    rel_path = "worker/xengine_worker/models/deepseek_v41_sm120.py"
+    (repo / rel_path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel_path).write_text("VALUE = 1\n", encoding="utf-8")
+
+    bench_dir = repo / "docs" / "benchmarks"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    (bench_dir / "step_phase_map.json").write_text(
+        json.dumps(
+            {
+                "total_step_ms": 5.0,
+                "phases": [
+                    {"phase_id": "moe_gemm", "duration_ms": 3.0},
+                    {"phase_id": "mla_attention", "duration_ms": 2.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bench_dir / "step_roofline_workloads.json").write_text(
+        json.dumps(
+            {
+                "target_tau": 3.0,
+                "phases": [
+                    {"phase_id": "moe_gemm", "bytes_moved": 4.0e8, "flops": 2.0e11},
+                    {"phase_id": "mla_attention", "bytes_moved": 3.0e8, "flops": 2.0e10},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@evolith.local"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Evolith Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True).strip()
+
+    # 1. P2 check: build_step_phase_map with baseline_screen_metrics (tau=2.50) persists tau=2.50 / 1.20x immediately.
+    base_screen = tmp_path / "base-screen.json"
+    base_screen.write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c16",
+                        "repeat": 0,
+                        "output_throughput_tok_s": 1000.0,
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                        "mean_acceptance_length": 2.50,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    pm_calibrated = build_step_phase_map(
+        repo, baseline_screen_metrics=base_screen, hardware_arch="sm120"
+    )
+    assert pm_calibrated is not None and pm_calibrated.ceiling_model is not None
+    assert pm_calibrated.ceiling_model.observed_tau == pytest.approx(2.50)
+    assert pm_calibrated.ceiling_model.algorithm_factor == pytest.approx(1.20)
+
+    # 2. P1 check: A_bare (enable_lineage_memory=False) must NOT leak historical candidate_screen_metrics
+    #    (e.g. tau=2.7 stagnation advice) into the prompt.
+    base_task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=repo,
+        baseline_sha=sha,
+        allowed_roots=(rel_path,),
+        screen_tiers="in512_c16",
+        verify_tiers="in512_c128",
+        max_generations=1,
+        propose_only=True,
+    )
+    bare_task = build_ablation_task_variant(base_task, "A_bare", task_id="tau-leak", seed=0)
+    bare_task.baseline_cache_dir.mkdir(parents=True, exist_ok=True)
+    (bare_task.baseline_cache_dir / "base-screen.json").write_text(
+        base_screen.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    hist_ev = bare_task.state_dir / "evidence" / "g0001-hist"
+    hist_ev.mkdir(parents=True, exist_ok=True)
+    (hist_ev / "screen-metrics.json").write_text(
+        json.dumps(
+            {
+                "tiers": [
+                    {
+                        "label": "in512_c16",
+                        "repeat": 0,
+                        "output_throughput_tok_s": 990.0,
+                        "median_ttft_ms": 100.0,
+                        "mean_tpot_ms": 10.0,
+                        "p99_itl_ms": 20.0,
+                        "mean_acceptance_length": 2.70,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    seen_prompts: list[str] = []
+
+    class _CaptureProposer:
+        def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
+            seen_prompts.append(prompt)
+            (candidate_dir / rel_path).write_text("VALUE = 2\n", encoding="utf-8")
+            return (
+                'EVOLITH_PROPOSAL_JSON: {"hypothesis": "Bare test", '
+                '"niche_key": "(plane=l1_kernel,focus=bare)", '
+                '"patch_summary": "VALUE 1->2"}\n'
+            )
+
+    with XEngineArchive(bare_task.state_dir / "archive.sqlite3") as archive:
+        archive.start_candidate(
+            "g0001-hist",
+            1,
+            None,
+            b"diff --git a/a b/a\n",
+            "histsha",
+            evidence_dir=str(hist_ev),
+            upstream_sha=sha,
+        )
+        archive.finish_candidate("g0001-hist", CandidateStatus.SCREEN_REJECTED, str(hist_ev), "miss")
+        loop = XEngineRSILoop(bare_task, archive=archive, proposer=_CaptureProposer())
+        loop.run()
+
+    assert seen_prompts
+    assert "tau=2.70" not in seen_prompts[0]
+    assert "high_tau_stalled" not in seen_prompts[0]
+    assert "Latest Candidate Screen" not in seen_prompts[0]

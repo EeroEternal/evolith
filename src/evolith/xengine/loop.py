@@ -424,8 +424,12 @@ class XEngineRSILoop:
         reflection_card = build_hardware_reflection_card(
             candidate_dir,
             self._find_cached_baseline_screen(baseline_hash),
-            blocked_niches=blocked_niches,
-            candidate_screen_metrics=self._find_latest_candidate_screen(parent_id),
+            blocked_niches=(blocked_niches if task.enable_lineage_memory else None),
+            candidate_screen_metrics=(
+                self._find_latest_candidate_screen(parent_id)
+                if task.enable_lineage_memory
+                else None
+            ),
             hardware_profile=hw,
             model_type=task.model_type,
             precision_track=task.precision_track,

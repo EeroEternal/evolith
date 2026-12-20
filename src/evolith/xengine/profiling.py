@@ -1309,6 +1309,23 @@ def _infer_profile_num_steps(
     return None
 
 
+def extract_observed_tau(baseline_screen_metrics: Path | None) -> float:
+    """Extract mean observed `mean_acceptance_length` (tau) from `baseline_screen_metrics` (default 1.0)."""
+    if baseline_screen_metrics is None:
+        return 1.0
+    payload = _safe_load_json(baseline_screen_metrics)
+    if not payload or not isinstance(payload.get("tiers"), list):
+        return 1.0
+    vals = [
+        float(row["mean_acceptance_length"])
+        for row in payload["tiers"]
+        if isinstance(row, dict)
+        and isinstance(row.get("mean_acceptance_length"), (int, float))
+        and float(row["mean_acceptance_length"]) > 0.0
+    ]
+    return (sum(vals) / len(vals)) if vals else 1.0
+
+
 def attach_step_ceiling_model(
     phase_map: StepPhaseMap,
     candidate_dir: Path,
@@ -1394,6 +1411,8 @@ def build_step_phase_map(
       2. Cached `multi-regime-profile.json` in `baseline_cache_dir`.
       3. Audited subsystem microbenches + baseline screen overlap telemetry.
     """
+    obs_tau = extract_observed_tau(baseline_screen_metrics)
+
     def _with_ceiling(pm: StepPhaseMap) -> StepPhaseMap:
         return attach_step_ceiling_model(
             pm,
@@ -1401,6 +1420,7 @@ def build_step_phase_map(
             baseline_cache_dir=baseline_cache_dir,
             hardware_arch=hardware_arch,
             skill_pack=skill_pack,
+            observed_tau=obs_tau,
         )
 
     eff_kdir = (
