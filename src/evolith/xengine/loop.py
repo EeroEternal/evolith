@@ -33,6 +33,7 @@ from evolith.core.knowledge import (
     distill_facts_from_two_strike_niches,
     distill_recipe_from_accepted_candidate,
 )
+from evolith.core.stagnation_doctor import StagnationDoctor
 from evolith.hardware import resolve_skill_pack
 from evolith.model_families import get_model_family
 from evolith.models import EvolutionPlane
@@ -80,7 +81,7 @@ from evolith.xengine.memory_ring import (
     build_xengine_invalidation_fingerprint,
     infer_runtime_tags_from_task,
     load_memory_ring_with_ids,
-    load_session_knowledge_delta,
+    load_session_knowledge_delta_with_ids,
 )
 from evolith.xengine.policy_pipeline import (
     audit_xengine_execution_path,
@@ -104,7 +105,7 @@ from evolith.xengine.remote import (
     XEngineRemoteRunner,
 )
 from evolith.xengine.shadow_calibration import evaluate_self_hosting_flywheel
-from evolith.xengine.stage_costs import StageCostLedger
+from evolith.xengine.stage_costs import StageCostLedger, summarize_stage_costs
 from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, XEngineRSITask
 from evolith.xengine.tier0_prescreen import (
     HotScreenAgreementEntry,
@@ -148,6 +149,7 @@ class XEngineRSILoop:
         hot_reload_client: XEngineHotReloadClientProtocol | None = None,
         hot_reload_probe_fn: Callable[[], tuple[bool, str]] | None = None,
         hot_reload_bench_fn: Callable[[], tuple[bool, dict[str, Any], str]] | None = None,
+        advisor_proposer: Any | None = None,
     ) -> None:
         self.task = task
         self.workspace = workspace or XEngineWorkspace(task)
@@ -161,6 +163,7 @@ class XEngineRSILoop:
         self.hot_reload_client = hot_reload_client
         self.hot_reload_probe_fn = hot_reload_probe_fn
         self.hot_reload_bench_fn = hot_reload_bench_fn
+        self.advisor_proposer = advisor_proposer
 
     def _resolve_hot_screen_client(
         self, active_task: XEngineRSITask
@@ -388,6 +391,7 @@ class XEngineRSILoop:
         exclude_candidate_id: str | None = None,
         phase_map: StepPhaseMap | None = None,
         surgical_repair_section: str = "",
+        advisor_section: str = "",
         context: ResearchContext | None = None,
     ) -> str:
         task = active_task or self.task
@@ -429,7 +433,7 @@ class XEngineRSILoop:
             mf_prims = get_model_family(task.model_type).primitive_ids
         except KeyError:
             mf_prims = ()
-        memory_ring, injected_fact_ids = load_memory_ring_with_ids(
+        memory_ring, injected_ring_ids = load_memory_ring_with_ids(
             task.project_root,
             allowed_roots=task.allowed_roots,
             hardware_arch=hw.gpu_arch,
@@ -439,12 +443,9 @@ class XEngineRSILoop:
             model=task.model_id,
             primitive_ids=mf_prims,
         )
-        self._last_injected_fact_ids: tuple[str, ...] = injected_fact_ids
-        if injected_fact_ids:
-            self.archive.record_fact_injections(injected_fact_ids)
         memory_section = f"\n{memory_ring}\n" if memory_ring else ""
-        delta_text = (
-            load_session_knowledge_delta(
+        delta_text, injected_delta_ids = (
+            load_session_knowledge_delta_with_ids(
                 task.knowledge_dir,
                 allowed_roots=task.allowed_roots,
                 active_fingerprint=active_fp,
@@ -452,8 +453,12 @@ class XEngineRSILoop:
                 primitive_ids=mf_prims,
             )
             if task.enable_second_order_distillation
-            else ""
+            else ("", ())
         )
+        all_injected_fact_ids = tuple(dict.fromkeys((*injected_ring_ids, *injected_delta_ids)))
+        self._last_injected_fact_ids: tuple[str, ...] = all_injected_fact_ids
+        if all_injected_fact_ids:
+            self.archive.record_fact_injections(all_injected_fact_ids)
         delta_section = f"\n{delta_text}\n" if delta_text else ""
         scout_section = ""
         if scout_telemetry is not None:
@@ -497,7 +502,7 @@ Improve {task.model_id} ({topo_desc}) serving throughput without weakening corre
 - Do not modify benchmark semantics, dependency manifests, model files, or verifier rules.
 - Do not access remote hosts, credentials, other workspaces, or hidden verification cases.
 - Run relevant local checks. The public screen tiers are {task.screen_tiers}.
-{scout_section}{campaign_section}{surgical_repair_section}
+{scout_section}{campaign_section}{surgical_repair_section}{advisor_section}
 {reflection_card}
 {research}
 {memory_section}{delta_section}
@@ -507,7 +512,7 @@ AIDE^2 Compressed Lineage Memory (Previous Candidates — Do NOT Repeat Rejected
 Forecast public screen geomean output TPS gain as a fraction (0.03 means +3%).
 Use null for unknowns. Only predict local microseconds for a measured CTA segment.
 At the end of your final response, include one single-line structured summary:
-EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields >=3% gain>", "niche_key": "{niche_example}", "patch_summary": "<concise summary of code change>", "expected_screen_gain": null, "target_segment": "", "expected_cut_us": null, "theoretical_floor_us": null}}
+EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields >={task.min_geomean_gain:.1%} gain>", "niche_key": "{niche_example}", "patch_summary": "<concise summary of code change>", "expected_screen_gain": null, "target_segment": "", "expected_cut_us": null, "theoretical_floor_us": null}}
 """
 
     def _write_failure(self, evidence_dir: Path, error: Exception) -> None:
@@ -776,7 +781,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             raise RuntimeError("candidate archive changed during FA4 verification")
         if parity_json.is_file():
             raw_parity = parity_json.read_text(encoding="utf-8", errors="replace")
-            verify_trace_conformance(
+            trace_report = verify_trace_conformance(
                 parity_json,
                 candidate_json,
                 evidence_dir=evidence_dir,
@@ -784,6 +789,16 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 require_schedule_exposure=("chunked_schedule" in raw_parity),
                 raise_on_failure=False,
             )
+            if trace_report.gate_verdict == "VIOLATION":
+                trace_reasons = [
+                    f"TraceConformance VIOLATION: {v}" for v in trace_report.violations
+                ] or ["TraceConformance VIOLATION: runtime trace broke formal invariant"]
+                decision = decision.model_copy(
+                    update={
+                        "accepted": False,
+                        "reasons": [*decision.reasons, *trace_reasons],
+                    }
+                )
         if decision.accepted and eff_task.secondary_benchmark_profiles:
             primary_win_gain = decision.geomean_gain
             sec_reasons = self._run_secondary_profile_guards(
@@ -909,9 +924,73 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         )
         return CandidateStatus.VERIFY_REJECTED
 
+    def _estimate_cold_verify_sec(self) -> float:
+        """Estimate cold verify duration from observed `stage-costs.json` ledgers, falling back to task config."""
+        evidence_dirs = self.archive.list_evidence_dirs()
+        if not evidence_dirs:
+            return self.task.mean_cold_verify_sec_estimate
+        observed: list[float] = []
+        for d in evidence_dirs:
+            p = d / "stage-costs.json"
+            if not p.is_file():
+                continue
+            try:
+                payload = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            val = (payload.get("wall_s_by_stage") or {}).get("cold_verify")
+            if isinstance(val, (int, float)) and float(val) > 0.0:
+                observed.append(float(val))
+        if not observed:
+            return self.task.mean_cold_verify_sec_estimate
+        return sum(observed) / len(observed)
+
+    def _safe_run_distillation(self, *, evidence_dir: Path | None = None) -> None:
+        """Run second-order distillation without ever clobbering an already-finalized candidate verdict."""
+        try:
+            self._run_post_campaign_distillation()
+        except Exception as exc:
+            err_payload = {
+                "type": type(exc).__name__,
+                "error": str(exc),
+            }
+            target_dir = evidence_dir if evidence_dir is not None else self.task.state_dir
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (target_dir / "distillation-error.json").write_text(
+                    json.dumps(err_payload, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
     def run(self) -> list[CandidateStatus]:
         statuses: list[CandidateStatus] = []
+        campaign_started_at = time.monotonic()
         for _ in range(self.task.max_generations):
+            if self.task.time_budget_sec is not None:
+                elapsed_s = time.monotonic() - campaign_started_at
+                est_verify_s = self._estimate_cold_verify_sec()
+                remaining_s = self.task.time_budget_sec - elapsed_s
+                cutoff_reached = remaining_s < est_verify_s
+                self.task.state_dir.mkdir(parents=True, exist_ok=True)
+                (self.task.state_dir / "source-search-cutoff.json").write_text(
+                    json.dumps(
+                        {
+                            "elapsed_sec": round(elapsed_s, 3),
+                            "time_budget_sec": self.task.time_budget_sec,
+                            "estimated_cold_verify_sec": round(est_verify_s, 3),
+                            "remaining_sec": round(remaining_s, 3),
+                            "cutoff_reached": cutoff_reached,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if cutoff_reached:
+                    break
             generation = self.archive.next_generation()
             candidate_id = f"g{generation:04d}-{uuid.uuid4().hex[:8]}"
             upstream_sha = self._upstream_sha()
@@ -924,6 +1003,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             )
             evidence_dir = self.task.state_dir / "evidence" / candidate_id
             evidence_dir.mkdir(parents=True, exist_ok=False)
+            self._last_injected_fact_ids = ()
             self.archive.register_attempt(candidate_id, generation, parent_id, str(evidence_dir))
             stage = "propose"
             try:
@@ -1308,6 +1388,52 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 candidate_origin = "proposer"
                 repair_of = ""
                 composition_key = ""
+                advisor_section = ""
+                recent_rows = self.archive.recent_candidates(
+                    limit=8, exclude_candidate_id=candidate_id
+                )
+                doctor = StagnationDoctor(streak_threshold=active_task.advisor_stall_trigger)
+                diag = doctor.diagnose(recent_rows)
+                if diag.stagnated:
+                    (evidence_dir / "stagnation-diagnosis.json").write_text(
+                        diag.model_dump_json(indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    recent_fail_lines = [
+                        f"{r.get('candidate_id', '?')} ({r.get('status', '?')}): {r.get('metric_delta') or r.get('reason') or ''}"
+                        for r in recent_rows
+                        if str(r.get("status") or "").lower() not in {"accepted", "proposed"}
+                    ]
+                    if self.advisor_proposer is not None and diag.trigger_heterogeneous_advisor:
+                        fail_block = "\n".join(f"- {line}" for line in recent_fail_lines)
+                        adv_prompt = (
+                            f"{diag.render_directive_markdown()}\n\n"
+                            "Recent non-accepted candidates:\n"
+                            f"{fail_block or '- (none)'}\n\n"
+                            "Provide a concise calibration prescription for the next generation."
+                        )
+                        adv_dir = evidence_dir / "advisor"
+                        adv_dir.mkdir(parents=True, exist_ok=True)
+                        adv_text = str(
+                            self.advisor_proposer.propose(candidate_dir, adv_prompt, adv_dir) or ""
+                        ).strip()
+                        shutil.rmtree(candidate_dir, ignore_errors=True)
+                        candidate_dir = self.workspace.create_candidate(
+                            candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
+                        )
+                        if adv_text:
+                            (evidence_dir / "advisor-prescription.md").write_text(
+                                adv_text + "\n",
+                                encoding="utf-8",
+                            )
+                            advisor_section = (
+                                "\nHeterogeneous Calibration Advisor Prescription (`predict_then_calibrate`):\n"
+                                f"{adv_text}\n"
+                            )
+                    if not advisor_section:
+                        directive_md = diag.render_directive_markdown()
+                        if directive_md:
+                            advisor_section = f"\n{directive_md}\n"
                 if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
                     assert tree_plan.compose_target is not None
                     ct = tree_plan.compose_target
@@ -1427,6 +1553,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             scout_telemetry=scout_telemetry,
                             exclude_candidate_id=candidate_id,
                             phase_map=step_phase_map,
+                            advisor_section=advisor_section,
                         ),
                         evidence_dir,
                         active_task=active_task,
@@ -1448,6 +1575,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     candidate_dir, evidence_dir / "candidate.tar.gz"
                 )
                 source_hash = hashlib.sha256(candidate_archive.read_bytes()).hexdigest()
+                injected_ids = getattr(self, "_last_injected_fact_ids", ())
+                if injected_ids:
+                    (evidence_dir / "injected-facts.json").write_text(
+                        json.dumps(list(injected_ids), indent=2) + "\n",
+                        encoding="utf-8",
+                    )
                 self.archive.start_candidate(
                     candidate_id,
                     generation,
@@ -1467,6 +1600,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     gate_contract_sha256=gate_contract_sha,
                     repair_of=repair_of,
                     composition_key=composition_key,
+                    proposer_backend=active_task.proposer_backend,
+                    target_segment=proposal_meta.target_segment,
+                    expected_cut_us=proposal_meta.expected_cut_us,
+                    theoretical_floor_us=proposal_meta.theoretical_floor_us,
                 )
 
                 plan = forecast(proposal_meta, context, step_phase_map, active_task)
@@ -1655,6 +1792,12 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 costs.finish(final_status.value)
                 self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
                 statuses.append(final_status)
+                if (
+                    self.task.enable_second_order_distillation
+                    and not self.task.propose_only
+                    and (final_status == CandidateStatus.ACCEPTED or len(statuses) % 4 == 0)
+                ):
+                    self._safe_run_distillation(evidence_dir=evidence_dir)
             except Exception as error:
                 is_fail_stop = isinstance(
                     error, (RemotePreflightError, RemoteInfraError, MonotonicGateViolation)
@@ -1707,7 +1850,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 }:
                     break
         if self.task.enable_second_order_distillation and not self.task.propose_only:
-            self._run_post_campaign_distillation()
+            self._safe_run_distillation()
         return statuses
 
     def _distill_scout_probe_facts(
@@ -1820,9 +1963,19 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             upstream_dir=self.task.upstream_dir if self.task.upstream_dir.is_dir() else None,
             gpu_arch=hw.gpu_arch,
         )
+        roi_summary = self.archive.list_knowledge_roi()
+        dead_fact_ids = tuple(str(x) for x in (roi_summary.get("dead_fact_ids") or ()))
+        fact_roi_scores: dict[str, float] = {}
+        for item in roi_summary.get("facts") or ():
+            if isinstance(item, dict) and item.get("item_id"):
+                inj = max(1, int(item.get("injected_count") or 0))
+                acc = int(item.get("accepted_after_inject_count") or 0)
+                fact_roi_scores[str(item["item_id"])] = acc / inj
         compaction = ledger.compact_epoch(
             promoted_guard_ids=promo_report.promoted_rule_ids,
             superseded_subjects=promo_report.superseded_fact_subjects,
+            dead_fact_ids=dead_fact_ids,
+            fact_roi_scores=fact_roi_scores,
         )
         (self.task.state_dir / "knowledge-compaction-report.json").write_text(
             compaction.model_dump_json(indent=2) + "\n",
@@ -1834,8 +1987,14 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 rfcs,
                 self.task.state_dir / "capability-unlock-rfcs.json",
             )
-        cand_count = len(self.archive.list_candidates())
-        flywheel = evaluate_self_hosting_flywheel([self.task.proposer_backend] * cand_count)
+        stage_summary = summarize_stage_costs(self.archive.list_evidence_dirs())
+        stage_summary["estimated_cold_verify_sec"] = round(self._estimate_cold_verify_sec(), 3)
+        (self.task.state_dir / "stage-costs-summary.json").write_text(
+            json.dumps(stage_summary, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        recorded_backends = self.archive.list_proposer_backends()
+        flywheel = evaluate_self_hosting_flywheel(recorded_backends)
         (self.task.state_dir / "self-hosting-flywheel.json").write_text(
             json.dumps(
                 {
@@ -1907,7 +2066,22 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             verify_gate_contract(active_task, evidence_dir, expected_sha256=expected_gate_sha)
 
         changed_lines = int(row.get("changed_lines") or 0)
+        self._last_injected_fact_ids = ()
+        injected_facts_file = evidence_dir / "injected-facts.json"
+        if injected_facts_file.is_file():
+            try:
+                loaded_ids = json.loads(injected_facts_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_ids, list):
+                    self._last_injected_fact_ids = tuple(str(x) for x in loaded_ids if x)
+            except ValueError:
+                self._last_injected_fact_ids = ()
+        try:
+            _ws = int(active_task.resolved_hardware_profile().world_size)
+        except Exception:
+            _ws = 1
+        costs = StageCostLedger(evidence_dir, candidate_id, _ws)
         stage = "preflight"
+        costs.begin("preflight")
         try:
             screen_metrics = evidence_dir / "screen-metrics.json"
             all_verify_cached = (
@@ -1921,11 +2095,13 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             if not screen_metrics.is_file():
                 if active_task.enable_gpu_smoke and hasattr(self.remote, "gpu_smoke"):
                     stage = "screen"
+                    costs.begin("gpu_smoke")
                     self.remote.gpu_smoke(candidate_id, candidate_archive)
                 if active_task.hot_prescreen_script is not None and hasattr(
                     self.remote, "run_probe"
                 ):
                     stage = "screen"
+                    costs.begin("hot_prescreen")
                     self._run_hot_prescreen_and_gate(
                         candidate_id,
                         candidate_archive,
@@ -1935,8 +2111,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 baseline_screen: Path | None = None
                 if hasattr(self.remote, "screen_baseline"):
                     stage = "baseline_screen"
+                    costs.begin("baseline_screen")
                     baseline_screen = self.remote.screen_baseline(baseline_hash, baseline_archive)
                 stage = "screen"
+                costs.begin("screen")
                 self._run_screen_and_gate(
                     candidate_id,
                     baseline_screen,
@@ -1955,6 +2133,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 )
 
             stage = "verify"
+            costs.begin("cold_verify")
             self.archive.update_stage(candidate_id, "verify")
             resumed_status = self._finalize_verification(
                 candidate_id,
@@ -1966,6 +2145,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 active_task=active_task,
                 expected_baseline_hash=baseline_hash,
             )
+            costs.finish(resumed_status.value)
+            if self.task.enable_second_order_distillation and not self.task.propose_only:
+                self._safe_run_distillation(evidence_dir=evidence_dir)
             self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)
             return resumed_status
         except Exception as error:
@@ -1976,6 +2158,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     CandidateStatus.SCREEN_REJECTED if stage == "screen" else CandidateStatus.FAILED
                 )
             )
+            costs.finish(status.value, error=str(error))
             self._write_failure(evidence_dir, error)
             self.archive.finish_candidate(candidate_id, status, str(evidence_dir), str(error))
             self._maybe_sync_gdrive(candidate_id, evidence_dir, active_task)

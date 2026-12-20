@@ -248,6 +248,9 @@ class XEngineRSITask(BaseModel):
     enable_cuda_init_slot: bool = False
     cuda_init_slot_dir: str = "/tmp/evolith_cudaslot"
     cuda_init_slot_stagger_s: float = Field(default=10.0, ge=0.0)
+    advisor_stall_trigger: int = Field(default=3, ge=1)
+    mean_cold_verify_sec_estimate: float = Field(default=2700.0, gt=0.0)
+    time_budget_sec: float | None = Field(default=None, gt=0.0)
     sandbox_root: Path | None = None
     campaign: str = "none"
     propose_only: bool = False
