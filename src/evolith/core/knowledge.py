@@ -1184,7 +1184,10 @@ class FactLedger:
 
         ordered = list(by_key.values())
         if roi_map:
-            ordered.sort(key=lambda f: roi_map.get(f.fact_id, 0.0))
+            # Stable sort ascending by observed ROI; unobserved newly distilled facts default
+            # to 1.0 (exploration priority) so fresh receipts are not evicted ahead of low-ROI
+            # historical facts under `max_facts` / `max_chars`.
+            ordered.sort(key=lambda f: roi_map.get(f.fact_id, 1.0))
         if len(ordered) > max_facts:
             ordered = ordered[-max_facts:]
 

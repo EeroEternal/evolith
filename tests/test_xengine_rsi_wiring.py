@@ -15,6 +15,7 @@ from evolith.core.knowledge import (
     FactLedger,
     InvalidationFingerprint,
 )
+from evolith.core.stagnation_doctor import StagnationDoctor
 from evolith.xengine.archive import XEngineArchive
 from evolith.xengine.loop import XEngineRSILoop
 from evolith.xengine.memory_ring import (
@@ -341,3 +342,62 @@ def test_loop_gates_on_trace_violation_and_runs_stagnation_and_cost_estimator(
         # 2 seeded kimi + 1 openai -> 3 total sessions (not fabricated 3x openai).
         assert flywheel["total_sessions"] == 3
         assert (task.state_dir / "stage-costs-summary.json").is_file()
+
+
+def test_recent_candidates_chronological_order_and_stagnation_accuracy(tmp_path: Path) -> None:
+    # Case 1: [accepted, reject, reject] + active proposed -> must detect streak=2 & repeated_files.
+    with XEngineArchive(tmp_path / "case1.sqlite3") as archive:
+        archive.start_candidate("g0001-acc", 1, None, b"p", "h1", changed_files=("a.py",))
+        archive.accept_candidate("g0001-acc", str(tmp_path / "e1"), 0.05)
+        for idx in (2, 3):
+            archive.start_candidate(
+                f"g000{idx}-rej", idx, "g0001-acc", b"p", f"h{idx}", changed_files=("a.py",)
+            )
+            archive.finish_candidate(
+                f"g000{idx}-rej",
+                CandidateStatus.VERIFY_REJECTED,
+                str(tmp_path / f"e{idx}"),
+                "dead_symbol: 0 runtime/graph calls",
+            )
+        archive.register_attempt("g0004-cur", 4, "g0001-acc", str(tmp_path / "e4"))
+
+        rows = archive.recent_candidates(limit=8, exclude_candidate_id="g0004-cur")
+        assert [r["candidate_id"] for r in rows] == ["g0001-acc", "g0002-rej", "g0003-rej"]
+        assert rows[1]["changed_files"] == ["a.py"]
+        assert "dead_symbol" in str(rows[1]["reason"])
+
+        diag = StagnationDoctor(streak_threshold=2).diagnose(rows)
+        assert diag.stagnated is True
+        assert diag.no_gain_streak == 2
+        assert diag.repeated_files == ("a.py",)
+
+    # Case 2: [reject, reject, accepted] -> newest is accepted, must NOT falsely report stagnation.
+    with XEngineArchive(tmp_path / "case2.sqlite3") as archive:
+        for idx in (1, 2):
+            archive.start_candidate(f"g000{idx}-rej", idx, None, b"p", f"h{idx}")
+            archive.finish_candidate(
+                f"g000{idx}-rej", CandidateStatus.VERIFY_REJECTED, str(tmp_path / f"e{idx}"), "miss"
+            )
+        archive.start_candidate("g0003-acc", 3, None, b"p", "h3")
+        archive.accept_candidate("g0003-acc", str(tmp_path / "e3"), 0.06)
+
+        rows = archive.recent_candidates(limit=8)
+        assert [r["candidate_id"] for r in rows] == ["g0001-rej", "g0002-rej", "g0003-acc"]
+        diag = StagnationDoctor(streak_threshold=2).diagnose(rows)
+        assert diag.stagnated is False
+        assert diag.no_gain_streak == 0
+
+
+def test_compact_epoch_preserves_unobserved_new_delta_fact_over_low_roi_old_fact(
+    tmp_path: Path,
+) -> None:
+    ledger = FactLedger(tmp_path / "knowledge")
+    f_low = _make_fact("low_roi_old", "Old fact with 5% accept rate")
+    f_fresh = _make_fact("fresh_delta", "Newly distilled unobserved fact")
+    ledger.append_session_facts([f_low])
+    ledger.compact_epoch()
+    ledger.append_session_facts([f_fresh])
+
+    ledger.compact_epoch(max_facts=1, fact_roi_scores={f_low.fact_id: 0.05})
+    snap = ledger.load_frozen_snapshot()
+    assert [f.fact_id for f in snap.facts] == [f_fresh.fact_id]

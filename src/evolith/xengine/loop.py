@@ -960,6 +960,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             )
             evidence_dir = self.task.state_dir / "evidence" / candidate_id
             evidence_dir.mkdir(parents=True, exist_ok=False)
+            self._last_injected_fact_ids = ()
             self.archive.register_attempt(candidate_id, generation, parent_id, str(evidence_dir))
             stage = "propose"
             try:
@@ -1345,7 +1346,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 repair_of = ""
                 composition_key = ""
                 advisor_section = ""
-                recent_rows = self.archive.recent_candidates(limit=8)
+                recent_rows = self.archive.recent_candidates(
+                    limit=8, exclude_candidate_id=candidate_id
+                )
                 doctor = StagnationDoctor(streak_threshold=active_task.advisor_stall_trigger)
                 diag = doctor.diagnose(recent_rows)
                 if diag.stagnated:
@@ -2018,6 +2021,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             verify_gate_contract(active_task, evidence_dir, expected_sha256=expected_gate_sha)
 
         changed_lines = int(row.get("changed_lines") or 0)
+        self._last_injected_fact_ids = ()
         injected_facts_file = evidence_dir / "injected-facts.json"
         if injected_facts_file.is_file():
             try:

@@ -1544,14 +1544,52 @@ class XEngineArchive:
                 out.append(p)
         return out
 
-    def recent_candidates(self, limit: int = 8) -> list[dict[str, object]]:
-        """Return the most recent `limit` candidates ordered newest-first for stagnation diagnosis."""
+    def recent_candidates(
+        self,
+        limit: int = 8,
+        *,
+        exclude_candidate_id: str | None = None,
+        completed_only: bool = True,
+    ) -> list[dict[str, object]]:
+        """Return up to `limit` most recent candidates in chronological order (oldest -> newest)
+        with normalized `changed_files` (`list[str]`) and `reason` for `StagnationDoctor`.
+        """
+        clauses: list[str] = []
+        params: list[object] = []
+        if exclude_candidate_id:
+            clauses.append("candidate_id != ?")
+            params.append(exclude_candidate_id)
+        if completed_only:
+            clauses.append("status != ?")
+            params.append(CandidateStatus.PROPOSED.value)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
         rows = self._conn.execute(
-            """
+            f"""
             SELECT * FROM candidates
+            {where_sql}
             ORDER BY generation DESC, rowid DESC
             LIMIT ?
             """,
-            (max(1, int(limit)),),
+            tuple(params),
         ).fetchall()
-        return [dict(row) for row in rows]
+        normalized: list[dict[str, object]] = []
+        for row in reversed(rows):
+            item = dict(row)
+            raw_files = item.get("changed_files")
+            if isinstance(raw_files, str):
+                try:
+                    parsed = json.loads(raw_files)
+                    item["changed_files"] = (
+                        [str(x) for x in parsed if str(x).strip()]
+                        if isinstance(parsed, list)
+                        else []
+                    )
+                except ValueError:
+                    item["changed_files"] = [
+                        x.strip() for x in raw_files.split(",") if x.strip()
+                    ]
+            if not item.get("reason"):
+                item["reason"] = str(item.get("failure_reason") or "")
+            normalized.append(item)
+        return normalized
