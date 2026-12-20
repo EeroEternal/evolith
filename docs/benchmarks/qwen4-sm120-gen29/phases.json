@@ -1,0 +1,12 @@
+{
+  "card": "0",
+  "non_shifted_windows_exact": 13,
+  "warmup_steps_exact": 60,
+  "phases": {
+    "verify": {"gen28_stream_ms": 4717.98, "gen29_stream_ms": 4722.67},
+    "prefill": {"gen28_stream_ms": 3969.87, "gen29_stream_ms": 3941.65},
+    "draft": {"gen28_stream_ms": 2793.97, "gen29_stream_ms": 2190.24},
+    "decision_rollback": {"gen28_stream_ms": 173.61, "gen29_stream_ms": 168.31},
+    "decode": {"gen28_stream_ms": 54.20, "gen29_stream_ms": 53.58}
+  }
+}
