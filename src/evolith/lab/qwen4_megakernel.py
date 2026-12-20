@@ -64,21 +64,27 @@ class Qwen4MegakernelPolicy(StrictModel):
         "stock_cutlass",
         "sm120_megamoe_persistent",
         "sm120_megamoe_asymmetric",
+        "sm120_megamoe_packed",
     ] = "stock_cutlass"
     hc_backend: Literal[
         "stock_3kernel",
         "sm120_hc_fused_persistent",
         "sm120_hc_2bar_persistent",
+        "sm120_hc_2bar_shared_mix",
     ] = "stock_3kernel"
     wide_gemv_backend: Literal[
         "stock_cublas",
         "sm120_gemv_r1",
         "sm120_gemv_r2",
+        "sm120_gemv_cg",
+        "sm120_gemv_cg_gdn",
+        "sm120_gemv_cg_qsa",
         "sm120_gemv_mlp8",
     ] = "stock_cublas"
     gated_outproj_backend: Literal[
         "stock_separate",
         "sm120_gated_outproj_v2",
+        "sm120_gated_outproj_early4",
     ] = "stock_separate"
     qsa_index_backend: Literal[
         "stock_cublas",
@@ -133,15 +139,16 @@ def verify_policy_megakernels(policy: Qwen4MegakernelPolicy) -> dict[str, Verifi
     reports: dict[str, VerificationReport] = {}
     if policy.moe_backend == "sm120_megamoe_persistent":
         reports["sm120_qwen4_megamoe_kernel"] = verify_sm120_qwen4_megamoe_decomposition()
-    elif policy.moe_backend == "sm120_megamoe_asymmetric":
+    elif policy.moe_backend in ("sm120_megamoe_asymmetric", "sm120_megamoe_packed"):
         reports["sm120_qwen4_megamoe_asymmetric_kernel"] = (
             verify_sm120_qwen4_megamoe_asymmetric_decomposition()
         )
     if policy.hc_backend == "sm120_hc_fused_persistent":
         reports["sm120_hc_combine_norm_mix_kernel"] = verify_sm120_hc_fused_decomposition()
-    elif policy.hc_backend == "sm120_hc_2bar_persistent":
+    elif policy.hc_backend in ("sm120_hc_2bar_persistent", "sm120_hc_2bar_shared_mix"):
+        # Earlier reads of immutable weights leave task permissions and barriers unchanged.
         reports["sm120_hc_2bar_kernel"] = verify_sm120_hc_2bar_decomposition()
-    if policy.gated_outproj_backend == "sm120_gated_outproj_v2":
+    if policy.gated_outproj_backend != "stock_separate":
         reports["sm120_gated_outproj_k4096_kernel"] = (
             verify_sm120_gated_outproj_decomposition()
         )
@@ -167,6 +174,8 @@ def qwen4_family_candidates(
     """Bounded single-family mutations around `incumbent`; never returns `incumbent`."""
     candidates: list[Qwen4MegakernelPolicy] = []
     if family == "moe_sublayer":
+        if incumbent.moe_backend == "sm120_megamoe_asymmetric":
+            candidates.append(incumbent.model_copy(update={"moe_backend": "sm120_megamoe_packed"}))
         for bk in (
             "sm120_megamoe_asymmetric",
             "sm120_megamoe_persistent",
@@ -175,6 +184,8 @@ def qwen4_family_candidates(
             if bk != incumbent.moe_backend:
                 candidates.append(incumbent.model_copy(update={"moe_backend": bk}))
     elif family == "hyperconnection":
+        if incumbent.hc_backend == "sm120_hc_2bar_persistent":
+            candidates.append(incumbent.model_copy(update={"hc_backend": "sm120_hc_2bar_shared_mix"}))
         for bk in (
             "sm120_hc_2bar_persistent",
             "sm120_hc_fused_persistent",
@@ -183,7 +194,10 @@ def qwen4_family_candidates(
             if bk != incumbent.hc_backend:
                 candidates.append(incumbent.model_copy(update={"hc_backend": bk}))
     elif family == "gdn_wide_inproj":
+        # The GDN component cannot qualify the QSA hook. Keep the joint CG
+        # policy replayable, but only propose CG for the measured projection.
         for bk in (
+            "sm120_gemv_cg_gdn",
             "sm120_gemv_mlp8",
             "sm120_gemv_r1",
             "sm120_gemv_r2",
@@ -192,6 +206,10 @@ def qwen4_family_candidates(
             if bk != incumbent.wide_gemv_backend:
                 candidates.append(incumbent.model_copy(update={"wide_gemv_backend": bk}))
     elif family == "attn_gated_outproj":
+        if incumbent.gated_outproj_backend == "sm120_gated_outproj_v2":
+            candidates.append(incumbent.model_copy(
+                update={"gated_outproj_backend": "sm120_gated_outproj_early4"}
+            ))
         for bk in ("sm120_gated_outproj_v2", "stock_separate"):
             if bk != incumbent.gated_outproj_backend:
                 candidates.append(
@@ -418,6 +436,15 @@ def verify_policy_dispatch_counters(
                     f"{label}: stock {field_name}={backend} requires {counter_key} == 0, "
                     f"observed {counters.get(counter_key)!r}."
                 )
+    # A combined counter cannot prove that the other projection stayed stock.
+    if policy.wide_gemv_backend in ("sm120_gemv_cg_gdn", "sm120_gemv_cg_qsa"):
+        gdn = _strict_int(counters, "gdn_inproj")
+        qkv = _strict_int(counters, "qsa_qkv")
+        active, inactive = (gdn, qkv) if policy.wide_gemv_backend.endswith("_gdn") else (qkv, gdn)
+        if active is None or active < min_decode_steps or inactive != 0:
+            reasons.append(f"{label}: unexpected split dispatch gdn_inproj={gdn}, qsa_qkv={qkv}")
+        if active != _strict_int(counters, "wide_gemv"):
+            reasons.append(f"{label}: split counter disagrees with wide_gemv")
     return len(reasons) == 0, reasons
 
 

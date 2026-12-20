@@ -26,7 +26,25 @@ import time
 
 import numpy as np
 
-CUDA_EXTENSION_NAME = "evolith_sm120_qwen4_ext_v10"
+CUDA_EXTENSION_NAME = "evolith_sm120_qwen4_ext_v18"
+
+# Shared by the model hooks and the isolated component benchmark.
+GEMV_MODES = {
+    "sm120_gemv_mlp8": 0,
+    "sm120_gemv_r1": 1,
+    "sm120_gemv_r2": 2,
+    "sm120_gemv_cg": 3,
+}
+
+# These isolated variants are for controlled comparisons. Each hook
+# accepts only its own variant plus the historical joint modes.
+GDN_GEMV_MODES = {**GEMV_MODES, "sm120_gemv_cg_gdn": GEMV_MODES["sm120_gemv_cg"]}
+QSA_GEMV_MODES = {**GEMV_MODES, "sm120_gemv_cg_qsa": GEMV_MODES["sm120_gemv_cg"]}
+
+GATED_OUTPROJ_MODES = {
+    "sm120_gated_outproj_v2": 0,
+    "sm120_gated_outproj_early4": 1,
+}
 
 CPP_SOURCE = r"""
 void run_hc_fused(
@@ -41,7 +59,7 @@ void run_hc_2bar(
     torch::Tensor w_inject, torch::Tensor w_next_norm, torch::Tensor w_down, torch::Tensor w_up,
     torch::Tensor combined_out, torch::Tensor next_normed_out, torch::Tensor next_mixed_out,
     torch::Tensor ws_act, torch::Tensor cta_epochs, torch::Tensor barriers,
-    double eps, bool do_combine_norm, torch::Tensor hw_counter);
+    double eps, bool do_combine_norm, torch::Tensor hw_counter, bool early_up);
 
 void run_megamoe(
     torch::Tensor x, torch::Tensor w_router, torch::Tensor w_sh_gate_up,
@@ -61,13 +79,13 @@ void run_megamoe_asymmetric(
     torch::Tensor out, torch::Tensor ws_router_logits, torch::Tensor ws_sh_inter,
     torch::Tensor ws_sh_scale, torch::Tensor ws_xq, torch::Tensor ws_xs,
     torch::Tensor ws_z, torch::Tensor ws_zsf, torch::Tensor cta_epochs, torch::Tensor barriers,
-    torch::Tensor hw_counter);
+    torch::Tensor hw_counter, bool packed);
 
-torch::Tensor run_gemv_k2048(torch::Tensor x, torch::Tensor w, int rows_per_warp, torch::Tensor hw_counter);
+torch::Tensor run_gemv_k2048(torch::Tensor x, torch::Tensor w, int mode, torch::Tensor hw_counter);
 
 void run_gated_outproj(
     torch::Tensor x, torch::Tensor gate, torch::Tensor norm_w, torch::Tensor w_out,
-    torch::Tensor out, double eps, int gate_mode, torch::Tensor hw_counter);
+    torch::Tensor out, double eps, int gate_mode, torch::Tensor hw_counter, int schedule);
 
 void run_qsa_index_gemv(
     torch::Tensor x, torch::Tensor w_qk, torch::Tensor out, torch::Tensor hw_counter);
@@ -758,7 +776,18 @@ __global__ __launch_bounds__(128) void sm120_qwen4_megamoe_kernel(
 // ============================================================================
 // KERNEL 3: SM120 MLP=4 Streaming BF16 GEMV (K=2048)
 // ============================================================================
-template <int RowsPerWarp>
+// The weights stream once per token. The CG variant bypasses L1 for
+// these loads, keeping activation staging and FP32 accumulation unchanged.
+template <bool CacheGlobal>
+__device__ __forceinline__ uint4 load_gemv_weight(const uint4* ptr) {
+    if constexpr (!CacheGlobal) return ld_nc_u4(ptr);
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+
+template <int RowsPerWarp, bool CacheGlobal = false>
 __global__ __launch_bounds__(256) void sm120_bf16_gemv_k2048_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -788,8 +817,8 @@ __global__ __launch_bounds__(256) void sm120_bf16_gemv_k2048_kernel(
         for (int r = 0; r < RowsPerWarp; ++r) {
             if (row_base + r < N) {
                 const uint4* wr = reinterpret_cast<const uint4*>(w + (row_base + r) * 2048);
-                uint4 w0 = ld_nc_u4(wr + base + lane), w1 = ld_nc_u4(wr + base + 32 + lane);
-                uint4 w2 = ld_nc_u4(wr + base + 64 + lane), w3 = ld_nc_u4(wr + base + 96 + lane);
+                uint4 w0 = load_gemv_weight<CacheGlobal>(wr + base + lane), w1 = load_gemv_weight<CacheGlobal>(wr + base + 32 + lane);
+                uint4 w2 = load_gemv_weight<CacheGlobal>(wr + base + 64 + lane), w3 = load_gemv_weight<CacheGlobal>(wr + base + 96 + lane);
                 acc[r] += dot8_bf16(x0, w0) + dot8_bf16(x1, w1) + dot8_bf16(x2, w2) + dot8_bf16(x3, w3);
             }
         }
@@ -804,6 +833,7 @@ __global__ __launch_bounds__(256) void sm120_bf16_gemv_k2048_kernel(
 // ============================================================================
 // MEGAKERNEL 4 (Gen-2): SM120 2-Barrier HyperConnection (MLP=4 Stage 1, No Gate-Partials Barrier)
 // ============================================================================
+template<bool EarlyUp>
 __global__ __launch_bounds__(256) void sm120_hc_2bar_kernel(
     const __nv_bfloat16* __restrict__ block_out,
     const __nv_bfloat16* __restrict__ residual,
@@ -825,6 +855,9 @@ __global__ __launch_bounds__(256) void sm120_hc_2bar_kernel(
     constexpr int kNumCtas = 128;
     const uint32_t pid = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ union { uint4 sx_vec[1024]; uint4 sact_vec[32]; } smem;
+    // Keep normalized residuals live in sx_vec through the final mix.
+    // The original schedule aliases this storage after barrier 2.
+    __shared__ uint4 separate_act[EarlyUp ? 32 : 1];
     __shared__ uint32_t s_target_mix, s_target_comb;
     __shared__ float s_reduce[32];
     __shared__ float s_gate_val, s_inv_rms_val;
@@ -940,6 +973,23 @@ __global__ __launch_bounds__(256) void sm120_hc_2bar_kernel(
     uint4 w2 = ld_nc_u4(wd_v + tid_in_row + 256), w3 = ld_nc_u4(wd_v + tid_in_row + 384);
     uint4 w4 = ld_nc_u4(wd_v + tid_in_row + 512), w5 = ld_nc_u4(wd_v + tid_in_row + 640);
     uint4 w6 = ld_nc_u4(wd_v + tid_in_row + 768), w7 = ld_nc_u4(wd_v + tid_in_row + 896);
+
+    // Overlap immutable up weights with the down dot product. Only the
+    // activations depend on the second grid barrier.
+    const uint32_t g = tid >> 4, sub = tid & 15, j = pid * 16 + g;
+    const uint4* wu0 = reinterpret_cast<const uint4*>(w_up + (0 * 2048 + j) * 256);
+    const uint4* wu1 = reinterpret_cast<const uint4*>(w_up + (1 * 2048 + j) * 256);
+    const uint4* wu2 = reinterpret_cast<const uint4*>(w_up + (2 * 2048 + j) * 256);
+    const uint4* wu3 = reinterpret_cast<const uint4*>(w_up + (3 * 2048 + j) * 256);
+    uint4 u0a, u0b, u1a, u1b, u2a, u2b, u3a, u3b;
+    auto load_up = [&]() {
+        u0a = ld_nc_u4(wu0 + sub); u0b = ld_nc_u4(wu0 + sub + 16);
+        u1a = ld_nc_u4(wu1 + sub); u1b = ld_nc_u4(wu1 + sub + 16);
+        u2a = ld_nc_u4(wu2 + sub); u2b = ld_nc_u4(wu2 + sub + 16);
+        u3a = ld_nc_u4(wu3 + sub); u3b = ld_nc_u4(wu3 + sub + 16);
+    };
+    if constexpr (EarlyUp) load_up();
+
     float d_acc = dot8_bf16(smem.sx_vec[tid_in_row], w0) + dot8_bf16(smem.sx_vec[tid_in_row + 128], w1)
                 + dot8_bf16(smem.sx_vec[tid_in_row + 256], w2) + dot8_bf16(smem.sx_vec[tid_in_row + 384], w3)
                 + dot8_bf16(smem.sx_vec[tid_in_row + 512], w4) + dot8_bf16(smem.sx_vec[tid_in_row + 640], w5)
@@ -955,18 +1005,11 @@ __global__ __launch_bounds__(256) void sm120_hc_2bar_kernel(
     }
     grid_barrier_epoch(&barriers[1], target_mix);
 
-    if (tid < 32) smem.sact_vec[tid] = reinterpret_cast<const uint4*>(ws_act)[tid];
+    uint4* activations = EarlyUp ? separate_act : smem.sact_vec;
+    if (tid < 32) activations[tid] = reinterpret_cast<const uint4*>(ws_act)[tid];
     __syncthreads();
-    const uint32_t g = tid >> 4, sub = tid & 15, j = pid * 16 + g;
-    uint4 a0 = smem.sact_vec[sub], a1 = smem.sact_vec[sub + 16];
-    const uint4* wu0 = reinterpret_cast<const uint4*>(w_up + (0 * 2048 + j) * 256);
-    const uint4* wu1 = reinterpret_cast<const uint4*>(w_up + (1 * 2048 + j) * 256);
-    const uint4* wu2 = reinterpret_cast<const uint4*>(w_up + (2 * 2048 + j) * 256);
-    const uint4* wu3 = reinterpret_cast<const uint4*>(w_up + (3 * 2048 + j) * 256);
-    uint4 u0a = ld_nc_u4(wu0 + sub), u0b = ld_nc_u4(wu0 + sub + 16);
-    uint4 u1a = ld_nc_u4(wu1 + sub), u1b = ld_nc_u4(wu1 + sub + 16);
-    uint4 u2a = ld_nc_u4(wu2 + sub), u2b = ld_nc_u4(wu2 + sub + 16);
-    uint4 u3a = ld_nc_u4(wu3 + sub), u3b = ld_nc_u4(wu3 + sub + 16);
+    uint4 a0 = activations[sub], a1 = activations[sub + 16];
+    if constexpr (!EarlyUp) load_up();
     float d0 = dot8_bf16(a0, u0a) + dot8_bf16(a1, u0b), d1 = dot8_bf16(a0, u1a) + dot8_bf16(a1, u1b);
     float d2 = dot8_bf16(a0, u2a) + dot8_bf16(a1, u2b), d3 = dot8_bf16(a0, u3a) + dot8_bf16(a1, u3b);
     #pragma unroll
@@ -979,8 +1022,10 @@ __global__ __launch_bounds__(256) void sm120_hc_2bar_kernel(
     if (sub == 0) {
         float g0 = 1.0f / (1.0f + expf(-d0)), g1 = 1.0f / (1.0f + expf(-d1));
         float g2 = 1.0f / (1.0f + expf(-d2)), g3 = 1.0f / (1.0f + expf(-d3));
-        float bsum = g0 * __bfloat162float(x_norm_src[0 * 2048 + j]) + g1 * __bfloat162float(x_norm_src[1 * 2048 + j]) +
-                     g2 * __bfloat162float(x_norm_src[2 * 2048 + j]) + g3 * __bfloat162float(x_norm_src[3 * 2048 + j]);
+        const auto* mix_src = EarlyUp
+            ? reinterpret_cast<const __nv_bfloat16*>(smem.sx_vec) : x_norm_src;
+        float bsum = g0 * __bfloat162float(mix_src[0 * 2048 + j]) + g1 * __bfloat162float(mix_src[1 * 2048 + j]) +
+                     g2 * __bfloat162float(mix_src[2 * 2048 + j]) + g3 * __bfloat162float(mix_src[3 * 2048 + j]);
         next_mixed_out[j] = __float2bfloat16(bsum * 0.25f);
     }
 }
@@ -989,6 +1034,7 @@ __global__ __launch_bounds__(256) void sm120_hc_2bar_kernel(
 // MEGAKERNEL 5 (Gen-2): SM120 152-CTA Asymmetric Producer-Consumer Qwen4-MegaMoE
 // 128 Routed CTAs (16 KB Stage-1 critical path) + 24 Dedicated Shared-Expert CTAs
 // ============================================================================
+template<bool Packed>
 __global__ __launch_bounds__(128) void sm120_qwen4_megamoe_asymmetric_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w_router,
@@ -1161,36 +1207,72 @@ __global__ __launch_bounds__(128) void sm120_qwen4_megamoe_asymmetric_kernel(
         #pragma unroll
         for (int i = 0; i < 8; ++i) probs[i] *= inv_sum;
         float picked_sum = 0.f;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            float best_r = -1e38f, best_p = 0.f;
-            int best_idx = 999999;
+        if constexpr (Packed) {
+            // Router outputs are already rounded to BF16. Sort by ordered
+            // BF16 bits, then by descending complement of the expert ID.
+            // Normalize signed zero so ties always prefer the smaller ID.
+            uint32_t keys[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                int idx = lane * 8 + i;
-                if (raw_vals[i] > best_r || (raw_vals[i] == best_r && idx < best_idx)) {
-                    best_r = raw_vals[i];
-                    best_p = probs[i];
-                    best_idx = idx;
-                }
+                uint32_t bits = raw_vals[i] == 0.f ? 0u : __float_as_uint(raw_vals[i]) >> 16;
+                uint32_t rank = bits ^ ((bits & 0x8000u) ? 0xffffu : 0x8000u);
+                keys[i] = (rank << 8) | (255u - (lane * 8 + i));
             }
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                float oraw = __shfl_xor_sync(0xffffffffu, best_r, off);
-                float oprob = __shfl_xor_sync(0xffffffffu, best_p, off);
-                int oi = __shfl_xor_sync(0xffffffffu, best_idx, off);
-                if (oraw > best_r || (oraw == best_r && oi < best_idx)) {
-                    best_r = oraw;
-                    best_p = oprob;
-                    best_idx = oi;
+            for (int k = 0; k < 8; ++k) {
+                uint32_t local = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) local = max(local, keys[i]);
+                uint32_t winner = __reduce_max_sync(0xffffffffu, local);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (keys[i] == winner) keys[i] = 0;
+                }
+                uint32_t idx = 255u - (winner & 255u);
+                float p = 0.f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if ((idx & 7u) == i) p = probs[i];
+                }
+                p = __shfl_sync(0xffffffffu, p, idx >> 3);
+                if (lane == 0) {
+                    s_topk_ids[k] = idx;
+                    s_topk_weights[k] = p;
+                    picked_sum += p;
                 }
             }
-            if (lane == 0) {
-                s_topk_ids[k] = best_idx;
-                s_topk_weights[k] = best_p;
-                picked_sum += best_p;
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float best_r = -1e38f, best_p = 0.f;
+                int best_idx = 999999;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int idx = lane * 8 + i;
+                    if (raw_vals[i] > best_r || (raw_vals[i] == best_r && idx < best_idx)) {
+                        best_r = raw_vals[i];
+                        best_p = probs[i];
+                        best_idx = idx;
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    float oraw = __shfl_xor_sync(0xffffffffu, best_r, off);
+                    float oprob = __shfl_xor_sync(0xffffffffu, best_p, off);
+                    int oi = __shfl_xor_sync(0xffffffffu, best_idx, off);
+                    if (oraw > best_r || (oraw == best_r && oi < best_idx)) {
+                        best_r = oraw;
+                        best_p = oprob;
+                        best_idx = oi;
+                    }
+                }
+                if (lane == 0) {
+                    s_topk_ids[k] = best_idx;
+                    s_topk_weights[k] = best_p;
+                    picked_sum += best_p;
+                }
+                if ((best_idx >> 3) == int(lane)) raw_vals[best_idx & 7] = -1e38f;
             }
-            if ((best_idx >> 3) == int(lane)) raw_vals[best_idx & 7] = -1e38f;
         }
         if (lane == 0) {
             float inv_p = (picked_sum > 0.f) ? (1.0f / picked_sum) : 1.0f;
@@ -1336,6 +1418,7 @@ __global__ __launch_bounds__(128) void sm120_qwen4_megamoe_asymmetric_kernel(
 // ============================================================================
 // MEGAKERNEL 6 (Gen-2): SM120 256-CTA Fused GatedOutProj (RMSNormGated / SigmoidMul + [2048x4096] GEMV)
 // ============================================================================
+template<int Early>
 __global__ __launch_bounds__(256) void sm120_gated_outproj_v2_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ gate,
@@ -1349,6 +1432,15 @@ __global__ __launch_bounds__(256) void sm120_gated_outproj_v2_kernel(
     __shared__ uint4 sy_vec[512];
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (blockIdx.x == 0 && tid == 0) atomicAdd(hw_counter, 1u);
+
+    const uint32_t row = blockIdx.x * 8 + warp;
+    const uint4* wr = reinterpret_cast<const uint4*>(w_out + row * 4096);
+    // Only immutable weights move above the gate. All reads of the
+    // normalized activations still follow the CTA barrier.
+    uint4 early[Early ? Early : 1];
+    #pragma unroll
+    for (int t = 0; t < Early; ++t)
+        early[t] = ld_nc_u4(wr + t * 32 + lane);
 
     if (gate_mode == 2) {
         #pragma unroll
@@ -1408,23 +1500,18 @@ __global__ __launch_bounds__(256) void sm120_gated_outproj_v2_kernel(
     }
     __syncthreads();
 
-    const uint32_t row = blockIdx.x * 8 + warp;
-    const uint4* wr = reinterpret_cast<const uint4*>(w_out + row * 4096);
     float acc = 0.f;
     #pragma unroll
     for (int base = 0; base < 512; base += 256) {
-        uint4 a0 = ld_nc_u4(wr + base + lane), a1 = ld_nc_u4(wr + base + 32 + lane);
-        uint4 a2 = ld_nc_u4(wr + base + 64 + lane), a3 = ld_nc_u4(wr + base + 96 + lane);
-        uint4 a4 = ld_nc_u4(wr + base + 128 + lane), a5 = ld_nc_u4(wr + base + 160 + lane);
-        uint4 a6 = ld_nc_u4(wr + base + 192 + lane), a7 = ld_nc_u4(wr + base + 224 + lane);
-        acc += dot8_bf16(sy_vec[base + lane], a0);
-        acc += dot8_bf16(sy_vec[base + 32 + lane], a1);
-        acc += dot8_bf16(sy_vec[base + 64 + lane], a2);
-        acc += dot8_bf16(sy_vec[base + 96 + lane], a3);
-        acc += dot8_bf16(sy_vec[base + 128 + lane], a4);
-        acc += dot8_bf16(sy_vec[base + 160 + lane], a5);
-        acc += dot8_bf16(sy_vec[base + 192 + lane], a6);
-        acc += dot8_bf16(sy_vec[base + 224 + lane], a7);
+        uint4 weights[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            weights[t] = (base == 0 && t < Early)
+                ? early[t] : ld_nc_u4(wr + base + t * 32 + lane);
+        }
+        #pragma unroll
+        for (int t = 0; t < 8; ++t)
+            acc += dot8_bf16(sy_vec[base + t * 32 + lane], weights[t]);
     }
     acc = warp_sum(acc);
     if (lane == 0) out[row] = __float2bfloat16(acc);
@@ -1502,10 +1589,12 @@ void run_hc_2bar(
     torch::Tensor w_inject, torch::Tensor w_next_norm, torch::Tensor w_down, torch::Tensor w_up,
     torch::Tensor combined_out, torch::Tensor next_normed_out, torch::Tensor next_mixed_out,
     torch::Tensor ws_act, torch::Tensor cta_epochs, torch::Tensor barriers,
-    double eps, bool do_combine_norm, torch::Tensor hw_counter
+    double eps, bool do_combine_norm, torch::Tensor hw_counter, bool early_up
 ) {
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    evolith_sm120::sm120_hc_2bar_kernel<<<128, 256, 0, stream>>>(
+    auto kernel = early_up ? evolith_sm120::sm120_hc_2bar_kernel<true>
+                           : evolith_sm120::sm120_hc_2bar_kernel<false>;
+    kernel<<<128, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(block_out.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(normed_res.data_ptr()),
@@ -1572,10 +1661,12 @@ void run_megamoe_asymmetric(
     torch::Tensor out, torch::Tensor ws_router_logits, torch::Tensor ws_sh_inter,
     torch::Tensor ws_sh_scale, torch::Tensor ws_xq, torch::Tensor ws_xs,
     torch::Tensor ws_z, torch::Tensor ws_zsf, torch::Tensor cta_epochs, torch::Tensor barriers,
-    torch::Tensor hw_counter
+    torch::Tensor hw_counter, bool packed
 ) {
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    evolith_sm120::sm120_qwen4_megamoe_asymmetric_kernel<<<152, 128, 0, stream>>>(
+    auto kernel = packed ? evolith_sm120::sm120_qwen4_megamoe_asymmetric_kernel<true>
+                         : evolith_sm120::sm120_qwen4_megamoe_asymmetric_kernel<false>;
+    kernel<<<152, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(w_router.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(w_sh_gate_up.data_ptr()),
@@ -1603,18 +1694,18 @@ void run_megamoe_asymmetric(
     );
 }
 
-torch::Tensor run_gemv_k2048(torch::Tensor x, torch::Tensor w, int rows_per_warp, torch::Tensor hw_counter) {
+torch::Tensor run_gemv_k2048(torch::Tensor x, torch::Tensor w, int mode, torch::Tensor hw_counter) {
     int N = w.size(0);
     auto out = torch::empty({x.size(0), N}, x.options());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    if (rows_per_warp == 2) {
+    if (mode == 2) {
         int blocks = (N + 15) / 16;
         evolith_sm120::sm120_bf16_gemv_k2048_kernel<2><<<blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()),
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), N,
             reinterpret_cast<uint32_t*>(hw_counter.data_ptr()));
-    } else if (rows_per_warp == 0) {
+    } else if (mode == 0) {
         int blocks = (N + 7) / 8;
         evolith_sm120::sm120_bf16_gemv_mlp8_k2048_kernel<<<blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
@@ -1623,7 +1714,10 @@ torch::Tensor run_gemv_k2048(torch::Tensor x, torch::Tensor w, int rows_per_warp
             reinterpret_cast<uint32_t*>(hw_counter.data_ptr()));
     } else {
         int blocks = (N + 7) / 8;
-        evolith_sm120::sm120_bf16_gemv_k2048_kernel<1><<<blocks, 256, 0, stream>>>(
+        TORCH_CHECK(mode == 1 || mode == 3, "Invalid SM120 GEMV mode");
+        auto kernel = mode == 3 ? evolith_sm120::sm120_bf16_gemv_k2048_kernel<1, true>
+                                : evolith_sm120::sm120_bf16_gemv_k2048_kernel<1>;
+        kernel<<<blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()),
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), N,
@@ -1634,10 +1728,13 @@ torch::Tensor run_gemv_k2048(torch::Tensor x, torch::Tensor w, int rows_per_warp
 
 void run_gated_outproj(
     torch::Tensor x, torch::Tensor gate, torch::Tensor norm_w, torch::Tensor w_out,
-    torch::Tensor out, double eps, int gate_mode, torch::Tensor hw_counter
+    torch::Tensor out, double eps, int gate_mode, torch::Tensor hw_counter, int schedule
 ) {
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    evolith_sm120::sm120_gated_outproj_v2_kernel<<<256, 256, 0, stream>>>(
+    TORCH_CHECK(schedule == 0 || schedule == 1, "Unknown gated projection schedule");
+    auto kernel = schedule == 1 ? evolith_sm120::sm120_gated_outproj_v2_kernel<4>
+                                : evolith_sm120::sm120_gated_outproj_v2_kernel<0>;
+    kernel<<<256, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(gate.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr()),
@@ -1726,11 +1823,12 @@ def prepare_ro_model_view(src: str = "/model", dst: str | None = None) -> str:
 #   int32 sync_seq  (incremented after a timed window to flush GPU device counters into shm)
 #   int32 megamoe_dispatches (hardware atomicAdd count across eager + CUDA Graph replay)
 #   int32 hc_fused_dispatches (hardware atomicAdd count across eager + CUDA Graph replay)
-#   int32 wide_gemv_dispatches (hardware atomicAdd count across eager + CUDA Graph replay)
+#   int32 gdn_inproj_dispatches (hardware atomicAdd count across eager + CUDA Graph replay)
 #   int32 gated_outproj_dispatches (hardware atomicAdd count across eager + CUDA Graph replay)
 #   int32 qsa_index_dispatches (hardware atomicAdd count across eager + CUDA Graph replay)
 #   int32 graph_recaptures
-SHM_STRUCT = struct.Struct("<iiiiiiiii")
+#   int32 qsa_qkv_dispatches
+SHM_STRUCT = struct.Struct("<10i")
 
 
 def init_control_shm(path: str) -> None:
@@ -1920,12 +2018,12 @@ def compute_micro_accuracy_metrics(
 def write_control_arm(path: str, arm: int, reset_counters: bool = True) -> None:
     with open(path, "r+b") as f:
         mm = mmap.mmap(f.fileno(), 64)
-        _, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt = SHM_STRUCT.unpack_from(mm, 0)
+        _, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt, qkv_cnt = SHM_STRUCT.unpack_from(mm, 0)
         if reset_counters:
             rst_seq += 1
-            SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq, 0, 0, 0, 0, 0, r_cnt)
+            SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq, 0, 0, 0, 0, 0, r_cnt, 0)
         else:
-            SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt)
+            SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt, qkv_cnt)
         mm.flush()
         mm.close()
 
@@ -1933,14 +2031,16 @@ def write_control_arm(path: str, arm: int, reset_counters: bool = True) -> None:
 def read_control_counters(path: str) -> dict:
     with open(path, "rb") as f:
         data = f.read(64)
-    arm, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt = SHM_STRUCT.unpack_from(data, 0)
+    arm, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt, qkv_cnt = SHM_STRUCT.unpack_from(data, 0)
     return {
         "arm": arm,
         "reset_seq": rst_seq,
         "sync_seq": syn_seq,
         "megamoe": m_cnt,
         "hc_fused": h_cnt,
-        "wide_gemv": g_cnt,
+        "wide_gemv": g_cnt + qkv_cnt,
+        "gdn_inproj": g_cnt,
+        "qsa_qkv": qkv_cnt,
         "gated_outproj": o_cnt,
         "qsa_index": q_cnt,
         "graph_recaptures": r_cnt,
@@ -1951,8 +2051,8 @@ def sync_and_read_counters(path: str, llm, probe_input=None) -> dict:
     """Trigger an untimed 1-token forward so scheduler snapshots GPU device counters into shm."""
     with open(path, "r+b") as f:
         mm = mmap.mmap(f.fileno(), 64)
-        arm, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt = SHM_STRUCT.unpack_from(mm, 0)
-        SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq + 1, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt)
+        arm, rst_seq, syn_seq, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt, qkv_cnt = SHM_STRUCT.unpack_from(mm, 0)
+        SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq + 1, m_cnt, h_cnt, g_cnt, o_cnt, q_cnt, r_cnt, qkv_cnt)
         mm.flush()
         mm.close()
     llm.flush_cache()
@@ -2120,7 +2220,7 @@ def install_scheduler_hooks() -> None:
                 ws = getattr(hc_self, "_evolith_ws", None)
                 nhc = getattr(hc_self, "_evolith_next_hc", None)
                 if (
-                    hc_bk in ("sm120_hc_fused_persistent", "sm120_hc_2bar_persistent")
+                    hc_bk in ("sm120_hc_fused_persistent", "sm120_hc_2bar_persistent", "sm120_hc_2bar_shared_mix")
                     and ws is not None
                     and nhc is not None
                     and next_norm is not None
@@ -2129,7 +2229,7 @@ def install_scheduler_hooks() -> None:
                     and block_output.dtype == torch.bfloat16
                 ):
                     hyper_input, hyper_input_normed, _ = residuals
-                    if hc_bk == "sm120_hc_2bar_persistent":
+                    if hc_bk in ("sm120_hc_2bar_persistent", "sm120_hc_2bar_shared_mix"):
                         ext.run_hc_2bar(
                             block_output,
                             hyper_input,
@@ -2147,6 +2247,7 @@ def install_scheduler_hooks() -> None:
                             float(next_norm.variance_epsilon),
                             True,
                             ws["hw_cnt"],
+                            hc_bk == "sm120_hc_2bar_shared_mix",
                         )
                     else:
                         ext.run_hc_fused(
@@ -2177,7 +2278,7 @@ def install_scheduler_hooks() -> None:
                 hc_bk = pol.get("hc_backend", "stock_3kernel")
                 ws = getattr(hc_self, "_evolith_ws", None)
                 if (
-                    hc_bk in ("sm120_hc_fused_persistent", "sm120_hc_2bar_persistent")
+                    hc_bk in ("sm120_hc_fused_persistent", "sm120_hc_2bar_persistent", "sm120_hc_2bar_shared_mix")
                     and ws is not None
                     and hyper_input.ndim == 2
                     and hyper_input.shape[0] == 1
@@ -2202,7 +2303,7 @@ def install_scheduler_hooks() -> None:
                             float(hc_self.hc_norm.variance_epsilon),
                         )
                     )
-                    if hc_bk == "sm120_hc_2bar_persistent":
+                    if hc_bk in ("sm120_hc_2bar_persistent", "sm120_hc_2bar_shared_mix"):
                         ext.run_hc_2bar(
                             ws["dummy_1"],
                             ws["dummy_8"],
@@ -2220,6 +2321,7 @@ def install_scheduler_hooks() -> None:
                             1e-6,
                             False,
                             ws["hw_cnt"],
+                            hc_bk == "sm120_hc_2bar_shared_mix",
                         )
                     else:
                         ext.run_hc_fused(
@@ -2256,7 +2358,7 @@ def install_scheduler_hooks() -> None:
                 moe_bk = pol.get("moe_backend", "stock_cutlass")
                 ws = getattr(moe_self, "_evolith_moe_ws", None)
                 if (
-                    moe_bk in ("sm120_megamoe_persistent", "sm120_megamoe_asymmetric")
+                    moe_bk in ("sm120_megamoe_persistent", "sm120_megamoe_asymmetric", "sm120_megamoe_packed")
                     and ws is not None
                     and not kw.get("defer_finalize", False)
                     and hidden_states.ndim == 2
@@ -2264,7 +2366,7 @@ def install_scheduler_hooks() -> None:
                     and hidden_states.shape[1] == 2048
                     and hidden_states.dtype == torch.bfloat16
                 ):
-                    if moe_bk == "sm120_megamoe_asymmetric":
+                    if moe_bk in ("sm120_megamoe_asymmetric", "sm120_megamoe_packed"):
                         ext.run_megamoe_asymmetric(
                             hidden_states,
                             moe_self.gate.weight,
@@ -2290,6 +2392,7 @@ def install_scheduler_hooks() -> None:
                             ws["epochs_asym"],
                             ws["bars_asym"],
                             ws["hw_cnt"],
+                            moe_bk == "sm120_megamoe_packed",
                         )
                     else:
                         ext.run_megamoe(
@@ -2332,7 +2435,7 @@ def install_scheduler_hooks() -> None:
                 gemv_bk = pol.get("wide_gemv_backend", "stock_cublas")
                 w_fused = getattr(gdn_self, "_fused_in_proj_weight", None)
                 if (
-                    gemv_bk in ("sm120_gemv_mlp8", "sm120_gemv_r1", "sm120_gemv_r2")
+                    gemv_bk in GDN_GEMV_MODES
                     and w_fused is not None
                     and state["gpu_counters"] is not None
                     and isinstance(hidden_states, torch.Tensor)
@@ -2342,10 +2445,10 @@ def install_scheduler_hooks() -> None:
                     and hidden_states.is_contiguous()
                     and hidden_states.dtype == torch.bfloat16
                 ):
-                    rpw = 0 if gemv_bk == "sm120_gemv_mlp8" else (2 if gemv_bk == "sm120_gemv_r2" else 1)
+                    mode = GDN_GEMV_MODES[gemv_bk]
                     w_mat = w_fused if w_fused.shape[1] == 2048 else w_fused.t().contiguous()
                     fused_out = ext.run_gemv_k2048(
-                        hidden_states, w_mat, rpw, state["gpu_counters"][2:3]
+                        hidden_states, w_mat, mode, state["gpu_counters"][2:3]
                     )
                     sp = gdn_self._fused_in_proj_qkvz_width
                     return fused_out[:, :sp], fused_out[:, sp:]
@@ -2386,7 +2489,7 @@ def install_scheduler_hooks() -> None:
                     def _norm_fwd(x, z=None, *a, **kw):
                         pol = state["active_policy"]
                         if (
-                            pol.get("gated_outproj_backend", "stock_separate") == "sm120_gated_outproj_v2"
+                            pol.get("gated_outproj_backend", "stock_separate") in GATED_OUTPROJ_MODES
                             and z is not None
                             and not a
                             and not kw
@@ -2408,6 +2511,7 @@ def install_scheduler_hooks() -> None:
                                 ws_ref["eps"],
                                 ws_ref["gate_mode"],
                                 ws_ref["hw_cnt"],
+                                GATED_OUTPROJ_MODES[pol["gated_outproj_backend"]],
                             )
                             m_ref._evolith_precomputed_out = (
                                 ws_ref["dummy_4096"].data_ptr(),
@@ -2447,7 +2551,7 @@ def install_scheduler_hooks() -> None:
                     "dummy_4096": torch.zeros((1, 4096), dtype=torch.bfloat16, device=dev),
                     "dummy_norm_w": torch.ones((128,), dtype=torch.bfloat16, device=dev),
                     "hw_cnt_outp": gpu_counters[3:4],
-                    "hw_cnt_gemv": gpu_counters[2:3],
+                    "hw_cnt_gemv": gpu_counters[5:6],
                 }
                 mod._evolith_qsa_ws = qsa_ws
                 mod._evolith_precomputed_o = None
@@ -2495,7 +2599,7 @@ def install_scheduler_hooks() -> None:
                             pol = state["active_policy"]
                             gbk = pol.get("wide_gemv_backend", "stock_cublas")
                             if (
-                                gbk in ("sm120_gemv_mlp8", "sm120_gemv_r1", "sm120_gemv_r2")
+                                gbk in QSA_GEMV_MODES
                                 and not a
                                 and not kw
                                 and isinstance(inp, torch.Tensor)
@@ -2503,10 +2607,10 @@ def install_scheduler_hooks() -> None:
                                 and inp.is_contiguous()
                                 and inp.dtype == torch.bfloat16
                             ):
-                                rpw = 0 if gbk == "sm120_gemv_mlp8" else (2 if gbk == "sm120_gemv_r2" else 1)
+                                mode = QSA_GEMV_MODES[gbk]
                                 return (
                                     ext.run_gemv_k2048(
-                                        inp, m_ref.qkv_proj.weight, rpw, ws_ref["hw_cnt_gemv"]
+                                        inp, m_ref.qkv_proj.weight, mode, ws_ref["hw_cnt_gemv"]
                                     ),
                                     None,
                                 )
@@ -2566,7 +2670,7 @@ def install_scheduler_hooks() -> None:
                 pol = state["active_policy"]
                 if (
                     qsa_lyr is not None
-                    and pol.get("gated_outproj_backend", "stock_separate") == "sm120_gated_outproj_v2"
+                    and pol.get("gated_outproj_backend", "stock_separate") in GATED_OUTPROJ_MODES
                     and not a
                     and not kw
                     and isinstance(x, torch.Tensor)
@@ -2589,6 +2693,7 @@ def install_scheduler_hooks() -> None:
                         1e-6,
                         2,
                         ws_q["hw_cnt_outp"],
+                        GATED_OUTPROJ_MODES[pol["gated_outproj_backend"]],
                     )
                     qsa_lyr._evolith_precomputed_o = (
                         ws_q["dummy_4096"].data_ptr(),
@@ -2605,18 +2710,19 @@ def install_scheduler_hooks() -> None:
     def patched_forward_raw(self, forward_batch, *args, **kwargs):
         mm = state["mm"]
         if mm is not None and not self.is_draft_worker and not state["capturing"]:
-            arm, rst_seq, syn_seq, m_c, h_c, g_c, o_c, q_c, r_c = SHM_STRUCT.unpack_from(mm, 0)
+            arm, rst_seq, syn_seq, m_c, h_c, g_c, o_c, q_c, r_c, qkv_c = SHM_STRUCT.unpack_from(mm, 0)
             dirty = False
             if syn_seq != state["last_sync_seq"]:
                 state["last_sync_seq"] = syn_seq
                 if state["gpu_counters"] is not None:
                     g_vals = state["gpu_counters"].cpu().tolist()
-                    m_c, h_c, g_c, o_c, q_c = (
+                    m_c, h_c, g_c, o_c, q_c, qkv_c = (
                         int(g_vals[0]),
                         int(g_vals[1]),
                         int(g_vals[2]),
                         int(g_vals[3]),
                         int(g_vals[4]),
+                        int(g_vals[5]),
                     )
                 dirty = True
             if arm != state["active_arm"]:
@@ -2655,7 +2761,7 @@ def install_scheduler_hooks() -> None:
                 if state["gpu_counters"] is not None:
                     state["gpu_counters"].zero_()
             if dirty:
-                SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq, m_c, h_c, g_c, o_c, q_c, r_c)
+                SHM_STRUCT.pack_into(mm, 0, arm, rst_seq, syn_seq, m_c, h_c, g_c, o_c, q_c, r_c, qkv_c)
         return orig_forward_raw(self, forward_batch, *args, **kwargs)
 
     mr_mod.ModelRunner.load_model = patched_load_model
@@ -2981,11 +3087,12 @@ def cmd_micro(args: argparse.Namespace) -> None:
 
         def run_arm(pol_dict: dict, l_idx: int) -> torch.Tensor:
             hbk = pol_dict.get("hc_backend", "stock_3kernel")
-            if hbk == "sm120_hc_2bar_persistent":
+            if hbk in ("sm120_hc_2bar_persistent", "sm120_hc_2bar_shared_mix"):
                 ext.run_hc_2bar(
                     block_out, residual, normed_res,
                     w_inj[l_idx], w_nrm[l_idx], w_dwn[l_idx], w_up[l_idx],
                     comb_b, norm_b, mix_b, ws_act, epochs_2b, bars_2b, 1e-6, True, dummy_cnt,
+                    hbk == "sm120_hc_2bar_shared_mix",
                 )
                 return mix_b
             if hbk == "sm120_hc_fused_persistent":
@@ -3090,12 +3197,13 @@ def cmd_micro(args: argparse.Namespace) -> None:
         def run_arm(pol_dict: dict, l_idx: int) -> torch.Tensor:
             wr, w_sh_gu, w_sh_d, w_sh_sc, w13_q, w13_s, a1_t, w2_q, w2_s, a2_t = moe_layers[l_idx]
             mbk = pol_dict.get("moe_backend", "stock_cutlass")
-            if mbk == "sm120_megamoe_asymmetric":
+            if mbk in ("sm120_megamoe_asymmetric", "sm120_megamoe_packed"):
                 ext.run_megamoe_asymmetric(
                     xm, wr, w_sh_gu, w_sh_d, w_sh_sc.squeeze(0),
                     w13_q.view(torch.uint8), w13_s.view(torch.uint8).reshape(-1), a1_t, g1_t.reshape(1),
                     w2_q.view(torch.uint8), w2_s.view(torch.uint8).reshape(-1), a2_t, g2_t.reshape(1),
                     cand_out, ws_rl, ws_shi, ws_shs, ws_xq, ws_xs, ws_z, ws_zsf, epochs_asym, bars_asym, dummy_cnt,
+                    mbk == "sm120_megamoe_packed",
                 )
                 return cand_out
             if mbk == "sm120_megamoe_persistent":
@@ -3157,19 +3265,22 @@ def cmd_micro(args: argparse.Namespace) -> None:
         )
 
     elif args.family == "gdn_wide_inproj":
-        nlayers = 16  # 16 * 50.6 MB = 809 MB > L2 cache (DRAM-cold!)
+        # Checkpoint widths: GDN QKV + Z + B + A, QSA query + key + value.
+        # Both 16-layer weight sets exceed L2 on the supported SM120 devices.
+        nlayers = 16
+        qsa_only = "sm120_gemv_cg_qsa" in (
+            inc.get("wide_gemv_backend"), cand.get("wide_gemv_backend")
+        )
+        width = 8192 + 512 + 512 if qsa_only else 8192 + 4096 + 32 + 32
+        modes = QSA_GEMV_MODES if qsa_only else GDN_GEMV_MODES
         xg = torch.randn((1, 2048), device="cuda", dtype=torch.bfloat16) * 0.4
         snap_xg = xg.view(torch.uint8).cpu().numpy().tobytes()
-        wg_list = [torch.randn((12352, 2048), device="cuda", dtype=torch.bfloat16) * 0.05 for _ in range(nlayers)]
+        wg_list = [torch.randn((width, 2048), device="cuda", dtype=torch.bfloat16) * 0.05 for _ in range(nlayers)]
 
         def run_arm(pol_dict: dict, l_idx: int) -> torch.Tensor:
             bk = pol_dict.get("wide_gemv_backend", "stock_cublas")
-            if bk == "sm120_gemv_mlp8":
-                return ext.run_gemv_k2048(xg, wg_list[l_idx], 0, dummy_cnt)
-            if bk == "sm120_gemv_r1":
-                return ext.run_gemv_k2048(xg, wg_list[l_idx], 1, dummy_cnt)
-            if bk == "sm120_gemv_r2":
-                return ext.run_gemv_k2048(xg, wg_list[l_idx], 2, dummy_cnt)
+            if bk in modes:
+                return ext.run_gemv_k2048(xg, wg_list[l_idx], modes[bk], dummy_cnt)
             return F.linear(xg, wg_list[l_idx])
 
         out_inc = run_arm(inc, 0).clone()
@@ -3212,7 +3323,8 @@ def cmd_micro(args: argparse.Namespace) -> None:
                 dtype=torch.bfloat16,
                 activation="sigmoid",
             ).cuda()
-            nm.weight.data.copy_(torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0)
+            nm.requires_grad_(False)
+            nm.weight.copy_(torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0)
             norm_mods.append(nm)
         w_outs = [torch.randn((2048, 4096), device="cuda", dtype=torch.bfloat16) * 0.05 for _ in range(nlayers)]
         out_go = torch.empty((1, 2048), device="cuda", dtype=torch.bfloat16)
@@ -3221,11 +3333,13 @@ def cmd_micro(args: argparse.Namespace) -> None:
         def run_arm(pol_dict: dict, l_idx: int) -> torch.Tensor:
             obk = pol_dict.get("gated_outproj_backend", "stock_separate")
             is_qsa_layer = (l_idx % 4) == 3  # 3:1 GDN:QSA hybrid ratio in Qwen4-35B-A3B
-            if obk == "sm120_gated_outproj_v2":
-                if is_qsa_layer:
-                    ext.run_gated_outproj(x_qsa, z_qsa, norm_mods[l_idx].weight, w_outs[l_idx], out_go, 1e-6, 2, dummy_cnt)
-                else:
-                    ext.run_gated_outproj(x_heads, z_heads, norm_mods[l_idx].weight, w_outs[l_idx], out_go, 1e-6, 0, dummy_cnt)
+            if obk in GATED_OUTPROJ_MODES:
+                ext.run_gated_outproj(
+                    x_qsa if is_qsa_layer else x_heads,
+                    z_qsa if is_qsa_layer else z_heads,
+                    norm_mods[l_idx].weight, w_outs[l_idx], out_go, 1e-6,
+                    2 if is_qsa_layer else 0, dummy_cnt, GATED_OUTPROJ_MODES[obk],
+                )
                 return out_go
             if is_qsa_layer:
                 qsa_work.copy_(x_qsa)

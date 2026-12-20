@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "moe_backend": "sm120_megamoe_packed",
+  "hc_backend": "sm120_hc_2bar_shared_mix",
+  "wide_gemv_backend": "sm120_gemv_cg_gdn",
+  "gated_outproj_backend": "sm120_gated_outproj_early4",
+  "qsa_index_backend": "stock_cublas"
+}

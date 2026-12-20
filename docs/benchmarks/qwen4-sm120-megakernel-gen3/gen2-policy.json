@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "moe_backend": "sm120_megamoe_asymmetric",
+  "hc_backend": "sm120_hc_2bar_persistent",
+  "wide_gemv_backend": "stock_cublas",
+  "gated_outproj_backend": "sm120_gated_outproj_v2",
+  "qsa_index_backend": "stock_cublas"
+}
