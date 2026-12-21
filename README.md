@@ -265,6 +265,12 @@ Gen3. The paired speedup was 1.0407× with a 99% lower bound of 1.0395.
 All five 64-token greedy outputs matched. Each generation used a fresh
 paired baseline.
 
+[Generation 4 screening](docs/qwen4-sm120-gen4-screen.md) combined shared
+expert L2 prefetch with GDN tiling and projection views. Against a fresh
+Gen3 baseline, median throughput rose from 182.66 to 185.49 tok/s.
+The paired speedup was 1.0161× with a 99% lower bound of 1.0147, below
+the required 1.0300. Gen3 remains the approved incumbent.
+
 ### Individual experimental stages
 
 For manual diagnosis or reproduction of one measured stage:

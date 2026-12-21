@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from evolith.cli import app
+from evolith.lab.measurement import decide
 from evolith.lab.megaverify import VerificationReport
 from evolith.lab.qwen4_megakernel import (
     Qwen4MegakernelConfig,
@@ -990,3 +991,31 @@ def test_gen3_published_pair_evidence_replays_against_gen2() -> None:
     assert result["approved"] and result["tokens_identical"] and result["dispatched"]
     assert result["timing"] == pairs["timing"]
     assert result["timing"]["lower_bound"] == pytest.approx(1.03952, abs=1e-5)
+
+
+def test_gen4_archived_timing_and_token_parity_against_gen3() -> None:
+    # The isolated experiment extended the policy schema. Replay the timing
+    # gate directly so the research backends stay outside the controller.
+    root = Path(__file__).resolve().parents[1] / "docs/benchmarks"
+    parent = json.loads((root / "qwen4-sm120-megakernel-gen3/gen3-policy.json").read_text())
+    raw = json.loads((root / "qwen4-sm120-megakernel-gen4/abba.json").read_text())
+    assert raw["incumbent_policy"] == parent | {"state_backend": "stock"}
+    assert raw["candidate_policy"] == parent | {
+        "state_backend": "vsplit_8",
+        "moe_backend": "sm120_megamoe_shl2_down",
+    }
+    pairs = raw["pairs"]
+    assert [p["order"] for p in pairs] == ["AB", "BA", "AB", "BA", "AB"]
+    tokens = pairs[0]["incumbent_token_ids"]
+    assert len(tokens) == 64
+    for pair in pairs:
+        assert pair["candidate_token_ids"] == pair["incumbent_token_ids"] == tokens
+        assert pair["candidate_counters"]["state_count"] == 1890
+        assert pair["incumbent_counters"]["state_count"] == 0
+        assert pair["candidate_counters"]["megamoe"] == pair["incumbent_counters"]["megamoe"] == 2520
+    result = decide(
+        raw["incumbent_decode_us"], raw["candidate_decode_us"], min_gain=0.03, max_cv=0.10, seed=0
+    )
+    assert result.model_dump() == raw["timing"]
+    assert result.lower_bound == pytest.approx(1.01466, abs=1e-5)
+    assert not result.accepted and not raw["approved"]

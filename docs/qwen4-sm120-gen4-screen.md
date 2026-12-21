@@ -1,5 +1,18 @@
 # Qwen4 SM120 Generation 4 screening
 
+**Gen3 remains the incumbent.** The strongest Gen4 combination reached
+185.49 tok/s against 182.66 tok/s for Gen3 on the same RTX 6000D.
+The paired gain was 1.61% with a 99% lower bound of 1.47%. All five
+64-token greedy sequences matched. The lower bound did not exceed 3%.
+
+The [final timing pairs, token IDs and counters](benchmarks/qwen4-sm120-megakernel-gen4/abba.json)
+are in the repository. The [Google Drive evidence archive](https://drive.google.com/drive/folders/10TlHmMvm_PGjwiDFYsHECmt1nMc1gPkN)
+includes component timings, GPU profiles, experimental patches and
+the Gen3 parent evidence. The experimental policies are archived for
+research. No experimental backend is enabled by this report.
+
+## Starting point
+
 The incumbent is [Generation 3](qwen4-sm120-megakernel-2026-12-17.md#generation-3-promotion),
 run `20261220T120134Z-3648377a867b`. The 25-token minus 1-token
 single-request profile `20261220T123121Z-38457d8db0df` attributed 27.53%
