@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import time
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from evolith.core.envelope import (
@@ -36,6 +36,7 @@ from evolith.core.knowledge import (
     distill_recipe_from_accepted_candidate,
 )
 from evolith.core.regime import PrecisionTrack
+from evolith.core.scoped_ledger import ExperienceScopeKey, ScopedExperienceLedger
 from evolith.core.stagnation_doctor import StagnationDoctor
 from evolith.hardware import resolve_skill_pack
 from evolith.model_families import get_model_family
@@ -138,6 +139,18 @@ class ScreenRejectedError(RuntimeError):
 
 class MonotonicGateViolation(RuntimeError):
     pass
+
+
+def _parse_changed_files_field(raw_files: object) -> tuple[str, ...]:
+    if isinstance(raw_files, str):
+        try:
+            parsed = json.loads(raw_files)
+            return tuple(str(x) for x in parsed) if isinstance(parsed, list) else ()
+        except ValueError:
+            return ()
+    if isinstance(raw_files, (list, tuple)):
+        return tuple(str(x) for x in raw_files)
+    return ()
 
 
 class XEngineRSILoop:
@@ -517,7 +530,15 @@ class XEngineRSILoop:
             if task.enable_lineage_memory
             else ""
         )
+        scoped_experience = (
+            self._scoped_ledger(task).render_prompt_context(
+                self._experience_scope(task), limit=8
+            )
+            if task.enable_lineage_memory
+            else ""
+        )
         evalith_section = f"\n{evalith_feedback}\n" if evalith_feedback else ""
+        scoped_section = f"\n{scoped_experience}\n" if scoped_experience else ""
         return f"""Parent: {parent_id or "frozen-xengine-baseline"}
 Improve {task.model_id} ({topo_desc}) serving throughput without weakening correctness or latency.
 
@@ -535,7 +556,7 @@ Improve {task.model_id} ({topo_desc}) serving throughput without weakening corre
 {scout_section}{campaign_section}{surgical_repair_section}{advisor_section}
 {reflection_card}
 {research}
-{memory_section}{delta_section}{evalith_section}
+{memory_section}{delta_section}{evalith_section}{scoped_section}
 AIDE^2 Compressed Lineage Memory (Previous Candidates — Do NOT Repeat Rejected Hypotheses):
 {compressed_history}
 
@@ -544,6 +565,42 @@ Use null for unknowns. Only predict local microseconds for a measured CTA segmen
 At the end of your final response, include one single-line structured summary:
 EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields >={task.min_geomean_gain:.1%} gain>", "niche_key": "{niche_example}", "patch_summary": "<concise summary of code change>", "expected_screen_gain": null, "target_segment": "", "expected_cut_us": null, "theoretical_floor_us": null}}
 """
+
+    def _experience_scope(self, eff_task: XEngineRSITask) -> ExperienceScopeKey:
+        hw = eff_task.resolved_hardware_profile()
+        return ExperienceScopeKey(
+            engine="xengine",
+            model=eff_task.model_id,
+            hardware=hw.gpu_arch,
+            tp_size=max(1, int(hw.world_size)),
+        )
+
+    def _scoped_ledger(self, eff_task: XEngineRSITask) -> ScopedExperienceLedger:
+        return ScopedExperienceLedger(eff_task.state_dir / "scoped_experience_ledger.jsonl")
+
+    def _record_scoped_experience(
+        self,
+        eff_task: XEngineRSITask,
+        *,
+        candidate_id: str,
+        outcome: Literal["accepted", "rejected", "repaired", "inconclusive"],
+        summary: str,
+        failure_category: str = "",
+        changed_files: tuple[str, ...] = (),
+        metric_delta_pct: float | None = None,
+    ) -> None:
+        if not eff_task.enable_lineage_memory:
+            return
+        clean_summary = summary.strip() or f"{candidate_id} {outcome}"
+        self._scoped_ledger(eff_task).record(
+            self._experience_scope(eff_task),
+            candidate_id=candidate_id,
+            outcome=outcome,
+            summary=clean_summary,
+            failure_category=failure_category,
+            symbols_or_files=changed_files,
+            metric_delta_pct=metric_delta_pct,
+        )
 
     def _write_failure(self, evidence_dir: Path, error: Exception) -> None:
         evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -924,19 +981,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 cand_row = accepted_row
                 hw = eff_task.resolved_hardware_profile()
                 dec_bytes = (evidence_dir / "decision.json").read_bytes()
-                raw_files = cand_row.get("changed_files")
-                if isinstance(raw_files, str):
-                    try:
-                        parsed_files = json.loads(raw_files)
-                        changed_files = (
-                            [str(x) for x in parsed_files] if isinstance(parsed_files, list) else []
-                        )
-                    except ValueError:
-                        changed_files = []
-                elif isinstance(raw_files, (list, tuple)):
-                    changed_files = [str(x) for x in raw_files]
-                else:
-                    changed_files = []
+                changed_files = list(_parse_changed_files_field(cand_row.get("changed_files")))
                 recipe = distill_recipe_from_accepted_candidate(
                     candidate_id=candidate_id,
                     hypothesis=str(
@@ -964,6 +1009,19 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         added_recipes[0].model_dump_json(indent=2) + "\n",
                         encoding="utf-8",
                     )
+            accepted_files = _parse_changed_files_field(accepted_row.get("changed_files"))
+            self._record_scoped_experience(
+                eff_task,
+                candidate_id=candidate_id,
+                outcome="accepted",
+                summary=str(
+                    accepted_row.get("patch_summary")
+                    or accepted_row.get("hypothesis")
+                    or f"{candidate_id} accepted"
+                ),
+                changed_files=accepted_files,
+                metric_delta_pct=round(decision.geomean_gain * 100.0, 4),
+            )
             return CandidateStatus.ACCEPTED
 
         reason = "; ".join(decision.reasons)
@@ -976,6 +1034,16 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             net_gate_ratio=decision.net_gate_ratio,
             metric_delta=decision.metric_delta,
             gpu_hours=verify_gpu_hours,
+        )
+        rejected_row = self.archive.get_candidate(candidate_id)
+        self._record_scoped_experience(
+            eff_task,
+            candidate_id=candidate_id,
+            outcome="rejected",
+            summary=reason or str(rejected_row.get("hypothesis") or f"{candidate_id} rejected"),
+            failure_category="verify_rejected",
+            changed_files=_parse_changed_files_field(rejected_row.get("changed_files")),
+            metric_delta_pct=round(decision.geomean_gain * 100.0, 4),
         )
         return CandidateStatus.VERIFY_REJECTED
 

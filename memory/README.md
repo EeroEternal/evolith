@@ -2,7 +2,7 @@
 
 零网络延迟的本地人机—多 Agent 复利记忆与结构化知识胶囊架构（融合 Inferact **Agent V Memory Ring**、Together **TKCC** 与 MIT **EvolvingInfra**）。
 
-所有战略指令与惜败踏脚石队列在 `memory/` 下维护，而跨代真机演化的硬件阈值、最优调度配方与静态预筛守卫统一以受 Linux CI 静态校验的结构化胶囊存储在 `<repo>/knowledge_packs/` 下（彻底废除手写 `memory/facts/*.md` 双轨制），由 `ZStepRSILoop`（`src/evolith/zstep/memory_ring.py`）在生成 Proposer Prompt 时按 `(hardware_arch, allowed_roots)` 确定性挂载。
+所有战略指令与惜败踏脚石队列在 `memory/` 下维护，而跨代真机演化的硬件阈值、最优调度配方与静态预筛守卫统一以受 Linux CI 静态校验的结构化胶囊存储在 `<repo>/knowledge_packs/` 下（彻底废除手写 `memory/facts/*.md` 双轨制），由 `XEngineRSILoop`（`src/evolith/xengine/memory_ring.py`）在生成 Proposer Prompt 时按 `(hardware_arch, allowed_roots)` 确定性挂载。
 
 ## 目录结构与职责边界
 
@@ -28,5 +28,5 @@ knowledge_packs/
 1. **只读隔离与防降级**：未受信 Proposer 运行在项目根目录之外的临时沙箱（`isolated_proposer_sandbox`），无法篡改 `memory/` 或 `knowledge_packs/`；本地 `.evolith/` 规则不得覆盖仓库内同名 `guards.json` 规则。
 2. **APC 前缀 100% 确定性**：`knowledge_packs/*/facts.jsonl` 不渲染墙钟时间或递增纪元号，保住自托管推理端点的自动前缀缓存（APC）命中率，同时预留尾部配额保证 `directives.md` 不被截断。
 3. **快速查看与导出**：
-   - 预览当前 Campaign 注入内容：`evolith zstep-memory --campaign t1-3 --arch sm120`（加 `--markdown` 可导出纯 Markdown 阅读视图）；
-   - 将本地 `.evolith` 蒸馏成果脱敏晋升入库：`evolith zstep-distill --state-dir <dir> --export-pack knowledge_packs/nvidia_sm120`。
+   - 预览当前 Campaign 注入内容：`evolith xengine-memory --campaign t1-3 --arch sm120`（加 `--markdown` 可导出纯 Markdown 阅读视图）；
+   - 将本地 `.evolith` 蒸馏成果脱敏晋升入库：`evolith xengine-distill --state-dir <dir> --export-pack knowledge_packs/nvidia_sm120`。

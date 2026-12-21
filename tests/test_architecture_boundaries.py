@@ -127,11 +127,23 @@ def test_evolith_package_boundaries_are_acyclic_and_isolated() -> None:
     stray_top_level = sorted(
         name for name in FORBIDDEN_TOP_LEVEL_DEMO_DIRS if (SRC_ROOT / name).exists()
     )
-    assert not stray_top_level, (
-        f"[Evolith-Arch-04] Top-level synthetic demo directories {stray_top_level} exist under {SRC_ROOT} "
-        "| blurs boundary between real GPU measurement packages and pedagogical demos "
-        "| Fix: move synthetic demo modules under `src/evolith/demo/`."
-    )
+    if stray_top_level:
+        pycache_only = [
+            name
+            for name in stray_top_level
+            if not list((SRC_ROOT / name).rglob("*.py"))
+        ]
+        fix_hint = (
+            f"remove stale `__pycache__`-only directories via `rm -rf "
+            f"{' '.join(f'src/evolith/{n}' for n in pycache_only)}`"
+            if pycache_only == stray_top_level
+            else "move synthetic demo modules under `src/evolith/demo/`."
+        )
+        raise AssertionError(
+            f"[Evolith-Arch-04] Top-level synthetic demo directories {stray_top_level} exist under {SRC_ROOT} "
+            "| blurs boundary between real GPU measurement packages and pedagogical demos "
+            f"| Fix: {fix_hint}"
+        )
     files = {
         path.relative_to(SRC_ROOT).as_posix(): path.read_text(encoding="utf-8")
         for path in sorted(SRC_ROOT.rglob("*.py"))
@@ -334,3 +346,129 @@ def test_evolith_has_zero_dual_track_symbol_aliases() -> None:
     assert any("[Evolith-Garden-01]" in h for h in scan_dual_track_aliases({"hardware/reg.py": bad}))
     good = "class AcceleratorSpec: pass\n_local = AcceleratorSpec\nLIMIT = 10\n"
     assert scan_dual_track_aliases({"hardware/reg.py": good}) == []
+
+
+_STALE_MEMORY_CODE_REF_RE = re.compile(
+    r"(?:src/evolith/zstep/|cli_zstep\.py|\bZStepRSILoop\b|\bevolith\s+zstep-[a-z0-9-]+|\bzstep-(?:evolve|probe|memory|distill|init-hw|debug-parity)\b)"
+)
+
+
+def scan_memory_stale_paths(files: dict[str, str]) -> list[str]:
+    """Reject stale `zstep` Evolith code/CLI paths in `memory/*.md` that mislead `memory_ring.py`."""
+    violations: list[str] = []
+    for rel_path, content in sorted(files.items()):
+        for lineno, line in enumerate(content.splitlines(), start=1):
+            match = _STALE_MEMORY_CODE_REF_RE.search(line)
+            if match is not None:
+                violations.append(
+                    f"[Evolith-Doc-01] {rel_path}:{lineno}: stale code/CLI reference `{match.group(0)}` "
+                    "| `memory/` is injected into proposer prompts and stale paths misdirect agents "
+                    "| Fix: update the reference to the canonical `evolith.xengine` / `xengine-*` path."
+                )
+    return violations
+
+
+def test_memory_docs_have_no_stale_zstep_code_paths() -> None:
+    memory_root = SRC_ROOT.parents[1] / "memory"
+    files = {
+        path.relative_to(memory_root.parent).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(memory_root.glob("*.md"))
+    }
+    assert files, f"No markdown files found under {memory_root}"
+    violations = scan_memory_stale_paths(files)
+    assert not violations, "Stale memory/ code path violations:\n" + "\n".join(violations)
+
+    # Synthetic negative controls: stale code/CLI refs caught; historical repo mentions allowed.
+    assert any(
+        "[Evolith-Doc-01]" in h
+        for h in scan_memory_stale_paths({"memory/x.md": "see src/evolith/zstep/loop.py"})
+    )
+    assert any(
+        "[Evolith-Doc-01]" in h
+        for h in scan_memory_stale_paths({"memory/x.md": "run evolith zstep-evolve"})
+    )
+    assert scan_memory_stale_paths({"memory/x.md": "historical PR #32 vs zstep@2bea5a1"}) == []
+
+
+# Production modules loaded dynamically via subprocess, container copy, or vLLM extension string path.
+DYNAMIC_ENTRYPOINT_MODULES: frozenset[str] = frozenset(
+    {
+        "evolith.lab.adapter",
+        "evolith.lab.autonomy_worker",
+        "evolith.lab.qwen4_megakernel_worker",
+        "evolith.targets.xengine.sail_bench.common",
+        "evolith.targets.xengine.sail_bench.micro_runner",
+        "evolith.targets.xengine.sail_bench.model_runner",
+        "evolith.targets.xengine.xengine_sail_bench",
+    }
+)
+
+
+def scan_unwired_production_modules(
+    files: dict[str, str],
+    *,
+    dynamic_entrypoints: frozenset[str] = DYNAMIC_ENTRYPOINT_MODULES,
+) -> list[str]:
+    """Ensure every production module under `src/evolith/` is wired into at least one caller."""
+    all_mods: dict[str, str] = {}
+    for rel_path in sorted(files):
+        parts = Path(rel_path).with_suffix("").parts
+        if parts[-1] == "__init__":
+            continue
+        mod = ".".join(("evolith", *parts))
+        all_mods[mod] = rel_path
+
+    imported_targets: set[str] = set()
+    for rel_path, source in sorted(files.items()):
+        tree = ast.parse(source, filename=rel_path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("evolith"):
+                imported_targets.add(node.module)
+                for alias in node.names:
+                    imported_targets.add(f"{node.module}.{alias.name}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("evolith"):
+                        imported_targets.add(alias.name)
+
+    violations: list[str] = []
+    for mod, rel_path in sorted(all_mods.items()):
+        pkg = _package_name(rel_path)
+        if pkg not in PRODUCTION_PACKAGES:
+            continue
+        is_imported = any(t == mod or t.startswith(f"{mod}.") for t in imported_targets)
+        if is_imported and mod in dynamic_entrypoints:
+            violations.append(
+                f"[Evolith-Wire-01] {rel_path}: `{mod}` is statically imported but still listed in DYNAMIC_ENTRYPOINT_MODULES "
+                "| ratchet allowlist must stay minimal "
+                "| Fix: remove it from DYNAMIC_ENTRYPOINT_MODULES."
+            )
+        if not is_imported and mod not in dynamic_entrypoints:
+            violations.append(
+                f"[Evolith-Wire-01] {rel_path}: production module `{mod}` is never imported by any `src/evolith/` module "
+                "| creates test-only orphan code disconnected from CLI/loop execution "
+                "| Fix: wire it into `cli_*` / loop / package exports or explicitly delete it."
+            )
+    return violations
+
+
+def test_evolith_has_zero_unwired_production_modules() -> None:
+    files = {
+        path.relative_to(SRC_ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(SRC_ROOT.rglob("*.py"))
+    }
+    violations = scan_unwired_production_modules(files)
+    assert not violations, "Unwired production module violations:\n" + "\n".join(violations)
+
+    # Synthetic negative controls: orphan caught; wired module and dynamic entrypoint allowed.
+    orphan = {"xengine/orphan.py": "def helper(): return 1\n", "cli.py": "x = 1\n"}
+    assert any("[Evolith-Wire-01]" in h for h in scan_unwired_production_modules(orphan, dynamic_entrypoints=frozenset()))
+    wired = {
+        "xengine/live.py": "def helper(): return 1\n",
+        "cli_xengine.py": "from evolith.xengine.live import helper\n",
+    }
+    assert scan_unwired_production_modules(wired, dynamic_entrypoints=frozenset()) == []
+    assert any(
+        "DYNAMIC_ENTRYPOINT_MODULES" in h
+        for h in scan_unwired_production_modules(wired, dynamic_entrypoints=frozenset({"evolith.xengine.live"}))
+    )

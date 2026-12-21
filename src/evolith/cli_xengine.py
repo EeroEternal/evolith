@@ -2144,3 +2144,261 @@ def register_xengine(app: typer.Typer, console: Console) -> None:
                 encoding="utf-8",
             )
 
+    @app.command("xengine-meta-eval")
+    def xengine_meta_eval_cmd(
+        trials_path: Path = typer.Option(
+            ...,
+            "--trials",
+            exists=True,
+            dir_okay=False,
+            help="JSON list or JSONL file of MetaEvalTrialReceipt entries.",
+        ),
+        include_seen: bool = typer.Option(
+            False,
+            "--include-seen",
+            help="Include trials where unseen_task=false.",
+        ),
+        allow_manual: bool = typer.Option(
+            False,
+            "--allow-manual",
+            help="Do not reject trials with manual_interventions > 0.",
+        ),
+        min_d_vs_a_gain: float = typer.Option(
+            0.005,
+            "--min-d-vs-a-gain",
+            help="Minimum paired D_full_adaptive - A_bare mean gain required.",
+        ),
+        output: Path | None = typer.Option(None, "--output", "-o"),
+    ) -> None:
+        """Evaluate equal-budget A/B/C/D harness ablation receipts."""
+        import json
+
+        from evolith.xengine.meta_eval import MetaEvalTrialReceipt, evaluate_harness_ablation
+
+        raw_text = trials_path.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            raise typer.BadParameter(f"Empty trials file: {trials_path}")
+        try:
+            if raw_text.startswith("["):
+                raw_items = json.loads(raw_text)
+            else:
+                raw_items = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+            receipts = [MetaEvalTrialReceipt.model_validate(item) for item in raw_items]
+        except ValueError as exc:
+            raise typer.BadParameter(f"Invalid MetaEvalTrialReceipt payload: {exc}") from exc
+
+        report = evaluate_harness_ablation(
+            receipts,
+            unseen_only=not include_seen,
+            require_zero_manual=not allow_manual,
+            min_d_vs_a_gain=min_d_vs_a_gain,
+        )
+        rendered = report.model_dump_json(indent=2)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(rendered + "\n", encoding="utf-8")
+        console.print_json(rendered)
+        if report.verdict in {"INVALID_COMPARISON", "REGRESSION"}:
+            raise typer.Exit(code=1)
+
+    @app.command("xengine-verify-routing-fixture")
+    def xengine_verify_routing_fixture_cmd(
+        fixture: Path = typer.Option(
+            Path("docs/benchmarks/sm120_dsv41_routing_fixture_v1.json"),
+            "--fixture",
+            exists=True,
+            dir_okay=False,
+            help="Path to an empirical MoERoutingFixture JSON file.",
+        ),
+        expected_sha256: str = typer.Option(
+            "",
+            "--expected-sha256",
+            help="Optional pinned SHA-256 digest (defaults to pinned DSV4.1 digest when matching default path).",
+        ),
+        num_tokens: int = typer.Option(
+            32,
+            "--num-tokens",
+            min=1,
+            help="Batch token count for uniform-vs-real expert overactivation audit.",
+        ),
+        trials: int = typer.Option(
+            8,
+            "--trials",
+            min=1,
+            help="Monte Carlo sampling trials per layer.",
+        ),
+    ) -> None:
+        """Verify a SHA-256 pinned real-weight MoE routing fixture and report skew metrics."""
+        import json
+
+        from evolith.xengine.routing_fixtures import (
+            PINNED_DSV41_ROUTING_FIXTURE_RELPATH,
+            PINNED_DSV41_ROUTING_FIXTURE_SHA256,
+            compute_routing_skew_metrics,
+            fixture_sha256,
+            load_and_verify_routing_fixture,
+            measure_uniform_overactivation_ratio,
+        )
+
+        pin_sha: str | None = expected_sha256.strip() or None
+        if pin_sha is None and fixture.as_posix().endswith(PINNED_DSV41_ROUTING_FIXTURE_RELPATH):
+            pin_sha = PINNED_DSV41_ROUTING_FIXTURE_SHA256
+        try:
+            loaded = load_and_verify_routing_fixture(fixture, expected_sha256=pin_sha)
+        except (FileNotFoundError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+        layer_reports = [
+            {
+                "layer_idx": layer.layer_idx,
+                "skew": compute_routing_skew_metrics(layer.expert_probabilities),
+                "overactivation": measure_uniform_overactivation_ratio(
+                    layer, num_tokens, trials=trials
+                ),
+            }
+            for layer in loaded.layers
+        ]
+        summary = {
+            "fixture": fixture.as_posix(),
+            "sha256": fixture_sha256(fixture),
+            "model_family": loaded.model_family,
+            "hardware": loaded.hardware,
+            "num_experts": loaded.num_experts,
+            "top_k": loaded.top_k,
+            "layers": layer_reports,
+        }
+        console.print_json(json.dumps(summary))
+
+    @app.command("xengine-build-candidate-layer")
+    def xengine_build_candidate_layer_cmd(
+        frozen_source: Path = typer.Option(
+            ...,
+            "--frozen-source",
+            exists=True,
+            dir_okay=False,
+            help="Tar.gz produced by XEngineWorkspace.freeze_source.",
+        ),
+        output_layer: Path = typer.Option(..., "--output-layer", help="Output uncompressed OCI layer tar."),
+        manifest_out: Path = typer.Option(..., "--manifest-out", help="Output LayerManifest JSON path."),
+        base_manifest_sha256: str = typer.Option(..., "--base-manifest-sha256"),
+        config_sha256: str = typer.Option(..., "--config-sha256"),
+    ) -> None:
+        """Build a reproducible offline Python worker + EvoKernels OCI layer tar and manifest."""
+        from evolith.xengine.candidate_layer import build_layer
+
+        try:
+            manifest = build_layer(
+                frozen_source,
+                output_layer,
+                base_manifest_sha256=base_manifest_sha256,
+                config_sha256=config_sha256,
+            )
+        except (FileExistsError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+        manifest_out.parent.mkdir(parents=True, exist_ok=True)
+        rendered = manifest.model_dump_json(indent=2)
+        with manifest_out.open("x", encoding="utf-8") as stream:
+            stream.write(rendered + "\n")
+        console.print_json(rendered)
+
+    @app.command("xengine-verify-candidate-layer")
+    def xengine_verify_candidate_layer_cmd(
+        manifest_path: Path = typer.Option(..., "--manifest", exists=True, dir_okay=False),
+        layer_path: Path = typer.Option(..., "--layer", exists=True, dir_okay=False),
+        snapshot_dir: Path | None = typer.Option(
+            None, "--snapshot-dir", exists=True, file_okay=False
+        ),
+        observations_json: Path | None = typer.Option(
+            None, "--observations-json", exists=True, dir_okay=False
+        ),
+        world_size: int = typer.Option(1, "--world-size", min=1),
+        required_path: list[str] = typer.Option([], "--required-path"),
+    ) -> None:
+        """Verify an installed worker snapshot and/or multi-rank coverage against a LayerManifest."""
+        import json
+
+        from evolith.xengine.candidate_layer import (
+            LayerManifest,
+            RankObservation,
+            require_rank_coverage,
+            verify_installed_worker,
+        )
+
+        if snapshot_dir is None and observations_json is None:
+            raise typer.BadParameter(
+                "Provide at least one of `--snapshot-dir` or `--observations-json`."
+            )
+        try:
+            manifest = LayerManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+            if snapshot_dir is not None:
+                verify_installed_worker(manifest, layer_path, snapshot_dir)
+            if observations_json is not None:
+                raw_obs = json.loads(observations_json.read_text(encoding="utf-8"))
+                if not isinstance(raw_obs, list):
+                    raise ValueError("`--observations-json` must be a JSON list of RankObservation")
+                obs = tuple(RankObservation.model_validate(item) for item in raw_obs)
+                require_rank_coverage(
+                    manifest,
+                    obs,
+                    layer=layer_path,
+                    world_size=world_size,
+                    required_paths=frozenset(required_path),
+                )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+        console.print_json(
+            json.dumps(
+                {
+                    "verified": True,
+                    "manifest_fingerprint": manifest.fingerprint(),
+                    "snapshot_checked": snapshot_dir is not None,
+                    "rank_coverage_checked": observations_json is not None,
+                }
+            )
+        )
+
+    @app.command("xengine-scoped-ledger")
+    def xengine_scoped_ledger_cmd(
+        ledger_path: Path = typer.Option(
+            Path(".evolith/xengine-rsi/scoped_experience_ledger.jsonl"),
+            "--ledger",
+            help="Path to scoped_experience_ledger.jsonl.",
+        ),
+        engine: str = typer.Option("xengine", "--engine"),
+        model: str = typer.Option("DeepSeek-V4.1-Flash", "--model"),
+        hardware: str = typer.Option("sm120", "--hardware"),
+        tp_size: int = typer.Option(8, "--tp-size", min=1),
+        limit: int = typer.Option(12, "--limit", min=1),
+        transferable: bool = typer.Option(
+            False,
+            "--transferable",
+            help="Also list opt-in hardware-agnostic transferable mechanisms from other scopes.",
+        ),
+    ) -> None:
+        """Inspect the strictly partitioned (engine, model, hardware, tp_size) experience ledger."""
+        import json
+
+        from evolith.core.scoped_ledger import ExperienceScopeKey, ScopedExperienceLedger
+
+        ledger = ScopedExperienceLedger(ledger_path)
+        scope = ExperienceScopeKey(
+            engine=engine,
+            model=model,
+            hardware=hardware,
+            tp_size=tp_size,
+        )
+        entries = [e.model_dump(mode="json") for e in ledger.query(scope, limit=limit)]
+        payload: dict[str, object] = {
+            "scope": scope.canonical_key(),
+            "scope_counts": ledger.scope_counts(),
+            "entries": entries,
+        }
+        if transferable:
+            payload["transferable_mechanisms"] = [
+                e.model_dump(mode="json")
+                for e in ledger.query_transferable_mechanisms(exclude_scope=scope, limit=limit)
+            ]
+        console.print_json(json.dumps(payload))
+
