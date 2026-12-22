@@ -160,31 +160,31 @@ def audit_sandboxed_python(
     except SyntaxError as exc:
         return False, f"SyntaxError: {exc}"
 
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
+    for top_stmt in tree.body:
+        if isinstance(top_stmt, ast.Assign):
+            for target in top_stmt.targets:
                 if isinstance(target, ast.Name) and isinstance(
-                    node.value, (ast.Dict, ast.List, ast.Set, ast.Call)
+                    top_stmt.value, (ast.Dict, ast.List, ast.Set, ast.Call)
                 ):
                     return (
                         False,
                         f"Anti-Cheat Gate: Module-level mutable state '{target.id}' forbidden (Memoization Hack).",
                     )
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        elif isinstance(top_stmt, ast.AnnAssign) and isinstance(top_stmt.target, ast.Name):
             return (
                 False,
-                f"Anti-Cheat Gate: Module-level mutable state '{node.target.id}' forbidden (Memoization Hack).",
+                f"Anti-Cheat Gate: Module-level mutable state '{top_stmt.target.id}' forbidden (Memoization Hack).",
             )
-        elif isinstance(node, ast.Expr):
-            if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
+        elif isinstance(top_stmt, ast.Expr):
+            if not (isinstance(top_stmt.value, ast.Constant) and isinstance(top_stmt.value.value, str)):
                 return (
                     False,
                     "Anti-Cheat Gate: Top-level executable expressions are forbidden.",
                 )
-        elif not isinstance(node, (ast.FunctionDef, ast.Import, ast.ImportFrom)):
+        elif not isinstance(top_stmt, (ast.FunctionDef, ast.Import, ast.ImportFrom)):
             return (
                 False,
-                f"Anti-Cheat Gate: Disallowed top-level statement '{type(node).__name__}'.",
+                f"Anti-Cheat Gate: Disallowed top-level statement '{type(top_stmt).__name__}'.",
             )
 
     for node in ast.walk(tree):

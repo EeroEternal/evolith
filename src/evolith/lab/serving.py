@@ -5,6 +5,7 @@ import math
 import statistics
 import time
 from pathlib import Path
+from typing import Any
 
 from evolith.lab.contracts import Manifest, Proposal, Workload, content_hash
 from evolith.lab.store import RunStore, new_run_id, write_json
@@ -138,7 +139,7 @@ def verify_model(
     run_id = new_run_id()
     directory = output.resolve() / run_id
     directory.mkdir(parents=True, exist_ok=False)
-    report = {
+    report: dict[str, Any] = {
         "run_id": run_id, "status": "running", "model": info,
         "kernel_run_id": manifest.run_id if manifest else None, "environment": environment(),
         "baseline_kernel_run_id": incumbent.run_id if incumbent else None,
@@ -208,7 +209,7 @@ def verify_model(
                 for rank in report["dispatch"]
             )
             # Fixed prompts and AB/BA order, no prefix-cache advantage.
-            trials = {"baseline_sec": [], "candidate_sec": []}
+            trials: dict[str, list[float]] = {"baseline_sec": [], "candidate_sec": []}
             if report["correctness"]["passed"] and report["adapter_exercised"]:
                 for trial in range(5):
                     modes = ("baseline", "candidate") if trial % 2 == 0 else ("candidate", "baseline")

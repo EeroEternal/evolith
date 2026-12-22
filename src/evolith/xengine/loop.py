@@ -1389,7 +1389,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         attempted_optimization=str(
                             gap_dict.get("reason") or campaign_decision.rationale
                         ),
-                        observed_bottleneck_share=float(gap_dict.get("measured_cost_share") or 0.0),
+                        observed_bottleneck_share=float(
+                            str(gap_dict.get("measured_cost_share") or 0.0)
+                        ),
                         required_rung="add_campaign_surface",
                     )
                 )
@@ -1636,7 +1638,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 for r in recent_rows
                 if str(r.get("status") or "").lower() not in {"accepted", "proposed"}
             ]
-            if self.advisor_proposer is not None and diag.trigger_heterogeneous_advisor:
+            if self.advisor_proposer is not None and diag.stagnated:
                 fail_block = "\n".join(f"- {line}" for line in recent_fail_lines)
                 adv_prompt = (
                     f"{diag.render_directive_markdown()}\n\n"
@@ -1770,6 +1772,31 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 exclude_candidate_id=candidate_id,
                 phase_map=step_phase_map,
             )
+            def _dc_local_gate(
+                wdir: Path,
+                pstats: PatchStats,
+                wtask: XEngineRSITask,
+                wev: Path,
+            ) -> None:
+                self._run_local_gate_stack(
+                    wdir,
+                    pstats,
+                    wtask,
+                    wev,
+                    spec_pins=spec_pins,
+                    had_shm_allreduce=had_shm_allreduce,
+                    active_campaign=active_campaign,
+                )
+
+            def _dc_record_event(ev_type: str, st: str, det: str) -> None:
+                self.archive.record_event(
+                    candidate_id,
+                    ev_type,
+                    stage="divide_conquer",
+                    status=st,
+                    detail=det,
+                )
+
             dc_result = run_divide_and_conquer_round(
                 base_candidate_dir=candidate_dir,
                 base_prompt=base_prompt,
@@ -1777,25 +1804,11 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 active_task=active_task,
                 workspace=self.workspace,
                 proposer_factory=self._make_worker_proposer,
-                local_gate_fn=lambda wdir, pstats, wtask, wev, _sp=spec_pins, _shm=had_shm_allreduce, _camp=active_campaign: self._run_local_gate_stack(
-                    wdir,
-                    pstats,
-                    wtask,
-                    wev,
-                    spec_pins=_sp,
-                    had_shm_allreduce=_shm,
-                    active_campaign=_camp,
-                ),
+                local_gate_fn=_dc_local_gate,
                 evidence_dir=evidence_dir,
                 blocked_niches=blocked,
                 judge_callback=self.judge_callback,
-                event_recorder=lambda ev_type, st, det, _cid=candidate_id: self.archive.record_event(
-                    _cid,
-                    ev_type,
-                    stage="divide_conquer",
-                    status=st,
-                    detail=det,
-                ),
+                event_recorder=_dc_record_event,
             )
             assert dc_result.combined_stats is not None
             self.workspace.apply_patch(candidate_dir, dc_result.combined_patch)
@@ -1884,9 +1897,10 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             impact_plan.model_dump_json(indent=2) + "\n",
             encoding="utf-8",
         )
+        raw_exp_gain = proposal_meta.expected_screen_gain
         exp_gain = (
-            float(proposal_meta.expected_screen_gain)
-            if getattr(proposal_meta, "expected_screen_gain", None) is not None
+            float(raw_exp_gain)
+            if raw_exp_gain is not None
             else float(active_task.min_geomean_gain)
         )
         roi_est = compute_candidate_roi_score(

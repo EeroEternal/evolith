@@ -9,7 +9,7 @@ import typer
 
 def build_xengine_task(
     *,
-    source: str,
+    source: str | None,
     host: str | None,
     user: str | None,
     model_dir: str | None,
@@ -22,7 +22,7 @@ def build_xengine_task(
 
     values: dict[str, object] = {
         "project_root": Path.cwd(),
-        "source_repo": Path(source).expanduser().resolve(),
+        "source_repo": Path(source or "../XEngine").expanduser().resolve(),
         "propose_only": propose_only,
     }
     if host is not None:

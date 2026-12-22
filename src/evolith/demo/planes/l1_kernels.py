@@ -59,7 +59,7 @@ class ShapeBucketDispatchTable:
         return fn(x, *args)
 
     def summary_rows(self) -> list[dict[str, str | int | float]]:
-        rows = []
+        rows: list[dict[str, str | int | float]] = []
         for (op, b, h), meta in sorted(self._metadata.items()):
             rows.append(
                 {

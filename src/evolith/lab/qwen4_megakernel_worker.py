@@ -23,6 +23,7 @@ import shutil
 import struct
 import tempfile
 import time
+from typing import Any
 
 import numpy as np
 
@@ -1925,7 +1926,7 @@ def compute_micro_accuracy_metrics(
     family: str,
     immutable_ok: bool,
     finite_ok: bool,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """Compute magnitude-sensitive + directional errors against both incumbent and FP64 reference."""
     cnd = np.asarray(candidate_vals, dtype=np.float64).reshape(-1)
     inc = np.asarray(incumbent_vals, dtype=np.float64).reshape(-1)

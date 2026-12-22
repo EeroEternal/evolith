@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
@@ -157,10 +157,16 @@ def register(app: typer.Typer) -> None:
                     suite_file.read_text(encoding="utf-8")
                 )
             else:
-                if suite not in ("standard", "quick", "matrix"):
+                if suite == "standard":
+                    suite_name: Literal["standard", "quick", "matrix"] = "standard"
+                elif suite == "quick":
+                    suite_name = "quick"
+                elif suite == "matrix":
+                    suite_name = "matrix"
+                else:
                     raise ValueError(f"Unsupported --suite {suite!r}; choose standard, quick, or matrix")
                 bench_suite = build_preset_suite(
-                    suite,
+                    suite_name,
                     max_model_len=max_model_len,
                     dataset_path=str(dataset_path) if dataset_path is not None else None,
                 )

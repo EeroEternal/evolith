@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from typing import Any
 
 from evolith.core.stepping_stones import SteppingStonesArchive
 from evolith.core.envelope import EnvelopeFailureLog, EnvelopeGap
@@ -342,7 +343,7 @@ class XEngineArchive:
         )
         self._conn.commit()
 
-    def list_events(self, candidate_id: str | None = None) -> list[dict[str, object]]:
+    def list_events(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
         if candidate_id is not None:
             rows = self._conn.execute(
                 "SELECT * FROM candidate_events WHERE candidate_id = ? ORDER BY event_id ASC",
@@ -364,7 +365,7 @@ class XEngineArchive:
     def research_history(self, scope: str, limit: int = 32) -> list[dict]:
         return read_research_history(self._conn, scope, limit)
 
-    def list_accepted_for_primitive(self, primitive_id: str) -> list[dict[str, object]]:
+    def list_accepted_for_primitive(self, primitive_id: str) -> list[dict[str, Any]]:
         """Return cold-verified `ACCEPTED` candidates touching `primitive_id`, ordered by gain descending."""
         rows = self._conn.execute(
             """
@@ -726,7 +727,7 @@ class XEngineArchive:
                 note=metric_delta,
             )
 
-    def get_candidate(self, candidate_id: str) -> dict[str, object]:
+    def get_candidate(self, candidate_id: str) -> dict[str, Any]:
         row = self._conn.execute(
             "SELECT * FROM candidates WHERE candidate_id = ?", (candidate_id,)
         ).fetchone()
@@ -781,13 +782,13 @@ class XEngineArchive:
         assert row is not None
         return int(row["next_generation"])
 
-    def list_candidates(self) -> list[dict[str, object]]:
+    def list_candidates(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT * FROM candidates ORDER BY generation ASC, candidate_id ASC"
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def tree_candidates(self) -> list[dict[str, object]]:
+    def tree_candidates(self) -> list[dict[str, Any]]:
         """Keep independent adjudications out of proposer patches and repair evidence."""
         return [row for row in self.list_candidates() if not is_evalith_origin(row.get("origin"))]
 
@@ -1082,10 +1083,10 @@ class XEngineArchive:
         *,
         new_sha: str,
         reason: str,
-        active_gate_config: dict[str, object],
+        active_gate_config: dict[str, Any],
         previous_sha: str = "",
         candidate_id: str = "",
-    ) -> dict[str, object]:
+    ) -> dict[str, Any]:
         """Record an explicit append-only manual baseline override with rationale and active gate thresholds."""
         clean_sha = new_sha.strip()
         clean_reason = reason.strip()
@@ -1125,7 +1126,7 @@ class XEngineArchive:
         assert row is not None
         return dict(row)
 
-    def list_baseline_overrides(self) -> list[dict[str, object]]:
+    def list_baseline_overrides(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT * FROM baseline_overrides ORDER BY override_id ASC"
         ).fetchall()
@@ -1162,7 +1163,7 @@ class XEngineArchive:
             "an ACCEPTED archive lineage entry or explicit manual override record",
         )
 
-    def origin_stats(self) -> dict[str, object]:
+    def origin_stats(self) -> dict[str, Any]:
         """Compute autonomous vs human-override patch attribution ratios across archived candidates."""
         rows = self.list_candidates()
         by_origin: dict[str, dict[str, int]] = {}
@@ -1201,7 +1202,7 @@ class XEngineArchive:
         verified_vs_previous: bool = True,
         geomean_gain_vs_previous: float = 0.0,
         note: str = "",
-    ) -> dict[str, object]:
+    ) -> dict[str, Any]:
         """Record an explicit incumbent triple `(upstream_sha, patch_stack_hash, gate_contract_sha256)`."""
         prev = self.current_incumbent()
         parent_inc_id = int(prev["incumbent_id"]) if prev is not None else None
@@ -1252,7 +1253,7 @@ class XEngineArchive:
         upstream_sha: str,
         gate_contract_sha256: str = "",
         gate_contract_json: str = "",
-    ) -> dict[str, object]:
+    ) -> dict[str, Any]:
         """Ensure the archive has an immutable initial frozen anchor incumbent."""
         existing = self.anchor_incumbent()
         if existing is not None:
@@ -1269,19 +1270,19 @@ class XEngineArchive:
             note="initial frozen anchor baseline",
         )
 
-    def current_incumbent(self) -> dict[str, object] | None:
+    def current_incumbent(self) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT * FROM incumbents ORDER BY incumbent_id DESC LIMIT 1"
         ).fetchone()
         return None if row is None else dict(row)
 
-    def anchor_incumbent(self) -> dict[str, object] | None:
+    def anchor_incumbent(self) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT * FROM incumbents WHERE is_anchor = 1 ORDER BY incumbent_id ASC LIMIT 1"
         ).fetchone()
         return None if row is None else dict(row)
 
-    def list_incumbents(self) -> list[dict[str, object]]:
+    def list_incumbents(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT * FROM incumbents ORDER BY incumbent_id ASC"
         ).fetchall()
@@ -1297,7 +1298,7 @@ class XEngineArchive:
         rebase_geomean_gain: float,
         new_patches: list[bytes] | None = None,
         note: str = "",
-    ) -> dict[str, object]:
+    ) -> dict[str, Any]:
         """
         Advance the incumbent onto a rebased upstream SHA only after verifying
         that the new baseline does not regress against the previous incumbent.
@@ -1327,7 +1328,7 @@ class XEngineArchive:
         measured_gain_vs_anchor: float,
         passed: bool,
         detail: str = "",
-    ) -> dict[str, object]:
+    ) -> dict[str, Any]:
         """Record a direct comparison between the current incumbent and the initial frozen anchor."""
         anchor = self.anchor_incumbent()
         if anchor is None:
@@ -1365,13 +1366,13 @@ class XEngineArchive:
         assert row is not None
         return dict(row)
 
-    def list_anchor_checks(self) -> list[dict[str, object]]:
+    def list_anchor_checks(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT * FROM anchor_checks ORDER BY check_id ASC"
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def screening_calibration_stats(self) -> dict[str, object]:
+    def screening_calibration_stats(self) -> dict[str, Any]:
         """
         Measure predictive fidelity of each screening funnel stage:
         - screen pass rate & screen->verify false-positive rate
@@ -1501,7 +1502,7 @@ class XEngineArchive:
                     (rid,),
                 )
 
-    def list_knowledge_roi(self, *, min_injections_for_dead: int = 20) -> dict[str, object]:
+    def list_knowledge_roi(self, *, min_injections_for_dead: int = 20) -> dict[str, Any]:
         """Summarize capsule/guard ROI telemetry and identify zero-yield dead capsules."""
         rows = self._conn.execute(
             """
@@ -1511,8 +1512,8 @@ class XEngineArchive:
             ORDER BY item_kind ASC, item_id ASC
             """
         ).fetchall()
-        facts: list[dict[str, object]] = []
-        guards: list[dict[str, object]] = []
+        facts: list[dict[str, Any]] = []
+        guards: list[dict[str, Any]] = []
         dead_fact_ids: list[str] = []
         for r in rows:
             entry = {
@@ -1570,7 +1571,7 @@ class XEngineArchive:
         *,
         exclude_candidate_id: str | None = None,
         completed_only: bool = True,
-    ) -> list[dict[str, object]]:
+    ) -> list[dict[str, Any]]:
         """Return up to `limit` most recent candidates in chronological order (oldest -> newest)
         with normalized `changed_files` (`list[str]`) and `reason` for `StagnationDoctor`.
         """
@@ -1593,7 +1594,7 @@ class XEngineArchive:
             """,
             tuple(params),
         ).fetchall()
-        normalized: list[dict[str, object]] = []
+        normalized: list[dict[str, Any]] = []
         for row in reversed(rows):
             item = dict(row)
             raw_files = item.get("changed_files")

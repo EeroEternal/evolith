@@ -61,9 +61,12 @@ def parse_proposal_metadata(
             if isinstance(raw, dict):
                 def number(key: str) -> float | None:
                     value = raw.get(key)
-                    if type(value) not in (int, float) or not -1e308 <= value <= 1e308:
+                    if not isinstance(value, (int, float)) or isinstance(value, bool):
                         return None
-                    return float(value)
+                    val_f = float(value)
+                    if not -1e308 <= val_f <= 1e308:
+                        return None
+                    return val_f
 
                 gain = number("expected_screen_gain")
                 return ProposalMetadata(

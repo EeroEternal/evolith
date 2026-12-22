@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
@@ -116,6 +116,9 @@ def register_targets(app: typer.Typer) -> None:
                 XEngineSailEvolutionConfig,
             )
 
+            if decode_tokens not in (32, 64):
+                raise typer.BadParameter("`--decode-tokens` must be 32 or 64")
+            sail_decode_tokens: Literal[32, 64] = 32 if decode_tokens == 32 else 64
             result = XEngineSailEvolution(
                 XEngineSailEvolutionConfig(
                     remote=remote,
@@ -129,7 +132,7 @@ def register_targets(app: typer.Typer) -> None:
                     initial_policy_path=initial_policy_path,
                     parent_run=parent_run,
                     prompt_ids=prompt_ids,
-                    decode_tokens=decode_tokens,
+                    decode_tokens=sail_decode_tokens,
                     bench_tier=bench_tier,
                     observe_bench_tier=observe_bench_tier,
                     max_model_len=max_model_len,

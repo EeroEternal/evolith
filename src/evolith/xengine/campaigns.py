@@ -495,23 +495,19 @@ def summarize_archive_outcomes(
             if str(item.get("status", ""))
             in ("accepted", "screen_rejected", "verify_rejected")
         )
-        near_misses = sum(
-            1
-            for item in items
-            if str(item.get("status", "")) == "verify_rejected"
-            and isinstance(item.get("geomean_gain"), (int, float))
-            and float(item["geomean_gain"]) >= 0.015
-        )
-        gains = [
-            float(item["geomean_gain"])
-            for item in items
-            if isinstance(item.get("geomean_gain"), (int, float))
-        ]
-        gpu_h_vals = [
-            max(0.0, float(item["gpu_hours"]))
-            for item in items
-            if isinstance(item.get("gpu_hours"), (int, float))
-        ]
+        near_misses = 0
+        gains: list[float] = []
+        gpu_h_vals: list[float] = []
+        for item in items:
+            raw_gain = item.get("geomean_gain")
+            if isinstance(raw_gain, (int, float)) and not isinstance(raw_gain, bool):
+                gain_f = float(raw_gain)
+                gains.append(gain_f)
+                if str(item.get("status", "")) == "verify_rejected" and gain_f >= 0.015:
+                    near_misses += 1
+            raw_gpu_h = item.get("gpu_hours")
+            if isinstance(raw_gpu_h, (int, float)) and not isinstance(raw_gpu_h, bool):
+                gpu_h_vals.append(max(0.0, float(raw_gpu_h)))
         best_gain = max(gains) if gains else 0.0
         mean_gain = (sum(gains) / len(gains)) if gains else 0.0
         total_gpu_h = round(sum(gpu_h_vals), 6)

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections import Counter
 from types import MethodType
+from typing import Any
 
-_originals = []
-_counts = Counter()
+_originals: list[tuple[Any, Any]] = []
+_counts: Counter[str] = Counter()
 _manifest = None
 
 
@@ -90,6 +91,8 @@ def restore(model) -> dict:
 
 class EvolithWorkerExtension:
     """String-named RPCs carry only JSON, never pickled callables."""
+
+    model_runner: Any
 
     def evolith_activate(self, manifest_data: dict) -> dict:
         return activate(manifest_data, self.model_runner.model)

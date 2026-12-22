@@ -39,7 +39,7 @@ class VerifiedKernelBackportBundle(BaseModel):
     ring0_math_sha256: str = ""
     kernel_files: tuple[str, ...]
     verified_geomean_gain_pct: float
-    parity_exact_match: Literal[1.0] = 1.0
+    parity_exact_match: float = Field(default=1.0, ge=1.0, le=1.0)
     precision_track: Literal["lossless"] = "lossless"
     patch_sha256: str
     formal_safety_attestation: dict[str, object] = Field(default_factory=dict)

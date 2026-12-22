@@ -45,7 +45,7 @@ def nnls_lawson_hanson(
     )
     limit = max_iter if max_iter is not None else max(3 * n, 50)
 
-    x = np.zeros(n, dtype=np.float64)
+    x: np.ndarray = np.zeros(n, dtype=np.float64)
     passive = np.zeros(n, dtype=bool)
     w = a_mat.T @ (b_vec - a_mat @ x)
 
@@ -72,7 +72,7 @@ def nnls_lawson_hanson(
             denom = x[neg] - z[neg]
             ratios = np.where(denom > 0.0, x[neg] / np.maximum(denom, 1e-300), 1.0)
             alpha = float(np.min(ratios))
-            x = x + alpha * (z - x)
+            x = np.asarray(x + alpha * (z - x), dtype=np.float64)
             x[np.abs(x) <= 1e-15] = 0.0
             passive[x == 0.0] = False
 
@@ -241,11 +241,11 @@ class IterationTimeModel:
 
         d_rows: list[list[float]] = []
         d_sec: list[float] = []
-        for s in decode_samples:
-            fwd_tokens = float(s.running_requests) * float(s.tokens_per_request)
+        for ds in decode_samples:
+            fwd_tokens = float(ds.running_requests) * float(ds.tokens_per_request)
             phi = float(expert_fraction(fwd_tokens, experts=experts, top_k=top_k))
-            d_rows.append([1.0, phi, float(s.running_requests)])
-            d_sec.append(float(s.duration_sec))
+            d_rows.append([1.0, phi, float(ds.running_requests)])
+            d_sec.append(float(ds.duration_sec))
 
         p_report = fit_steps(p_rows, p_sec, minimum_samples=minimum_samples)
         d_report = fit_steps(d_rows, d_sec, minimum_samples=minimum_samples)

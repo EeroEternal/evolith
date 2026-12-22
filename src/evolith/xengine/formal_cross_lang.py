@@ -640,7 +640,7 @@ def _extract_swa_pool_params_ast(
             ):
                 lookback = _ast_const_int(div_node.left.right)
                 if lookback is not None and lookback >= 0:
-                    p_lo_params = (lookback, page_toks, node.lineno)
+                    p_lo_params = (lookback, page_toks, getattr(node, "lineno", 0))
 
         elif (
             target_name == "p_hi"

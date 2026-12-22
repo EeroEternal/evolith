@@ -6,7 +6,7 @@ import itertools
 import json
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -50,8 +50,10 @@ class StageJob(StrictModel):
 
 
 def configuration_space() -> list[KernelConfig]:
+    warps: tuple[Literal[4, 8, 16], ...] = (4, 8, 16)
+    rows: tuple[Literal[1, 2, 4, 8], ...] = (1, 2, 4, 8)
     return [KernelConfig(num_warps=w, rows_per_program=r)
-            for w, r in itertools.product((4, 8, 16), (1, 2, 4, 8))]
+            for w, r in itertools.product(warps, rows)]
 
 
 def select_target(observation: Observation, attempted: dict[str, set[str]],
@@ -107,7 +109,7 @@ def run(
     directory = output / run_id
     directory.mkdir(parents=True, exist_ok=False)
     store = RunStore(output / "runs.sqlite3")
-    report = {
+    report: dict[str, Any] = {
         "run_id": run_id, "status": "running", "budget": budget.model_dump(),
         "cycles": [], "evaluations": 0, "approved_manifest": None,
         "deployment_approved": False, "stop_reason": None,
@@ -130,7 +132,7 @@ def run(
             raise TypeError("Invalid autonomous worker response.")
         return result["result"]
 
-    base = {
+    base: dict[str, Any] = {
         "model_path": model_path.resolve(), "output": output, "tensor_parallel": tensor_parallel,
         "max_tokens": max_tokens, "workload": workload.resolve() if workload else None,
         "rounds": rounds, "iterations": iterations,
@@ -175,7 +177,7 @@ def run(
                 report["stop_reason"] = "observation_capacity_gap"
                 break
             target = select_target(observation, attempted, priors)
-            if target is None:
+            if target is None or target.shape is None:
                 report["stop_reason"] = (
                     "search_space_exhausted" if any(t.eligible for t in observation.targets)
                     else "capability_gap"

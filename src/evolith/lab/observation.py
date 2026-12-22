@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from typing import Any
 from types import MethodType
 
 from pydantic import Field
@@ -76,10 +77,10 @@ def aggregate(ranks: list[dict], model_fingerprint: str, workload_fingerprint: s
     )
 
 
-_originals = []
-_counts = Counter()
-_samples = {}
-_contracts = {}
+_originals: list[tuple[Any, Any]] = []
+_counts: Counter[str] = Counter()
+_samples: dict[str, list[tuple[Any, Any]]] = {}
+_contracts: dict[str, Any] = {}
 _dropped = 0
 _eps = None
 

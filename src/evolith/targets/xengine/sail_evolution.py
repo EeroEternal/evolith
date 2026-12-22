@@ -746,7 +746,10 @@ class XEngineSailEvolution:
         candidate_us: list[float] = []
         trials: list[dict] = []
         for pair in range(self.config.model_pairs):
-            order = (("baseline", incumbent), ("candidate", candidate))
+            order: tuple[tuple[str, SailPolicy], ...] = (
+                ("baseline", incumbent),
+                ("candidate", candidate),
+            )
             if pair % 2 == 1:
                 order = tuple(reversed(order))
             results = {
@@ -940,7 +943,7 @@ class XEngineSailEvolution:
                         report["evaluations"] += 1
                         tried.add(m_key)
                         m_dir = self.directory / f"cycle-{cycle:02d}" / f"{fam_name}-{cand.key}"
-                        entry: dict = {
+                        micro_entry: dict = {
                             "context": context,
                             "key": m_key,
                             "family": fam_name,
@@ -955,7 +958,7 @@ class XEngineSailEvolution:
                             search_timing = decide(
                                 search_res["baseline_us"], search_res["candidate_us"], seed=2026
                             )
-                            entry.update(
+                            micro_entry.update(
                                 benchmark=search_res,
                                 measurement=search_timing.model_dump(),
                             )
@@ -966,7 +969,7 @@ class XEngineSailEvolution:
                                 conf_timing = decide(
                                     conf_res["baseline_us"], conf_res["candidate_us"], seed=2027
                                 )
-                                entry.update(
+                                micro_entry.update(
                                     confirmation=conf_res,
                                     confirmation_measurement=conf_timing.model_dump(),
                                     accepted=conf_timing.accepted,
@@ -985,15 +988,15 @@ class XEngineSailEvolution:
                                         * (1.0 - 1.0 / conf_timing.speedup),
                                     }
                         except Exception as exc:
-                            entry["error"] = f"{type(exc).__name__}: {exc}"
+                            micro_entry["error"] = f"{type(exc).__name__}: {exc}"
                             raise
                         finally:
-                            cycle_rec["micro"].append(entry)
-                            write_json(m_dir / "report.json", entry)
+                            cycle_rec["micro"].append(micro_entry)
+                            write_json(m_dir / "report.json", micro_entry)
                             self.store.record(
                                 f"{self.run_id}-micro-{report['evaluations']:02d}",
                                 "xengine_sail_micro",
-                                entry,
+                                micro_entry,
                             )
                             write_json(self.directory / "report.json", report)
                     if best_fam_winner is not None:

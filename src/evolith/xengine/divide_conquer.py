@@ -458,6 +458,7 @@ def _run_single_worker(
                 if not verdict.passed:
                     raise RuntimeError("; ".join(verdict.reasons))
 
+        assert patch_stats is not None
         meta = parse_proposal_metadata(
             proposer_out,
             changed_files=patch_stats.changed_files,

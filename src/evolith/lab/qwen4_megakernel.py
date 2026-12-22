@@ -479,6 +479,7 @@ def evaluate_full_model_abba(
             f"cnd_us={len(cnd_us) if isinstance(cnd_us, list) else None}, "
             f"pairs={len(pairs) if isinstance(pairs, list) else None}."
         )
+    assert isinstance(inc_us, list) and isinstance(cnd_us, list) and isinstance(pairs, list)
 
     timing = decide(
         inc_us,

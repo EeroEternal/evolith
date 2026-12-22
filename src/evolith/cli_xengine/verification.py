@@ -89,8 +89,10 @@ def register_verification_commands(app: typer.Typer, console: Console) -> None:
                         f"max_drift={mixed['max_logit_drift']}"
                     )
                 )
-            for reason in report.get("reasons", []):
-                console.print(markup_escape(f"  - {reason}"))
+            raw_reasons = report.get("reasons", [])
+            if isinstance(raw_reasons, list):
+                for reason in raw_reasons:
+                    console.print(markup_escape(f"  - {reason}"))
         if not report["passed"]:
             raise typer.Exit(code=1)
 

@@ -63,7 +63,7 @@ def _extract_literal_assigns(tree: ast.Module, target_names: set[str] | frozense
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             name = node.target.id
             value_node = node.value
-        if name in target_names and value_node is not None:
+        if name is not None and name in target_names and value_node is not None:
             try:
                 found[name] = ast.literal_eval(value_node)
             except (ValueError, SyntaxError):
@@ -91,6 +91,7 @@ def _compile_isolated_selector(
         decorator_list=[],
         returns=None,
         type_comment=None,
+        type_params=[],
     )
     for child in ast.walk(stripped):
         if isinstance(child, ast.arg):

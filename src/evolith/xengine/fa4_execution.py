@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import struct
+from typing import Any
 
 from evolith.formal.fa4 import verify_fa4_row_checks
 from evolith.xengine.fa4_probe import challenge_inputs, output_digest
@@ -34,7 +35,7 @@ def check_fa4_execution(
         image=task.image,
         **spec.model_dump(mode="json"),
     )
-    receipt = dict(
+    receipt: dict[str, Any] = dict(
         request=request,
         image=task.image,
         wheel_verifier_sha256=hashlib.sha256(
@@ -49,7 +50,7 @@ def check_fa4_execution(
         receipt["model_driver_sha256"] = hashlib.sha256(
             Path(__file__).with_name("fa4_model.py").read_bytes()
         ).hexdigest()
-    errors = []
+    errors: list[str] = []
     rule = "TL-08"
     try:
         response = probe(request.copy())

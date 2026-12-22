@@ -327,7 +327,7 @@ def verification_receipt_errors(
             if data.get(flag) is not True:
                 errors.append(f"[Evolith-Parity-0{idx}] {flag} must be true | incomplete parity | Fix: rerun parity.")
     for role in ("baseline", "candidate"):
-        rows = []
+        rows: list[dict[str, object]] = []
         for index in range(repeats):
             path = evidence / f"{role}-r{index}.json"
             raw = _read_receipt(path)

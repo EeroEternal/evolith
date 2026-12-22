@@ -60,11 +60,4 @@ extend-immutable-calls = ["typer.Option", "typer.Argument", "pathlib.Path"]
 python_version = "3.12"
 ignore_missing_imports = true
 warn_unused_ignores = true
-files = [
-    "src/evolith/models.py",
-    "src/evolith/hardware",
-    "src/evolith/model_families",
-    "src/evolith/core",
-    "src/evolith/formal",
-    "src/evolith/workbench",
-]
+files = ["src/evolith"]
