@@ -21,7 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.archive import XEngineArchive, compute_patch_stack_hash
 from evolith.xengine.stage_costs import summarize_stage_costs
 from evolith.xengine.task import XEngineRSITask
 from evolith.xengine.tier0_prescreen import HotScreenAgreementLedger
@@ -351,6 +351,8 @@ class HarnessRoiReport(BaseModel):
     candidates_with_stage_ledger: int = Field(default=0, ge=0)
     candidates_missing_stage_ledger: int = Field(default=0, ge=0)
     gpu_stage_candidates_missing_cost: int = Field(default=0, ge=0)
+    cost_candidates_missing_baseline: int = Field(default=0, ge=0)
+    observed_baseline_shas: tuple[str, ...] = ()
     cost_evidence_complete: bool = False
     net_accepted_geomean_gain: float | None = None
     net_gain_comparable: bool = True
@@ -362,9 +364,18 @@ class HarnessRoiReport(BaseModel):
     tier0_hot_pass_audited: int = Field(default=0, ge=0)
     tier0_hot_reject_audited: int = Field(default=0, ge=0)
     tier0_total_rejections_observed: int = Field(default=0, ge=0)
+    tier0_tp: int = Field(default=0, ge=0)
+    tier0_fp: int = Field(default=0, ge=0)
+    tier0_fn: int = Field(default=0, ge=0)
+    tier0_tn: int = Field(default=0, ge=0)
     tier0_verdict: str = "insufficient_evidence"
     tier0_circuit_broken: bool = False
+    tier0_rate_scope: Literal[
+        "unmeasured", "hot_pass_only", "sampled_rejections_only", "full_audit"
+    ] = "unmeasured"
     tier0_winner_agreement_rate: float | None = None
+    tier0_false_discovery_rate: float | None = None
+    tier0_false_omission_rate: float | None = None
     tier0_false_positive_rate: float | None = None
     tier0_false_negative_rate: float | None = None
     tier0_rejection_audit_coverage: float | None = None
@@ -391,14 +402,19 @@ def _reconcile_candidate_gpu_hours(
     int,
     int,
     int,
+    int,
+    tuple[str, ...],
 ]:
     """Reconcile GPU-hours per candidate across `stage-costs.json` and `archive.sqlite3`.
 
     For each candidate, takes `max(stage_ledger_gpu_hours, archive_gpu_hours)` so a
     partial stage-ledger omission on candidate B can never be hidden by a higher
-    ledger value on candidate A.
+    ledger value on candidate A. Also collects all observed `upstream_sha` baselines
+    across cost-bearing/archived candidates and incumbents so cross-baseline cost
+    mixing fails closed.
     """
     candidates = archive.list_candidates()
+    incumbents = archive.list_incumbents()
     evidence_dirs_set: dict[Path, None] = {}
     for ev_dir in archive.list_evidence_dirs():
         evidence_dirs_set[ev_dir.resolve()] = None
@@ -447,7 +463,14 @@ def _reconcile_candidate_gpu_hours(
                 gpu_hours_by_stage[st_name] = round(gpu_hours_by_stage.get(st_name, 0.0) + gh, 6)
 
     archive_gpu_by_cid: dict[str, float] = {}
+    sha_by_cid: dict[str, str] = {}
+    status_by_cid: dict[str, str] = {}
     gpu_reached_cids: set[str] = set()
+    observed_shas: set[str] = set()
+    for inc in incumbents:
+        inc_sha = str(inc.get("upstream_sha") or "").strip()
+        if inc_sha:
+            observed_shas.add(inc_sha)
     for row in candidates:
         cid = str(row.get("candidate_id") or "").strip()
         if not cid:
@@ -458,7 +481,12 @@ def _reconcile_candidate_gpu_hours(
         else:
             archive_gpu_by_cid[cid] = 0.0
         st = str(row.get("status") or "").strip().lower()
+        status_by_cid[cid] = st
         stage = str(row.get("stage") or "").strip().lower()
+        row_sha = str(row.get("upstream_sha") or "").strip()
+        sha_by_cid[cid] = row_sha
+        if row_sha:
+            observed_shas.add(row_sha)
         if st in _GPU_REACHED_STATUSES or stage in _GPU_REACHED_STAGES:
             gpu_reached_cids.add(cid)
         if str(row.get("metric_delta") or "").startswith("tier0["):
@@ -469,6 +497,7 @@ def _reconcile_candidate_gpu_hours(
     with_ledger = 0
     missing_ledger = 0
     gpu_missing_cost = 0
+    cost_missing_baseline = 0
     for cid in all_cids:
         has_ledger = cid in ledger_gpu_by_cid
         if has_ledger:
@@ -479,6 +508,10 @@ def _reconcile_candidate_gpu_hours(
         total_gpu_hours += reconciled
         if cid in gpu_reached_cids and reconciled <= 0.0:
             gpu_missing_cost += 1
+        if (reconciled > 0.0 or status_by_cid.get(cid) == "accepted") and not sha_by_cid.get(
+            cid, ""
+        ):
+            cost_missing_baseline += 1
 
     return (
         round(total_gpu_hours, 6),
@@ -488,16 +521,23 @@ def _reconcile_candidate_gpu_hours(
         missing_ledger,
         gpu_missing_cost,
         len(tier0_rejections_from_evidence),
+        cost_missing_baseline,
+        tuple(sorted(observed_shas)),
     )
 
 
 def _compute_lineage_compounded_net_gain(
     archive: XEngineArchive,
+    *,
+    observed_baseline_shas: tuple[str, ...],
+    cost_candidates_missing_baseline: int,
 ) -> tuple[float | None, bool, str, tuple[str, ...]]:
     """Compute exact compounded net gain `prod(1 + g_i) - 1` along the active incumbent lineage.
 
     Fails closed (`comparable=False`) when the archive contains baseline rebases/overrides,
-    multiple `upstream_sha` values among accepted candidates, broken parent links, or cycles.
+    multiple `upstream_sha` values across ANY candidates or incumbents, missing baselines
+    mixed with known baselines, patch-stack hash mismatch between walked lineage and the
+    active incumbent record, gate-contract changes, broken parent links, or cycles.
     """
     overrides = archive.list_baseline_overrides()
     incumbents = archive.list_incumbents()
@@ -507,6 +547,21 @@ def _compute_lineage_compounded_net_gain(
             None,
             False,
             "Archive contains baseline override/rebase; net gain across changed baselines is not comparable.",
+            (),
+        )
+    if len(observed_baseline_shas) > 1:
+        return (
+            None,
+            False,
+            f"Archive mixes multiple upstream_sha baselines ({list(observed_baseline_shas)}) across candidates/incumbents.",
+            (),
+        )
+    if observed_baseline_shas and cost_candidates_missing_baseline > 0:
+        return (
+            None,
+            False,
+            f"{cost_candidates_missing_baseline} cost-bearing/accepted candidate(s) lack upstream_sha "
+            f"while baseline `{observed_baseline_shas[0]}` is recorded.",
             (),
         )
     gate_contracts = {
@@ -541,32 +596,7 @@ def _compute_lineage_compounded_net_gain(
     }
     accepted = [c for c in candidates if str(c.get("status") or "") == "accepted"]
     if not accepted:
-        all_shas = {
-            str(c.get("upstream_sha") or "").strip()
-            for c in candidates
-            if str(c.get("upstream_sha") or "").strip()
-        }
-        if len(all_shas) > 1:
-            return (
-                None,
-                False,
-                f"Candidates span multiple upstream_sha baselines ({sorted(all_shas)}).",
-                (),
-            )
         return 0.0, True, "", ()
-
-    accepted_shas = {
-        str(c.get("upstream_sha") or "").strip()
-        for c in accepted
-        if str(c.get("upstream_sha") or "").strip()
-    }
-    if len(accepted_shas) > 1:
-        return (
-            None,
-            False,
-            f"Accepted candidates span multiple upstream_sha baselines ({sorted(accepted_shas)}).",
-            (),
-        )
 
     def _walk_chain(tip_id: str) -> tuple[float | None, tuple[str, ...], str]:
         chain: list[str] = []
@@ -599,11 +629,28 @@ def _compute_lineage_compounded_net_gain(
         chain.reverse()
         return round(compound - 1.0, 6), tuple(chain), ""
 
+    def _lineage_patch_stack_hash(lineage_ids: tuple[str, ...]) -> str:
+        patches: list[bytes] = []
+        for cid in lineage_ids:
+            raw_patch = by_id[cid].get("patch")
+            patches.append(bytes(raw_patch) if isinstance(raw_patch, (bytes, bytearray, memoryview)) else b"")
+        return compute_patch_stack_hash(patches)
+
     cur_inc = archive.current_incumbent()
     if cur_inc is not None:
         inc_cid = str(cur_inc.get("candidate_id") or "").strip()
         inc_kind = str(cur_inc.get("event_kind") or "").strip().lower()
+        recorded_stack_hash = str(cur_inc.get("patch_stack_hash") or "").strip()
         if inc_kind == "rollback" and not inc_cid:
+            empty_hash = compute_patch_stack_hash([])
+            if recorded_stack_hash != empty_hash:
+                return (
+                    None,
+                    False,
+                    f"Anchor rollback incumbent patch_stack_hash `{recorded_stack_hash[:12]}` "
+                    f"mismatches empty patch stack `{empty_hash[:12]}`.",
+                    (),
+                )
             return 0.0, True, "", ()
         if inc_cid:
             if inc_cid not in by_id:
@@ -611,6 +658,16 @@ def _compute_lineage_compounded_net_gain(
             gain, lineage, err = _walk_chain(inc_cid)
             if err:
                 return None, False, err, ()
+            expected_stack_hash = _lineage_patch_stack_hash(lineage)
+            if not recorded_stack_hash or recorded_stack_hash != expected_stack_hash:
+                return (
+                    None,
+                    False,
+                    f"Active incumbent `{inc_cid}` patch_stack_hash `{recorded_stack_hash[:12]}` "
+                    f"does not match walked lineage {list(lineage)} patch stack "
+                    f"`{expected_stack_hash[:12]}`.",
+                    (),
+                )
             return gain, True, "", lineage
 
     accepted_parents = {
@@ -646,7 +703,7 @@ def build_harness_roi_report(
     hot_screen_agreement_path: Path | None = None,
     high_cost_stage_share: float = 0.25,
 ) -> HarnessRoiReport:
-    """Summarize lineage-compounded speedup per GPU-hour, Tier-0 agreement/miss rate, and stage pruning hints."""
+    """Summarize lineage-compounded speedup per GPU-hour, Tier-0 agreement/rates, and stage pruning hints."""
     candidates = archive.list_candidates()
     (
         total_gpu_hours,
@@ -656,11 +713,15 @@ def build_harness_roi_report(
         missing_ledger,
         gpu_missing_cost,
         tier0_rejections_observed,
+        cost_missing_baseline,
+        observed_baseline_shas,
     ) = _reconcile_candidate_gpu_hours(archive)
 
     accepted_rows = [c for c in candidates if str(c.get("status") or "") == "accepted"]
     net_gain, net_comparable, incomp_reason, lineage_ids = _compute_lineage_compounded_net_gain(
-        archive
+        archive,
+        observed_baseline_shas=observed_baseline_shas,
+        cost_candidates_missing_baseline=cost_missing_baseline,
     )
     raw_valid_verifs = stage_summary.get("valid_verifications")
     ledger_valid_verifs = (
@@ -680,9 +741,15 @@ def build_harness_roi_report(
     t0_paired = 0
     t0_hot_pass_audited = 0
     t0_hot_reject_audited = 0
+    t0_tp = 0
+    t0_fp = 0
+    t0_fn = 0
+    t0_tn = 0
     t0_verdict = "insufficient_evidence"
     t0_broken = False
     t0_agreement_rate: float | None = None
+    t0_fdr: float | None = None
+    t0_for: float | None = None
     t0_fp_rate: float | None = None
     t0_fn_rate: float | None = None
     t0_disagreements = 0
@@ -694,21 +761,20 @@ def build_harness_roi_report(
         t0_verdict = status.verdict
         t0_broken = status.circuit_broken
         if entries:
-            agreed = sum(
-                1 for e in entries if e.hot_screen_winner == e.cold_validation_winner
+            t0_tp = sum(1 for e in entries if e.hot_screen_winner and e.cold_validation_winner)
+            t0_fp = sum(1 for e in entries if e.hot_screen_winner and not e.cold_validation_winner)
+            t0_fn = sum(1 for e in entries if not e.hot_screen_winner and e.cold_validation_winner)
+            t0_tn = sum(
+                1 for e in entries if not e.hot_screen_winner and not e.cold_validation_winner
             )
-            t0_agreement_rate = round(agreed / len(entries), 4)
+            t0_agreement_rate = round((t0_tp + t0_tn) / len(entries), 4)
             t0_disagreements = sum(1 for e in entries if not e.correctness_agreed)
-            hot_pass_entries = [e for e in entries if e.hot_screen_winner]
-            hot_reject_entries = [e for e in entries if not e.hot_screen_winner]
-            t0_hot_pass_audited = len(hot_pass_entries)
-            t0_hot_reject_audited = len(hot_reject_entries)
-            if hot_pass_entries:
-                fps = sum(1 for e in hot_pass_entries if not e.cold_validation_winner)
-                t0_fp_rate = round(fps / len(hot_pass_entries), 4)
-            if hot_reject_entries:
-                fns = sum(1 for e in hot_reject_entries if e.cold_validation_winner)
-                t0_fn_rate = round(fns / len(hot_reject_entries), 4)
+            t0_hot_pass_audited = t0_tp + t0_fp
+            t0_hot_reject_audited = t0_fn + t0_tn
+            if t0_hot_pass_audited > 0:
+                t0_fdr = round(t0_fp / t0_hot_pass_audited, 4)
+            if t0_hot_reject_audited > 0:
+                t0_for = round(t0_fn / t0_hot_reject_audited, 4)
 
     total_rejections_denom = max(tier0_rejections_observed, t0_hot_reject_audited)
     t0_rejection_coverage = (
@@ -716,6 +782,22 @@ def build_harness_roi_report(
         if total_rejections_denom > 0
         else None
     )
+
+    t0_rate_scope: Literal[
+        "unmeasured", "hot_pass_only", "sampled_rejections_only", "full_audit"
+    ]
+    if t0_paired == 0:
+        t0_rate_scope = "unmeasured"
+    elif t0_hot_reject_audited == 0:
+        t0_rate_scope = "hot_pass_only"
+    elif t0_rejection_coverage == 1.0:
+        t0_rate_scope = "full_audit"
+        if (t0_fp + t0_tn) > 0:
+            t0_fp_rate = round(t0_fp / (t0_fp + t0_tn), 4)
+        if (t0_tp + t0_fn) > 0:
+            t0_fn_rate = round(t0_fn / (t0_tp + t0_fn), 4)
+    else:
+        t0_rate_scope = "sampled_rejections_only"
 
     raw_wall_shares = stage_summary.get("wall_share_by_stage")
     wall_shares = (
@@ -739,8 +821,9 @@ def build_harness_roi_report(
                 gpu_hours=gpu_hours_by_stage.get("tier0_prescreen", 0.0),
                 reason=(
                     f"Tier-0 agreement verdict={t0_verdict} "
-                    f"(agreement={t0_agreement_rate}, fp_rate={t0_fp_rate}, "
-                    f"fn_rate={t0_fn_rate}, correctness_disagreements={t0_disagreements})"
+                    f"(scope={t0_rate_scope}, agreement={t0_agreement_rate}, "
+                    f"fdr={t0_fdr}, for={t0_for}, fpr={t0_fp_rate}, fnr={t0_fn_rate}, "
+                    f"correctness_disagreements={t0_disagreements})"
                 ),
                 recommendation="Disable Tier-0 hot pruning until parity and cold-court agreement >= 80%.",
             )
@@ -776,8 +859,14 @@ def build_harness_roi_report(
         candidates_with_stage_ledger=with_ledger,
         candidates_missing_stage_ledger=missing_ledger,
         gpu_stage_candidates_missing_cost=gpu_missing_cost,
+        cost_candidates_missing_baseline=cost_missing_baseline,
+        observed_baseline_shas=observed_baseline_shas,
         cost_evidence_complete=(
-            missing_ledger == 0 and gpu_missing_cost == 0 and len(candidates) > 0
+            missing_ledger == 0
+            and gpu_missing_cost == 0
+            and len(observed_baseline_shas) <= 1
+            and not (observed_baseline_shas and cost_missing_baseline > 0)
+            and len(candidates) > 0
         ),
         net_accepted_geomean_gain=net_gain,
         net_gain_comparable=net_comparable,
@@ -791,9 +880,16 @@ def build_harness_roi_report(
         tier0_hot_pass_audited=t0_hot_pass_audited,
         tier0_hot_reject_audited=t0_hot_reject_audited,
         tier0_total_rejections_observed=total_rejections_denom,
+        tier0_tp=t0_tp,
+        tier0_fp=t0_fp,
+        tier0_fn=t0_fn,
+        tier0_tn=t0_tn,
         tier0_verdict=t0_verdict,
         tier0_circuit_broken=t0_broken,
+        tier0_rate_scope=t0_rate_scope,
         tier0_winner_agreement_rate=t0_agreement_rate,
+        tier0_false_discovery_rate=t0_fdr,
+        tier0_false_omission_rate=t0_for,
         tier0_false_positive_rate=t0_fp_rate,
         tier0_false_negative_rate=t0_fn_rate,
         tier0_rejection_audit_coverage=t0_rejection_coverage,
@@ -821,7 +917,8 @@ def export_archive_as_meta_eval_receipt(
     """Export one isolated ablation arm's archive + stage-costs into an honest `MetaEvalTrialReceipt`.
 
     Uses the exact same per-candidate reconciled GPU-hours and lineage-compounded net gain
-    as `build_harness_roi_report`, failing closed on unmeasured GPU-stage cost or
+    as `build_harness_roi_report`, failing closed on unmeasured GPU-stage cost, missing or
+    mixed candidate baselines, `source_sha` mismatch, patch-stack hash mismatch, or
     incomparable/rebased lineage.
     """
     roi = build_harness_roi_report(archive)
@@ -839,12 +936,25 @@ def export_archive_as_meta_eval_receipt(
             f"Cannot export MetaEvalTrialReceipt with incomparable net gain: "
             f"{roi.net_gain_incomparability_reason}"
         )
+    clean_source_sha = source_sha.strip()
+    if roi.cost_candidates_missing_baseline > 0 or len(roi.observed_baseline_shas) != 1:
+        raise ValueError(
+            "Cannot export MetaEvalTrialReceipt without a single verified upstream_sha baseline "
+            f"across all cost-bearing candidates (observed={list(roi.observed_baseline_shas)}, "
+            f"missing={roi.cost_candidates_missing_baseline})."
+        )
+    archive_sha = roi.observed_baseline_shas[0]
+    if clean_source_sha != archive_sha:
+        raise ValueError(
+            f"Cannot export MetaEvalTrialReceipt: requested source_sha `{clean_source_sha}` "
+            f"does not match verified archive baseline `{archive_sha}`."
+        )
     return MetaEvalTrialReceipt(
         task_id=task_id,
         arm=arm,
         seed=seed,
         base_model=base_model,
-        source_sha=source_sha,
+        source_sha=clean_source_sha,
         hardware_profile=hardware_profile,
         budget_gpu_hours=budget_gpu_hours,
         used_gpu_hours=roi.total_gpu_hours,

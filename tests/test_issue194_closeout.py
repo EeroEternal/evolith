@@ -27,7 +27,7 @@ from evolith.formal import (
     strip_rust_comments,
     verify_megakernel,
 )
-from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.archive import XEngineArchive, compute_patch_stack_hash
 from evolith.xengine.loop import (
     ScreenRejectedError,
     XEngineRSILoop,
@@ -367,7 +367,9 @@ def test_p1_2_compounded_lineage_net_gain_handles_chain_branches_rollbacks_and_r
         )
         assert receipt.net_geomean_gain == pytest.approx(0.1025)
 
-        # Sibling branch promoted as active incumbent must NOT sum the discarded branch.
+        # Sibling branch accepted via `accept_candidate` stacks [g1, g2, g3-branch] in
+        # incumbent.patch_stack_hash while `g3-branch` has parent_id=None -> patch stack
+        # hash mismatch MUST fail closed rather than falsely exporting 7%.
         archive.start_candidate(
             "g3-branch",
             3,
@@ -380,30 +382,44 @@ def test_p1_2_compounded_lineage_net_gain_handles_chain_branches_rollbacks_and_r
         )
         archive.accept_candidate("g3-branch", "", 0.07, gpu_hours=0.5)
         roi_branch = build_harness_roi_report(archive)
-        assert roi_branch.accepted_lineage_ids == ("g3-branch",)
-        assert roi_branch.net_accepted_geomean_gain == pytest.approx(0.07)
+        assert roi_branch.net_gain_comparable is False
+        assert roi_branch.net_accepted_geomean_gain is None
+        assert "patch_stack_hash" in roi_branch.net_gain_incomparability_reason
+        with pytest.raises(ValueError, match="incomparable net gain"):
+            export_archive_as_meta_eval_receipt(
+                archive,
+                task_id="t-chain",
+                arm="D_full_adaptive",
+                seed=1,
+                base_model="m1",
+                source_sha="sha0",
+                hardware_profile="sm120",
+                budget_gpu_hours=2.0,
+            )
 
-        # Rollback to earlier incumbent `g1` drops `g2` and `g3-branch`.
+        # Rollback to earlier incumbent `g1` with matching patch stack hash recovers comparability.
         archive.record_incumbent(
             upstream_sha="sha0",
-            patch_stack_hash="stack-g1",
+            patch_stack_hash=compute_patch_stack_hash([b"d1"]),
             candidate_id="g1",
             event_kind="rollback",
             note="rollback to g1",
         )
         roi_rb = build_harness_roi_report(archive)
+        assert roi_rb.net_gain_comparable is True
         assert roi_rb.accepted_lineage_ids == ("g1",)
         assert roi_rb.net_accepted_geomean_gain == pytest.approx(0.05)
 
-        # Rollback all the way back to initial anchor resets net gain to 0.0.
+        # Rollback all the way back to initial anchor with empty patch stack hash resets gain to 0.0.
         archive.record_incumbent(
             upstream_sha="sha0",
-            patch_stack_hash="stack-anchor",
+            patch_stack_hash=compute_patch_stack_hash([]),
             candidate_id="",
             event_kind="rollback",
             note="rollback to anchor",
         )
         roi_anchor = build_harness_roi_report(archive)
+        assert roi_anchor.net_gain_comparable is True
         assert roi_anchor.accepted_lineage_ids == ()
         assert roi_anchor.net_accepted_geomean_gain == pytest.approx(0.0)
 
@@ -427,6 +443,67 @@ def test_p1_2_compounded_lineage_net_gain_handles_chain_branches_rollbacks_and_r
                 seed=1,
                 base_model="m1",
                 source_sha="sha1",
+                hardware_profile="sm120",
+                budget_gpu_hours=2.0,
+            )
+
+
+def test_p1_2_cross_baseline_cost_mixing_and_source_sha_mismatch_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Reproduces 2nd-review P1-2: mixed base-A / base-B costs and wrong source_sha must fail closed."""
+    db_mixed = tmp_path / "mixed.sqlite3"
+    with XEngineArchive(db_mixed) as archive:
+        archive.start_candidate(
+            "cand-A", 1, None, b"da", "ha", upstream_sha="base-A", changed_lines=5, hypothesis="A"
+        )
+        archive.accept_candidate("cand-A", "", 0.05, gpu_hours=0.5)
+        archive.start_candidate(
+            "cand-B",
+            2,
+            "cand-A",
+            b"db",
+            "hb",
+            upstream_sha="base-B",
+            changed_lines=5,
+            hypothesis="B",
+        )
+        archive.finish_candidate(
+            "cand-B", CandidateStatus.VERIFY_REJECTED, "", "regressed", gpu_hours=0.5
+        )
+
+        roi = build_harness_roi_report(archive)
+        assert roi.observed_baseline_shas == ("base-A", "base-B")
+        assert roi.net_gain_comparable is False
+        assert roi.net_accepted_geomean_gain is None
+        assert roi.cost_evidence_complete is False
+        with pytest.raises(ValueError, match="incomparable net gain"):
+            export_archive_as_meta_eval_receipt(
+                archive,
+                task_id="t-mixed",
+                arm="D_full_adaptive",
+                seed=1,
+                base_model="m1",
+                source_sha="base-C",
+                hardware_profile="sm120",
+                budget_gpu_hours=2.0,
+            )
+
+    # Single clean baseline `base-A` must STILL fail closed when exported with wrong `source_sha="base-C"`.
+    db_single = tmp_path / "single.sqlite3"
+    with XEngineArchive(db_single) as archive:
+        archive.start_candidate(
+            "cand-A", 1, None, b"da", "ha", upstream_sha="base-A", changed_lines=5, hypothesis="A"
+        )
+        archive.accept_candidate("cand-A", "", 0.05, gpu_hours=0.5)
+        with pytest.raises(ValueError, match="does not match verified archive baseline"):
+            export_archive_as_meta_eval_receipt(
+                archive,
+                task_id="t-single",
+                arm="D_full_adaptive",
+                seed=1,
+                base_model="m1",
+                source_sha="base-C",
                 hardware_profile="sm120",
                 budget_gpu_hours=2.0,
             )
@@ -621,8 +698,67 @@ def test_p2_1_tier0_rejection_audit_sampling_and_miss_rate_reporting(
     assert roi_after.tier0_total_rejections_observed == 2
     assert roi_after.tier0_hot_reject_audited == 1
     assert roi_after.tier0_rejection_audit_coverage == pytest.approx(0.5)
-    assert roi_after.tier0_false_negative_rate == pytest.approx(1.0)
+    assert roi_after.tier0_rate_scope == "sampled_rejections_only"
+    assert roi_after.tier0_false_omission_rate == pytest.approx(1.0)
+    # Partial rejection sampling must NOT extrapolate biased raw counts into population FPR/FNR.
+    assert roi_after.tier0_false_positive_rate is None
+    assert roi_after.tier0_false_negative_rate is None
     archive.close()
+
+
+def test_p2_tier0_confusion_matrix_standard_fpr_fnr_and_fdr_for_definitions(
+    tmp_path: Path,
+) -> None:
+    """Reproduces 2nd-review P2: 8 TP, 1 FP, 1 FN, 1 TN under full audit yields FPR=50%, FNR=11.11%."""
+    db_path = tmp_path / "archive.sqlite3"
+    ag_path = tmp_path / "hot_screen_agreement.jsonl"
+    ledger = HotScreenAgreementLedger(ag_path)
+    for i in range(8):
+        ledger.record(
+            HotScreenAgreementEntry(
+                candidate_id=f"tp-{i}",
+                hot_screen_winner=True,
+                cold_validation_winner=True,
+                correctness_agreed=True,
+            )
+        )
+    ledger.record(
+        HotScreenAgreementEntry(
+            candidate_id="fp-0",
+            hot_screen_winner=True,
+            cold_validation_winner=False,
+            correctness_agreed=True,
+        )
+    )
+    ledger.record(
+        HotScreenAgreementEntry(
+            candidate_id="fn-0",
+            hot_screen_winner=False,
+            cold_validation_winner=True,
+            correctness_agreed=True,
+        )
+    )
+    ledger.record(
+        HotScreenAgreementEntry(
+            candidate_id="tn-0",
+            hot_screen_winner=False,
+            cold_validation_winner=False,
+            correctness_agreed=True,
+        )
+    )
+
+    with XEngineArchive(db_path) as archive:
+        roi = build_harness_roi_report(archive, hot_screen_agreement_path=ag_path)
+        assert roi.tier0_tp == 8
+        assert roi.tier0_fp == 1
+        assert roi.tier0_fn == 1
+        assert roi.tier0_tn == 1
+        assert roi.tier0_rejection_audit_coverage == pytest.approx(1.0)
+        assert roi.tier0_rate_scope == "full_audit"
+        assert roi.tier0_false_positive_rate == pytest.approx(0.5)
+        assert roi.tier0_false_negative_rate == pytest.approx(1 / 9, abs=1e-4)
+        assert roi.tier0_false_discovery_rate == pytest.approx(1 / 9, abs=1e-4)
+        assert roi.tier0_false_omission_rate == pytest.approx(0.5)
 
 
 def test_harness_roi_report_and_meta_eval_export_cli(tmp_path: Path) -> None:
@@ -658,6 +794,7 @@ def test_harness_roi_report_and_meta_eval_export_cli(tmp_path: Path) -> None:
             None,
             b"diff",
             "sha1",
+            upstream_sha="abc1234",
             changed_lines=10,
             hypothesis="Fused epilogue",
             evidence_dir=str(ev_dir),
@@ -683,7 +820,9 @@ def test_harness_roi_report_and_meta_eval_export_cli(tmp_path: Path) -> None:
         assert roi.accepted_speedup_per_gpu_hour == pytest.approx(0.05 / 0.444444, rel=1e-4)
         assert roi.tier0_circuit_broken is True
         assert roi.tier0_hot_pass_audited == 1
-        assert roi.tier0_false_positive_rate == pytest.approx(0.0)
+        assert roi.tier0_rate_scope == "hot_pass_only"
+        assert roi.tier0_false_discovery_rate == pytest.approx(0.0)
+        assert roi.tier0_false_positive_rate is None
         assert any(h.stage == "tier0_prescreen" for h in roi.prune_candidates)
 
         receipt_d = export_archive_as_meta_eval_receipt(
