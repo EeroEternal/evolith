@@ -401,7 +401,7 @@ def _reconcile_candidate_gpu_hours(
     int,
     int,
     int,
-    int,
+    frozenset[str],
     int,
     tuple[str, ...],
 ]:
@@ -520,7 +520,7 @@ def _reconcile_candidate_gpu_hours(
         with_ledger,
         missing_ledger,
         gpu_missing_cost,
-        len(tier0_rejections_from_evidence),
+        frozenset(tier0_rejections_from_evidence),
         cost_missing_baseline,
         tuple(sorted(observed_shas)),
     )
@@ -556,12 +556,16 @@ def _compute_lineage_compounded_net_gain(
             f"Archive mixes multiple upstream_sha baselines ({list(observed_baseline_shas)}) across candidates/incumbents.",
             (),
         )
-    if observed_baseline_shas and cost_candidates_missing_baseline > 0:
+    if cost_candidates_missing_baseline > 0:
+        detail = (
+            f" while baseline `{observed_baseline_shas[0]}` is recorded"
+            if observed_baseline_shas
+            else " (no verified baseline recorded)"
+        )
         return (
             None,
             False,
-            f"{cost_candidates_missing_baseline} cost-bearing/accepted candidate(s) lack upstream_sha "
-            f"while baseline `{observed_baseline_shas[0]}` is recorded.",
+            f"{cost_candidates_missing_baseline} cost-bearing/accepted candidate(s) lack upstream_sha{detail}.",
             (),
         )
     gate_contracts = {
@@ -712,7 +716,7 @@ def build_harness_roi_report(
         with_ledger,
         missing_ledger,
         gpu_missing_cost,
-        tier0_rejections_observed,
+        tier0_rejected_cids,
         cost_missing_baseline,
         observed_baseline_shas,
     ) = _reconcile_candidate_gpu_hours(archive)
@@ -753,32 +757,60 @@ def build_harness_roi_report(
     t0_fp_rate: float | None = None
     t0_fn_rate: float | None = None
     t0_disagreements = 0
+    audited_reject_cids: set[str] = set()
     if hot_screen_agreement_path is not None and hot_screen_agreement_path.is_file():
         ledger = HotScreenAgreementLedger(hot_screen_agreement_path)
-        entries = ledger.load_entries()
+        raw_entries = ledger.load_entries()
         status = ledger.status()
-        t0_paired = status.paired_count
         t0_verdict = status.verdict
         t0_broken = status.circuit_broken
-        if entries:
-            t0_tp = sum(1 for e in entries if e.hot_screen_winner and e.cold_validation_winner)
-            t0_fp = sum(1 for e in entries if e.hot_screen_winner and not e.cold_validation_winner)
-            t0_fn = sum(1 for e in entries if not e.hot_screen_winner and e.cold_validation_winner)
-            t0_tn = sum(
-                1 for e in entries if not e.hot_screen_winner and not e.cold_validation_winner
+        # Deduplicate by candidate_id so repeated ledger lines cannot inflate
+        # audited counts or fabricate full_audit rejection coverage.
+        dedup_by_cid: dict[str, object] = {}
+        dedup_entries = []
+        for idx, entry in enumerate(raw_entries):
+            key = entry.candidate_id.strip() or f"__unnamed_{idx}"
+            dedup_by_cid[key] = entry
+        for entry in raw_entries:
+            key = entry.candidate_id.strip()
+            if key and dedup_by_cid.get(key) is entry:
+                dedup_entries.append(entry)
+            elif not key:
+                dedup_entries.append(entry)
+        t0_paired = len(dedup_entries)
+        if dedup_entries:
+            t0_tp = sum(
+                1 for e in dedup_entries if e.hot_screen_winner and e.cold_validation_winner
             )
-            t0_agreement_rate = round((t0_tp + t0_tn) / len(entries), 4)
-            t0_disagreements = sum(1 for e in entries if not e.correctness_agreed)
+            t0_fp = sum(
+                1 for e in dedup_entries if e.hot_screen_winner and not e.cold_validation_winner
+            )
+            t0_fn = sum(
+                1 for e in dedup_entries if not e.hot_screen_winner and e.cold_validation_winner
+            )
+            t0_tn = sum(
+                1
+                for e in dedup_entries
+                if not e.hot_screen_winner and not e.cold_validation_winner
+            )
+            t0_agreement_rate = round((t0_tp + t0_tn) / len(dedup_entries), 4)
+            t0_disagreements = sum(1 for e in dedup_entries if not e.correctness_agreed)
             t0_hot_pass_audited = t0_tp + t0_fp
             t0_hot_reject_audited = t0_fn + t0_tn
+            audited_reject_cids = {
+                e.candidate_id.strip()
+                for e in dedup_entries
+                if not e.hot_screen_winner and e.candidate_id.strip()
+            }
             if t0_hot_pass_audited > 0:
                 t0_fdr = round(t0_fp / t0_hot_pass_audited, 4)
             if t0_hot_reject_audited > 0:
                 t0_for = round(t0_fn / t0_hot_reject_audited, 4)
 
-    total_rejections_denom = max(tier0_rejections_observed, t0_hot_reject_audited)
+    all_observed_reject_cids = set(tier0_rejected_cids) | audited_reject_cids
+    total_rejections_denom = len(all_observed_reject_cids)
     t0_rejection_coverage = (
-        round(t0_hot_reject_audited / total_rejections_denom, 4)
+        round(len(audited_reject_cids) / total_rejections_denom, 4)
         if total_rejections_denom > 0
         else None
     )
@@ -790,7 +822,7 @@ def build_harness_roi_report(
         t0_rate_scope = "unmeasured"
     elif t0_hot_reject_audited == 0:
         t0_rate_scope = "hot_pass_only"
-    elif t0_rejection_coverage == 1.0:
+    elif bool(all_observed_reject_cids) and all_observed_reject_cids.issubset(audited_reject_cids):
         t0_rate_scope = "full_audit"
         if (t0_fp + t0_tn) > 0:
             t0_fp_rate = round(t0_fp / (t0_fp + t0_tn), 4)
@@ -865,7 +897,7 @@ def build_harness_roi_report(
             missing_ledger == 0
             and gpu_missing_cost == 0
             and len(observed_baseline_shas) <= 1
-            and not (observed_baseline_shas and cost_missing_baseline > 0)
+            and cost_missing_baseline == 0
             and len(candidates) > 0
         ),
         net_accepted_geomean_gain=net_gain,

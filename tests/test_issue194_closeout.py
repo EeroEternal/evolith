@@ -761,6 +761,78 @@ def test_p2_tier0_confusion_matrix_standard_fpr_fnr_and_fdr_for_definitions(
         assert roi.tier0_false_omission_rate == pytest.approx(0.5)
 
 
+def test_3rd_review_p2_all_missing_baselines_and_duplicate_tier0_audit_entries(
+    tmp_path: Path,
+) -> None:
+    """Reproduces 3rd-review P2-1 (all-missing baselines) and P2-2 (duplicate audit entries)."""
+    # P2-1: when all cost-bearing candidates lack upstream_sha, ROI must NOT claim complete/comparable.
+    db_no_sha = tmp_path / "no_sha.sqlite3"
+    ev_no_sha = tmp_path / "ev_no_sha"
+    _write_stage_cost(ev_no_sha, "c-no-sha", 0.5)
+    with XEngineArchive(db_no_sha) as archive:
+        archive.start_candidate(
+            "c-no-sha", 1, None, b"d1", "h1", changed_lines=5, hypothesis="no sha", evidence_dir=str(ev_no_sha)
+        )
+        archive.accept_candidate("c-no-sha", str(ev_no_sha), 0.05, gpu_hours=0.5)
+        roi_no_sha = build_harness_roi_report(archive)
+        assert roi_no_sha.cost_candidates_missing_baseline == 1
+        assert roi_no_sha.cost_evidence_complete is False
+        assert roi_no_sha.net_gain_comparable is False
+        assert roi_no_sha.net_accepted_geomean_gain is None
+        with pytest.raises(ValueError, match="incomparable net gain"):
+            export_archive_as_meta_eval_receipt(
+                archive,
+                task_id="t-no-sha",
+                arm="D_full_adaptive",
+                seed=1,
+                base_model="m1",
+                source_sha="sha0",
+                hardware_profile="sm120",
+                budget_gpu_hours=2.0,
+            )
+
+    # P2-2: 3 rejected candidates (r1, r2, r3), only 2 audited (r1 duplicated + r2) must NOT upgrade to full_audit.
+    db_dup = tmp_path / "dup.sqlite3"
+    ag_dup = tmp_path / "dup_agreement.jsonl"
+    with XEngineArchive(db_dup) as archive:
+        for idx, cid in enumerate(("r1", "r2", "r3"), start=1):
+            ev = tmp_path / f"ev_{cid}"
+            ev.mkdir(parents=True)
+            (ev / "tier0-rejection.json").write_text(
+                json.dumps({"candidate_id": cid, "rejection_index": idx, "sampled_for_cold_audit": cid != "r3"}),
+                encoding="utf-8",
+            )
+            archive.start_candidate(cid, idx, None, b"d", f"h-{cid}", upstream_sha="sha0", evidence_dir=str(ev))
+            archive.finish_candidate(cid, CandidateStatus.SCREEN_REJECTED, str(ev), "tier0", gpu_hours=0.1)
+
+        ledger = HotScreenAgreementLedger(ag_dup)
+        # Duplicate r1 entry alongside r2; r3 was never cold-audited.
+        ledger.record(
+            HotScreenAgreementEntry(
+                candidate_id="r1", hot_screen_winner=False, cold_validation_winner=False, correctness_agreed=True
+            )
+        )
+        ledger.record(
+            HotScreenAgreementEntry(
+                candidate_id="r1", hot_screen_winner=False, cold_validation_winner=False, correctness_agreed=True
+            )
+        )
+        ledger.record(
+            HotScreenAgreementEntry(
+                candidate_id="r2", hot_screen_winner=False, cold_validation_winner=True, correctness_agreed=True
+            )
+        )
+
+        roi_dup = build_harness_roi_report(archive, hot_screen_agreement_path=ag_dup)
+        assert roi_dup.tier0_total_rejections_observed == 3
+        assert roi_dup.tier0_hot_reject_audited == 2
+        assert roi_dup.tier0_rejection_audit_coverage == pytest.approx(2 / 3, abs=1e-4)
+        assert roi_dup.tier0_rate_scope == "sampled_rejections_only"
+        assert roi_dup.tier0_false_omission_rate == pytest.approx(0.5)
+        assert roi_dup.tier0_false_positive_rate is None
+        assert roi_dup.tier0_false_negative_rate is None
+
+
 def test_harness_roi_report_and_meta_eval_export_cli(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     db_path = state_dir / "archive.sqlite3"
