@@ -28,6 +28,8 @@ class EvoKernelsBackendSpec:
 
     backend: str
     csrc_extensions: frozenset[str]
+    source_path_patterns: tuple[re.Pattern[str], ...]
+    new_file_path_patterns: tuple[re.Pattern[str], ...]
 
     @property
     def lib_prefix(self) -> str:
@@ -54,31 +56,64 @@ class EvoKernelsBackendSpec:
         return frozenset({".py"}) | self.csrc_extensions
 
 
+def _ext_pattern(exts: frozenset[str]) -> str:
+    return "|".join(re.escape(e.lstrip(".")) for e in sorted(exts))
+
+
+def _standard_patterns(
+    csrc_exts: frozenset[str], *, extra_csrc_subdirs: tuple[str, ...] = ()
+) -> tuple[re.Pattern[str], ...]:
+    ext_alt = _ext_pattern(csrc_exts)
+    patterns: list[re.Pattern[str]] = [
+        re.compile(r"\w+\.py", re.ASCII),
+        re.compile(r"primitives/\w+\.py", re.ASCII),
+        re.compile(rf"csrc/\w+\.(?:{ext_alt})", re.ASCII),
+    ]
+    for sub in extra_csrc_subdirs:
+        patterns.append(re.compile(rf"csrc/{re.escape(sub)}/\w+\.(?:{ext_alt})", re.ASCII))
+    return tuple(patterns)
+
+
 _CUDA_CSRC_EXTS: frozenset[str] = frozenset({".cpp", ".cu", ".cuh"})
 _DCU_CSRC_EXTS: frozenset[str] = frozenset({".cpp", ".hip", ".cu", ".cuh", ".h", ".hpp"})
 _ASCEND_CSRC_EXTS: frozenset[str] = frozenset({".cpp", ".h", ".hpp"})
 _SAIL_CSRC_EXTS: frozenset[str] = frozenset({".cpp", ".cu", ".cuh", ".h", ".hpp"})
 
+_CUDA_PATTERNS = _standard_patterns(_CUDA_CSRC_EXTS)
+_DCU_PATTERNS = _standard_patterns(_DCU_CSRC_EXTS)
+_ASCEND_PATTERNS = _standard_patterns(_ASCEND_CSRC_EXTS)
+_SAIL_SOURCE_PATTERNS = _standard_patterns(_SAIL_CSRC_EXTS, extra_csrc_subdirs=("kernels",))
+_SAIL_NEW_FILE_PATTERNS = _standard_patterns(_SAIL_CSRC_EXTS, extra_csrc_subdirs=("kernels",))
+
 BACKEND_SPECS: dict[str, EvoKernelsBackendSpec] = {
-    "sm120": EvoKernelsBackendSpec("sm120", _CUDA_CSRC_EXTS),
-    "sm90": EvoKernelsBackendSpec("sm90", _CUDA_CSRC_EXTS),
-    "sm100": EvoKernelsBackendSpec("sm100", _CUDA_CSRC_EXTS),
-    "dcu": EvoKernelsBackendSpec("dcu", _DCU_CSRC_EXTS),
-    "ascend": EvoKernelsBackendSpec("ascend", _ASCEND_CSRC_EXTS),
-    "sail": EvoKernelsBackendSpec("sail", _SAIL_CSRC_EXTS),
+    "sm120": EvoKernelsBackendSpec("sm120", _CUDA_CSRC_EXTS, _CUDA_PATTERNS, _CUDA_PATTERNS),
+    "sm90": EvoKernelsBackendSpec("sm90", _CUDA_CSRC_EXTS, _CUDA_PATTERNS, _CUDA_PATTERNS),
+    "sm100": EvoKernelsBackendSpec("sm100", _CUDA_CSRC_EXTS, _CUDA_PATTERNS, _CUDA_PATTERNS),
+    "dcu": EvoKernelsBackendSpec("dcu", _DCU_CSRC_EXTS, _DCU_PATTERNS, _DCU_PATTERNS),
+    "ascend": EvoKernelsBackendSpec("ascend", _ASCEND_CSRC_EXTS, _ASCEND_PATTERNS, _ASCEND_PATTERNS),
+    "sail": EvoKernelsBackendSpec(
+        "sail", _SAIL_CSRC_EXTS, _SAIL_SOURCE_PATTERNS, _SAIL_NEW_FILE_PATTERNS
+    ),
 }
 SUPPORTED_BACKENDS: tuple[str, ...] = tuple(BACKEND_SPECS.keys())
 DEFAULT_BACKEND = "sm120"
 
+# Portable shared modules provided at top level by EvoKernels (`src/evokernels/<mod>.py`).
+# Imports of any other `xengine_worker.<mod>` indicate engine-coupled L2 dependencies.
+PORTABLE_SHARED_MODULES: frozenset[str] = frozenset(
+    {"env_config", "kv_lossless_codec", "mxfp8", "numa_pin"}
+)
+
 LIB = BACKEND_SPECS[DEFAULT_BACKEND].lib_prefix
 ENGINE = BACKEND_SPECS[DEFAULT_BACKEND].engine_prefix
 
-_IDENT_PY = re.compile(r"\w+\.py", re.ASCII)
-_PRIMITIVE_PY = re.compile(r"primitives/\w+\.py", re.ASCII)
-_CSRC_FILE = re.compile(r"csrc/\w+(\.[a-z]+)", re.ASCII)
 _ENGINE_DIR_RE = re.compile(r"^worker/xengine_worker/kernels_([a-z0-9_]+)/?$")
 _DIFF_HEADER_RE = re.compile(r"([a-z]/|)(\S+) ([a-z]/|)\2\n")
 _ZERO_OID_RE = re.compile(r"^0+$")
+_ENGINE_IMPORT_RE = re.compile(
+    r"\b(?:from|import)\s+xengine_worker\.([A-Za-z_][A-Za-z0-9_]*)",
+    re.ASCII,
+)
 
 
 def backend_spec(backend: str = DEFAULT_BACKEND) -> EvoKernelsBackendSpec:
@@ -101,18 +136,41 @@ def backend_from_engine_dir(kernel_backend_dir: str) -> EvoKernelsBackendSpec:
     return backend_spec(match.group(1))
 
 
-def _is_valid_relpath(rel: str, spec: EvoKernelsBackendSpec) -> bool:
-    if _IDENT_PY.fullmatch(rel) or _PRIMITIVE_PY.fullmatch(rel):
-        return True
-    match = _CSRC_FILE.fullmatch(rel)
-    return bool(match and match.group(1) in spec.csrc_extensions)
+def _is_valid_source_relpath(rel: str, spec: EvoKernelsBackendSpec) -> bool:
+    return any(pattern.fullmatch(rel) for pattern in spec.source_path_patterns)
+
+
+def _is_valid_new_relpath(rel: str, spec: EvoKernelsBackendSpec) -> bool:
+    return any(pattern.fullmatch(rel) for pattern in spec.new_file_path_patterns)
+
+
+def find_non_portable_engine_imports(
+    text: str, *, backend: str = DEFAULT_BACKEND
+) -> tuple[str, ...]:
+    """Return engine-coupled `xengine_worker.<mod>` imports that are not portable to EvoKernels."""
+    spec = backend_spec(backend)
+    allowed_top = PORTABLE_SHARED_MODULES | {f"kernels_{spec.backend}"}
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _ENGINE_IMPORT_RE.finditer(text):
+        mod = match.group(1)
+        if mod not in allowed_top:
+            full = f"xengine_worker.{mod}"
+            if full not in seen:
+                seen.add(full)
+                found.append(full)
+    return tuple(found)
 
 
 def library_source(text: str, *, backend: str = DEFAULT_BACKEND) -> str:
     spec = backend_spec(backend)
+    text = re.sub(
+        rf"(?<![A-Za-z0-9_]){re.escape(spec.engine_module)}(?![A-Za-z0-9_])",
+        spec.lib_module,
+        text,
+    )
     return (
-        text.replace(spec.engine_module, spec.lib_module)
-        .replace("xengine_worker", "evokernels")
+        text.replace("xengine_worker", "evokernels")
         .replace("XENGINE", "EVOKERNELS")
         .replace("xengine", "evokernels")
         .replace("2026 evokernels Contributors", "2026 xengine Contributors")
@@ -121,12 +179,13 @@ def library_source(text: str, *, backend: str = DEFAULT_BACKEND) -> str:
 
 def engine_source(text: str, *, backend: str = DEFAULT_BACKEND) -> str:
     spec = backend_spec(backend)
-    return (
-        text.replace(spec.lib_module, spec.engine_module)
-        .replace("from evokernels.", "from xengine_worker.")
-        .replace("EVOKERNELS", "XENGINE")
-        .replace("evokernels", "xengine")
+    text = re.sub(
+        rf"(?<![A-Za-z0-9_]){re.escape(spec.lib_module)}(?![A-Za-z0-9_])",
+        spec.engine_module,
+        text,
     )
+    text = re.sub(r"\b(from|import)(\s+)evokernels\.", r"\1\2xengine_worker.", text)
+    return text.replace("EVOKERNELS", "XENGINE").replace("evokernels", "xengine")
 
 
 def _files(root: Path, *, backend: str = DEFAULT_BACKEND) -> dict[str, Path]:
@@ -138,7 +197,7 @@ def _files(root: Path, *, backend: str = DEFAULT_BACKEND) -> dict[str, Path]:
     for path in root.rglob("*"):
         if path.suffix in spec.allowed_suffixes:
             rel = path.relative_to(root).as_posix()
-            if not _is_valid_relpath(rel, spec) or path.resolve() != resolved_root / rel:
+            if not _is_valid_source_relpath(rel, spec) or path.resolve() != resolved_root / rel:
                 raise ValueError(f"Unsupported {spec.backend.upper()} path: {rel}")
             files[rel] = path
     if not files:
@@ -271,12 +330,17 @@ def _translate_patch_with_meta(
             raise ValueError("Mixed or unsupported source paths")
         path = header[2]
         rel = path[len(src) :]
-        if not _is_valid_relpath(rel, spec) or rel in seen:
+        is_new_file = len(lines) >= 2 and lines[1] == "new file mode 100644\n"
+        path_valid = (
+            _is_valid_new_relpath(rel, spec)
+            if is_new_file
+            else _is_valid_source_relpath(rel, spec)
+        )
+        if not path_valid or rel in seen:
             raise ValueError(f"Unsupported or repeated {spec.backend.upper()} path: {rel}")
         seen.add(rel)
         target = dst + rel
 
-        is_new_file = len(lines) >= 2 and lines[1] == "new file mode 100644\n"
         if is_new_file:
             if (
                 len(lines) < 7
@@ -308,6 +372,14 @@ def _translate_patch_with_meta(
                     raise ValueError("Unsupported diff metadata in new file")
                 if line.startswith("+"):
                     has_added_line = True
+                    if not incoming:
+                        non_portable = find_non_portable_engine_imports(
+                            line[1:], backend=spec.backend
+                        )
+                        if non_portable:
+                            raise ValueError(
+                                f"Engine-coupled import(s) {list(non_portable)} are not portable to EvoKernels"
+                            )
                 mapped = rewrite(line)
                 if inverse(mapped) != line:
                     raise ValueError("Ambiguous engine identifier mapping")
@@ -343,6 +415,12 @@ def _translate_patch_with_meta(
         for line in lines[4:]:
             if not line.startswith((" ", "+", "-", "@@ ", "\\ No newline")):
                 raise ValueError("Unsupported diff metadata")
+            if not incoming and line.startswith("+"):
+                non_portable = find_non_portable_engine_imports(line[1:], backend=spec.backend)
+                if non_portable:
+                    raise ValueError(
+                        f"Engine-coupled import(s) {list(non_portable)} are not portable to EvoKernels"
+                    )
             mapped = rewrite(line)
             if inverse(mapped) != line:
                 raise ValueError("Ambiguous engine identifier mapping")
@@ -451,7 +529,16 @@ def frozen_wheel(root: Path) -> dict[str, bytes]:
                 f"EvoKernels template and candidate file inventories differ: deleted {sorted(deleted)}"
             )
         for rel, path in sorted(sources.items()):
+            if rel not in wheel_rels and not _is_valid_new_relpath(rel, spec):
+                raise ValueError(
+                    f"Unsupported new {spec.backend.upper()} operator path for wheel: {rel}"
+                )
             text = path.read_bytes().decode()
+            non_portable = find_non_portable_engine_imports(text, backend=spec.backend)
+            if non_portable:
+                raise ValueError(
+                    f"Non-portable engine import(s) {list(non_portable)} in {rel}"
+                )
             normalized = library_source(text, backend=spec.backend)
             if engine_source(normalized, backend=spec.backend) != text:
                 raise ValueError(f"Non-reversible EvoKernels source mapping: {rel}")

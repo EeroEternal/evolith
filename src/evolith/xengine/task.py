@@ -394,6 +394,13 @@ class XEngineRSITask(BaseModel):
             and "max_screen_throughput_regression" not in self.model_fields_set
         ):
             self.max_screen_throughput_regression = 0.01
+        if "allowed_roots" not in self.model_fields_set:
+            hw_kernel_dir = self.resolved_hardware_profile().kernel_backend_dir.rstrip("/")
+            if hw_kernel_dir and hw_kernel_dir != "worker/xengine_worker/kernels_sm120":
+                self.allowed_roots = tuple(
+                    hw_kernel_dir if root == "worker/xengine_worker/kernels_sm120" else root
+                    for root in self.allowed_roots
+                )
         bprof = self.benchmark_profile.strip().lower()
         if bprof and bprof != "custom":
             from evolith.xengine.hardware import resolve_benchmark_profile

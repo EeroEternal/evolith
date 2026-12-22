@@ -62,12 +62,15 @@ govern the search. Keep the base checkout fixed during a campaign.
 In a separate library worktree based on the current incumbent, edit existing
 backend operator sources or add self-contained new operator files under
 whitelisted locations (backend root `<name>.py`, `primitives/<name>.py`, or
-`csrc/<name>.<allowed_ext>`). Include all dependent edits. From Evolith, run
+`csrc/<name>.<allowed_ext>`; SAIL also supports `csrc/kernels/<name>.<allowed_ext>`).
+Include all dependent edits. If adding a new untracked operator file, register its
+intent-to-add with `git add -N` before generating the diff so it is not omitted:
 
 ```sh
+git -C ../EvoKernels-trial add -N -- src/evokernels/<backend>/<new_op>.py
 git -C ../EvoKernels-trial diff --full-index HEAD > trial.patch
 evolith xengine-submit --source ../XEngine --baseline-sha c8986c3d3b8a343c614e4dc2797624263cf97c19 \
-  --patch trial.patch --hypothesis "$HYPOTHESIS" --propose-only
+  --hw-profile <profile> --patch trial.patch --hypothesis "$HYPOTHESIS" --propose-only
 ```
 
 Set `HYPOTHESIS` to the mechanism suggested by the measured bottleneck.

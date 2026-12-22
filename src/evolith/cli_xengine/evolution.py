@@ -231,7 +231,7 @@ def register_evolution_commands(app: typer.Typer, console: Console) -> None:
 
     @app.command("xengine-submit")
     def xengine_submit_cmd(
-        patch: str = typer.Option(..., "--patch", "-p", help="xengine git diff or EvoKernels SM120 git diff --full-index."),
+        patch: str = typer.Option(..., "--patch", "-p", help="xengine git diff or EvoKernels git diff --full-index."),
         hypothesis: str = typer.Option(
             ...,
             "--hypothesis",

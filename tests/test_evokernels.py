@@ -476,3 +476,165 @@ def test_non_nvidia_remote_scripts_include_evokernels_install(
         assert "evokernels.sha256" in cmd
         assert "--no-index --no-deps --force-reinstall" in cmd
 
+
+def test_p1_1_non_sm120_submit_and_workspace_capture_with_git_add_n(tmp_path: Path) -> None:
+    """Reproduces PR #204 P1-1 & P2: BW1000 default allowed_roots + `git add -N` new DCU operator capture."""
+    from evolith.xengine.evokernels import backend_spec
+    from evolith.xengine.task import XEngineRSITask
+    from evolith.xengine.workspace import XEngineWorkspace
+
+    spec = backend_spec("dcu")
+    lib = tmp_path / "lib"
+    repo = tmp_path / "xengine"
+    evidence = tmp_path / "evidence"
+    base_op = "from evokernels.dcu import helpers\nSTAGES = 2\n"
+    checkout(lib, spec.lib_prefix + "base_op.py", base_op)
+    git(lib, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+    checkout(repo, spec.engine_prefix + "base_op.py", engine_source(base_op, backend="dcu"))
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+
+    # Add an untracked new DCU operator using the documented `git add -N` + `git diff --full-index HEAD` flow.
+    new_lib = lib / (spec.lib_prefix + "new_op.py")
+    new_lib.write_text("from evokernels.dcu import base_op\nVALUE = 7\n")
+    git(lib, "add", "-N", "--", spec.lib_prefix + "new_op.py")
+    patch_bytes = git(lib, "diff", "--full-index", "HEAD")
+    assert patch_bytes.strip()
+    patch_file = tmp_path / "trial.patch"
+    patch_file.write_bytes(patch_bytes)
+
+    task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=repo,
+        hardware_profile="bw1000-8xhcu-tp8",
+    )
+    assert "worker/xengine_worker/kernels_dcu" in task.allowed_roots
+    assert "worker/xengine_worker/kernels_sm120" not in task.allowed_roots
+    assert "crates/xe-kv/src/ledger.rs" in task.pinned_spec_files
+
+    # Explicit allowed_roots override is still respected untouched.
+    explicit_task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=repo,
+        hardware_profile="bw1000-8xhcu-tp8",
+        allowed_roots=("worker/xengine_worker/runtime_loop.py",),
+    )
+    assert explicit_task.allowed_roots == ("worker/xengine_worker/runtime_loop.py",)
+
+    ws = XEngineWorkspace(task)
+    proposer = PatchProposer(patch_file, hypothesis="add new DCU kernel")
+    proposer.propose(repo, "", evidence)
+    stats = ws.capture_patch_stats(
+        repo,
+        kernel_backend_dir=task.resolved_hardware_profile().kernel_backend_dir,
+    )
+    assert stats.changed_files == ("worker/xengine_worker/kernels_dcu/new_op.py",)
+
+    # Editing an unrelated SM120 path under a BW1000 task must still be forbidden.
+    sm120_file = repo / "worker/xengine_worker/kernels_sm120/other.py"
+    sm120_file.parent.mkdir(parents=True, exist_ok=True)
+    sm120_file.write_text("x = 1\n")
+    with pytest.raises(ValueError, match="forbidden path"):
+        ws.capture_patch_stats(repo)
+
+
+def test_p1_2_dcu_module_boundary_reversibility_and_engine_import_guard(tmp_path: Path) -> None:
+    """Reproduces PR #204 P1-2: `xengine_worker.dcu_config` must never corrupt to `kernels_dcu_config`."""
+    from evolith.xengine.evokernels import (
+        backend_spec,
+        find_non_portable_engine_imports,
+        library_source,
+    )
+
+    sample = (
+        "from xengine_worker.dcu_config import DcuRuntimeConfig\n"
+        "import xengine_worker.dcu_config\n"
+        "from xengine_worker.kernels_dcu.primitives import gemv\n"
+        "from xengine_worker.env_config import get_flag\n"
+    )
+    lib_text = library_source(sample, backend="dcu")
+    assert "evokernels.dcu_config" in lib_text
+    assert "evokernels.dcu.primitives" in lib_text
+    roundtrip = engine_source(lib_text, backend="dcu")
+    assert roundtrip == sample
+    assert "kernels_dcu_config" not in roundtrip
+
+    # Distinguish engine-coupled imports from portable EvoKernels imports.
+    assert find_non_portable_engine_imports(sample, backend="dcu") == (
+        "xengine_worker.dcu_config",
+    )
+    portable_only = (
+        "from xengine_worker.kernels_dcu import ops\n"
+        "from xengine_worker.env_config import get_flag\n"
+        "from xengine_worker.numa_pin import pin_process_to_device_numa\n"
+    )
+    assert find_non_portable_engine_imports(portable_only, backend="dcu") == ()
+
+    # Exporting a diff that introduces an engine-coupled import must fail closed (no broken patch).
+    spec = backend_spec("dcu")
+    engine = tmp_path / "engine"
+    ev = tmp_path / "ev"
+    ev.mkdir()
+    dcu_ops = checkout(engine, spec.engine_prefix + "dcu_ops.py", "X = 1\n")
+    dcu_ops.write_text("from xengine_worker.dcu_config import DcuRuntimeConfig\nX = 2\n")
+    export_patch("dcu-coupled", git(engine, "diff", "--full-index"), ev)
+    assert not (ev / "candidate.evokernels.patch").exists()
+    receipt = json.loads((ev / "evokernels.json").read_text())
+    assert receipt["status"] == "unsupported"
+    assert "xengine_worker.dcu_config" in receipt["reason"]
+
+
+def test_p1_3_sail_real_csrc_kernels_directory_layout(tmp_path: Path) -> None:
+    """Reproduces PR #204 P1-3: SAIL real layout `csrc/kernels/00_common.cuh` & `10_icn_collectives.cu`."""
+    from evolith.xengine.evokernels import backend_spec, translate_patch
+
+    spec = backend_spec("sail")
+    lib, engine, evidence = (tmp_path / k for k in ("lib", "engine", "evidence"))
+    common_rel = "csrc/kernels/00_common.cuh"
+    coll_rel = "csrc/kernels/10_icn_collectives.cu"
+
+    checkout(lib, spec.lib_prefix + common_rel, "#pragma once\n#define SAIL_VER 1\n")
+    (lib / (spec.lib_prefix + coll_rel)).write_text("#include \"00_common.cuh\"\n")
+    git(lib, "add", ".")
+    git(lib, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+
+    checkout(engine, spec.engine_prefix + common_rel, "#pragma once\n#define SAIL_VER 1\n")
+    (engine / (spec.engine_prefix + coll_rel)).write_text("#include \"00_common.cuh\"\n")
+    git(engine, "add", ".")
+    git(engine, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+
+    hashes = check_sources(lib, engine, backend="sail")
+    assert sorted(hashes.keys()) == [common_rel, coll_rel]
+
+    # Editing real SAIL kernel files and adding a new SAIL kernel under csrc/kernels/ works cleanly.
+    (lib / (spec.lib_prefix + common_rel)).write_text("#pragma once\n#define SAIL_VER 2\n")
+    new_rel = "csrc/kernels/20_fused_norm.cu"
+    (lib / (spec.lib_prefix + new_rel)).write_text("// new sail kernel\n")
+    git(lib, "add", "-N", "--", spec.lib_prefix + new_rel)
+    patch_file = tmp_path / "sail.diff"
+    patch_file.write_bytes(git(lib, "diff", "--full-index", "HEAD"))
+
+    proposer = PatchProposer(patch_file, hypothesis="sail kernel update")
+    proposer.propose(engine, "", evidence)
+    assert (engine / (spec.engine_prefix + new_rel)).read_text() == "// new sail kernel\n"
+
+    git(engine, "add", "-N", "--", spec.engine_prefix + new_rel)
+    export_patch("sail-cand", git(engine, "diff", "--full-index", "HEAD"), evidence)
+    receipt = json.loads((evidence / "evokernels.json").read_text())
+    assert receipt["status"] == "review_required"
+    assert receipt["backend"] == "sail"
+    assert receipt["added_files"] == [new_rel]
+
+    # Disallowed arbitrary subdirs or `csrc/kernels/` on SM120 remain strictly rejected.
+    bad_sm120 = (
+        "diff --git a/worker/xengine_worker/kernels_sm120/csrc/kernels/00_common.cuh "
+        "b/worker/xengine_worker/kernels_sm120/csrc/kernels/00_common.cuh\n"
+        "new file mode 100644\n"
+        f"index {'0' * 40}..{'a' * 40}\n"
+        "--- /dev/null\n"
+        "+++ b/worker/xengine_worker/kernels_sm120/csrc/kernels/00_common.cuh\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+#pragma once\n"
+    ).encode()
+    with pytest.raises(ValueError, match="Unsupported"):
+        translate_patch(bad_sm120, backend="sm120")
+
