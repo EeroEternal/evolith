@@ -97,3 +97,9 @@ Run the library's intranet Linux CI, then the GPU smoke script inside the
 compatible offline container. Verify the actual target workload separately,
 including output TPS, TPOT and TTFT. Synthetic checks do not establish a
 speedup or full operator coverage.
+
+## Single-GPU SM120 Megakernel Reuse Audit
+
+For the operator-by-operator L1/L2 boundary audit of `src/evolith/lab/qwen4_megakernel*`
+and migration prerequisites into `EvoKernels`, see
+[docs/megakernel_evokernels_audit.md](megakernel_evokernels_audit.md).
