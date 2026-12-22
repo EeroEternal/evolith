@@ -263,7 +263,7 @@ def test_evaluate_candidate_metamorphic_scaling_and_permutation_invariance(
         assert math.isclose(scaled.geomean_gain, orig.geomean_gain, rel_tol=1e-9, abs_tol=1e-9)
         assert (orig_paired is None) == (scaled_paired is None)
         if orig_paired is not None and scaled_paired is not None:
-            for orig_v, scaled_v in zip(orig_paired, scaled_paired):
+            for orig_v, scaled_v in zip(orig_paired, scaled_paired, strict=True):
                 assert math.isclose(scaled_v, orig_v, rel_tol=1e-7, abs_tol=1e-9)
 
         # Metamorphic 2: permuting row order (AB/BA storage order) preserves all outcomes.
@@ -275,7 +275,7 @@ def test_evaluate_candidate_metamorphic_scaling_and_permutation_invariance(
         assert math.isclose(permed.geomean_gain, orig.geomean_gain, rel_tol=1e-12, abs_tol=1e-12)
         assert (orig_paired is None) == (perm_paired is None)
         if orig_paired is not None and perm_paired is not None:
-            for orig_v, perm_v in zip(orig_paired, perm_paired):
+            for orig_v, perm_v in zip(orig_paired, perm_paired, strict=True):
                 assert math.isclose(perm_v, orig_v, rel_tol=1e-12, abs_tol=1e-12)
 
 
@@ -635,7 +635,7 @@ class XEngineArchiveStateMachine(RuleBasedStateMachine):
 
         # 1. Append-only: counts never decrease.
         counts = (len(cands), len(incs), len(events), len(overrides))
-        assert all(cur >= prev for cur, prev in zip(counts, self.prev_counts))
+        assert all(cur >= prev for cur, prev in zip(counts, self.prev_counts, strict=True))
         self.prev_counts = counts
 
         # 2. Initial anchor is immutable.

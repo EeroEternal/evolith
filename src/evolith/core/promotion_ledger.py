@@ -473,15 +473,15 @@ def validate_benchmark_contract(
             )
 
     for prefix in expected_contract.required_scenarios:
-        sc = match_receipt_scenario(receipt, prefix)
-        if sc is None:
+        req_sc = match_receipt_scenario(receipt, prefix)
+        if req_sc is None:
             violations.append(
                 f"[Evolith-KDG-13] Receipt `{rid}` is missing required scenario `{prefix}` | "
                 "all required benchmark contract scenarios must be present in the raw receipt | "
                 f"Fix: run full suite `{expected_contract.suite_id}`."
             )
             continue
-        if prefix == "b1" and sc.avg_input_tokens > 1024.0:
+        if prefix == "b1" and req_sc.avg_input_tokens > 1024.0:
             violations.append(
                 f"[Evolith-KDG-13] Receipt `{rid}` scenario `{sc.scenario_id}` has `avg_input_tokens={sc.avg_input_tokens}` "
                 "(expected short B1 prompt <= 1024 tokens; possible scenario swap)"
@@ -523,14 +523,14 @@ def validate_benchmark_contract(
 
     if prior_metrics is not None:
         for prefix, _ in PRIOR_SCENARIO_SPECS:
-            sc = match_receipt_scenario(receipt, prefix)
-            if sc is None:
+            prior_sc = match_receipt_scenario(receipt, prefix)
+            if prior_sc is None:
                 continue
             for metric_key, expected_val in (
-                (f"{prefix}_tps", float(sc.output_tps)),
-                (f"{prefix}_ttft_ms", float(sc.ttft_mean_ms)),
-                (f"{prefix}_tpot_ms", float(sc.tpot_mean_ms)),
-                (f"{prefix}_p99_itl_ms", float(sc.itl_p99_ms)),
+                (f"{prefix}_tps", float(prior_sc.output_tps)),
+                (f"{prefix}_ttft_ms", float(prior_sc.ttft_mean_ms)),
+                (f"{prefix}_tpot_ms", float(prior_sc.tpot_mean_ms)),
+                (f"{prefix}_p99_itl_ms", float(prior_sc.itl_p99_ms)),
             ):
                 if metric_key in prior_metrics:
                     actual_val = float(prior_metrics[metric_key])

@@ -436,7 +436,7 @@ def validate_agent_replay_run(
         if len(series) < 2:
             reasons.append(f"Worker `{worker_id}` lacks >= 2 counter scrapes")
             continue
-        for prev, curr in zip(series, series[1:]):
+        for prev, curr in zip(series, series[1:], strict=False):
             if curr < prev:
                 reasons.append(
                     f"Worker `{worker_id}` counter decreased ({prev} -> {curr}), indicating hidden worker restart"

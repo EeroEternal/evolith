@@ -36,7 +36,7 @@ def invoke(kernel, q, k, v, scale, causal):
         or x.shape != y.shape
         or x.dtype != y.dtype
         or not torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
-        for x, y in zip((q, k, v), before)
+        for x, y in zip((q, k, v), before, strict=True)
     ):
         raise ValueError("candidate changed attention inputs")
     if (

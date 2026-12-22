@@ -1,0 +1,229 @@
+"""XEngine CLI commands: offline analysis."""
+
+from __future__ import annotations
+from pathlib import Path
+import typer
+from rich.console import Console
+
+
+def register_offline_analysis_commands(app: typer.Typer, console: Console) -> None:
+    @app.command("xengine-synthesize-policy")
+    def xengine_synthesize_policy_cmd(
+        spec_json: Path = typer.Option(
+            ...,
+            "--spec",
+            exists=True,
+            dir_okay=False,
+            help="JSON spec containing fingerprint, base_policy, op_measurements, incumbent_by_op, and optional regimes/entries.",
+        ),
+        output_path: Path = typer.Option(
+            ...,
+            "--out",
+            help="Destination path for the fingerprinted xengine.policy.v1 JSON artifact.",
+        ),
+    ) -> None:
+        """Synthesize a fingerprinted piecewise xengine.policy.v1 artifact via MultiRegimeLedger + PiecewisePolicySynthesizer."""
+        import json
+
+        from evolith.core.regime import (
+            BackendCellMeasurement,
+            RegimeOperatorShare,
+            WorkloadRegime,
+        )
+        from evolith.core.topology import PrecisionTrack
+        from evolith.xengine.policy_pipeline import (
+            PolicyFingerprintSpec,
+            rank_multi_regime_workload,
+            synthesize_xengine_policy_artifact,
+            write_xengine_policy_artifact,
+        )
+
+        spec = json.loads(spec_json.read_text(encoding="utf-8"))
+        fp = PolicyFingerprintSpec.model_validate(spec["fingerprint"])
+        op_meas = {
+            op: [BackendCellMeasurement.model_validate(m) for m in items]
+            for op, items in spec.get("op_measurements", {}).items()
+        }
+        ranked_targets = []
+        if spec.get("regimes") and spec.get("entries"):
+            regimes = [WorkloadRegime.model_validate(r) for r in spec["regimes"]]
+            entries = [RegimeOperatorShare.model_validate(e) for e in spec["entries"]]
+            mr_summary, _ = rank_multi_regime_workload(regimes, entries)
+            ranked_targets = mr_summary.supported_targets
+
+        track = PrecisionTrack(str(spec.get("allowed_track", "lossless")))
+        artifact, plans = synthesize_xengine_policy_artifact(
+            policy_id=str(spec.get("policy_id", "evolith-synthesized")),
+            target_backend=str(spec.get("target_backend", "sail")),
+            fingerprint=fp,
+            base_policy=spec.get("base_policy", {}),
+            op_measurements=op_meas,
+            incumbent_by_op=spec.get("incumbent_by_op", {}),
+            allowed_track=track,
+            min_speedup_guardband=float(spec.get("min_speedup_guardband", 1.015)),
+            max_vram_used_mib=spec.get("max_vram_used_mib"),
+            max_p99_itl_ms=spec.get("max_p99_itl_ms"),
+            max_ttft_ms=spec.get("max_ttft_ms"),
+            ranked_targets=ranked_targets,
+        )
+        written = write_xengine_policy_artifact(artifact, output_path)
+        console.print(
+            f"[green]Synthesized fingerprinted policy[/green] `{artifact['policy_id']}` -> {written} "
+            f"(ops={len(plans)}, piecewise_rules={len(artifact['piecewise_rules'])})"
+        )
+
+    @app.command("xengine-decode-partitions")
+    def decode_partitions_cmd(
+        measurements: Path = typer.Option(..., exists=True, dir_okay=False),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Propose decode row partitions for observed sizes without promoting a policy."""
+        import json
+
+        from evolith.xengine.decode_partitions import propose_partitions
+
+        report = propose_partitions(measurements)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
+    @app.command("xengine-screen-tactics")
+    def screen_tactics_cmd(
+        measurements: Path = typer.Option(..., exists=True, dir_okay=False),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Screen matched GEMM timings by exact shape for follow-up experiments."""
+        import json
+
+        from evolith.xengine.tactic_screen import screen_tactics
+
+        report = screen_tactics(measurements)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
+    @app.command("xengine-screen-bursts")
+    def screen_bursts_cmd(
+        observations: Path = typer.Option(..., exists=True, dir_okay=False),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Screen idle-gap trials from request arrival offsets and prefill counts."""
+        import json
+
+        from evolith.xengine.burst_screen import screen_bursts
+
+        report = screen_bursts(observations)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
+    @app.command("xengine-rank-kernels")
+    def rank_kernels_cmd(
+        events: Path = typer.Option(..., exists=True, dir_okay=False),
+        steps: int = typer.Option(..., min=1),
+        rank: int = typer.Option(..., min=0),
+        regime: str = typer.Option(...),
+        output: Path = typer.Option(...),
+    ) -> None:
+        """Rank [symbol, duration_us] device events for one sampled workload."""
+        import json
+
+        from evolith.xengine.kernel_observation import rank_kernel_events
+
+        report = rank_kernel_events(events, steps=steps, rank=rank, regime=regime)
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+
+    @app.command("xengine-shadow-policy")
+    def shadow_policy_cmd(
+        portfolio: Path = typer.Option(..., exists=True),
+        windows: Path = typer.Option(..., exists=True),
+        output: Path = typer.Option(...),
+        holdout: Path | None = typer.Option(None, exists=True),
+    ) -> None:
+        """Score paired forecasts offline and optionally audit independent switch outcomes."""
+        from evolith.xengine.shadow_policy import shadow_report, write_shadow_report
+
+        write_shadow_report(output, shadow_report(portfolio, windows, holdout))
+
+    @app.command("xengine-calibrate-shadow")
+    def xengine_calibrate_shadow_cmd(
+        shadow_jsonl: Path = typer.Option(
+            ...,
+            "--shadow-jsonl",
+            exists=True,
+            dir_okay=False,
+            help="Sanitized Nebula shadow request shape JSONL (`cached_len`, `uncached_len`, `output_len`, `concurrency`).",
+        ),
+        backport_kernel: str = typer.Option(
+            "",
+            "--backport-kernel",
+            help="Optional verified kernel name to emit a fail-closed `vllm` backport manifest.",
+        ),
+        source_relpath: str = typer.Option(
+            "",
+            "--source-relpath",
+            help="Source relative path for `--backport-kernel`.",
+        ),
+        verified_speedup_pct: float = typer.Option(
+            0.0,
+            "--verified-speedup-pct",
+            help="Verified percentage speedup vs incumbent for `--backport-kernel`.",
+        ),
+    ) -> None:
+        """Synthesize dynamic 32K-128K `verify_tiers` from sanitized shadow traffic (`INF-4`)."""
+        from dataclasses import asdict
+        import json
+
+        from evolith.xengine.shadow_calibration import (
+            ShadowRequestSample,
+            build_vllm_backport_manifest,
+            synthesize_agent_verify_tiers,
+        )
+
+        samples: list[ShadowRequestSample] = []
+        for raw_line in shadow_jsonl.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            samples.append(
+                ShadowRequestSample(
+                    cached_len=int(obj["cached_len"]),
+                    uncached_len=int(obj["uncached_len"]),
+                    output_len=int(obj["output_len"]),
+                    concurrency=int(obj["concurrency"]),
+                )
+            )
+        tiers, summary = synthesize_agent_verify_tiers(samples)
+        out: dict[str, object] = {
+            "verify_tiers": tiers,
+            "summary": asdict(summary),
+        }
+        if backport_kernel.strip():
+            out["vllm_backport_manifest"] = build_vllm_backport_manifest(
+                kernel_name=backport_kernel.strip(),
+                source_relpath=source_relpath.strip(),
+                verified_speedup_pct=verified_speedup_pct,
+            )
+        console.print_json(json.dumps(out))
+
+    @app.command("xengine-rank-topologies")
+    def xengine_rank_topologies_cmd(
+        phase: str = typer.Option("prefill", "--phase", help="`prefill` or `decode`."),
+        batch_tokens: int = typer.Option(8192, "--batch-tokens", help="Total batch tokens."),
+        microbatches: int = typer.Option(4, "--microbatches", help="Pipeline microbatches."),
+    ) -> None:
+        """Rank SM120 parallel topology seeds (`TP=8`, `EP=2xTP=4`, `PP=2xTP=4`) (`INF-1`)."""
+        from dataclasses import asdict
+        import json
+        from typing import cast, Literal
+
+        from evolith.xengine.perf_model import rank_parallel_topology_seeds
+
+        norm_phase = phase.strip().lower()
+        if norm_phase not in {"prefill", "decode"}:
+            raise typer.BadParameter("`--phase` must be `prefill` or `decode`")
+        ranked = rank_parallel_topology_seeds(
+            phase=cast(Literal["prefill", "decode"], norm_phase),
+            batch_tokens=batch_tokens,
+            microbatches=microbatches,
+        )
+        console.print_json(json.dumps([asdict(r) for r in ranked]))

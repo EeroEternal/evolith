@@ -186,7 +186,7 @@ def test_multiprocess_workbench_daemon_rpc_hotswap_shadow_sleep_and_reattach(
         assert scr_fast["geomean_tok_s"] > base_geomean * 1.15
 
         # 3. Un-recaptured bucket `64` retains revoked O(1) guard -> fails closed immediately!
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError):
             daemon.inner_screen(buckets=[64], context_len=128, warmup_steps=1, timed_steps=1)
 
         # 4. Buggy candidate corrupting output tokens fails `--shadow` check & rolls back cleanly!

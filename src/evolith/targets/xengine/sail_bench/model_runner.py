@@ -156,7 +156,7 @@ def _run_xengine_model(args: argparse.Namespace) -> dict:
         rank_files = [Path(f"{obs_prefix}.rank{r}.json") for r in range(8)]
         if not all(p.is_file() for p in rank_files):
             raise ValueError("Missing per-rank XENGINE_SAIL_OBSERVE_PATH JSON outputs")
-        for r_idx, rf in enumerate(rank_files):
+        for _r_idx, rf in enumerate(rank_files):
             rdata = json.loads(rf.read_text(encoding="utf-8"))
             for fam, fstats in rdata.get("families", {}).items():
                 slot = agg.setdefault(

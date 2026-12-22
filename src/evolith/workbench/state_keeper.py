@@ -324,7 +324,7 @@ class StateKeeper:
         if self.sleeping:
             return 0
         freed_bytes = 0
-        for name, buf in self._buffers.items():
+        for _name, buf in self._buffers.items():
             if not buf.persistent_across_sleep and not buf.released:
                 freed_bytes += buf.nbytes
                 buf.data = None

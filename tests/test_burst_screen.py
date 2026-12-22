@@ -73,7 +73,7 @@ def test_threshold_counts_match_direct_strict_gap_check(tmp_path):
     for trial in result["trials"]:
         gap = trial["gap_us"] * 1000
         assert trial["feasible_split_batches"] == sum(
-            all(b < a + gap for a, b in zip(times, times[1:]))
+            all(b < a + gap for a, b in zip(times, times[1:], strict=False))
             for times in (row["arrivals_ns"] for row in rows)
         )
 

@@ -2700,7 +2700,7 @@ def install_scheduler_hooks() -> None:
                         ws_q["out"],
                     )
                     return ws_q["dummy_4096"]
-                return orig_sigmul(x, gate, inplace=inplace, *a, **kw)
+                return orig_sigmul(x, gate, *a, inplace=inplace, **kw)
 
             qwen4_exp_mod.fused_sigmoid_mul = patched_qsa_sigmul
             qwen4_exp_mod._evolith_sigmul_patched = True

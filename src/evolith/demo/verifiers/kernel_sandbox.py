@@ -552,7 +552,7 @@ class HardenedKernelVerifier:
                     rejection_reason=f"Runtime error on shape {(b, d)}: {exc}",
                 )
 
-            if any(not np.array_equal(arr, snap) for arr, snap in zip(inputs, snapshots)):
+            if any(not np.array_equal(arr, snap) for arr, snap in zip(inputs, snapshots, strict=True)):
                 return KernelEvalResult(
                     op_name=op_name,
                     passed_ast_gate=True,
@@ -574,7 +574,7 @@ class HardenedKernelVerifier:
                     rejection_reason=f"Output arity mismatch: got {len(cand_tensors)}, expected {len(ref_tensors)}",
                 )
 
-            for cand_arr_raw, ref_arr_raw in zip(cand_tensors, ref_tensors):
+            for cand_arr_raw, ref_arr_raw in zip(cand_tensors, ref_tensors, strict=True):
                 cand_arr = np.asarray(cand_arr_raw)
                 ref_arr = np.asarray(ref_arr_raw)
                 if cand_arr.shape != ref_arr.shape:

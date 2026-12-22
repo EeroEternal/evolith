@@ -22,7 +22,7 @@ def test_equal_seed_reconstruction(gen, expected):
     assert len(data) == 120
     pairs, ratios = analyze(reversed(data))
     assert len(pairs) == 4
-    assert tuple(round(geometric_mean(v), 2) for v in zip(*pairs)) == expected
+    assert tuple(round(geometric_mean(v), 2) for v in zip(*pairs, strict=True)) == expected
     assert len(ratios) == 15
     assert all(len(v) == 4 for v in ratios.values())
     assert all(

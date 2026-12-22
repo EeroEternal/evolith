@@ -26,7 +26,7 @@ def summarize(outputs, elapsed):
     for output in outputs:
         completion = output.outputs[0]
         logprobs = []
-        for token, row in zip(completion.token_ids, completion.logprobs or []):
+        for token, row in zip(completion.token_ids, completion.logprobs or [], strict=False):
             if row is None or token not in row or not math.isfinite(row[token].logprob):
                 raise RuntimeError("Nonfinite or missing generated-token log probability.")
             logprobs.append(row[token].logprob)
@@ -45,12 +45,12 @@ def compare_outputs(baseline: dict, candidate: dict) -> dict:
     if len(baseline["records"]) != len(candidate["records"]):
         return {"passed": False, "reason": "request count differs"}
     max_diff = 0.0
-    for a, b in zip(baseline["records"], candidate["records"]):
+    for a, b in zip(baseline["records"], candidate["records"], strict=True):
         if not a["token_ids"] or a["token_ids"] != b["token_ids"]:
             return {"passed": False, "reason": "greedy token sequence differs or is empty"}
         if len(a["token_logprobs"]) != len(a["token_ids"]) or len(b["token_logprobs"]) != len(b["token_ids"]):
             return {"passed": False, "reason": "missing generated-token log probabilities"}
-        for x, y in zip(a["token_logprobs"], b["token_logprobs"]):
+        for x, y in zip(a["token_logprobs"], b["token_logprobs"], strict=True):
             if not math.isfinite(x) or not math.isfinite(y):
                 return {"passed": False, "reason": "nonfinite generated-token log probability"}
             max_diff = max(max_diff, abs(x - y))

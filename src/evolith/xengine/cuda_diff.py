@@ -634,13 +634,16 @@ def verify_cuda_guard_differential(
         with tempfile.TemporaryDirectory(prefix="evolith_cuda_diff_") as td:
             bin_file = Path(td) / "harness_bin"
 
-            def _ensure_compiled() -> str | None:
-                if bin_file.is_file():
+            def _ensure_compiled(
+                _bin_file: Path = bin_file,
+                _harness: str = harness,
+            ) -> str | None:
+                if _bin_file.is_file():
                     return None
                 src_file = Path(td) / "harness.cpp"
-                src_file.write_text(harness, encoding="utf-8")
+                src_file.write_text(_harness, encoding="utf-8")
                 comp = subprocess.run(
-                    [compiler, "-std=c++17", "-O1", str(src_file), "-o", str(bin_file)],
+                    [compiler, "-std=c++17", "-O1", str(src_file), "-o", str(_bin_file)],
                     text=True,
                     capture_output=True,
                     timeout=max(10.0, timeout_sec * 2.0),
@@ -701,17 +704,21 @@ def verify_cuda_guard_differential(
                     # Shrink strictly monotonically using the live compiled binary.
                     comp_err = _ensure_compiled()
                     if comp_err is None:
-                        def _disagrees(cand: tuple[int, ...]) -> bool:
+                        def _disagrees(
+                            cand: tuple[int, ...],
+                            _bin_file: Path = bin_file,
+                            _spec: CudaLaunchSpec = spec,
+                        ) -> bool:
                             cnv, cb, ca, cp, cc = cand
                             out_single, err_single = _run_compiled_binary(
-                                bin_file,
+                                _bin_file,
                                 [(cnv, cb, ca, cp, cc)],
                                 timeout_sec=min(2.0, timeout_sec),
                             )
                             if err_single is not None or not out_single:
                                 return False
                             exp_single = _eval_cuda_launch_descriptor(
-                                spec,
+                                _spec,
                                 num_vecs=cnv,
                                 blocks=cb,
                                 my_hbm_active=bool(ca),

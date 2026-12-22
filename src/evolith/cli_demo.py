@@ -152,7 +152,7 @@ def register_demo(app: typer.Typer, console: Console) -> None:
         spec = L1_KERNEL_TARGETS[op_name]
         verifier = HardenedKernelVerifier()
 
-        for idx, (niche, hyp, desc, code) in enumerate(spec.mutations, start=1):
+        for idx, (niche, _hyp, desc, code) in enumerate(spec.mutations, start=1):
             res = verifier.evaluate(
                 op_name=op_name,
                 candidate_code=code,

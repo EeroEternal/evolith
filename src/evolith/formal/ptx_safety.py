@@ -2591,14 +2591,15 @@ def _audit_tma_ring_reacquire_and_piecewise_tx(
             for nxt in succs[ie]:
                 if not (0 <= nxt < n):
                     continue
-                if in_env[nxt] is None:
+                existing_env = in_env[nxt]
+                if existing_env is None:
                     in_env[nxt] = dict(nxt_e)
                     if nxt not in in_q_env:
                         wl_env.append(nxt)
                         in_q_env.add(nxt)
                 else:
-                    merged_e = {k: v for k, v in in_env[nxt].items() if nxt_e.get(k) == v}
-                    if len(merged_e) < len(in_env[nxt]):
+                    merged_e = {k: v for k, v in existing_env.items() if nxt_e.get(k) == v}
+                    if len(merged_e) < len(existing_env):
                         in_env[nxt] = merged_e
                         if nxt not in in_q_env:
                             wl_env.append(nxt)
@@ -2995,18 +2996,21 @@ def _audit_clc_and_mbarrier_inval_hazards(
             edge: tuple[int, int],
             pending_t: frozenset[tuple[str, int]],
             clobbered: frozenset[str],
+            *,
+            _mbar_direct: tuple[str, int] | None = mbar_direct,
+            _init_pending_targets: frozenset[tuple[str, int]] = init_pending_targets,
         ) -> frozenset[tuple[str, int]] | None:
             """Return remaining unawaited concrete targets (`None` when the edge fully satisfies the wait)."""
             waited = any_lane_wait_edges.get(edge, ())
             if not waited:
                 return pending_t
             if (
-                mbar_direct is not None
-                and mbar_direct in waited
-                and mbar_direct[0] not in clobbered
+                _mbar_direct is not None
+                and _mbar_direct in waited
+                and _mbar_direct[0] not in clobbered
             ):
                 return None
-            if not init_pending_targets:
+            if not _init_pending_targets:
                 return pending_t
             rem = frozenset(
                 wt for wt in pending_t if not (wt in waited and wt[0] not in clobbered)
@@ -3020,7 +3024,11 @@ def _audit_clc_and_mbarrier_inval_hazards(
             if first_v >= n:
                 unawaited_exit = True
                 continue
-            init_key = (first_v, rem_first, frozenset())
+            init_key: tuple[int, frozenset[tuple[str, int]], frozenset[str]] = (
+                first_v,
+                rem_first,
+                frozenset(),
+            )
             if init_key not in visited_tc:
                 visited_tc.add(init_key)
                 queue_tc.append(init_key)
@@ -3550,9 +3558,9 @@ def _audit_clc_and_mbarrier_inval_hazards(
             else:
                 for mb_cand in i_norms:
                     if u_i > 0 and mb_cand in any_lane_wait_edges.get((u_i - 1, u_i), ()):
-                        neg_p, p_tok = _parse_predicate_token(st_i.predicate)
-                        neg_b, b_tok = _parse_predicate_token(stmts[u_i - 1].predicate)
-                        if not neg_p and neg_b and p_tok is not None and p_tok == b_tok:
+                        is_neg_p, p_tok = _parse_predicate_token(st_i.predicate)
+                        is_neg_b, b_tok = _parse_predicate_token(stmts[u_i - 1].predicate)
+                        if not is_neg_p and is_neg_b and p_tok is not None and p_tok == b_tok:
                             confirmed_wait_inval_nodes.setdefault(u_i, set()).update(i_norms)
 
         for inv_idx, inv_stmt in enumerate(stmts):
@@ -3621,17 +3629,24 @@ def _audit_clc_and_mbarrier_inval_hazards(
 
             arrive_set = set(kernel_intra_cta_arrives)
 
-            def _is_certified_closing_cta_bar(bar_u: int, mb_target: tuple[str, int]) -> bool:
-                """Return True iff full-CTA barrier `bar_u` strictly post-dominates every intra-CTA `arrive` on `mb_target` before `inv_idx`/exit and cannot reach an `arrive` in the same phase."""
-                if kernel_has_async_or_cluster_prod or not _is_unpredicated_cta_barrier(
+            def _is_certified_closing_cta_bar(
+                bar_u: int,
+                mb_target: tuple[str, int],
+                *,
+                _has_async_prod: bool = kernel_has_async_or_cluster_prod,
+                _arrive_set: set[int] = arrive_set,
+                _inv_idx: int = inv_idx,
+            ) -> bool:
+                """Return True iff full-CTA barrier `bar_u` strictly post-dominates every intra-CTA `arrive` on `mb_target` before `_inv_idx`/exit and cannot reach an `arrive` in the same phase."""
+                if _has_async_prod or not _is_unpredicated_cta_barrier(
                     stmts[bar_u], req_threads=req_cta_threads
                 ):
                     return False
-                if not arrive_set:
+                if not _arrive_set:
                     return True
                 # (i) Every intra-CTA `mbarrier.arrive` on `mb` must visit THIS `bar_u` before reaching
-                # `inv_idx` or kernel exit (rejects warp-divergent split `bar.sync` nodes):
-                for arr_i in arrive_set:
+                # `_inv_idx` or kernel exit (rejects warp-divergent split `bar.sync` nodes):
+                for arr_i in _arrive_set:
                     if arr_i == bar_u:
                         return False
                     vis_a: set[int] = set()
@@ -3639,7 +3654,7 @@ def _audit_clc_and_mbarrier_inval_hazards(
                     for fv in succs[arr_i]:
                         if fv == bar_u:
                             continue
-                        if fv >= n or fv == inv_idx:
+                        if fv >= n or fv == _inv_idx:
                             return False
                         vis_a.add(fv)
                         q_a.append(fv)
@@ -3657,21 +3672,21 @@ def _audit_clc_and_mbarrier_inval_hazards(
                         for nv in succs[ca]:
                             if nv == bar_u:
                                 continue
-                            if nv >= n or nv == inv_idx:
+                            if nv >= n or nv == _inv_idx:
                                 return False
                             if nv not in vis_a:
                                 vis_a.add(nv)
                                 q_a.append(nv)
                 # (ii) From `bar_u`, no CFG path can reach any `mbarrier.arrive` (or pre-sync `mbarrier.init`)
-                # on `mb_target` without FIRST crossing `inv_idx` (or its leader-skip edge) followed by a
+                # on `mb_target` without FIRST crossing `_inv_idx` (or its leader-skip edge) followed by a
                 # post-inval full-CTA `bar.sync` (allows clean cyclic `init -> arrive -> bar -> inval -> bar` loops):
                 vis_b: set[tuple[int, bool]] = set()
                 q_b: deque[tuple[int, bool]] = deque()
                 for nb in succs[bar_u]:
-                    seen_inv0 = (nb == inv_idx) or (
+                    seen_inv0 = (nb == _inv_idx) or (
                         mb_target in leader_inval_skip_edges.get((bar_u, nb), ())
                     )
-                    if nb in arrive_set and not seen_inv0:
+                    if nb in _arrive_set and not seen_inv0:
                         return False
                     if 0 <= nb < n and (nb, seen_inv0) not in vis_b:
                         vis_b.add((nb, seen_inv0))
@@ -3681,18 +3696,18 @@ def _audit_clc_and_mbarrier_inval_hazards(
                     st_cb = stmts[cb]
                     if seen_inv and _is_unpredicated_cta_barrier(st_cb, req_threads=req_cta_threads):
                         continue
-                    if cb in arrive_set:
+                    if cb in _arrive_set:
                         return False
                     if seen_inv and st_cb.opcode.startswith("mbarrier.init"):
                         init_br = _extract_first_bracket_operand(st_cb.operands)
                         if mb_target in _possible_normalized_shared_addrs(init_br, defs_all):
                             return False
-                    now_seen_inv = seen_inv or (cb == inv_idx)
+                    now_seen_inv = seen_inv or (cb == _inv_idx)
                     for nb in succs[cb]:
                         edge_seen_inv = now_seen_inv or (
                             mb_target in leader_inval_skip_edges.get((cb, nb), ())
                         )
-                        if nb in arrive_set and not edge_seen_inv:
+                        if nb in _arrive_set and not edge_seen_inv:
                             return False
                         if 0 <= nb < n and (nb, edge_seen_inv) not in vis_b:
                             vis_b.add((nb, edge_seen_inv))
@@ -4292,7 +4307,7 @@ def _compute_pointer_tainted_regs(
     changed = True
     while changed:
         changed = False
-        for st, dsts, (seed_taint, dep_toks) in zip(
+        for st, dsts, (seed_taint, src_dep_toks) in zip(
             stmts, stmt_defined, stmt_sources, strict=True
         ):
             if not dsts:
@@ -4300,7 +4315,7 @@ def _compute_pointer_tainted_regs(
             op = st.opcode
 
             in_slices: set[tuple[str, int | None]] = set()
-            for t in dep_toks:
+            for t in src_dep_toks:
                 t_sl = narrow_slices.get(t)
                 if t_sl:
                     in_slices.update(t_sl)
@@ -4323,7 +4338,7 @@ def _compute_pointer_tainted_regs(
                     reassembled_from_narrow = True
                 elif is_64_or_wide:
                     in_shift = max(
-                        (shift64_bound.get(t, 0) for t in dep_toks if narrow_slices.get(t)),
+                        (shift64_bound.get(t, 0) for t in src_dep_toks if narrow_slices.get(t)),
                         default=0,
                     )
                     next_shift = in_shift
@@ -4378,7 +4393,7 @@ def _compute_pointer_tainted_regs(
                         cur_rr.update(rec_roots)
                         changed = True
 
-            if seed_taint or reassembled_from_narrow or any(t in tainted for t in dep_toks):
+            if seed_taint or reassembled_from_narrow or any(t in tainted for t in src_dep_toks):
                 for d in dsts:
                     if d not in tainted:
                         tainted.add(d)

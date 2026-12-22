@@ -418,7 +418,7 @@ class _MockGpuRunner:
         if self._kv_freed:
             raise RuntimeError("KV pool is sleeping/released")
         scale = self.latency_scale[0]
-        stages = {
+        stages: dict[str, dict[str, Any]] = {
             "dsv4.b12x_moe_ffn": {
                 "step_us": round((340.0 + 9.0 * bucket) * scale, 2),
                 "calls": 40,
@@ -498,6 +498,7 @@ class _RankResidentContext:
         self._watched_triton: list[tuple[str, Any]] = []
         self._triton_recompiles: int = 0
 
+        self._prof_state: dict[str, Any] | None = None
         if cfg.runner_kind == "mock":
             self.runner: Any = _MockGpuRunner(rank, cfg.world_size, cfg.active_decode_buckets)
             self.state_keeper.register_buffer(
@@ -558,8 +559,8 @@ class _RankResidentContext:
                     (obj, attr, getattr(obj, attr)) for obj, attr, _ in saved_pre
                 ]
 
-            setattr(DeepSeekV41StepRunner, "_install_piecewise_hooks", _saving_install_pw)
-            setattr(DeepSeekV41StepRunner, "_evolith_pw_wrapped", True)
+            DeepSeekV41StepRunner._install_piecewise_hooks = _saving_install_pw
+            DeepSeekV41StepRunner._evolith_pw_wrapped = True
 
         pin_process_to_device_numa(self.rank)
         self._bridge = ShmBridge(name=self.cfg.shm_name)

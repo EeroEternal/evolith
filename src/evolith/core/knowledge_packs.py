@@ -696,9 +696,10 @@ def rebuild_benchmark_priors(
                 if full_errs:
                     violations.extend(full_errs)
                     continue
-            metrics, gates_str, min_cr = _extract_metrics_from_raw_receipt(
+            metrics, gates_str, extracted_min_cr = _extract_metrics_from_raw_receipt(
                 loaded, entry.auxiliary_metrics
             )
+            min_cr = extracted_min_cr if extracted_min_cr is not None else 0.0
             created_utc = loaded.created_at_utc or None
             witness_sha = None
 
@@ -1391,6 +1392,7 @@ def _verify_fact_abba_winner(
         )
         return violations
 
+    assert abba_ids is not None
     priors_by_run_id = {r.run_id: r for r in priors.runs}
     priors_idx_by_run_id = {r.run_id: idx for idx, r in enumerate(priors.runs)}
     priors_by_key = {r.run_key: r for r in priors.runs}
@@ -1722,13 +1724,13 @@ def verify_repository_knowledge_packs(
         if priors is not None:
             cur_abba_raw = load_abba_manifests_raw(pack_dir)
             for bundle in baseline_bundles:
-                snap = bundle.packs.get(pack_name)
-                if snap is not None:
+                base_snap = bundle.packs.get(pack_name)
+                if base_snap is not None:
                     violations.extend(
                         verify_pack_against_trusted_baseline(
                             pack_name=pack_name,
                             baseline_ref=f"{bundle.baseline_ref}@{bundle.commit_sha[:10]}",
-                            baseline_snap=snap,
+                            baseline_snap=base_snap,
                             current_priors_runs=priors.runs,
                             current_min_archived_runs=priors.min_archived_runs,
                             current_ledger=ledger,
