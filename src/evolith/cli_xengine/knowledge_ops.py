@@ -1,12 +1,15 @@
 """XEngine CLI commands: knowledge ops."""
 
 from __future__ import annotations
+
 from pathlib import Path
+
 import typer
 from rich.console import Console
 from rich.markup import escape as markup_escape
 from rich.panel import Panel
 from rich.table import Table
+
 from evolith.cli_xengine.common import build_xengine_task
 
 
@@ -505,3 +508,39 @@ def register_knowledge_ops_commands(app: typer.Typer, console: Console) -> None:
                 for e in ledger.query_transferable_mechanisms(exclude_scope=scope, limit=limit)
             ]
         console.print_json(json.dumps(payload))
+
+    @app.command("xengine-harness-roi")
+    def xengine_harness_roi_cmd(
+        state_dir: Path = typer.Option(
+            Path(".evolith/xengine-rsi"),
+            "--state-dir",
+            help="XEngine state directory containing archive.sqlite3 and evidence/*/stage-costs.json.",
+        ),
+        high_cost_stage_share: float = typer.Option(
+            0.25,
+            "--high-cost-stage-share",
+            min=0.05,
+            max=1.0,
+            help="Wall-time share threshold for flagging zero-promotion intermediate stages.",
+        ),
+        output: Path | None = typer.Option(None, "--output", "-o"),
+    ) -> None:
+        """Compute accepted speedup per GPU-hour, Tier-0 cold agreement, and stage pruning hints."""
+        from evolith.xengine.archive import XEngineArchive
+        from evolith.xengine.meta_eval import build_harness_roi_report
+
+        db_path = state_dir / "archive.sqlite3"
+        if not db_path.is_file():
+            raise typer.BadParameter(f"Archive database not found: {db_path}")
+        agreement_path = state_dir / "hot_screen_agreement.jsonl"
+        with XEngineArchive(db_path) as archive:
+            report = build_harness_roi_report(
+                archive,
+                hot_screen_agreement_path=agreement_path if agreement_path.is_file() else None,
+                high_cost_stage_share=high_cost_stage_share,
+            )
+        rendered = report.model_dump_json(indent=2)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(rendered + "\n", encoding="utf-8")
+        console.print_json(rendered)

@@ -13,10 +13,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-from pathlib import Path
 import random
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -42,11 +42,11 @@ from evolith.core.knowledge_packs import (
     verify_repository_knowledge_packs,
 )
 from evolith.core.promotion_ledger import (
+    VERIFIED_WINNER_APPROVAL_STATES,
     ABBAExperimentManifest,
     CandidateApprovalState,
     PromotionLedger,
     RunsRegistry,
-    VERIFIED_WINNER_APPROVAL_STATES,
     append_candidate_adjudication_to_pack,
     compute_abba_registration_sha256,
     compute_canonical_receipt_config_fingerprint,

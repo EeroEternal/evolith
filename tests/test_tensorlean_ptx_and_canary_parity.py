@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 import struct
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -46,7 +46,6 @@ from evolith.xengine.tree_search import (
     classify_surgical_repair_reason,
     select_next_tree_branch,
 )
-
 
 SAFE_SM120_PTX = """
 .version 8.7

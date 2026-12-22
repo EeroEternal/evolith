@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable
-import shutil
 from typing import TypeVar
 
 from pydantic import BaseModel

@@ -7,9 +7,9 @@ creating a `workbench -> xengine` reverse dependency (`[Evolith-Arch-05]`).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from pathlib import Path
-import re
 
 from pydantic import BaseModel, Field
 

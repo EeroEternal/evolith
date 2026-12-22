@@ -39,8 +39,8 @@ from pydantic import BaseModel
 from evolith.formal import (
     find_cpp_compiler,
     shrink_failing_input,
-    strip_cpp_comments as _strip_cpp_comments,
 )
+from evolith.formal import strip_cpp_comments as _strip_cpp_comments
 
 
 class CudaLaunchSpec(BaseModel):

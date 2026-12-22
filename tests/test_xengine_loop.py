@@ -524,7 +524,9 @@ def test_loop_propagates_campaign_allowed_roots_to_openai_proposer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import subprocess
+
     import httpx
+
     from evolith.xengine.proposer import OpenAICompatibleProposer
     from evolith.xengine.workspace import XEngineWorkspace
 
@@ -994,7 +996,11 @@ def test_resume_rejects_invalid_cached_rounds(
 def test_resume_rejects_substituted_noise_report_before_gpu_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from evolith.xengine.gates import evaluate_stock_noise_floor, load_benchmark, write_gate_contract
+    from evolith.xengine.gates import (
+        evaluate_stock_noise_floor,
+        load_benchmark,
+        write_gate_contract,
+    )
 
     loop, archive, _, remote = make_loop(tmp_path, monkeypatch)
     noise = tmp_path / "stock.json"

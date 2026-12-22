@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
 
-from evolith.xengine.promotion import export_patch
 from evolith.xengine.evokernels import ENGINE, LIB, check_sources, engine_source
+from evolith.xengine.promotion import export_patch
 from evolith.xengine.proposer import PatchProposer
 
 
@@ -74,8 +74,8 @@ def test_mixed_changes_do_not_emit_partial_library_candidate(tmp_path: Path) -> 
 @pytest.mark.parametrize("version", ["0.2.0", "0.2.1", "1.12.3"])
 def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path, version: str) -> None:
     import hashlib
-    from io import BytesIO
     import tarfile
+    from io import BytesIO
     from zipfile import ZipFile
 
     from evolith.core.xengine_hot_reload import classify_xengine_patch_from_archive
@@ -122,7 +122,7 @@ worker_python() {
     first = workspace.freeze_source(root, tmp_path / "a.tar.gz")
     second = workspace.freeze_source(root, tmp_path / "b.tar.gz")
     assert first.read_bytes() == second.read_bytes()
-    from evolith.xengine.candidate_layer import build_layer, RankObservation, require_rank_coverage
+    from evolith.xengine.candidate_layer import RankObservation, build_layer, require_rank_coverage
 
     opts = dict(base_manifest_sha256="a" * 64, config_sha256="b" * 64)
     target = tmp_path / "first.tar"

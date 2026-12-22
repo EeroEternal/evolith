@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from collections import deque
-from evolith.core.register_wall import evaluate_setmaxnreg_pool_conservation
 
+from evolith.core.register_wall import evaluate_setmaxnreg_pool_conservation
 from evolith.formal.ptx.cfg import (
-    _GuardFact,
-    _MayReachSyncState,
     _branch_edge_fact,
     _build_kernel_cfg,
     _compute_branch_leader_guards,
     _compute_nodes_reaching_before_thread_sync_fence,
     _filter_killed_by_fence,
+    _GuardFact,
     _inline_leader_guard_origin,
     _is_barrier_or_sync_opcode,
     _is_thread_handoff_sync_opcode,
+    _MayReachSyncState,
     _origin_indices,
     _parse_predicate_token,
     _reg_depends_on_lane_divergence,
@@ -27,13 +27,13 @@ from evolith.formal.ptx.mbarrier_tma import (
     _compute_stale_single_def_folds,
 )
 from evolith.formal.ptx.parser import (
+    _FP_CONTRACTION_OP_RE,
+    _UNMODELED_OPCODE_PREFIXES,
     PtxHazardKind,
     PtxSafetyFinding,
-    _FP_CONTRACTION_OP_RE,
+    _parse_int_lit,
     _PtxKernel,
     _PtxStmt,
-    _UNMODELED_OPCODE_PREFIXES,
-    _parse_int_lit,
     _resolve_label_for_stmt,
     _stmt_defined_regs,
 )
@@ -41,6 +41,7 @@ from evolith.formal.ptx.write_confinement import (
     _audit_kernel_write_confinement_and_non_vacuity,
     _is_compile_time_const_operand,
 )
+
 
 def _audit_cfg_may_reach_sync_and_pdl(
     kernel: _PtxKernel,

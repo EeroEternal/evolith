@@ -9,11 +9,11 @@ indefinitely starving cold verifications.
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-import threading
-import time
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict

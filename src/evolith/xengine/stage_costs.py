@@ -17,10 +17,10 @@ The ledger is observational bookkeeping: it never influences admission.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 import json
-from pathlib import Path
 import time
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 GPU_STAGES = frozenset(

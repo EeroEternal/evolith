@@ -8,9 +8,9 @@ directives for the next proposal round.
 
 from __future__ import annotations
 
+import statistics
 from collections import Counter
 from collections.abc import Mapping, Sequence
-import statistics
 from typing import Any, Literal
 
 from pydantic import BaseModel

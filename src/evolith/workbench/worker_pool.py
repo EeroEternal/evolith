@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
 import ctypes
 import gc
-from itertools import chain
 import json
 import math
-from pathlib import Path
 import statistics
 import struct
 import sys
 import time
 import traceback
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from itertools import chain
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -26,6 +26,7 @@ from evolith.core.surface import default_xengine_surface
 from evolith.workbench.engine import MorphableWorkbenchEngine
 from evolith.workbench.native_hotswap import CompiledNativeOp, ExternCOpLoader
 from evolith.workbench.state_keeper import GuardedGraphRunner, StateKeeper
+
 
 class WorkbenchDaemonConfig(BaseModel):
     host: str = "127.0.0.1"
@@ -530,7 +531,6 @@ class _RankResidentContext:
         if self.cfg.worker_root and self.cfg.worker_root not in sys.path:
             sys.path.insert(0, self.cfg.worker_root)
         import torch
-
         from xengine_worker.models.deepseek_v41 import DeepSeekV41StepRunner
         from xengine_worker.numa_pin import pin_process_to_device_numa
         from xengine_worker.shm_bridge import ShmBridge
@@ -621,7 +621,9 @@ class _RankResidentContext:
 
         try:
             from xengine_worker.kernels_sm120.moe_router import dsv41_sqrt_softplus_topk_kernel
-            from xengine_worker.kernels_sm120.norm_quant import rmsnorm_quantize_mxfp8_group32_kernel
+            from xengine_worker.kernels_sm120.norm_quant import (
+                rmsnorm_quantize_mxfp8_group32_kernel,
+            )
 
             self._watched_triton.extend(
                 [

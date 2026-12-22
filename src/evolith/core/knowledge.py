@@ -15,14 +15,14 @@ Implements Evolith's Controlled Second-Order Meta-Distillation substrate:
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
-from datetime import datetime, timezone
-from enum import Enum
 import fnmatch
 import hashlib
 import json
-from pathlib import Path
 import re
+from collections.abc import Collection, Mapping, Sequence
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator

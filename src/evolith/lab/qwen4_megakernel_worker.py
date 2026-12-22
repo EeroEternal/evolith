@@ -11,18 +11,18 @@ and a single visible SM120 GPU (`RTX 6000D` / `RTX 5090`). Implements four isola
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 import glob
 import gzip
 import json
 import math
 import mmap
 import os
-from pathlib import Path
 import shutil
 import struct
 import tempfile
 import time
+from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -2737,6 +2737,7 @@ def install_scheduler_hooks() -> None:
                     qm._evolith_precomputed_o = None
                 if self.decode_cuda_graph_runner is not None:
                     import gc
+
                     import torch
 
                     state["capturing"] = True
@@ -3537,6 +3538,7 @@ def cmd_micro(args: argparse.Namespace) -> None:
 
 def cmd_abba(args: argparse.Namespace) -> None:
     import statistics
+
     import sglang as sgl
 
     inc = json.loads(args.incumbent_json)

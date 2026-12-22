@@ -29,14 +29,14 @@ hand-authored or candidate-self-reported metadata:
 from __future__ import annotations
 
 import ast
-from copy import deepcopy
-from collections import deque
-from collections.abc import Sequence
-from dataclasses import dataclass, field
 import hashlib
 import math
-from pathlib import Path
 import re
+from collections import deque
+from collections.abc import Sequence
+from copy import deepcopy
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field

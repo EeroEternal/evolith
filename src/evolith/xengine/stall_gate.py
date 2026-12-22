@@ -19,10 +19,10 @@ seeing results is a gate relaxation and is rejected by
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
 import hashlib
 import json
 import math
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 

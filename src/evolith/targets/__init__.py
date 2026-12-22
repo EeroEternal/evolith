@@ -19,15 +19,15 @@ from evolith.targets.xengine.ascend import (
     build_ascend_a3_cpu_binding_plan,
 )
 from evolith.targets.xengine.dcu import (
-    DCU_BW1000_QWEN35_TARGET,
     DCU_BW1000_QWEN4_TARGET,
+    DCU_BW1000_QWEN35_TARGET,
     DcuBW1000Policy,
 )
 from evolith.targets.xengine.sail import SAIL_DSV41_TARGET, SailPolicy
 from evolith.targets.xengine.sm120 import (
     SM120_DSV41_TARGET,
-    SM120_QWEN35_TARGET,
     SM120_QWEN4_TARGET,
+    SM120_QWEN35_TARGET,
     Sm120Policy,
 )
 

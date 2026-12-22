@@ -5,12 +5,12 @@ FP16 rows are unmasked. BF16 rows are right-aligned causal. They cannot establis
 safety, sample provenance, or a Lean proof for a different kernel.
 """
 
-from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
-from fractions import Fraction
 import hashlib
 import math
 import struct
+from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 
 
 @dataclass(frozen=True)

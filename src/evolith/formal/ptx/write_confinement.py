@@ -9,21 +9,22 @@ from collections.abc import Sequence
 from evolith.formal.ptx.cfg import _const_int_value_of_operand
 from evolith.formal.ptx.mbarrier_tma import _extract_first_bracket_operand
 from evolith.formal.ptx.parser import (
-    PtxHazardKind,
-    PtxSafetyFinding,
     _BRACKET_EXPR_RE,
     _FLOAT_DEC_LIT_RE,
     _FLOAT_HEX_LIT_RE,
     _INT_LIT_RE,
     _MBAR_BASE_OFFSET_RE,
-    _PtxKernel,
-    _PtxStmt,
+    PtxHazardKind,
+    PtxSafetyFinding,
     _extract_ident_tokens,
     _is_register_ident,
     _parse_int_lit,
+    _PtxKernel,
+    _PtxStmt,
     _resolve_label_for_stmt,
     _stmt_defined_regs,
 )
+
 
 def _is_compile_time_const_operand(
     opnd: str,

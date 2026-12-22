@@ -24,12 +24,12 @@ from evolith.xengine.composer import (
     evaluate_four_arm_ablation,
 )
 from evolith.xengine.critical_path import (
+    CriticalPathSegment,
+    CrossRankLink,
     CTACriticalPathDiff,
     CTACriticalPathMap,
     CTAPhaseKey,
     CTAPhaseStamp,
-    CriticalPathSegment,
-    CrossRankLink,
     ProposalCriticalPathCheck,
     compare_cta_critical_paths,
     fit_rank_clock_offsets_ns,
@@ -37,37 +37,6 @@ from evolith.xengine.critical_path import (
     parse_cta_critical_path_payload,
     validate_proposal_against_critical_path,
     walk_cta_critical_path,
-)
-from evolith.xengine.graph_ir import (
-    ArenaAllocation,
-    ArenaMemoryPlan,
-    ComposedGraphResult,
-    GraphEdge,
-    GraphMutationOp,
-    GraphMutationRecord,
-    GraphVerificationReport,
-    KernelNode,
-    StepGraphIR,
-    TensorSpec,
-    compose_graph_mutations,
-    derive_data_edges,
-    emit_cuda_graph_builder_cpp,
-    mutate_add_defer_edge,
-    mutate_fuse_nodes,
-    mutate_inline_comm,
-    mutate_remove_defer_edge,
-    mutate_set_edge_pdl,
-    plan_arena_memory,
-    verify_step_graph,
-)
-from evolith.xengine.perf_model import (
-    CalibrationResidual,
-    DeploymentConfig,
-    FrontierPoint,
-    OnlineFrontierPredictor,
-    compute_pareto_frontier,
-    dominates_or_extends_frontier,
-    interpolated_frontier_throughput,
 )
 from evolith.xengine.dispatch_verifier import (
     DispatchVerificationError,
@@ -91,6 +60,28 @@ from evolith.xengine.forced_replay import (
     evaluate_forced_replay_audit,
     load_forced_replay_audits,
 )
+from evolith.xengine.graph_ir import (
+    ArenaAllocation,
+    ArenaMemoryPlan,
+    ComposedGraphResult,
+    GraphEdge,
+    GraphMutationOp,
+    GraphMutationRecord,
+    GraphVerificationReport,
+    KernelNode,
+    StepGraphIR,
+    TensorSpec,
+    compose_graph_mutations,
+    derive_data_edges,
+    emit_cuda_graph_builder_cpp,
+    mutate_add_defer_edge,
+    mutate_fuse_nodes,
+    mutate_inline_comm,
+    mutate_remove_defer_edge,
+    mutate_set_edge_pdl,
+    plan_arena_memory,
+    verify_step_graph,
+)
 from evolith.xengine.loop import XEngineRSILoop
 from evolith.xengine.megakernel import (
     LaunchBudgetVerdict,
@@ -103,23 +94,35 @@ from evolith.xengine.megakernel import (
 from evolith.xengine.meta_eval import (
     HarnessArm,
     HarnessArmSummary,
+    HarnessRoiReport,
     MetaEvalComparisonReport,
     MetaEvalTrialReceipt,
     MetaEvalVerdict,
+    StagePruningHint,
     build_ablation_task_variant,
+    build_harness_roi_report,
     evaluate_harness_ablation,
+    export_archive_as_meta_eval_receipt,
 )
-from evolith.xengine.routing_fixtures import (
-    PINNED_DSV41_ROUTING_FIXTURE_RELPATH,
-    PINNED_DSV41_ROUTING_FIXTURE_SHA256,
-    MoELayerRoutingStats,
-    MoERoutingFixture,
-    compute_routing_skew_metrics,
-    fixture_sha256,
-    load_and_verify_routing_fixture,
-    measure_uniform_overactivation_ratio,
-    sample_realistic_topk_ids,
-    save_routing_fixture,
+from evolith.xengine.perf_model import (
+    CalibrationResidual,
+    DeploymentConfig,
+    FrontierPoint,
+    OnlineFrontierPredictor,
+    compute_pareto_frontier,
+    dominates_or_extends_frontier,
+    interpolated_frontier_throughput,
+)
+from evolith.xengine.policy_pipeline import (
+    XENGINE_POLICY_SCHEMA_VERSION,
+    ExecutionAuditSummary,
+    MultiRegimeSelectionSummary,
+    PolicyFingerprintSpec,
+    audit_xengine_execution_path,
+    load_regime_entries_from_sail_observer,
+    rank_multi_regime_workload,
+    synthesize_xengine_policy_artifact,
+    write_xengine_policy_artifact,
 )
 from evolith.xengine.profiling import (
     PhaseCeilingEstimate,
@@ -133,17 +136,6 @@ from evolith.xengine.profiling import (
     format_phase_map_card,
     parse_kineto_phase_profile,
 )
-from evolith.xengine.policy_pipeline import (
-    XENGINE_POLICY_SCHEMA_VERSION,
-    ExecutionAuditSummary,
-    MultiRegimeSelectionSummary,
-    PolicyFingerprintSpec,
-    audit_xengine_execution_path,
-    load_regime_entries_from_sail_observer,
-    rank_multi_regime_workload,
-    synthesize_xengine_policy_artifact,
-    write_xengine_policy_artifact,
-)
 from evolith.xengine.proposer import (
     KimiCodeProposer,
     OpenAICompatibleProposer,
@@ -151,6 +143,18 @@ from evolith.xengine.proposer import (
     build_proposer,
 )
 from evolith.xengine.redteam import PremiseStrikeError, RedTeamRejectedError
+from evolith.xengine.routing_fixtures import (
+    PINNED_DSV41_ROUTING_FIXTURE_RELPATH,
+    PINNED_DSV41_ROUTING_FIXTURE_SHA256,
+    MoELayerRoutingStats,
+    MoERoutingFixture,
+    compute_routing_skew_metrics,
+    fixture_sha256,
+    load_and_verify_routing_fixture,
+    measure_uniform_overactivation_ratio,
+    sample_realistic_topk_ids,
+    save_routing_fixture,
+)
 from evolith.xengine.task import (
     CandidateStatus,
     PatchStats,
@@ -205,6 +209,7 @@ __all__ = [
     "JudgeVerdict",
     "HarnessArm",
     "HarnessArmSummary",
+    "HarnessRoiReport",
     "KimiCodeProposer",
     "LaunchBudgetVerdict",
     "LayerManifest",
@@ -228,6 +233,7 @@ __all__ = [
     "RedTeamRejectedError",
     "RedTeamReport",
     "ScreenDecision",
+    "StagePruningHint",
     "StepCeilingModel",
     "StepPhaseMap",
     "SubgraphMegakernelEligibility",
@@ -247,6 +253,7 @@ __all__ = [
     "build_ablation_task_variant",
     "build_divide_conquer_plan",
     "build_four_arm_ablation_plan",
+    "build_harness_roi_report",
     "build_layer",
     "build_proposer",
     "build_step_phase_map",
@@ -263,6 +270,7 @@ __all__ = [
     "evaluate_four_arm_ablation",
     "evaluate_harness_ablation",
     "evaluate_launch_budget",
+    "export_archive_as_meta_eval_receipt",
     "fit_rank_clock_offsets_ns",
     "fixture_sha256",
     "format_ceiling_model_card",

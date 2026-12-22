@@ -4,10 +4,10 @@ These are high precision numerical checks of decoded FP32 samples. They do
 not establish PTX safety, coverage of a tensor or a machine-checked proof.
 """
 
-from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
 import math
 import struct
+from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
 
 
 @dataclass(frozen=True)

@@ -7,9 +7,9 @@ failing closed on unaccepted, lossy, recompiling, or parity-drifting candidates.
 
 from __future__ import annotations
 
-from enum import StrEnum
 import hashlib
 import json
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 

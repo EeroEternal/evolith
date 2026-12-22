@@ -1,20 +1,20 @@
 from __future__ import annotations
 
-from enum import Enum
 import os
+import re
+from enum import Enum
 from pathlib import Path
 from typing import Literal
-import re
 
 from pydantic import BaseModel, Field, StrictInt, model_validator
 
 from evolith.core.patch_safety import (
     BANNED_SIMULATION_ENV_KEYS,
-    PatchStats as PatchStats,
-    RedTeamFinding as RedTeamFinding,
-    RedTeamReport as RedTeamReport,
     scan_banned_runtime_env,
 )
+from evolith.core.patch_safety import PatchStats as PatchStats
+from evolith.core.patch_safety import RedTeamFinding as RedTeamFinding
+from evolith.core.patch_safety import RedTeamReport as RedTeamReport
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.xengine.forced_replay import ForcedReplayGateSpec
 from evolith.xengine.replay_contract import ReplayContract
@@ -237,6 +237,7 @@ class XEngineRSITask(BaseModel):
     enable_tier0_prescreen: bool = False
     workbench_rpc_endpoint: str = ""
     tier0_min_speedup: float = Field(default=1.005, gt=0.0)
+    tier0_rejection_audit_interval: int = Field(default=0, ge=0)
     enable_xengine_hot_reload: bool = False
     xengine_hot_reload_admin_url: str = ""
     xengine_hot_reload_public_url: str = ""

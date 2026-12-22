@@ -1,8 +1,8 @@
 """Offline Qwen3 dispatch verification, loaded by the standalone FA4 driver."""
 
-from collections import Counter
 import hashlib
 import math
+from collections import Counter
 from pathlib import Path
 
 

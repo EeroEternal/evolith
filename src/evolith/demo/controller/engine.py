@@ -3,13 +3,13 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 
-from evolith.demo.controller.archive import SteppingStonesArchive
 from evolith.core.occam import occams_razor_gate as _core_occams_razor_gate
-from evolith.models import EvolutionPlane, LineageNode
+from evolith.demo.controller.archive import SteppingStonesArchive
 from evolith.demo.planes.l1_kernels import L1_KERNEL_TARGETS, ShapeBucketDispatchTable
 from evolith.demo.planes.l2_policies import BASELINE_L2_POLICY_CODE, L2_POLICY_MUTATIONS
 from evolith.demo.verifiers.dream_simulator import DreamTraceSimulator
 from evolith.demo.verifiers.kernel_sandbox import HardenedKernelVerifier
+from evolith.models import EvolutionPlane, LineageNode
 
 
 @dataclass

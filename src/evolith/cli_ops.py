@@ -6,8 +6,8 @@ import json
 import os
 from pathlib import Path
 
-from rich.console import Console
 import typer
+from rich.console import Console
 
 from evolith.core.notify import (
     CloudflareEmailConfig,

@@ -12,10 +12,10 @@ to Evolith's outer loop and inner `workbench` engine:
 
 from __future__ import annotations
 
+import re
 import tarfile
 from enum import IntEnum
 from pathlib import Path, PurePosixPath
-import re
 
 from pydantic import BaseModel
 

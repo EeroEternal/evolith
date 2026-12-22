@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from typing import Callable
 
 import pytest
@@ -759,6 +759,7 @@ def test_fa4_probe_checks_archive_and_wheel_before_import(tmp_path: Path) -> Non
 @pytest.mark.parametrize("command", ["xengine-evolve", "xengine-submit", "xengine-resume"])
 def test_fa4_execution_cli_rejects_invalid_spec(tmp_path, command):
     from typer.testing import CliRunner
+
     from evolith.cli import app
 
     spec = tmp_path / "invalid.json"

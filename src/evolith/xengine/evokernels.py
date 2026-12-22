@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from base64 import urlsafe_b64encode
 import csv
 import hashlib
-from io import BytesIO, StringIO
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
+from base64 import urlsafe_b64encode
+from io import BytesIO, StringIO
+from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 if sys.version_info >= (3, 11):

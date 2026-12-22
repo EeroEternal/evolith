@@ -12,13 +12,13 @@ Core principle:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import fnmatch
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -43,22 +43,23 @@ from evolith.core.knowledge import (
     compute_fact_id,
     scan_privacy_leaks,
 )
+from evolith.core.knowledge_tiering import audit_knowledge_pack_tiering
 from evolith.core.promotion_ledger import (
     BENCHMARK_RECEIPTS_DIRNAME,
-    BenchmarkContract,
-    CandidateApprovalState,
     EXPERIMENTS_DIRNAME,
-    FailStopReceiptWitness,
     MANDATORY_EVIDENCE_PACKS,
     PRIOR_SCENARIO_SPECS,
     PROMOTABLE_APPROVAL_STATES,
     PROMOTION_LEDGER_RELPATH,
     RUNS_REGISTRY_FILENAME,
-    ReceiptVerificationError,
-    RunsRegistry,
     VERDICTS_DIRNAME,
     VERIFIED_WINNER_APPROVAL_STATES,
+    BenchmarkContract,
+    CandidateApprovalState,
+    FailStopReceiptWitness,
     PromotionLedger,
+    ReceiptVerificationError,
+    RunsRegistry,
     canonical_json_sha256,
     load_abba_manifests,
     load_abba_manifests_raw,
@@ -1738,6 +1739,9 @@ def verify_repository_knowledge_packs(
                             current_abba_manifests_raw=cur_abba_raw,
                         )
                     )
+
+        _, tier_violations = audit_knowledge_pack_tiering(pack_dir)
+        violations.extend(tier_violations)
 
         facts_path = pack_dir / FACTS_JSONL_FILENAME
         if facts_path.is_file():

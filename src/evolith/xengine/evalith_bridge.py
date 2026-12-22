@@ -28,11 +28,11 @@ from evolith.core.trajectory import (
 )
 from evolith.models import EvolutionPlane
 from evolith.xengine.archive import XEngineArchive
+from evolith.xengine.gdrive_sync import GDriveBenchmarkSync
 from evolith.xengine.promotion import (
     export_patch,
     promote_patch,
 )
-from evolith.xengine.gdrive_sync import GDriveBenchmarkSync
 from evolith.xengine.research import failure_lesson
 from evolith.xengine.task import CandidateStatus
 

@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections import deque
 
 from evolith.formal.ptx.cfg import (
-    _PredOrigin,
     _inline_leader_guard_origin,
     _parse_predicate_token,
+    _PredOrigin,
 )
 from evolith.formal.ptx.mbarrier_tma import (
     _compute_stale_single_def_folds,
@@ -24,12 +24,13 @@ from evolith.formal.ptx.mbarrier_tma import (
 from evolith.formal.ptx.parser import (
     PtxHazardKind,
     PtxSafetyFinding,
+    _is_register_ident,
     _PtxKernel,
     _PtxStmt,
-    _is_register_ident,
     _resolve_label_for_stmt,
     _stmt_defined_regs,
 )
+
 
 def _audit_clc_and_mbarrier_inval_hazards(
     kernel: _PtxKernel,

@@ -25,10 +25,10 @@ Operationalizes the concrete bug classes uncovered across production GPU kernels
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from enum import StrEnum
 import math
 import struct
+from collections.abc import Callable, Sequence
+from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field

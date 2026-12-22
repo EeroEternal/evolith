@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 _STATISTICAL_SUFFIXES = frozenset({".json", ".jsonl", ".csv", ".tsv", ".md", ".patch", ".txt"})

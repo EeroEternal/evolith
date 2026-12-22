@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from evolith.formal.smt import run_z3_smt2
-
 from evolith.formal.ptx.parser import (
+    _ADDR_BRACKET_RE,
+    _REG_TOKEN_RE,
     PtxHazardKind,
     PtxSafetyFinding,
-    _ADDR_BRACKET_RE,
+    _parse_int_lit,
     _PtxKernel,
     _PtxStmt,
-    _REG_TOKEN_RE,
-    _parse_int_lit,
 )
+from evolith.formal.smt import run_z3_smt2
+
 
 def _synthesize_z3_32bit_overflow_witness(
     *,

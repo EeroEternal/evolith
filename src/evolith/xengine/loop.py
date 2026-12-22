@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import shutil
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
-import hashlib
-import json
 from pathlib import Path
-import shutil
-import time
 from typing import Any, Literal
-import uuid
 
 from evolith.core.envelope import (
     EnvelopeGap,
@@ -19,15 +19,6 @@ from evolith.core.envelope import (
 )
 from evolith.core.guard_dsl import extract_guard_rule_ids
 from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
-from evolith.core.orchestration import compute_candidate_roi_score
-from evolith.core.source_graph import analyze_dual_version_impact
-from evolith.core.xengine_hot_reload import (
-    DeadSymbolBlacklist,
-    XEngineHotReloadClient,
-    XEngineHotReloadClientProtocol,
-    classify_xengine_patch_from_archive,
-    run_resident_hot_reload_screen,
-)
 from evolith.core.knowledge import (
     FactLedger,
     InvalidationFingerprint,
@@ -36,14 +27,22 @@ from evolith.core.knowledge import (
     distill_facts_from_two_strike_niches,
     distill_recipe_from_accepted_candidate,
 )
+from evolith.core.orchestration import compute_candidate_roi_score
 from evolith.core.regime import PrecisionTrack
 from evolith.core.scoped_ledger import ExperienceScopeKey, ScopedExperienceLedger
+from evolith.core.source_graph import analyze_dual_version_impact
 from evolith.core.stagnation_doctor import StagnationDoctor
+from evolith.core.xengine_hot_reload import (
+    DeadSymbolBlacklist,
+    XEngineHotReloadClient,
+    XEngineHotReloadClientProtocol,
+    classify_xengine_patch_from_archive,
+    run_resident_hot_reload_screen,
+)
 from evolith.hardware import resolve_skill_pack
 from evolith.model_families import get_model_family
 from evolith.models import EvolutionPlane
 from evolith.xengine.archive import XEngineArchive
-from evolith.xengine.research import ResearchContext, feedback_card, forecast, scope_key, screen_result
 from evolith.xengine.campaigns import (
     CampaignSpec,
     apply_campaign_to_task,
@@ -60,28 +59,24 @@ from evolith.xengine.divide_conquer import (
     ProposerFactory,
     run_divide_and_conquer_round,
 )
+from evolith.xengine.evalith_bridge import render_evalith_feedback_section
+from evolith.xengine.evokernels import ENGINE, check_sources
 from evolith.xengine.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
 )
-from evolith.xengine.promotion import (
-    export_patch,
-    promote_patch,
-)
-from evolith.xengine.evokernels import ENGINE, check_sources
-from evolith.xengine.evalith_bridge import render_evalith_feedback_section
 from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
     build_gate_contract,
     compute_three_factor_ceiling,
     evaluate_candidate,
-    verification_receipt_errors,
     evaluate_hot_prescreen,
     evaluate_screen,
     evaluate_secondary_guard,
     load_benchmark,
     run_local_gates,
     validate_monotonic_gate_contract,
+    verification_receipt_errors,
     verify_gate_contract,
     write_gate_contract,
 )
@@ -100,6 +95,10 @@ from evolith.xengine.profiling import (
     build_hardware_reflection_card,
     build_step_phase_map,
 )
+from evolith.xengine.promotion import (
+    export_patch,
+    promote_patch,
+)
 from evolith.xengine.proposer import build_proposer, parse_proposal_metadata
 from evolith.xengine.redteam import (
     PremiseStrikeError,
@@ -112,9 +111,22 @@ from evolith.xengine.remote import (
     RemotePreflightError,
     XEngineRemoteRunner,
 )
+from evolith.xengine.research import (
+    ResearchContext,
+    feedback_card,
+    forecast,
+    scope_key,
+    screen_result,
+)
 from evolith.xengine.shadow_calibration import evaluate_self_hosting_flywheel
 from evolith.xengine.stage_costs import StageCostLedger, summarize_stage_costs
-from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, VerificationDecision, XEngineRSITask
+from evolith.xengine.task import (
+    CandidateStatus,
+    PatchStats,
+    ProposalMetadata,
+    VerificationDecision,
+    XEngineRSITask,
+)
 from evolith.xengine.tier0_prescreen import (
     HotScreenAgreementEntry,
     HotScreenAgreementLedger,
@@ -210,6 +222,7 @@ class XEngineRSILoop:
         self.hot_reload_probe_fn = hot_reload_probe_fn
         self.hot_reload_bench_fn = hot_reload_bench_fn
         self.advisor_proposer = advisor_proposer
+        self._tier0_rejection_count = 0
 
     def _resolve_hot_screen_client(
         self, active_task: XEngineRSITask
@@ -1980,6 +1993,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             else None
         )
         tier0_passed_hot = False
+        tier0_audit_rejected = False
         tier0_hot_parity_ok = True
         if tier0_client is not None:
             agreement_ledger = HotScreenAgreementLedger(active_task.hot_screen_agreement_path)
@@ -2022,17 +2036,63 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 )
                 tier0_hot_parity_ok = t0_metrics.greedy_exact_match_rate >= 1.0
                 if not t0_decision.passed_prescreen:
-                    self.archive.update_stage(
-                        candidate_id,
-                        "screen",
-                        screen_gain=t0_decision.speedup_ratio - 1.0,
-                        metric_delta=f"tier0[{t0_decision.speedup_ratio:.4f}x]",
+                    self._tier0_rejection_count += 1
+                    interval = active_task.tier0_rejection_audit_interval
+                    should_audit_rejection = (
+                        interval > 0 and (self._tier0_rejection_count % interval == 0)
                     )
-                    raise ScreenRejectedError("; ".join(t0_decision.reasons))
-                tier0_passed_hot = True
+                    (evidence_dir / "tier0-rejection.json").write_text(
+                        json.dumps(
+                            {
+                                "candidate_id": candidate_id,
+                                "rejection_index": self._tier0_rejection_count,
+                                "sampled_for_cold_audit": should_audit_rejection,
+                                "speedup_ratio": t0_decision.speedup_ratio,
+                                "reasons": list(t0_decision.reasons),
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    if not should_audit_rejection:
+                        self.archive.update_stage(
+                            candidate_id,
+                            "screen",
+                            screen_gain=t0_decision.speedup_ratio - 1.0,
+                            metric_delta=f"tier0[{t0_decision.speedup_ratio:.4f}x]",
+                        )
+                        raise ScreenRejectedError("; ".join(t0_decision.reasons))
+                    tier0_audit_rejected = True
+                else:
+                    tier0_passed_hot = True
+
+        def _record_tier0_agreement(
+            *, cold_winner: bool, extra_error_text: str = ""
+        ) -> None:
+            cold_parity_ok = True
+            text_blobs = [extra_error_text.lower()] if extra_error_text else []
+            dec_file = evidence_dir / "decision.json"
+            if dec_file.is_file():
+                text_blobs.append(dec_file.read_text(encoding="utf-8", errors="replace").lower())
+            combined = "\n".join(text_blobs)
+            if (
+                "exact_token_match_rate" in combined
+                or "mismatch" in combined
+                or "logit drift" in combined
+            ):
+                cold_parity_ok = False
+            HotScreenAgreementLedger(active_task.hot_screen_agreement_path).record(
+                HotScreenAgreementEntry(
+                    candidate_id=candidate_id,
+                    hot_screen_winner=tier0_passed_hot,
+                    cold_validation_winner=cold_winner,
+                    correctness_agreed=(tier0_hot_parity_ok == cold_parity_ok),
+                )
+            )
 
         slept_daemon = False
-        if tier0_passed_hot and tier0_client is not None:
+        if (tier0_passed_hot or tier0_audit_rejected) and tier0_client is not None:
             try:
                 sleep_resp = tier0_client.call("sleep")
                 slept_daemon = bool(sleep_resp.get("ok", False))
@@ -2047,13 +2107,18 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             tracker.stage = "screen"
             costs.begin("screen")
             self.archive.update_stage(candidate_id, "screen")
-            self._run_screen_and_gate(
-                candidate_id,
-                baseline_screen,
-                candidate_archive,
-                evidence_dir,
-                active_task=active_task,
-            )
+            try:
+                self._run_screen_and_gate(
+                    candidate_id,
+                    baseline_screen,
+                    candidate_archive,
+                    evidence_dir,
+                    active_task=active_task,
+                )
+            except ScreenRejectedError as exc:
+                if tier0_passed_hot or tier0_audit_rejected:
+                    _record_tier0_agreement(cold_winner=False, extra_error_text=str(exc))
+                raise
             tracker.stage = "verify"
             costs.begin("cold_verify")
             self.archive.update_stage(candidate_id, "verify")
@@ -2074,25 +2139,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 except Exception:
                     pass
 
-        if tier0_passed_hot:
-            cold_parity_ok = True
-            dec_file = evidence_dir / "decision.json"
-            if dec_file.is_file():
-                dec_text = dec_file.read_text(encoding="utf-8", errors="replace").lower()
-                if (
-                    "exact_token_match_rate" in dec_text
-                    or "mismatch" in dec_text
-                    or "logit drift" in dec_text
-                ):
-                    cold_parity_ok = False
-            HotScreenAgreementLedger(active_task.hot_screen_agreement_path).record(
-                HotScreenAgreementEntry(
-                    candidate_id=candidate_id,
-                    hot_screen_winner=True,
-                    cold_validation_winner=(final_status == CandidateStatus.ACCEPTED),
-                    correctness_agreed=(tier0_hot_parity_ok == cold_parity_ok),
-                )
-            )
+        if tier0_passed_hot or tier0_audit_rejected:
+            _record_tier0_agreement(cold_winner=(final_status == CandidateStatus.ACCEPTED))
         if final_status == CandidateStatus.ACCEPTED and (
             active_task.enable_xengine_hot_reload or self.hot_reload_client is not None
         ):

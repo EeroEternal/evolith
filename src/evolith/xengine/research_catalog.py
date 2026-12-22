@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
 import hashlib
-from io import BytesIO
 import json
-from pathlib import Path
 import re
 import sqlite3
+from dataclasses import asdict, dataclass
+from io import BytesIO
+from pathlib import Path
 from urllib.request import urlopen
 from zipfile import ZipFile
 

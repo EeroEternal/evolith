@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from rich.console import Console
 import typer
+from rich.console import Console
 
 from evolith.core.knowledge_packs import (
     EXPERIMENTS_DIRNAME,
@@ -13,6 +13,11 @@ from evolith.core.knowledge_packs import (
     discover_knowledge_pack_dirs,
     rebuild_benchmark_priors,
     verify_repository_knowledge_packs,
+)
+from evolith.core.knowledge_tiering import (
+    DEFAULT_HOT_PACK_BUDGET_BYTES,
+    DEFAULT_HOT_RAW_RECEIPT_LIMIT,
+    audit_knowledge_pack_tiering,
 )
 from evolith.core.promotion_ledger import (
     TRUSTED_BASELINE_BUNDLE_FILENAME,
@@ -210,5 +215,65 @@ def register_knowledge(app: typer.Typer, console: Console) -> None:
             f"[green][OK][/green] Exported trusted baseline `{bundle.baseline_ref}@{bundle.commit_sha[:10]}` "
             f"({len(bundle.packs)} pack(s), sha={bundle.bundle_sha256[:12]}) -> {output}"
         )
+
+    @knowledge_app.command("audit-tiering")
+    def audit_tiering_cmd(
+        project_root: Path = typer.Option(
+            Path("."),
+            "--project-root",
+            help="Repository root containing `knowledge_packs/`.",
+        ),
+        max_hot_bytes: int = typer.Option(
+            DEFAULT_HOT_PACK_BUDGET_BYTES,
+            "--max-hot-bytes",
+            min=1,
+            help="Per-pack Git hot-tier byte budget.",
+        ),
+        max_hot_raw_receipts: int = typer.Option(
+            DEFAULT_HOT_RAW_RECEIPT_LIMIT,
+            "--max-hot-raw-receipts",
+            min=1,
+            help="Per-pack Git hot-tier raw receipt file limit.",
+        ),
+        enforce_budget: bool = typer.Option(
+            False,
+            "--enforce-budget",
+            help="Exit non-zero when any pack exceeds the hot-tier byte or receipt budget.",
+        ),
+        cold_archive_root: Path | None = typer.Option(
+            None,
+            "--cold-archive-root",
+            exists=True,
+            file_okay=False,
+            help="Optional read-only local/mounted cold archive mirror for verifying offloaded receipt bytes & SHA-256.",
+        ),
+    ) -> None:
+        """Report hot/cold storage footprint and validate `cold_archive_manifest.json` per pack."""
+        import json
+
+        root = project_root.resolve()
+        cold_root = cold_archive_root.resolve() if cold_archive_root is not None else None
+        summaries = []
+        violations: list[str] = []
+        over_budget = False
+        for pack_dir in discover_knowledge_pack_dirs(root):
+            summary, errs = audit_knowledge_pack_tiering(
+                pack_dir,
+                max_hot_bytes=max_hot_bytes,
+                max_hot_raw_receipts=max_hot_raw_receipts,
+                cold_archive_root=cold_root,
+            )
+            summaries.append(summary.model_dump(mode="json"))
+            violations.extend(errs)
+            over_budget = over_budget or summary.exceeds_hot_budget
+        payload = {
+            "packs": summaries,
+            "total_hot_bytes": sum(int(s["hot_bytes"]) for s in summaries),
+            "total_cold_bytes": sum(int(s["cold_archived_bytes"]) for s in summaries),
+            "violations": violations,
+        }
+        console.print_json(json.dumps(payload))
+        if violations or (enforce_budget and over_budget):
+            raise typer.Exit(code=1)
 
     app.add_typer(knowledge_app, name="knowledge")

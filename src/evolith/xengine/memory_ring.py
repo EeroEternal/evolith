@@ -12,8 +12,8 @@ headroom so active directives are never truncated off the tail.
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 import re
+from pathlib import Path
 
 from evolith.core.knowledge import FactLedger, InvalidationFingerprint
 from evolith.core.knowledge_packs import (

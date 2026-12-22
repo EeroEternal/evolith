@@ -476,6 +476,7 @@ def test_ascend_910c_16die_profile_skill_pack_and_explicit_capability_gaps(
 
 def test_four_arm_ablation_planner_and_anti_masking_verdict(tmp_path: Path) -> None:
     import subprocess
+
     from evolith.xengine.composer import (
         AblationArmMeasurement,
         build_four_arm_ablation_plan,

@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-from pathlib import Path
 import tarfile
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 from zipfile import ZipFile
@@ -14,7 +14,7 @@ from zipfile import ZipFile
 from pydantic import BaseModel, ConfigDict, Field
 
 from evolith.xengine.evokernels import frozen_wheel
-from evolith.xengine.wheel_pin import checked_wheel, PIN
+from evolith.xengine.wheel_pin import PIN, checked_wheel
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 ROOT = "opt/evolith"

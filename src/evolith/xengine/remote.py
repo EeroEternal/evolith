@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
 import tempfile
 import time
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from evolith.core.cuda_slot import build_remote_flock_slot_snippet

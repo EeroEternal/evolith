@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from evolith.formal.adam import AdamReport, verify_adam_checks
 from evolith.formal.diff_harness import (
     ExplicitStateBFSResult,
     explore_explicit_state_bfs,
     find_cpp_compiler,
     shrink_failing_input,
 )
-from evolith.formal.adam import AdamReport, verify_adam_checks
 from evolith.formal.fa4 import Fa4RowReport, verify_fa4_row_checks
 from evolith.formal.hy4_contracts import (
     HY4_DEFAULT_DFLY_TARGET_LAYERS,
@@ -18,6 +18,17 @@ from evolith.formal.hy4_contracts import (
     verify_z3_hy4_dfly2_kv_index_share,
     verify_z3_hy4_dual_pool_swa_conservation,
     verify_z3_hy4_spec_indexer_rollback_freedom,
+)
+from evolith.formal.megaverify import (
+    BufferSpec,
+    LinkContractKind,
+    LinkSpec,
+    PermGrant,
+    PermMode,
+    TaskExecutionContext,
+    TaskSpec,
+    VerificationReport,
+    verify_megakernel,
 )
 from evolith.formal.primitives import (
     BUILTIN_LAYOUT_SPECIALIZATIONS,
@@ -37,20 +48,22 @@ from evolith.formal.ptx_safety import (
     audit_ptx_safety,
     inspect_ptx_module_signature,
 )
-from evolith.formal.surface import (
-    FORMAL_SURFACE_LEDGER,
-    FormalDepartureDirection,
-    FormalSurfaceAuditReport,
-    FormalSurfaceEntry,
-    audit_formal_surface_completeness,
-)
 from evolith.formal.smt import (
     detect_z3_version,
     eval_python_int_ast,
     extract_c_fn_body,
     find_z3_binary,
     run_z3_smt2,
+    run_z3_smt2_raw,
     strip_cpp_comments,
+    strip_rust_comments,
+)
+from evolith.formal.surface import (
+    FORMAL_SURFACE_LEDGER,
+    FormalDepartureDirection,
+    FormalSurfaceAuditReport,
+    FormalSurfaceEntry,
+    audit_formal_surface_completeness,
 )
 from evolith.formal.tensorlean import (
     ConditionScaledErrorReport,
@@ -94,6 +107,7 @@ from evolith.formal.types import (
 __all__ = [
     "BUILTIN_LAYOUT_SPECIALIZATIONS",
     "BUILTIN_PRIMITIVE_ALGEBRAS",
+    "BufferSpec",
     "ClauseResult",
     "CompiledPtxArtifact",
     "ConditionScaledErrorReport",
@@ -113,8 +127,12 @@ __all__ = [
     "HistoricalCandidateRow",
     "KernelEvolutionAuditBundle",
     "LayoutSpecializationSpec",
+    "LinkContractKind",
+    "LinkSpec",
     "MutantCalibrationRow",
     "MutationCalibrationReport",
+    "PermGrant",
+    "PermMode",
     "PrimitiveAlgebraSpec",
     "PrimitiveHandshakeReport",
     "PtxHazardKind",
@@ -126,10 +144,13 @@ __all__ = [
     "SealKvMergeReport",
     "TargetFormalManifest",
     "TargetInvariantClauseSpec",
+    "TaskExecutionContext",
+    "TaskSpec",
     "TensorLeanFiveTupleSpec",
     "TensorLeanProofVerificationReport",
     "TensorLeanToleranceSpec",
     "TritonKernelReductionSpec",
+    "VerificationReport",
     "audit_formal_surface_completeness",
     "audit_ptx_safety",
     "build_triton_evolution_audit_bundle",
@@ -151,12 +172,15 @@ __all__ = [
     "inspect_ptx_module_signature",
     "list_specializations_for_primitive",
     "run_z3_smt2",
+    "run_z3_smt2_raw",
     "shrink_failing_input",
     "strip_cpp_comments",
+    "strip_rust_comments",
     "tree_sha256",
     "verify_adam_checks",
     "verify_fa4_row_checks",
     "verify_factored_moe_router_contract",
+    "verify_megakernel",
     "verify_ring0_spec_immutability",
     "verify_sealkv_split_attention_merge",
     "verify_tensorlean_proof_bundle",

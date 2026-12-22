@@ -22,14 +22,17 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 from typing import Any
 
-from evolith.formal import find_cpp_compiler as _formal_find_cpp_compiler, shrink_failing_input
+from evolith.formal import find_cpp_compiler as _formal_find_cpp_compiler
+from evolith.formal import run_z3_smt2_raw as _formal_run_z3_smt2_raw
+from evolith.formal import shrink_failing_input
+from evolith.formal import strip_rust_comments as _strip_rust_comments
 
 MAX_SAFE_PP1_TOTAL_PXB_BYTES: int = 256 * 1024 * 1024  # 256 MiB total PXB ring ceiling on TP=8 PP=1
 MAX_SAFE_PP2_TOTAL_PXB_BYTES: int = 384 * 1024 * 1024  # 384 MiB total PXB ring ceiling on PP=2 (12 GiB weight headroom)
@@ -496,73 +499,7 @@ int main() {{
 
 
 def _run_z3_smt2(z3_bin: str, smt2_query: str, timeout_sec: float = 10.0) -> tuple[str, str]:
-    res = subprocess.run(
-        [z3_bin, "-in", "-smt2"],
-        input=smt2_query,
-        text=True,
-        capture_output=True,
-        timeout=timeout_sec,
-        check=False,
-    )
-    out = (res.stdout + "\n" + res.stderr).strip()
-    first = out.splitlines()[0].strip() if out else ""
-    return first, out
-
-
-def _strip_rust_comments(src: str) -> str:
-    """Strip Rust `//` and nested `/* ... */` comments while preserving line numbers and strings."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    block_depth = 0
-    in_string = False
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if block_depth > 0:
-            if ch == "/" and nxt == "*":
-                block_depth += 1
-                out.append("  ")
-                i += 2
-            elif ch == "*" and nxt == "/":
-                block_depth -= 1
-                out.append("  ")
-                i += 2
-            elif ch == "\n":
-                out.append("\n")
-                i += 1
-            else:
-                out.append(" ")
-                i += 1
-            continue
-        if in_string:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            if ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            while i < n and src[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            block_depth = 1
-            out.append("  ")
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    return _formal_run_z3_smt2_raw(z3_bin, smt2_query, timeout_sec=timeout_sec)
 
 
 def _ast_const_int(node: ast.AST) -> int | None:
