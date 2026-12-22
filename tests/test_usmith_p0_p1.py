@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from evolith.xengine.critical_path import (
+    CrossRankLink,
     CTAPhaseKey,
     CTAPhaseStamp,
-    CrossRankLink,
     compare_cta_critical_paths,
     fit_rank_clock_offsets_ns,
     format_cta_critical_path_card,
@@ -45,7 +45,6 @@ from evolith.xengine.perf_model import (
 )
 from evolith.xengine.profiling import build_hardware_reflection_card
 from evolith.xengine.proposer import parse_proposal_metadata
-
 
 # ---------------------------------------------------------------------------
 # P0-1: CTA Critical-Path Attribution & Proposal Validation

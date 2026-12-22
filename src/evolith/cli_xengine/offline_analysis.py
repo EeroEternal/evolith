@@ -1,7 +1,9 @@
 """XEngine CLI commands: offline analysis."""
 
 from __future__ import annotations
+
 from pathlib import Path
+
 import typer
 from rich.console import Console
 
@@ -169,8 +171,8 @@ def register_offline_analysis_commands(app: typer.Typer, console: Console) -> No
         ),
     ) -> None:
         """Synthesize dynamic 32K-128K `verify_tiers` from sanitized shadow traffic (`INF-4`)."""
-        from dataclasses import asdict
         import json
+        from dataclasses import asdict
 
         from evolith.xengine.shadow_calibration import (
             ShadowRequestSample,
@@ -212,9 +214,9 @@ def register_offline_analysis_commands(app: typer.Typer, console: Console) -> No
         microbatches: int = typer.Option(4, "--microbatches", help="Pipeline microbatches."),
     ) -> None:
         """Rank SM120 parallel topology seeds (`TP=8`, `EP=2xTP=4`, `PP=2xTP=4`) (`INF-1`)."""
-        from dataclasses import asdict
         import json
-        from typing import cast, Literal
+        from dataclasses import asdict
+        from typing import Literal, cast
 
         from evolith.xengine.perf_model import rank_parallel_topology_seeds
 

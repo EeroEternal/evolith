@@ -1,20 +1,20 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Sequence
-from dataclasses import dataclass
 import hashlib
-from io import BytesIO
 import importlib.util
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import shutil
 import statistics
 import subprocess
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
 from typing import Literal
 from zipfile import ZipFile
 
@@ -34,7 +34,6 @@ from evolith.core.register_wall import (
 from evolith.core.topology import LossyQualityGateSpec, PrecisionTrack
 from evolith.formal.adam import verify_adam_checks
 from evolith.formal.fa4 import verify_fa4_row_checks
-from evolith.xengine.fa4_execution import Probe, check_fa4_execution
 from evolith.formal.ptx_safety import (
     audit_ptx_safety,
     format_canonical_output_param_grant,
@@ -49,14 +48,15 @@ from evolith.formal.tensorlean import (
     verify_factored_moe_router_contract,
     verify_sealkv_split_attention_merge,
 )
-from evolith.xengine.replay_contract import ReplayReceipt
 from evolith.xengine.evokernels import frozen_wheel
 from evolith.xengine.execution_evidence import evaluate_policy_execution_evidence
+from evolith.xengine.fa4_execution import Probe, check_fa4_execution
 from evolith.xengine.forced_replay import (
     evaluate_forced_replay_audit,
     load_forced_replay_audits,
     validate_forced_replay_spec_monotonicity,
 )
+from evolith.xengine.replay_contract import ReplayReceipt
 from evolith.xengine.stall_gate import evaluate_stall_gate, load_preregistered_contract
 from evolith.xengine.task import (
     ScreenDecision,

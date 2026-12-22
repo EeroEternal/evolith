@@ -1,13 +1,16 @@
 """XEngine CLI commands: evolution."""
 
 from __future__ import annotations
+
 from pathlib import Path
+
 import typer
 from rich.console import Console
 from rich.markup import escape as markup_escape
 from rich.table import Table
-from evolith.models import EvolutionPlane
+
 from evolith.cli_xengine.common import build_xengine_task, detect_local_upstream_sha
+from evolith.models import EvolutionPlane
 
 
 def register_evolution_commands(app: typer.Typer, console: Console) -> None:

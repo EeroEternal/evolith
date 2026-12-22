@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
 import json
-from pathlib import Path
 import re
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
+from evolith.targets.registry import EvolutionProfile, load_profile
 from evolith.targets.xengine.ascend import Ascend910CPolicy, Ascend950PRPolicy
 from evolith.targets.xengine.dcu import DcuBW1000Policy
 from evolith.targets.xengine.sail import SailPolicy
-from evolith.targets.registry import EvolutionProfile, load_profile
 from evolith.targets.xengine.sm120 import Sm120Policy
 
 _RAW_ENV_KEY_RE = re.compile(

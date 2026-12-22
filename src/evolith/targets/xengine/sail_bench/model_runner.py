@@ -3,10 +3,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 
 def _parse_applied_sail_from_log(log_text: str) -> dict | None:

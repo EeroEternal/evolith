@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from evolith.formal.smt import find_z3_binary, strip_cpp_comments
 from typing import Callable
 
 from evolith.formal.ptx.offsets import _audit_kernel_64bit_offsets
 from evolith.formal.ptx.parser import (
+    _ADDR_SIZE_RE,
+    _TARGET_RE,
+    _VERSION_RE,
     PtxHazardKind,
     PtxModuleSignature,
     PtxSafetyFinding,
     PtxSafetyReport,
-    _ADDR_SIZE_RE,
-    _TARGET_RE,
-    _VERSION_RE,
     _build_defs_map,
     _extract_ptx_kernels,
     inspect_ptx_module_signature,
@@ -25,6 +24,8 @@ from evolith.formal.ptx.write_confinement import (
     format_canonical_output_param_grant,
     is_output_param_grant_subsumed,
 )
+from evolith.formal.smt import find_z3_binary, strip_cpp_comments
+
 
 def audit_ptx_safety(
     ptx_source: str,

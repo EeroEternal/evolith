@@ -1,13 +1,13 @@
 """Controller-owned, one-shot FA4 execution checks for frozen XEngine candidates."""
 
-from collections.abc import Callable
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
 import secrets
 import struct
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from evolith.formal.fa4 import verify_fa4_row_checks

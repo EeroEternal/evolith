@@ -7,8 +7,8 @@ prefix-affinity + short-request PD-bypass routing against a colocated incumbent.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import math
+from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 

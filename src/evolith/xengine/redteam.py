@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 import ast
 import hashlib
 import json
-from pathlib import Path
 import re
+from collections.abc import Sequence
+from pathlib import Path
 
 from evolith.core.guard_dsl import (
     DeclarativeGuardSpec,

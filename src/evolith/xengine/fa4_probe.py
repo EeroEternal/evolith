@@ -2,15 +2,15 @@
 
 import hashlib
 import importlib
-from io import BytesIO
 import json
 import math
-from pathlib import Path
 import runpy
 import struct
 import sys
 import tarfile
 import tempfile
+from io import BytesIO
+from pathlib import Path
 from zipfile import ZipFile
 
 

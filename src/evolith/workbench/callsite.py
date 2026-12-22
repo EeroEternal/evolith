@@ -6,8 +6,8 @@ contracts and per-operator `--shadow incumbent` numerical divergence pinpointing
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 import math
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np

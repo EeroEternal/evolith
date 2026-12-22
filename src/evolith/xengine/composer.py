@@ -17,15 +17,15 @@ Implements Phase-3 autonomous evolution capabilities for Evolith × xengine:
 from __future__ import annotations
 
 import ast
-from collections import Counter
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Literal
 
 from pydantic import BaseModel, Field

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Collection
 from dataclasses import dataclass
-import json
 from pathlib import Path
 
 from evolith.models import EvolutionPlane

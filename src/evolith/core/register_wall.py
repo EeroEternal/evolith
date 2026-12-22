@@ -9,8 +9,8 @@ or `SAIL` (`ppu_zw810e`) targets.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import re
+from collections.abc import Sequence
 
 from pydantic import BaseModel, Field
 

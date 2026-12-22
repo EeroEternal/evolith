@@ -12,9 +12,9 @@ measured workload observations and real runtime execution-path audits replace ma
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 from typing import Any
 

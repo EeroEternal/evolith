@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 import torch
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-
 from sail_bench.common import (
     _dequant_mxfp4_ref,
     _icn_worker,

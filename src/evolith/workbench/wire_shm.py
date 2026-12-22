@@ -8,13 +8,13 @@ form an isolated, independently testable layer with zero dependency on `evolith.
 from __future__ import annotations
 
 import ast
-from collections.abc import Sequence
-from dataclasses import dataclass
 import mmap
 import os
-from pathlib import Path
 import re
 import struct
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np

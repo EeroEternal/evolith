@@ -722,8 +722,8 @@ def test_xe_ledger_trace_validation_invariants_and_fail_closed_gate(tmp_path: Pa
     """Phase 3 (issue #38 / VS-1): candidate-anchored XeLedger trace replay catches every bug mutant."""
     import json
 
-    from evolith.core.formal_replay import XE_LEDGER_TRACE_PREFIX, validate_xe_ledger_traces
     import evolith.xengine.formal_verifier as fv
+    from evolith.core.formal_replay import XE_LEDGER_TRACE_PREFIX, validate_xe_ledger_traces
     from evolith.xengine.formal_verifier import verify_xe_ledger_trace_conformance
 
     def _ev(

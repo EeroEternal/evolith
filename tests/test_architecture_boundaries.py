@@ -16,10 +16,10 @@ Enforces deterministic package-level dependency invariants across `src/evolith/`
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 import re
 import tokenize
 from io import StringIO
+from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "evolith"
 

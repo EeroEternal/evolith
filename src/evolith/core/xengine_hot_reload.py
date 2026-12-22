@@ -11,17 +11,17 @@ Pairs directly with `xengine`'s `StepOpcode::ReloadForward` and opt-in
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Iterable
-from enum import StrEnum
 import json
 import os
-from pathlib import Path
 import tarfile
 import threading
 import time
-from typing import Any, Protocol, runtime_checkable
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterable
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 

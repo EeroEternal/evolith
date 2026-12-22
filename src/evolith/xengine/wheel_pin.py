@@ -1,10 +1,10 @@
 """Standalone verification shared by the controller and offline worker containers."""
 
-from email.parser import BytesParser
 import hashlib
+import re
+from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
-import re
 from typing import NamedTuple
 from zipfile import ZipFile
 

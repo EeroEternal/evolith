@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import shutil
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
-import hashlib
-import json
 from pathlib import Path
-import shutil
-import time
 from typing import Any, Literal
-import uuid
 
 from evolith.core.envelope import (
     EnvelopeGap,
@@ -19,15 +19,6 @@ from evolith.core.envelope import (
 )
 from evolith.core.guard_dsl import extract_guard_rule_ids
 from evolith.core.hot_screen_rpc import HotScreenClientProtocol, HotScreenRpcClient
-from evolith.core.orchestration import compute_candidate_roi_score
-from evolith.core.source_graph import analyze_dual_version_impact
-from evolith.core.xengine_hot_reload import (
-    DeadSymbolBlacklist,
-    XEngineHotReloadClient,
-    XEngineHotReloadClientProtocol,
-    classify_xengine_patch_from_archive,
-    run_resident_hot_reload_screen,
-)
 from evolith.core.knowledge import (
     FactLedger,
     InvalidationFingerprint,
@@ -36,14 +27,22 @@ from evolith.core.knowledge import (
     distill_facts_from_two_strike_niches,
     distill_recipe_from_accepted_candidate,
 )
+from evolith.core.orchestration import compute_candidate_roi_score
 from evolith.core.regime import PrecisionTrack
 from evolith.core.scoped_ledger import ExperienceScopeKey, ScopedExperienceLedger
+from evolith.core.source_graph import analyze_dual_version_impact
 from evolith.core.stagnation_doctor import StagnationDoctor
+from evolith.core.xengine_hot_reload import (
+    DeadSymbolBlacklist,
+    XEngineHotReloadClient,
+    XEngineHotReloadClientProtocol,
+    classify_xengine_patch_from_archive,
+    run_resident_hot_reload_screen,
+)
 from evolith.hardware import resolve_skill_pack
 from evolith.model_families import get_model_family
 from evolith.models import EvolutionPlane
 from evolith.xengine.archive import XEngineArchive
-from evolith.xengine.research import ResearchContext, feedback_card, forecast, scope_key, screen_result
 from evolith.xengine.campaigns import (
     CampaignSpec,
     apply_campaign_to_task,
@@ -60,28 +59,24 @@ from evolith.xengine.divide_conquer import (
     ProposerFactory,
     run_divide_and_conquer_round,
 )
+from evolith.xengine.evalith_bridge import render_evalith_feedback_section
+from evolith.xengine.evokernels import ENGINE, check_sources
 from evolith.xengine.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
 )
-from evolith.xengine.promotion import (
-    export_patch,
-    promote_patch,
-)
-from evolith.xengine.evokernels import ENGINE, check_sources
-from evolith.xengine.evalith_bridge import render_evalith_feedback_section
 from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
     build_gate_contract,
     compute_three_factor_ceiling,
     evaluate_candidate,
-    verification_receipt_errors,
     evaluate_hot_prescreen,
     evaluate_screen,
     evaluate_secondary_guard,
     load_benchmark,
     run_local_gates,
     validate_monotonic_gate_contract,
+    verification_receipt_errors,
     verify_gate_contract,
     write_gate_contract,
 )
@@ -100,6 +95,10 @@ from evolith.xengine.profiling import (
     build_hardware_reflection_card,
     build_step_phase_map,
 )
+from evolith.xengine.promotion import (
+    export_patch,
+    promote_patch,
+)
 from evolith.xengine.proposer import build_proposer, parse_proposal_metadata
 from evolith.xengine.redteam import (
     PremiseStrikeError,
@@ -112,9 +111,22 @@ from evolith.xengine.remote import (
     RemotePreflightError,
     XEngineRemoteRunner,
 )
+from evolith.xengine.research import (
+    ResearchContext,
+    feedback_card,
+    forecast,
+    scope_key,
+    screen_result,
+)
 from evolith.xengine.shadow_calibration import evaluate_self_hosting_flywheel
 from evolith.xengine.stage_costs import StageCostLedger, summarize_stage_costs
-from evolith.xengine.task import CandidateStatus, PatchStats, ProposalMetadata, VerificationDecision, XEngineRSITask
+from evolith.xengine.task import (
+    CandidateStatus,
+    PatchStats,
+    ProposalMetadata,
+    VerificationDecision,
+    XEngineRSITask,
+)
 from evolith.xengine.tier0_prescreen import (
     HotScreenAgreementEntry,
     HotScreenAgreementLedger,

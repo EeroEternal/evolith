@@ -14,10 +14,10 @@ three-branch search policy anchored strictly to the Frozen Approved Incumbent:
 
 from __future__ import annotations
 
-from collections.abc import Collection
-from enum import Enum
 import hashlib
 import json
+from collections.abc import Collection
+from enum import Enum
 from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict

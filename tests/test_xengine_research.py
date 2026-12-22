@@ -344,8 +344,8 @@ def test_rank_counterfactuals_are_order_invariant_and_account_for_error(tmp_path
 
 
 def test_automatic_counter_experiments_follow_public_scope(tmp_path):
-    from evolith.xengine.research import feedback_card
     from evolith.xengine.profiling import PhaseSlice, StepPhaseMap
+    from evolith.xengine.research import feedback_card
 
     task = XEngineRSITask(
         project_root=tmp_path, source_repo=tmp_path, hardware_profile="sm120-8x6000d-tp8",

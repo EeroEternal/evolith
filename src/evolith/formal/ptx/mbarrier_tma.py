@@ -5,25 +5,26 @@ from __future__ import annotations
 from collections import deque
 
 from evolith.formal.ptx.cfg import (
-    _PredOrigin,
     _build_kernel_cfg,
     _const_int_value_of_operand,
     _inline_leader_guard_origin,
     _parse_predicate_token,
+    _PredOrigin,
 )
 from evolith.formal.ptx.parser import (
-    PtxHazardKind,
-    PtxSafetyFinding,
     _BRACKET_EXPR_RE,
     _INT_LIT_RE,
     _MBAR_BASE_OFFSET_RE,
+    _REG_TOKEN_RE,
+    PtxHazardKind,
+    PtxSafetyFinding,
+    _is_register_ident,
     _PtxKernel,
     _PtxStmt,
-    _REG_TOKEN_RE,
-    _is_register_ident,
     _resolve_label_for_stmt,
     _stmt_defined_regs,
 )
+
 
 def _can_fold_mbar_reg(
     cur_base: str,

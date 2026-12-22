@@ -26,9 +26,7 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
-from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -38,8 +36,10 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any
 import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 SLOT_CLASS_RANK: dict[str, int] = {
     "hot_reload": 0,

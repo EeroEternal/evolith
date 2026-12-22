@@ -33,18 +33,18 @@ plus honest capability boundaries for design-level protocol state machines:
 from __future__ import annotations
 
 import ast
-from collections import deque
 import copy
 import hashlib
 import json
 import os
-from pathlib import Path
 import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections import deque
+from pathlib import Path
 from typing import Any, Literal
 
 from evolith.formal import (
@@ -58,15 +58,16 @@ from evolith.formal import (
     MutationCalibrationReport,
     TargetFormalManifest,
     TargetInvariantClauseSpec,
-    audit_ptx_safety as _formal_audit_ptx_safety,
-    detect_z3_version as _formal_detect_z3_version,
-    eval_python_int_ast as _eval_int_expr,
-    extract_c_fn_body as _extract_c_fn_body,
-    find_z3_binary as _formal_find_z3_binary,
-    run_z3_smt2 as _formal_run_z3_smt2,
     shrink_failing_input,
-    tree_sha256 as _tree_sha256,
 )
+from evolith.formal import audit_ptx_safety as _formal_audit_ptx_safety
+from evolith.formal import detect_z3_version as _formal_detect_z3_version
+from evolith.formal import eval_python_int_ast as _eval_int_expr
+from evolith.formal import extract_c_fn_body as _extract_c_fn_body
+from evolith.formal import find_z3_binary as _formal_find_z3_binary
+from evolith.formal import run_z3_smt2 as _formal_run_z3_smt2
+from evolith.formal import tree_sha256 as _tree_sha256
+from evolith.xengine.cuda_diff import verify_cuda_guard_differential
 from evolith.xengine.formal_cross_lang import (
     MAX_SAFE_PP1_TOTAL_PXB_BYTES,
     MAX_SAFE_PP2_TOTAL_PXB_BYTES,
@@ -75,7 +76,6 @@ from evolith.xengine.formal_cross_lang import (
     verify_z3_cross_lang_swa_pool_safety,
     verify_z3_dspark_bt_cache_horizon,
 )
-from evolith.xengine.cuda_diff import verify_cuda_guard_differential
 from evolith.xengine.sail_guards import (
     verify_decode_graph_sampling_orthogonality,
     verify_sampler_unconditional_full_sort,

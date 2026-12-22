@@ -275,6 +275,7 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
+
     from evolith.xengine.archive import XEngineArchive
     from evolith.xengine.gates import evaluate_screen
     from evolith.xengine.loop import XEngineRSILoop
@@ -539,6 +540,7 @@ def test_min_screen_gain_and_hot_prescreen_fast_reject_before_cold_verify(
 
 def test_pareto_vram_tail_latency_guards_and_speculative_regime_rows(tmp_path: Path) -> None:
     import json
+
     from evolith.xengine.gates import evaluate_candidate, evaluate_screen, load_benchmark
     from evolith.xengine.task import XEngineRSITask
 
@@ -678,6 +680,7 @@ def test_pareto_vram_tail_latency_guards_and_speculative_regime_rows(tmp_path: P
 
 def test_green_context_topology_and_cold_prefill_step_tokens_and_ttft_gates(tmp_path: Path) -> None:
     import json
+
     from evolith.xengine.gates import evaluate_candidate, evaluate_screen, load_benchmark
     from evolith.xengine.remote import XEngineRemoteRunner
     from evolith.xengine.task import XEngineRSITask
@@ -813,6 +816,7 @@ def test_green_context_topology_and_cold_prefill_step_tokens_and_ttft_gates(tmp_
 
 def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path: Path) -> None:
     import json
+
     from evolith.core.topology import LosslessKvCodecGateSpec, LossyQualityGateSpec
     from evolith.xengine.gates import evaluate_candidate, evaluate_screen, load_benchmark
     from evolith.xengine.hardware import resolve_benchmark_profile, resolve_hardware_profile
@@ -987,6 +991,7 @@ def test_round8_vmm_lossless_kv_codec_and_calibrated_lossy_dp2tp4_gates(tmp_path
 
 def test_sm120_register_wall_audit_spill_gate_and_n64_recycling_target(tmp_path: Path) -> None:
     import json
+
     import numpy as np
 
     from evolith.core import (

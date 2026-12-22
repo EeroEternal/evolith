@@ -22,8 +22,8 @@ from evolith.cli import app
 from evolith.core import IslandTopologySpec, TopologySpec
 from evolith.formal import (
     TargetFormalManifest,
-    explore_explicit_state_bfs,
     eval_python_int_ast,
+    explore_explicit_state_bfs,
     shrink_failing_input,
 )
 from evolith.hardware import AcceleratorSpec, list_accelerators, resolve_accelerator_by_arch

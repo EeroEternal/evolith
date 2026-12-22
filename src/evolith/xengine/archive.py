@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any
 
-from evolith.core.stepping_stones import SteppingStonesArchive
 from evolith.core.envelope import EnvelopeFailureLog, EnvelopeGap
+from evolith.core.stepping_stones import SteppingStonesArchive
 from evolith.models import EvolutionPlane, LineageNode
-from evolith.xengine.task import CandidateStatus
 from evolith.xengine.research import failure_lesson
+from evolith.xengine.task import CandidateStatus
 
 _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("plane", "TEXT NOT NULL DEFAULT 'l2_scheduler'"),

@@ -7,11 +7,11 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from evolith.formal.ptx.parser import (
-    _PtxKernel,
-    _PtxStmt,
     _extract_ident_tokens,
     _is_register_ident,
     _parse_int_lit,
+    _PtxKernel,
+    _PtxStmt,
     _resolve_label_for_stmt,
 )
 

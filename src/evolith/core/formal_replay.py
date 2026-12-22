@@ -15,12 +15,12 @@ closed-loop protocol verification:
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Sequence
-from dataclasses import dataclass
 import hashlib
 import json
 import re
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field

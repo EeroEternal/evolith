@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import tarfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 from pathlib import Path
-import tarfile
-import threading
 from typing import Any
 
 import pytest

@@ -103,6 +103,7 @@ def test_parse_npu_smi_info_supports_ascend_950pr_idle_and_busy() -> None:
 
 def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
     import json
+
     import pytest
 
     from evolith.targets import (
@@ -345,6 +346,7 @@ def test_ascend_950pr_native_policy_and_nebula_export(tmp_path: Path) -> None:
 
 def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path) -> None:
     import json
+
     import pytest
 
     from evolith.core.knowledge import (
@@ -600,6 +602,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     # metrics_seal_sha256, raw receipt verification, AND git-base immutability!
     import shutil
     import subprocess
+
     from evolith.core.knowledge_packs import compute_prior_run_metrics_seal
 
     tamper_repo = tmp_path / "tamper_git_repo"
@@ -836,6 +839,7 @@ def test_ascend_950pr_knowledge_pack_and_multistep_csv_profiling(tmp_path: Path)
     # P1-3 case 4: valid raw-receipt AB/BA quartet that beats weak A1/A2 legs but FAILS against the active incumbent
     # AND positive case: valid raw-receipt AB/BA quartet where B1 & B2 beat both A1/A2 AND the active incumbent!
     import hashlib
+
     from evolith.core.evalith_receipt import EvalithReceiptV1
     from evolith.core.knowledge_packs import rebuild_benchmark_priors
     from evolith.core.promotion_ledger import (

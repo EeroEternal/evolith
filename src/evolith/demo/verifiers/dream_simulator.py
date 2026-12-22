@@ -1,20 +1,21 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Protocol
+
 import numpy as np
 
-from evolith.models import SimMetrics, WorstWindowEvent
 from evolith.demo.planes.l2_policies import EngineStepState
 from evolith.demo.verifiers.kernel_sandbox import (
     audit_sandboxed_python,
     make_safe_builtins,
 )
+from evolith.models import SimMetrics, WorstWindowEvent
 
 
 class CalibratedIterationModel(Protocol):

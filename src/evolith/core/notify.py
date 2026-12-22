@@ -10,13 +10,13 @@ or an external `chmod 600` env file on the orchestrator host (never committed to
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from html import escape
 import json
 import os
-from typing import Any
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
+from html import escape
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 

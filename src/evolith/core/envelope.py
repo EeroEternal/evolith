@@ -11,15 +11,15 @@ append-only `EnvelopeFailureLog` rather than silently hacked around.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import sqlite3
+import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from enum import Enum
-import hashlib
-import json
 from pathlib import Path
-import sqlite3
 from typing import Literal
-import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 

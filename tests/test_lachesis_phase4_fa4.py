@@ -253,12 +253,12 @@ def test_fa4_trusted_rows_required_in_hot_and_parity(tmp_path):
 
 
 def test_fa4_task_pin_cannot_be_removed(tmp_path):
-    from evolith.xengine.task import XEngineRSITask
     from evolith.xengine.gates import (
         build_gate_contract,
-        validate_monotonic_gate_contract,
         evaluate_screen,
+        validate_monotonic_gate_contract,
     )
+    from evolith.xengine.task import XEngineRSITask
 
     args = dict(
         project_root=tmp_path,

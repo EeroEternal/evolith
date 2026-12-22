@@ -16,16 +16,16 @@ resident worker process:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import ctypes
-from dataclasses import dataclass
 import hashlib
 import os
-from pathlib import Path
 import platform
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 

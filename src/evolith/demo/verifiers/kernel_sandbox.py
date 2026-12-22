@@ -4,15 +4,15 @@ import ast
 import importlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any, Callable
+
 import numpy as np
 
 from evolith.models import BottleneckClass, HardwareProfile, KernelEvalResult
-
 
 FORBIDDEN_NAMES: frozenset[str] = frozenset(
     {

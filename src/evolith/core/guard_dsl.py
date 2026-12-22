@@ -13,14 +13,14 @@ Every `DeclarativeGuardSpec` carries:
 from __future__ import annotations
 
 import ast
-from collections.abc import Sequence
-from dataclasses import dataclass
 import hashlib
-from io import StringIO
 import json
-from pathlib import Path
 import re
 import tokenize
+from collections.abc import Sequence
+from dataclasses import dataclass
+from io import StringIO
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator

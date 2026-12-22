@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import threading
+from pathlib import Path
 
 from evolith.core.cuda_slot import queue_order
 from evolith.core.orchestration import AsyncCompilePool, CompileJobResult, SJFAgingQueue

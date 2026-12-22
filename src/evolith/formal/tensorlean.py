@@ -27,17 +27,17 @@ boundaries strictly explicit (`AGENTS.md`):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from decimal import Decimal, localcontext
-from fractions import Fraction
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable, Sequence
+from decimal import Decimal, localcontext
+from fractions import Fraction
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field

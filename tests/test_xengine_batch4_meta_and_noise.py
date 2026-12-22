@@ -3,8 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -17,14 +17,14 @@ from evolith.xengine.gates import (
     evaluate_stock_noise_floor,
 )
 from evolith.xengine.loop import XEngineRSILoop
-from evolith.xengine.profiling import (
-    attach_step_ceiling_model,
-    build_step_phase_map,
-)
 from evolith.xengine.meta_eval import (
     MetaEvalTrialReceipt,
     build_ablation_task_variant,
     evaluate_harness_ablation,
+)
+from evolith.xengine.profiling import (
+    attach_step_ceiling_model,
+    build_step_phase_map,
 )
 from evolith.xengine.task import CandidateStatus, XEngineRSITask
 

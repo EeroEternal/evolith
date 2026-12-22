@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any
 from types import MethodType
+from typing import Any
 
 from pydantic import Field
 

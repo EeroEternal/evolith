@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import contextlib
 import json
 import math
 import multiprocessing as mp
 import os
-from pathlib import Path
 import socketserver
 import statistics
 import tempfile
 import time
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from evolith.core.cuda_slot import CudaSlotLease, cuda_init_slot
@@ -32,6 +32,7 @@ from evolith.workbench.worker_pool import (
     _worker_process_main,
     top2_margin_consistent_rate,
 )
+
 
 class WorkbenchGpuDaemon:
     """Coordinator managing `world_size` resident `StateKeeper` GPU ranks & JSON-RPC."""

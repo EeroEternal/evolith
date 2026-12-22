@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+
 from evolith.formal.smt import strip_cpp_comments
 from evolith.formal.types import ClauseResult
-from pydantic import BaseModel, ConfigDict, Field
 
 
 class PtxHazardKind(StrEnum):
