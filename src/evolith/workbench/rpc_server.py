@@ -61,7 +61,7 @@ class WorkbenchGpuDaemon:
         self._mp_ctx = mp.get_context("spawn")
         self._cmd_queues: list[Any] = []
         self._resp_queues: list[Any] = []
-        self._procs: list[mp.Process] = []
+        self._procs: list[Any] = []
         self._started = False
         self._killed_by_watchdog = False
 
@@ -749,7 +749,7 @@ class WorkbenchGpuDaemon:
             vals = [float(rp["stages"].get(sk, {}).get("step_us", 0.0)) for rp in rank_profiles]
             mean_stage_us = round(float(statistics.fmean(vals)), 2)
             attributed_us += mean_stage_us
-            r0_meta = next(
+            r0_meta: dict[str, Any] = next(
                 (rp["stages"][sk] for rp in rank_profiles if sk in rp.get("stages", {})),
                 {},
             )

@@ -243,3 +243,264 @@ def test_cli_xengine_override_and_anchor_check_commands(tmp_path: Path, monkeypa
         checks = archive.list_anchor_checks()
         assert len(checks) == 1
         assert checks[0]["passed"] == 1
+
+
+def test_cli_xengine_meta_eval_and_routing_fixture_and_scoped_ledger(tmp_path: Path) -> None:
+    import json
+
+    from evolith.core.scoped_ledger import ExperienceScopeKey, ScopedExperienceLedger
+
+    trials_file = tmp_path / "trials.json"
+    trials_payload = [
+        {
+            "task_id": f"task-{i}",
+            "arm": arm,
+            "seed": i,
+            "base_model": "model-v1",
+            "source_sha": "abc1234",
+            "hardware_profile": "sm120_6000d",
+            "budget_gpu_hours": 4.0,
+            "used_gpu_hours": 2.0,
+            "net_geomean_gain": gain,
+            "accepted": accepted,
+            "unseen_task": True,
+            "manual_interventions": 0,
+        }
+        for i in (1, 2)
+        for arm, gain, accepted in (
+            ("A_bare", 0.01, True),
+            ("D_full_adaptive", 0.05 + 0.005 * i, True),
+        )
+    ]
+    trials_file.write_text(json.dumps(trials_payload), encoding="utf-8")
+    out_report = tmp_path / "meta_report.json"
+    res = runner.invoke(
+        app,
+        ["xengine-meta-eval", "--trials", str(trials_file), "--output", str(out_report)],
+    )
+    assert res.exit_code == 0, res.stdout
+    parsed = json.loads(out_report.read_text(encoding="utf-8"))
+    assert parsed["verdict"] == "PROVEN_HARNESS_GAIN"
+    assert parsed["paired_task_seeds"] == 2
+
+    # Unpaired arm must fail closed with exit code 1.
+    bad_trials = tmp_path / "bad_trials.json"
+    bad_trials.write_text(json.dumps(trials_payload[:1]), encoding="utf-8")
+    res_bad = runner.invoke(app, ["xengine-meta-eval", "--trials", str(bad_trials)])
+    assert res_bad.exit_code == 1
+
+    # Verify default pinned real-weight routing fixture.
+    repo_root = Path(__file__).resolve().parents[1]
+    fixture_path = repo_root / "docs/benchmarks/sm120_dsv41_routing_fixture_v1.json"
+    res_fix = runner.invoke(
+        app,
+        [
+            "xengine-verify-routing-fixture",
+            "--fixture",
+            str(fixture_path),
+            "--num-tokens",
+            "8",
+            "--trials",
+            "2",
+        ],
+    )
+    assert res_fix.exit_code == 0, res_fix.stdout
+    fix_out = json.loads(res_fix.stdout)
+    assert fix_out["num_experts"] == 384
+    assert len(fix_out["layers"]) >= 1
+
+    # Tampered expected SHA must fail closed.
+    res_fix_bad = runner.invoke(
+        app,
+        [
+            "xengine-verify-routing-fixture",
+            "--fixture",
+            str(fixture_path),
+            "--expected-sha256",
+            "0" * 64,
+        ],
+    )
+    assert res_fix_bad.exit_code != 0
+
+    # Scoped experience ledger CLI respects strict (engine, model, hardware, tp_size) isolation.
+    ledger_path = tmp_path / "scoped_experience_ledger.jsonl"
+    ledger = ScopedExperienceLedger(ledger_path)
+    sm120_scope = ExperienceScopeKey(
+        engine="xengine", model="DeepSeek-V4.1-Flash", hardware="sm120", tp_size=8
+    )
+    ascend_scope = ExperienceScopeKey(
+        engine="xengine", model="DeepSeek-V4.1-Flash", hardware="ascend_910c", tp_size=8
+    )
+    ledger.record(
+        sm120_scope,
+        candidate_id="g0001-sm120",
+        outcome="accepted",
+        summary="SM120 epilogue fusion",
+        metric_delta_pct=4.2,
+    )
+    ledger.record(
+        ascend_scope,
+        candidate_id="g0002-ascend",
+        outcome="accepted",
+        summary="Ascend HCCL overlap",
+        transferable_mechanism="overlap_allreduce_with_epilogue",
+        metric_delta_pct=3.5,
+    )
+    res_ledger = runner.invoke(
+        app,
+        [
+            "xengine-scoped-ledger",
+            "--ledger",
+            str(ledger_path),
+            "--hardware",
+            "sm120",
+            "--transferable",
+        ],
+    )
+    assert res_ledger.exit_code == 0, res_ledger.stdout
+    ledger_out = json.loads(res_ledger.stdout)
+    assert [e["candidate_id"] for e in ledger_out["entries"]] == ["g0001-sm120"]
+    assert [e["candidate_id"] for e in ledger_out["transferable_mechanisms"]] == ["g0002-ascend"]
+
+
+def test_cli_candidate_layer_build_and_verify_roundtrip(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import tarfile
+    from zipfile import ZipFile
+
+    from evolith.xengine.task import XEngineRSITask
+    from evolith.xengine.wheel_pin import PIN
+    from evolith.xengine.workspace import XEngineWorkspace
+
+    version = "0.2.0"
+    root = tmp_path / "candidate"
+    wheel_rel = f"worker/third_party/evokernels-{version}-py3-none-any.whl"
+    wheel = root / wheel_rel
+    wheel.parent.mkdir(parents=True)
+    (root / "worker/pyproject.toml").write_text(
+        f'[project.optional-dependencies]\ngpu = ["evokernels=={version}"]\n',
+        encoding="utf-8",
+    )
+    info = f"evokernels-{version}.dist-info"
+    with ZipFile(wheel, "w") as bundle:
+        bundle.writestr(f"{info}/METADATA", f"Name: evokernels\nVersion: {version}\n")
+        bundle.writestr("evokernels/__init__.py", "")
+        bundle.writestr("evokernels/sm120/op.py", "STAGES = 4\n")
+        bundle.writestr(f"{info}/RECORD", "")
+    pin = root / PIN
+    pin.write_text(
+        f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}\n",
+        encoding="utf-8",
+    )
+    (root / "worker/xengine_worker").mkdir(parents=True)
+    (root / "worker/xengine_worker/__init__.py").write_text("", encoding="utf-8")
+    op = root / "worker/xengine_worker/kernels_sm120/op.py"
+    op.parent.mkdir(parents=True)
+    op.write_text("STAGES = 4\n", encoding="utf-8")
+
+    task = XEngineRSITask(project_root=tmp_path, source_repo=root)
+    frozen_tar = XEngineWorkspace(task).freeze_source(root, tmp_path / "frozen.tar.gz")
+
+    layer_tar = tmp_path / "layer.tar"
+    manifest_path = tmp_path / "manifest.json"
+    res_build = runner.invoke(
+        app,
+        [
+            "xengine-build-candidate-layer",
+            "--frozen-source",
+            str(frozen_tar),
+            "--output-layer",
+            str(layer_tar),
+            "--manifest-out",
+            str(manifest_path),
+            "--base-manifest-sha256",
+            "a" * 64,
+            "--config-sha256",
+            "b" * 64,
+        ],
+    )
+    assert res_build.exit_code == 0, res_build.stdout
+    assert manifest_path.is_file()
+
+    snapshot = tmp_path / "snapshot"
+    with tarfile.open(layer_tar) as stream:
+        for member in stream:
+            if not member.isfile():
+                continue
+            installed = snapshot / member.name.removeprefix("opt/evolith/worker/")
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            installed.write_bytes(stream.extractfile(member).read())
+
+    res_verify = runner.invoke(
+        app,
+        [
+            "xengine-verify-candidate-layer",
+            "--manifest",
+            str(manifest_path),
+            "--layer",
+            str(layer_tar),
+            "--snapshot-dir",
+            str(snapshot),
+        ],
+    )
+    assert res_verify.exit_code == 0, res_verify.stdout
+    assert json.loads(res_verify.stdout)["verified"] is True
+
+
+def test_xengine_loop_scoped_experience_ledger_isolation(tmp_path: Path) -> None:
+    from evolith.core.scoped_ledger import ExperienceScopeKey, ScopedExperienceLedger
+    from evolith.xengine.loop import XEngineRSILoop
+    from evolith.xengine.task import XEngineRSITask
+
+    source_repo = tmp_path / "XEngine"
+    source_repo.mkdir()
+    task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=source_repo,
+        hardware_profile="sm120-8x6000d-tp8",
+        model_id="DeepSeek-V4.1-Flash",
+        enable_lineage_memory=True,
+        enable_knowledge_packs=False,
+        enable_second_order_distillation=False,
+    )
+    with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
+        loop = XEngineRSILoop(task, archive=archive)
+        loop._record_scoped_experience(
+            task,
+            candidate_id="g0001-sm120",
+            outcome="accepted",
+            summary="SM120 aligned epilogue",
+            changed_files=("worker/xengine_worker/kernels_sm120/op.py",),
+            metric_delta_pct=4.5,
+        )
+        # Write a different hardware scope into the same JSONL file; must not leak into SM120 prompt.
+        ScopedExperienceLedger(task.state_dir / "scoped_experience_ledger.jsonl").record(
+            ExperienceScopeKey(
+                engine="xengine",
+                model="DeepSeek-V4.1-Flash",
+                hardware="ascend_910c",
+                tp_size=8,
+            ),
+            candidate_id="g9999-ascend",
+            outcome="rejected",
+            summary="Ascend-only HCCL failure",
+        )
+        prompt = loop._prompt(
+            parent_id=None,
+            candidate_dir=source_repo,
+            active_task=task,
+            upstream_sha="abc1234",
+        )
+        assert "g0001-sm120" in prompt
+        assert "SM120 aligned epilogue" in prompt
+        assert "g9999-ascend" not in prompt
+
+        bare_task = task.model_copy(update={"enable_lineage_memory": False})
+        bare_prompt = loop._prompt(
+            parent_id=None,
+            candidate_dir=source_repo,
+            active_task=bare_task,
+            upstream_sha="abc1234",
+        )
+        assert "g0001-sm120" not in bare_prompt

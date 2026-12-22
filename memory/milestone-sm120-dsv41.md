@@ -71,7 +71,7 @@
 
 ### 2. 面向新 GPU 卡（`SM90 H100/H200/H800`、`SM100 B200`、`SM89 L40S/4090`）的 5 步改造准备
 1. **硬件配置抽象（`HardwareProfile`）**：将 `remote.py` 的固定 8 卡检查与 `prepare_sm120_overlay.sh` 抽离为可选钩子与动态 `world_size`；
-2. **30s 自动硬件建档（`evolith zstep-init-hw`）**：自动实测目标机器 `(arch, sm_count, interconnect_gbps, warmup_free_hbm)` 生成 `hardware_profile.json` 与 `memory/facts/<hw_id>.md`；
+2. **30s 自动硬件建档（`evolith xengine-init-hw`）**：自动实测目标机器 `(arch, sm_count, interconnect_gbps, warmup_free_hbm)` 生成 `hardware_profile.json` 与 `knowledge_packs/<arch>/facts.jsonl`；
 3. **动态形式化预算**：将 `formal_verifier.py` 的 `180 MiB` 环上限与 `kernels_sm120` 路径参数化为按 `HardwareProfile` 注入；
 4. **通配算子平面识别**：将 `workspace.py` 与 `redteam.py` 中的 `kernels_sm120/` 升级为 `kernels_*/` 通配；
 5. **按硬件指纹分仓与战役选路**：谱系归档按 `.evolith/profiles/<hw_id>-<model>/` 隔离；探针测出 NVSwitch 高带宽时自动跳过有损通信压缩，直奔 `WGMMA / tcgen05` 算子融合与大混批调度战役。

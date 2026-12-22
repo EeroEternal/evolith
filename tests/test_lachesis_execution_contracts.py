@@ -28,7 +28,7 @@ def batch_response(req):
     q, k, v = challenge_inputs(req["seed"], 1)
     outputs = []
     for row in q:
-        score = sum(a * b for a, b in zip(row, k[0])) / 8
+        score = sum(a * b for a, b in zip(row, k[0], strict=True)) / 8
         outputs.append([v[0], struct.unpack("f", struct.pack("f", score))[0]])
     return dict(
         seed=req["seed"],
@@ -43,9 +43,9 @@ def test_fresh_batch_controls(tmp_path):
     assert not check_fa4_execution(spec, "a" * 64, batch_response, tmp_path)
     for key in ("repeat", "first", "last"):
 
-        def altered(req):
+        def altered(req, _key=key):
             result = batch_response(req)
-            result["batch_digests"][key] = "0" * 64
+            result["batch_digests"][_key] = "0" * 64
             return result
 
         assert check_fa4_execution(spec, "a" * 64, altered, tmp_path)

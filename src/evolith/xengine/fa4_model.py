@@ -115,7 +115,7 @@ def verify_model(kernel, request, invoke):
         tokens = []
         logits = []
         cache = None
-        for step in range(spec["steps"]):
+        for _step in range(spec["steps"]):
             result = model(input_ids=ids, past_key_values=cache, use_cache=True)
             cache = result.past_key_values
             last = result.logits[:, -1, :].float()

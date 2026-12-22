@@ -107,8 +107,8 @@ def _check_row(item: object, limit: int, bf16: bool) -> tuple[Decimal, str, byte
         if j >= kept:
             continue
         k = [int(x * ticks) for x in key_row]
-        budget = max(budget, sum(a * max(abs(b), normal) for a, b in zip(charges, k) if b))
-        scores.append(sum(a * b for a, b in zip(query, k)))
+        budget = max(budget, sum(a * max(abs(b), normal) for a, b in zip(charges, k, strict=True) if b))
+        scores.append(sum(a * b for a, b in zip(query, k, strict=True)))
     unit = Fraction(scale) / (ticks * ticks)
     if budget * unit > 1024:
         raise ValueError("row budget kappa exceeds 1024")

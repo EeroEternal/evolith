@@ -142,21 +142,22 @@ def forecast(
         cards.append(next(c for c in CARDS if c.key == "aa-calibrated-keep-rule"))
     if meta.target_segment:
         cards.append(next(c for c in CARDS if c.key == "predict-confirm-kill-lever-budget"))
-    plan = dict(
+    fixed_work_probe = phase_probe(phases, task.min_geomean_gain)
+    plan: dict[str, object] = dict(
         target_segment=meta.target_segment[:160],
         expected_cut_us=meta.expected_cut_us,
         theoretical_floor_us=meta.theoretical_floor_us,
         expected_screen_gain=meta.expected_screen_gain,
         phase_source=phases.source if phases else None,
         admission_authority=False,
-        fixed_work_probe=phase_probe(phases, task.min_geomean_gain),
+        fixed_work_probe=fixed_work_probe,
         hypotheses=[card.describe() for card in cards],
         diagnostics=diagnostics,
         critical_path="unmeasured",
     )
     plan["counter_experiments"] = counter_experiments(
         diagnostics, task.min_geomean_gain, expected_gain=meta.expected_screen_gain,
-        fixed_work=plan["fixed_work_probe"],
+        fixed_work=fixed_work_probe,
     )
     if meta.expected_screen_gain is not None and "aa" in diagnostics:
         plan["forecast_inside_aa_range"] = (
@@ -218,7 +219,7 @@ def failure_lesson(status: CandidateStatus, reason: str) -> dict[str, str]:
 def screen_result(
     decision: ScreenDecision, baseline: Path | None, candidate: Path, task: XEngineRSITask
 ) -> dict:
-    result = dict(screen_gain=None, screen_passed=decision.passed)
+    result: dict[str, object] = dict(screen_gain=None, screen_passed=decision.passed)
     if baseline is None or not baseline.is_file() or not math.isfinite(decision.gain):
         return result
     if not decision.passed and (
@@ -272,7 +273,7 @@ def feedback_card(
         )
     for card in phase_cards(task, phases):
         lines.append(f"External hypothesis only [{card.key}] {card.probe} {card.stop}")
-    errors = {}
+    errors: dict[str, list[float]] = {}
     for item in history:
         if item["status"] in ("failed", "formal_inconclusive", "proposed"):
             continue

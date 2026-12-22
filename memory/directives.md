@@ -1,10 +1,10 @@
 # Human & Scout Directives (`directives.md`)
 
-> `ZStepRSILoop` 每轮自动读取 `## Active Directives` 下的非空条目作为最高优先级演化指引。注释或移入 `## Archived` 即可停用。
+> `XEngineRSILoop` 每轮自动读取 `## Active Directives` 下的非空条目作为最高优先级演化指引。注释或移入 `## Archived` 即可停用。
 
 ## Active Directives
 
-- **Microbench-Before-Mutate（真实路由保真）**：修改 MoE（`b12x_dsv41.py`）或 Sparse MLA 前，必须基于真实 384 专家路由偏斜分布或 `zstep-probe` 实测数据，严禁用均匀随机激活推断端到端收益（避免重蹈 `g0017` 覆辙）。
+- **Microbench-Before-Mutate（真实路由保真）**：修改 MoE（`b12x_dsv41.py`）或 Sparse MLA 前，必须基于真实 384 专家路由偏斜分布或 `xengine-probe` 实测数据，严禁用均匀随机激活推断端到端收益（避免重蹈 `g0017` 覆辙）。
 - **优先盘活正交踏脚石组合（Orthogonal Composition）**：单点改动若仅带来 `+1.5% ~ +2.9%` 增益（如 `g0021` 通信/量化 `+2.88%` 与 `g0025` `b12x` 压缩解码 MLA Graph `+2.88%`），优先考虑无文件/无流冲突的正交组合，避免超过 `complexity_free_lines` 奥卡姆行数惩罚。
 - **SM120 延迟隐藏优先单流 PDL 而非跨流抢占**：在 `8× RTX 6000D`（156 SMs）上，避免用高 CTA 辅助流与 56-CTA `shm_v5_allreduce` 并发争抢 SM；优先探索同一 `CUDAGraph` 主流内的 CUDA Programmatic Dependent Launch（PDL）尾首重叠或零拷贝路径裁剪。
 - **严守单档位零退化红线**：任何针对 `c32`/`c128` 吞吐或 Prefill 的改动，必须保护 `in512_c1`（单流 Decode TPOT）不发生 `> 2.0%` 退化，且保留至少 `150 MiB` Warmup HBM 空闲水位以容纳 Engram `[4096, 25600]` `all_gather`。

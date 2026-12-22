@@ -5,6 +5,7 @@ import math
 import statistics
 import time
 from pathlib import Path
+from typing import Any
 
 from evolith.lab.contracts import Manifest, Proposal, Workload, content_hash
 from evolith.lab.store import RunStore, new_run_id, write_json
@@ -26,7 +27,7 @@ def summarize(outputs, elapsed):
     for output in outputs:
         completion = output.outputs[0]
         logprobs = []
-        for token, row in zip(completion.token_ids, completion.logprobs or []):
+        for token, row in zip(completion.token_ids, completion.logprobs or [], strict=False):
             if row is None or token not in row or not math.isfinite(row[token].logprob):
                 raise RuntimeError("Nonfinite or missing generated-token log probability.")
             logprobs.append(row[token].logprob)
@@ -45,12 +46,12 @@ def compare_outputs(baseline: dict, candidate: dict) -> dict:
     if len(baseline["records"]) != len(candidate["records"]):
         return {"passed": False, "reason": "request count differs"}
     max_diff = 0.0
-    for a, b in zip(baseline["records"], candidate["records"]):
+    for a, b in zip(baseline["records"], candidate["records"], strict=True):
         if not a["token_ids"] or a["token_ids"] != b["token_ids"]:
             return {"passed": False, "reason": "greedy token sequence differs or is empty"}
         if len(a["token_logprobs"]) != len(a["token_ids"]) or len(b["token_logprobs"]) != len(b["token_ids"]):
             return {"passed": False, "reason": "missing generated-token log probabilities"}
-        for x, y in zip(a["token_logprobs"], b["token_logprobs"]):
+        for x, y in zip(a["token_logprobs"], b["token_logprobs"], strict=True):
             if not math.isfinite(x) or not math.isfinite(y):
                 return {"passed": False, "reason": "nonfinite generated-token log probability"}
             max_diff = max(max_diff, abs(x - y))
@@ -138,7 +139,7 @@ def verify_model(
     run_id = new_run_id()
     directory = output.resolve() / run_id
     directory.mkdir(parents=True, exist_ok=False)
-    report = {
+    report: dict[str, Any] = {
         "run_id": run_id, "status": "running", "model": info,
         "kernel_run_id": manifest.run_id if manifest else None, "environment": environment(),
         "baseline_kernel_run_id": incumbent.run_id if incumbent else None,
@@ -208,7 +209,7 @@ def verify_model(
                 for rank in report["dispatch"]
             )
             # Fixed prompts and AB/BA order, no prefix-cache advantage.
-            trials = {"baseline_sec": [], "candidate_sec": []}
+            trials: dict[str, list[float]] = {"baseline_sec": [], "candidate_sec": []}
             if report["correctness"]["passed"] and report["adapter_exercised"]:
                 for trial in range(5):
                     modes = ("baseline", "candidate") if trial % 2 == 0 else ("candidate", "baseline")

@@ -191,12 +191,12 @@ def _run_micro(args: argparse.Namespace) -> dict:
     if family in ("mxfp4_moe_decode", "mxfp4_moe_prefill"):
         e_cnt, top_k, h_dim, i_tp = 384, 6, 5120, 288
         is_longctx = family == "mxfp4_moe_prefill" and context_len >= 4096
-        row_set = (
+        moe_rows: tuple[int, ...] = (
             (1024, 4096)
             if is_longctx
             else ((8, 24, 64) if family == "mxfp4_moe_decode" else (256, 512))
         )
-        max_m = max(row_set)
+        max_m = max(moe_rows)
         xs = {
             m_r: _to_gpu_pinned(
                 torch.randn((m_r, h_dim), generator=gen, dtype=torch.float32) * 0.5,
@@ -204,7 +204,7 @@ def _run_micro(args: argparse.Namespace) -> dict:
                 stage_u8,
                 dtype=torch.bfloat16,
             )
-            for m_r in row_set
+            for m_r in moe_rows
         }
         xs_orig = {m_r: t.clone() for m_r, t in xs.items()}
         gate_w = _to_gpu_pinned(

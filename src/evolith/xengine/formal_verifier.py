@@ -2873,7 +2873,7 @@ def calibrate_formal_mutations(
             try:
                 rep = run_formal_verification(mut_root, require_z3=True)
                 violated: list[str] = []
-                verdict = rep.gate_verdict
+                verdict: str = rep.gate_verdict
                 witness = None
                 killed = False
             except FormalVerificationError as exc:

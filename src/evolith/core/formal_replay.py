@@ -683,7 +683,7 @@ def run_protocol_verification_suite() -> ProtocolSuiteReport:
             failures.append(f"Missing reachability witness {wname}")
 
     # 3. Directed Bug Mutants (must hit exact expected invariant & real handler must reject)
-    kv_mutants = (
+    kv_mutants: tuple[tuple[str, dict[str, Any], str], ...] = (
         ("mut_no_rewind_trim", {"trim_kv_on_rewind": False}, "INV_PAGE_LEASE_SUM"),
         (
             "mut_no_zero_sentinel_guard",
@@ -701,7 +701,7 @@ def run_protocol_verification_suite() -> ProtocolSuiteReport:
                 f"KV mutant {mname} expected {expected_inv}, got {res.violated_invariant}"
             )
 
-    tx_mutants = (
+    tx_mutants: tuple[tuple[str, dict[str, Any], str], ...] = (
         (
             "mut_swap_without_pause",
             {"require_pause_before_swap": False},

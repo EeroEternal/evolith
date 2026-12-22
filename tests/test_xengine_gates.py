@@ -829,9 +829,9 @@ def test_fa4_final_gate_requires_new_execution_for_each_decision(tmp_path: Path)
         q, k, v = challenge_inputs(request["seed"], request["keys"])
         outputs = []
         for row in q:
-            weights = [math.exp(sum(x * y for x, y in zip(row, key)) * 0.125) for key in k]
+            weights = [math.exp(sum(x * y for x, y in zip(row, key, strict=True)) * 0.125) for key in k]
             total = sum(weights)
-            out = [cast(sum(x * y for x, y in zip(weights, col)) / total, "e") for col in zip(*v)]
+            out = [cast(sum(x * y for x, y in zip(weights, col, strict=True)) / total, "e") for col in zip(*v, strict=True)]
             outputs.append([out, cast(math.log(total), "f")])
         response = dict(seed=request["seed"], source_hash=sha, outputs=outputs)
         saved.append(response)

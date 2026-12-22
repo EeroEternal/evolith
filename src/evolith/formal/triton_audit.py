@@ -480,7 +480,7 @@ def _expand_config_collection_node(
 
     if isinstance(cfg_node, ast.ListComp) and len(cfg_node.generators) == 1:
         gen = cfg_node.generators[0]
-        iter_node = gen.iter
+        iter_node: ast.AST = gen.iter
         if isinstance(iter_node, ast.Name) and iter_node.id in env.module_consts:
             iter_node = env.module_consts[iter_node.id]
         if isinstance(iter_node, (ast.List, ast.Tuple)) and not gen.ifs:

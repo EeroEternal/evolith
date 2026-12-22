@@ -112,7 +112,7 @@ def search(
         timing = evaluation.timing
         if evaluation.correct and timing and timing.accepted:
             old = finalists.get(evaluation.shape.key)
-            if old is None or timing.lower_bound > old.timing.lower_bound:
+            if old is None or old.timing is None or timing.lower_bound > old.timing.lower_bound:
                 finalists[evaluation.shape.key] = evaluation
     winners = {}
     for config in configs:

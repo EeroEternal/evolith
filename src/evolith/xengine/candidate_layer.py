@@ -90,7 +90,10 @@ def build_layer(
                 ".typed",
             }:
                 raise ValueError(f"Unsupported worker asset {name}")
-            data = archive.extractfile(member).read()
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                raise ValueError(f"Unreadable worker asset {name}")
+            data = extracted.read()
             path = root / name
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_bytes(data)
@@ -135,7 +138,15 @@ def _layer_inventory(manifest: LayerManifest, layer: Path) -> dict[str, str]:
     if len(blob) != manifest.size or _hash(blob) != manifest.layer_sha256:
         raise ValueError("Layer differs from manifest")
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as stream:
-        return {m.name: _hash(stream.extractfile(m).read()) for m in stream if m.isfile()}
+        inv: dict[str, str] = {}
+        for m in stream:
+            if not m.isfile():
+                continue
+            extracted = stream.extractfile(m)
+            if extracted is None:
+                raise ValueError(f"Unreadable layer entry {m.name}")
+            inv[m.name] = _hash(extracted.read())
+        return inv
 
 
 def verify_installed_worker(manifest: LayerManifest, layer: Path, snapshot: Path) -> None:

@@ -640,7 +640,7 @@ def _extract_swa_pool_params_ast(
             ):
                 lookback = _ast_const_int(div_node.left.right)
                 if lookback is not None and lookback >= 0:
-                    p_lo_params = (lookback, page_toks, node.lineno)
+                    p_lo_params = (lookback, page_toks, getattr(node, "lineno", 0))
 
         elif (
             target_name == "p_hi"
@@ -687,7 +687,7 @@ def _extract_swa_pool_params_ast(
                     k_val = _ast_const_int(defaults_pos[idx - offset])
                     if k_val is not None:
                         spec_k = max(spec_k, k_val)
-            for arg, dflt in zip(node.args.kwonlyargs, node.args.kw_defaults):
+            for arg, dflt in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
                 if arg.arg == "num_spec_tokens" and dflt is not None:
                     k_val = _ast_const_int(dflt)
                     if k_val is not None:
@@ -915,7 +915,7 @@ def _expr_contains_col_bound_guard(node: ast.AST, tracked_guard_vars: set[str]) 
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool":
         return len(node.args) == 1 and _expr_contains_col_bound_guard(node.args[0], tracked_guard_vars)
     if isinstance(node, ast.Compare):
-        for op, comp in zip(node.ops, node.comparators):
+        for op, comp in zip(node.ops, node.comparators, strict=True):
             if isinstance(op, ast.LtE) and _is_dspark_verify_c_hi_ref(comp):
                 return True
         return False

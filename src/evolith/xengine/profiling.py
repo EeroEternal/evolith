@@ -1732,7 +1732,7 @@ def gate_timing_attribution(evidence_dir: Path) -> list[str]:
     if len(stamps) < 2:
         return []
     lines: list[str] = []
-    for (prev_label, prev_t), (cur_label, cur_t) in zip(stamps, stamps[1:]):
+    for (prev_label, prev_t), (cur_label, cur_t) in zip(stamps, stamps[1:], strict=False):
         dt = max(0.0, cur_t - prev_t)
         lines.append(f"{prev_label}->{cur_label}: {dt:.1f}s")
     return lines

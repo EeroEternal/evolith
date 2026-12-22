@@ -652,8 +652,12 @@ def _extract_added_code_by_file(patch_text: str, fallback_file: str) -> dict[str
 def _extract_candidate_anchors(added_lines: Sequence[str]) -> dict[AnchorKey, str]:
     """Return `{(anchor_kind, token): sample_code_line}` preserving call vs attr semantics."""
     anchors: dict[AnchorKey, str] = {}
+    anchor_patterns: tuple[tuple[Literal["call", "attr"], re.Pattern[str]], ...] = (
+        ("call", _ANCHOR_TOKEN_RE),
+        ("attr", _ATTR_ANCHOR_RE),
+    )
     for line in added_lines:
-        for kind, pat in (("call", _ANCHOR_TOKEN_RE), ("attr", _ATTR_ANCHOR_RE)):
+        for kind, pat in anchor_patterns:
             for match in pat.finditer(line):
                 tok = match.group(1)
                 low = tok.lower()

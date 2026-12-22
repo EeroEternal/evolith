@@ -66,7 +66,7 @@ class ReplayReceipt(BaseModel):
             if frame.counters.keys() != workers or frame.queues.keys() != workers:
                 return ["Incomplete replay worker coverage"]
         for frames in (self.quiet, self.window):
-            for a, b in zip(frames, frames[1:]):
+            for a, b in zip(frames, frames[1:], strict=False):
                 if not 0 < b.time_ms - a.time_ms <= spec.max_gap_ms:
                     return ["Non-monotone or sparse replay observations"]
         if self.quiet[-1].time_ms - self.quiet[0].time_ms < spec.quiet_ms:

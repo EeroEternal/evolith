@@ -129,7 +129,7 @@ def test_gqa_group_mapping_and_causal_rows(tmp_path):
         pairs = []
         for i, query in enumerate(q):
             head = (i % 4) // 2 ^ int(swap)
-            score = sum(a * b for a, b in zip(query, k[head])) * 0.125
+            score = sum(a * b for a, b in zip(query, k[head], strict=True)) * 0.125
             pairs.append([[0] * 128, "-inf"] if i < 12 else [v[head], fp32(score)])
         return dict(seed=req["seed"], source_hash=req["source_hash"], outputs=pairs)
 

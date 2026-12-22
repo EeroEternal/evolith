@@ -287,13 +287,14 @@ def default_topology_from_audit(audit_payload: Mapping[str, Any]) -> HardwareTop
         for _ in range(world_size)
     )
     return HardwareTopologySnapshot(
+        vendor="other" if is_sail else "nvidia",
         arch_tag="sail_810e" if is_sail else "sm120",
         device_name=device_name,
         world_size=world_size,
         compute_units_per_device=128 if is_sail else 188,
-        vram_gib_per_device=96.0,
-        p2p_matrix=p2p_matrix,
-        interconnect_kind="icn_p2p" if is_sail else "pcie_p2p",
+        vram_bytes=96 * 1024 * 1024 * 1024,
+        peer_p2p_matrix=p2p_matrix,
+        high_speed_fabric=is_sail,
     )
 
 

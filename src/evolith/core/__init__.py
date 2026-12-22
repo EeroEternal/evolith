@@ -115,6 +115,11 @@ from evolith.core.register_wall import (
     parse_ptxas_verbose_log,
     recommend_attention_register_strategy,
 )
+from evolith.core.scoped_ledger import (
+    ExperienceScopeKey,
+    ScopedExperienceEntry,
+    ScopedExperienceLedger,
+)
 from evolith.core.surface import (
     ActionRung,
     BlastRadiusPlan,
@@ -167,6 +172,7 @@ __all__ = [
     "EnvelopeGap",
     "EnvelopeGapCategory",
     "EpochCompactionReport",
+    "ExperienceScopeKey",
     "FactFreshness",
     "FactKind",
     "FactLedger",
@@ -210,6 +216,8 @@ __all__ = [
     "RegimeOperatorShare",
     "SEVEN_BOUNDARY_CATEGORIES",
     "SM120_REGISTER_RECYCLING_PRIORS",
+    "ScopedExperienceEntry",
+    "ScopedExperienceLedger",
     "StateResourceDecl",
     "SystemIdentity",
     "TargetSurface",

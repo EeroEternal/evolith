@@ -243,13 +243,13 @@ def analyze_changeset_blast_radius(
             notes.append(f"Unmapped file `{f}` escalated conservatively to RUNG_5")
 
     for uid in sorted(closure_units):
-        u = unit_by_id.get(uid)
-        if u is None:
+        unit = unit_by_id.get(uid)
+        if unit is None:
             continue
-        touched_resources.update(u.shared_resources)
-        if u.captures_cuda_graph:
+        touched_resources.update(unit.shared_resources)
+        if unit.captures_cuda_graph:
             recapture_graphs = True
-        if u.requires_drain:
+        if unit.requires_drain:
             requires_drain = True
 
     for uid in sorted(direct_units):

@@ -187,7 +187,9 @@ def test_preregistered_contract_is_intact_and_frozen() -> None:
         verify_stall_gate_contract(stall.model_copy(update={"stall_gap_ms": 2000.0}), CONTRACT)
     tampered = json.loads(CONTRACT.read_text())
     tampered["contract"]["stall_gate"]["max_p99_itl_regression"] = 0.5
-    with pytest.raises(Exception):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
         StallGateSpec.model_validate({**tampered["contract"]["stall_gate"], "unknown": 1})
     assert contract["policy_execution_evidence"]["require_full_rank_coverage"] is True
 

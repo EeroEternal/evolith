@@ -22,7 +22,7 @@ def decide(
         raise ValueError("Timings must be finite and positive.")
     if not 0 <= min_gain < 1 or not 0 < max_cv < 1:
         raise ValueError("Invalid measurement thresholds.")
-    ratios = [math.log(a / b) for a, b in zip(baseline, candidate)]
+    ratios = [math.log(a / b) for a, b in zip(baseline, candidate, strict=True)]
     rng = random.Random(seed)
     boot = sorted(
         statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(2000)

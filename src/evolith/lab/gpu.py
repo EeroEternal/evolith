@@ -106,7 +106,7 @@ def check_output(actual, expected) -> None:
     expected = expected if isinstance(expected, tuple) else (expected,)
     if len(actual) != len(expected):
         raise AssertionError("Output structure mismatch")
-    for a, b in zip(actual, expected):
+    for a, b in zip(actual, expected, strict=True):
         if a.shape != b.shape or a.dtype != b.dtype:
             raise AssertionError("Output shape/dtype mismatch")
         if not bool(torch.isfinite(a).all()):
@@ -131,7 +131,7 @@ def verify(config: KernelConfig, shape: Shape, eps: float, seed: int) -> int:
                 actual = launch(x, r, w, eps, config)
                 torch.cuda.synchronize()
                 check_output(actual, expected)
-                for original, snapshot in zip((xb, rb, w), before):
+                for original, snapshot in zip((xb, rb, w), before, strict=True):
                     if not torch.equal(original.view(torch.int16), snapshot):
                         raise AssertionError("Read-only input or padding was modified")
                 # Repeat with changed values to detect accidental state/caching dependence.

@@ -289,6 +289,7 @@ run_ci_steps() {
   fi
   run_step "evolith knowledge verify" .venv/bin/evolith knowledge verify "${verify_args[@]}"
   run_step "ruff check src/ tests/" .venv/bin/ruff check src/ tests/
+  run_step "mypy src/evolith" .venv/bin/mypy
 
   local workers="${EVOLITH_CI_PYTEST_WORKERS:-}"
   if [ -z "$workers" ]; then
@@ -431,6 +432,7 @@ else
 fi
 run_step "evolith knowledge verify" .venv/bin/evolith knowledge verify "${VERIFY_ARGS[@]}"
 run_step "ruff check src/ tests/" .venv/bin/ruff check src/ tests/
+run_step "mypy src/evolith" .venv/bin/mypy
 
 if [ "$WORKERS" != "0" ] && .venv/bin/python -c "import xdist" >/dev/null 2>&1; then
   run_step "pytest -q -n $WORKERS --dist worksteal" .venv/bin/pytest -q --tb=short -n "$WORKERS" --dist worksteal

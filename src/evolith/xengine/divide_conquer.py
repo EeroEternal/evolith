@@ -437,14 +437,14 @@ def _run_single_worker(
                             judge_callback=judge_callback,
                         )
                         if not verdict.passed:
-                            raise RuntimeError("; ".join(verdict.reasons))
+                            raise RuntimeError("; ".join(verdict.reasons)) from None
                         patch_stats = fixed_stats
                         proposer_out = fixer_out or proposer_out
                         (worker_ev / "worker.patch").write_bytes(patch_stats.patch)
                         repaired = True
                         break
                 if not repaired:
-                    raise last_err
+                    raise last_err from None
             else:
                 stage = "judge"
                 verdict = run_fresh_boundary_judge(
@@ -458,6 +458,7 @@ def _run_single_worker(
                 if not verdict.passed:
                     raise RuntimeError("; ".join(verdict.reasons))
 
+        assert patch_stats is not None
         meta = parse_proposal_metadata(
             proposer_out,
             changed_files=patch_stats.changed_files,
