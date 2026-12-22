@@ -52,3 +52,13 @@ limits.
   for accepted changes and create an isolated evolith/accepted-<id> branch by
   default. EVOLITH_AUTO_SYNC_ENGINES=0 disables branch creation. Never push
   or publish without authorization.
+- **EvoKernels operator strategy**: When optimizing compute, quantization, or
+  collective operators, always evaluate `EvoKernels` as the canonical L1
+  operator library rather than duplicating or drifting operator implementations
+  inside `XEngine`. Keep self-contained L1 kernels in `EvoKernels` and
+  engine-coupled scheduling, CUDA Graph, or KV-cache orchestration in `XEngine`
+  (never drop required engine dependencies to force portability). Verify source
+  parity with `evolith evokernels-check` and wire `EVOLITH_EVOKERNELS_REPO` on
+  supported backends; admission remains authoritative in `Evolith` + `XEngine`,
+  and accepted portable operator edits emit `candidate.evokernels.patch` for
+  review before upstreaming into `EvoKernels` (see `docs/evokernels.md`).
