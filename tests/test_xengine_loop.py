@@ -897,7 +897,9 @@ def test_evokernels_baseline_before_proposal(
     if aligned:
         assert "EvoKernels projection" in proposer.prompts[0]
         receipt = Path(str(row["evidence_dir"])) / "evokernels-baseline.json"
-        assert json.loads(receipt.read_text())["files"]["op.py"] == hashlib.sha256(
+        parsed = json.loads(receipt.read_text())
+        assert parsed["backend"] == "sm120"
+        assert parsed["files"]["op.py"] == hashlib.sha256(
             source.read_bytes()
         ).hexdigest()
     else:
@@ -905,6 +907,28 @@ def test_evokernels_baseline_before_proposal(
         assert "source drift" in str(row["failure_reason"])
         assert not proposer.prompts
         assert remote.screen_calls == 0
+
+
+def test_evokernels_baseline_supports_non_sm120_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    monkeypatch.setenv("EVOLITH_EVOKERNELS_REPO", str(library))
+    loop, archive, proposer, _ = make_loop(tmp_path, monkeypatch, generations=1)
+    loop.task.hardware_profile = "bw1000-8xhcu-tp8"
+    source = library / "src/evokernels/dcu/op.py"
+    upstream = loop.task.upstream_dir / "worker/xengine_worker/kernels_dcu/op.py"
+    source.parent.mkdir(parents=True)
+    upstream.parent.mkdir(parents=True)
+    source.write_text("from evokernels.dcu import helpers\nstages = 2\n")
+    upstream.write_text("from xengine_worker.kernels_dcu import helpers\nstages = 2\n")
+    loop.run()
+    row = archive.list_candidates()[0]
+    assert "DCU tree is the EvoKernels projection" in proposer.prompts[0]
+    receipt = Path(str(row["evidence_dir"])) / "evokernels-baseline.json"
+    parsed = json.loads(receipt.read_text())
+    assert parsed["backend"] == "dcu"
+    assert parsed["files"]["op.py"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
 
 def test_public_forecast_feedback_and_retry_without_changing_gates(tmp_path, monkeypatch):

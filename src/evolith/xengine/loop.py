@@ -60,7 +60,7 @@ from evolith.xengine.divide_conquer import (
     run_divide_and_conquer_round,
 )
 from evolith.xengine.evalith_bridge import render_evalith_feedback_section
-from evolith.xengine.evokernels import ENGINE, check_sources
+from evolith.xengine.evokernels import backend_from_engine_dir, check_sources
 from evolith.xengine.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
@@ -553,10 +553,13 @@ class XEngineRSILoop:
         )
         kernel_guidance = ""
         if task.evokernels_repo is not None:
+            ek_spec = backend_from_engine_dir(hw.kernel_backend_dir)
             kernel_guidance = (
-                "The SM120 tree is the EvoKernels projection. For measured kernel bottlenecks, "
-                "edit existing operator sources under worker/xengine_worker/kernels_sm120/ "
-                "using engine identifiers. Keep engine-dependent changes explicit.\n"
+                f"The {ek_spec.backend.upper()} tree is the EvoKernels projection. "
+                "For measured kernel bottlenecks, edit existing operator sources or add "
+                f"self-contained operator files under {ek_spec.engine_prefix} "
+                "(backend root, primitives/, or csrc/) using engine identifiers. "
+                "Keep engine-dependent changes explicit.\n"
             )
         if task.enable_lineage_memory and context is not None:
             history = self.archive.research_history(context.scope)
@@ -2252,12 +2255,20 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 if self.task.evokernels_repo is not None:
                     tracker.stage = "preflight"
                     hw = self.task.resolved_hardware_profile()
-                    if hw.kernel_backend_dir.rstrip("/") != ENGINE.rstrip("/"):
-                        raise ValueError("EvoKernels projection requires an SM120 hardware profile")
-                    hashes = check_sources(self.task.evokernels_repo, self.task.upstream_dir)
+                    ek_spec = backend_from_engine_dir(hw.kernel_backend_dir)
+                    hashes = check_sources(
+                        self.task.evokernels_repo,
+                        self.task.upstream_dir,
+                        backend=ek_spec.backend,
+                    )
                     (evidence_dir / "evokernels-baseline.json").write_text(
                         json.dumps(
-                            {"upstream_sha": upstream_sha, "parent_id": parent_id, "files": hashes},
+                            {
+                                "backend": ek_spec.backend,
+                                "upstream_sha": upstream_sha,
+                                "parent_id": parent_id,
+                                "files": hashes,
+                            },
                             indent=2,
                         )
                         + "\n"

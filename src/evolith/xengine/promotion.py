@@ -9,7 +9,11 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from evolith.xengine.archive import XEngineArchive
-from evolith.xengine.evokernels import ENGINE, export_kernel_patch, frozen_wheel
+from evolith.xengine.evokernels import (
+    export_kernel_patch,
+    frozen_wheel,
+    patch_touches_evokernels,
+)
 from evolith.xengine.task import CandidateStatus
 
 
@@ -197,7 +201,7 @@ def promote_patch(
                 for layer in reversed(layers):
                     _git_apply_patch(wt, layer, check_only=True)
                     _git_apply_patch(wt, layer, check_only=False)
-                if any(ENGINE.encode() in layer for layer in layers):
+                if any(patch_touches_evokernels(layer) for layer in layers):
                     for rel, data in frozen_wheel(wt).items():
                         (wt / rel).write_bytes(data)
                 _git(wt, "add", "-A")

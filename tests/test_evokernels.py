@@ -219,3 +219,260 @@ worker_python() {
     pin.unlink()
     with pytest.raises(ValueError, match="checksum"):
         frozen_wheel(root)
+
+
+@pytest.mark.parametrize(
+    ("backend", "rel"),
+    [
+        ("dcu", "csrc/skinny_gemv.hip"),
+        ("ascend", "primitives/rmsnorm.py"),
+        ("sail", "topk_router.py"),
+    ],
+)
+def test_multibackend_projection_and_cli_check(
+    tmp_path: Path, backend: str, rel: str
+) -> None:
+    from typer.testing import CliRunner
+
+    from evolith.cli import app
+    from evolith.xengine.evokernels import backend_spec
+
+    spec = backend_spec(backend)
+    lib, engine, evidence = (tmp_path / k for k in ("lib", "engine", "evidence"))
+    base = f"from {spec.lib_module} import ops\nSTAGES = 2\n"
+    src = checkout(lib, spec.lib_prefix + rel, base)
+    target = checkout(engine, spec.engine_prefix + rel, engine_source(base, backend=backend))
+
+    assert list(check_sources(lib, engine, backend=backend)) == [rel]
+    assert list(check_sources(lib, engine, backend="auto")) == [f"{backend}/{rel}"]
+
+    res = CliRunner().invoke(
+        app, ["evokernels-check", str(lib), str(engine), "--backend", backend]
+    )
+    assert res.exit_code == 0, res.stdout
+    assert rel in json.loads(res.stdout)
+
+    src.write_text(base.replace("2\n", "4\n"))
+    patch = tmp_path / "source.diff"
+    patch.write_bytes(git(lib, "diff", "--full-index"))
+    proposer = PatchProposer(patch, hypothesis=f"{backend} projection")
+    proposer.propose(engine, "", evidence)
+    assert target.read_text() == engine_source(src.read_text(), backend=backend)
+
+    zpatch = git(engine, "diff", "--full-index")
+    export_patch(f"{backend}-cand", zpatch, evidence)
+    receipt = json.loads((evidence / "evokernels.json").read_text())
+    assert receipt["status"] == "review_required"
+    assert receipt["backend"] == backend
+    assert receipt["added_files"] == []
+
+    expected = src.read_bytes()
+    git(lib, "restore", ".")
+    git(lib, "apply", str(evidence / "candidate.evokernels.patch"))
+    assert src.read_bytes() == expected
+
+
+def test_cross_backend_mixed_patch_is_rejected_without_partial_export(tmp_path: Path) -> None:
+    from evolith.xengine.evokernels import backend_spec
+
+    engine = tmp_path / "engine"
+    sm = backend_spec("sm120")
+    dcu = backend_spec("dcu")
+    f1 = checkout(engine, sm.engine_prefix + "a.py", "x = 1\n")
+    f2 = engine / (dcu.engine_prefix + "b.py")
+    f2.parent.mkdir(parents=True)
+    f2.write_text("y = 1\n")
+    git(engine, "add", ".")
+    f1.write_text("x = 2\n")
+    f2.write_text("y = 2\n")
+    export_patch("cross-backend", git(engine, "diff"), tmp_path)
+    assert not (tmp_path / "candidate.evokernels.patch").exists()
+    receipt = json.loads((tmp_path / "evokernels.json").read_text())
+    assert receipt["status"] == "unsupported"
+    assert sorted(receipt["backends"]) == ["dcu", "sm120"]
+
+
+@pytest.mark.parametrize(
+    ("backend", "new_rel"),
+    [
+        ("sm120", "primitives/fused_topk.py"),
+        ("dcu", "csrc/hsw_allreduce.hip"),
+        ("ascend", "fused_moe.py"),
+    ],
+)
+def test_controlled_new_operator_file_roundtrip_and_wheel_repack(
+    tmp_path: Path, backend: str, new_rel: str
+) -> None:
+    import hashlib
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from evolith.core.xengine_hot_reload import classify_xengine_patch_from_archive
+    from evolith.xengine.evokernels import PIN, backend_spec, frozen_wheel, translate_patch
+
+    spec = backend_spec(backend)
+    lib, engine, evidence = (tmp_path / k for k in ("lib", "engine", "evidence"))
+    base_op = f"from {spec.lib_module} import helpers\nVERSION = 1\n"
+    checkout(lib, spec.lib_prefix + "base_op.py", base_op)
+    git(lib, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+    checkout(engine, spec.engine_prefix + "base_op.py", engine_source(base_op, backend=backend))
+    git(
+        engine,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "base",
+    )
+
+    # Add a new whitelisted operator file in library and project it to engine sandbox.
+    new_lib_file = lib / (spec.lib_prefix + new_rel)
+    new_lib_file.parent.mkdir(parents=True, exist_ok=True)
+    new_lib_content = f"from {spec.lib_module} import base_op\nNEW_VAL = 42\n"
+    new_lib_file.write_text(new_lib_content)
+    git(lib, "add", spec.lib_prefix + new_rel)
+    patch = tmp_path / "new_op.diff"
+    patch.write_bytes(git(lib, "diff", "--cached", "--full-index"))
+
+    proposer = PatchProposer(patch, hypothesis="add new L1 operator")
+    proposer.propose(engine, "", evidence)
+    new_engine_file = engine / (spec.engine_prefix + new_rel)
+    assert new_engine_file.is_file()
+    assert new_engine_file.read_text() == engine_source(new_lib_content, backend=backend)
+
+    # Re-applying the same new-file patch must fail closed (already exists).
+    with pytest.raises(ValueError, match="already exists"):
+        proposer.propose(engine, "", evidence)
+
+    # Export candidate patch back to library format and apply to clean library checkout.
+    git(engine, "add", spec.engine_prefix + new_rel)
+    zpatch = git(engine, "diff", "--cached", "--full-index")
+    export_patch("new-op-cand", zpatch, evidence)
+    receipt = json.loads((evidence / "evokernels.json").read_text())
+    assert receipt["status"] == "review_required"
+    assert receipt["backend"] == backend
+    assert receipt["added_files"] == [new_rel]
+
+    git(lib, "reset", "--hard", "-q")
+    assert not new_lib_file.exists()
+    git(lib, "apply", str(evidence / "candidate.evokernels.patch"))
+    assert new_lib_file.read_text() == new_lib_content
+
+    # Deterministic frozen_wheel packs the newly added whitelisted operator and updates RECORD.
+    version = "0.3.0"
+    wheel_rel = f"worker/third_party/evokernels-{version}-py3-none-any.whl"
+    wheel_path = engine / wheel_rel
+    wheel_path.parent.mkdir(parents=True, exist_ok=True)
+    (engine / "worker/pyproject.toml").write_text(
+        f'[project.optional-dependencies]\n{backend} = ["evokernels=={version}"]\n'
+    )
+    info = f"evokernels-{version}.dist-info"
+    with ZipFile(wheel_path, "w") as bundle:
+        bundle.writestr(f"{info}/METADATA", f"Name: evokernels\nVersion: {version}\n")
+        bundle.writestr("evokernels/__init__.py", "")
+        bundle.writestr(spec.wheel_prefix + "base_op.py", base_op)
+        bundle.writestr(f"{info}/RECORD", "")
+    raw = wheel_path.read_bytes()
+    (engine / PIN).write_text(f"{hashlib.sha256(raw).hexdigest()}  {wheel_path.name}\n")
+
+    rebuilt = frozen_wheel(engine)
+    assert rebuilt[wheel_rel] != raw
+    with ZipFile(BytesIO(rebuilt[wheel_rel])) as bundle:
+        assert bundle.read(spec.wheel_prefix + new_rel) == new_lib_content.encode()
+        record_text = bundle.read(f"{info}/RECORD").decode()
+        assert f"{spec.wheel_prefix}{new_rel},sha256=" in record_text
+
+    # Deleting a tracked wheel file must still fail closed.
+    (engine / (spec.engine_prefix + "base_op.py")).unlink()
+    with pytest.raises(ValueError, match="deleted"):
+        frozen_wheel(engine)
+
+    # Hot-reload classifier must require COLD_RESTART for any EvoKernels backend dir.
+    plan = classify_xengine_patch_from_archive([spec.engine_prefix + new_rel], None, engine)
+    assert not plan.is_hot_eligible
+    assert "EvoKernels" in plan.cold_reasons[0]
+
+    # Disallowed paths, executable mode, and deletions in translate_patch must fail closed.
+    bad_ext_patch = (
+        f"diff --git a/{spec.engine_prefix}csrc/bad.sh b/{spec.engine_prefix}csrc/bad.sh\n"
+        "new file mode 100644\n"
+        f"index {'0' * 40}..{'a' * 40}\n"
+        "--- /dev/null\n"
+        f"+++ b/{spec.engine_prefix}csrc/bad.sh\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+echo hi\n"
+    ).encode()
+    with pytest.raises(ValueError, match="Unsupported"):
+        translate_patch(bad_ext_patch, backend=backend)
+
+    bad_mode_patch = (
+        f"diff --git a/{spec.engine_prefix}exec_op.py b/{spec.engine_prefix}exec_op.py\n"
+        "new file mode 100755\n"
+        f"index {'0' * 40}..{'a' * 40}\n"
+        "--- /dev/null\n"
+        f"+++ b/{spec.engine_prefix}exec_op.py\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+x = 1\n"
+    ).encode()
+    with pytest.raises(ValueError):
+        translate_patch(bad_mode_patch, backend=backend)
+
+    delete_patch = (
+        f"diff --git a/{spec.engine_prefix}base_op.py b/{spec.engine_prefix}base_op.py\n"
+        "deleted file mode 100644\n"
+        f"index {'a' * 40}..{'0' * 40}\n"
+        f"--- a/{spec.engine_prefix}base_op.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,1 +0,0 @@\n"
+        "-VERSION = 1\n"
+    ).encode()
+    with pytest.raises(ValueError):
+        translate_patch(delete_patch, backend=backend)
+
+    # Renaming an operator file must be detected and rejected as unsupported (never silently skipped).
+    rename_patch = (
+        f"diff --git a/{spec.engine_prefix}base_op.py b/{spec.engine_prefix}renamed_op.py\n"
+        "similarity index 100%\n"
+        f"rename from {spec.engine_prefix}base_op.py\n"
+        f"rename to {spec.engine_prefix}renamed_op.py\n"
+    ).encode()
+    rename_ev = tmp_path / f"rename_ev_{backend}"
+    rename_ev.mkdir(parents=True)
+    export_patch("rename-cand", rename_patch, rename_ev)
+    assert not (rename_ev / "candidate.evokernels.patch").exists()
+    assert json.loads((rename_ev / "evokernels.json").read_text())["status"] == "unsupported"
+
+
+@pytest.mark.parametrize(
+    "hw_profile", ["bw1000-8xhcu-tp8", "ascend-8x950pr-tp8", "ppu-8xzw810e-tp8"]
+)
+def test_non_nvidia_remote_scripts_include_evokernels_install(
+    tmp_path: Path, hw_profile: str
+) -> None:
+    from evolith.xengine.remote import XEngineRemoteRunner
+    from evolith.xengine.task import XEngineRSITask
+
+    task = XEngineRSITask(
+        project_root=tmp_path,
+        source_repo=tmp_path,
+        remote_host="dummy-host",
+        hardware_profile=hw_profile,
+    )
+    runner = XEngineRemoteRunner(task)
+    for cmd in (
+        runner.benchmark_script(
+            "/tmp/src",
+            "/tmp/res/metrics.json",
+            tiers="in512_c1:1:4:512:32",
+            repeats=1,
+            parity_path="/tmp/res/parity.json",
+        ),
+        runner.probe_script("/tmp/src", "probe.py", "results/probe.json"),
+        runner.gpu_smoke_script("/tmp/src", ("worker/tests/test_smoke.py",)),
+    ):
+        assert "evokernels.sha256" in cmd
+        assert "--no-index --no-deps --force-reinstall" in cmd
+
