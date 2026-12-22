@@ -1,9 +1,14 @@
 """Hot/cold receipt tiering manifest & repository size-budget contract for `knowledge_packs/`.
 
-Keeps Git-tracked knowledge packs compact (facts, declarative guards, generated
-benchmark priors, and promotion ledgers in the hot tier) while allowing bulky
-historical raw receipts to be offloaded to read-only external archives referenced
-by a SHA-256 pinned, privacy-audited `cold_archive_manifest.json`.
+Scope boundary:
+- Audits Git hot-tier footprint against configurable size/count budgets.
+- Validates `cold_archive_manifest.json` schema, canonical sorting, privacy cleanliness,
+  and non-overlap with active `runs_registry.json` receipts (preserving `[Evolith-KDG-11]`
+  local verification strength without weakening it).
+- When `cold_archive_root` is supplied (read-only local/mounted mirror of the cold archive),
+  verifies actual byte size and SHA-256 content of every offloaded blob and marks
+  `cold_content_verified=True`; otherwise explicitly reports `cold_content_verified=False`
+  whenever cold entries are present.
 """
 
 from __future__ import annotations
@@ -88,8 +93,33 @@ class KnowledgePackTierSummary(BaseModel):
     hot_raw_receipt_bytes: int = Field(ge=0)
     cold_archived_count: int = Field(ge=0)
     cold_archived_bytes: int = Field(ge=0)
+    cold_content_verified: bool | None = None
     exceeds_hot_budget: bool = False
     budget_warnings: tuple[str, ...] = ()
+
+
+def _active_registry_protected_relpaths(pack_dir: Path) -> set[str]:
+    """Return local `receipts/<run_id>.json` relpaths currently required by `[Evolith-KDG-11]`."""
+    protected: set[str] = set()
+    for src_path in (
+        pack_dir / "experiments" / "runs_registry.json",
+        pack_dir / "benchmark_priors.json",
+    ):
+        if not src_path.is_file():
+            continue
+        try:
+            data = json.loads(src_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for run in data.get("runs") or ():
+            if not isinstance(run, dict):
+                continue
+            rid = str(run.get("run_id") or "").strip()
+            if rid:
+                protected.add(f"receipts/{rid}.json")
+    return protected
 
 
 def audit_knowledge_pack_tiering(
@@ -97,6 +127,7 @@ def audit_knowledge_pack_tiering(
     *,
     max_hot_bytes: int = DEFAULT_HOT_PACK_BUDGET_BYTES,
     max_hot_raw_receipts: int = DEFAULT_HOT_RAW_RECEIPT_LIMIT,
+    cold_archive_root: Path | None = None,
 ) -> tuple[KnowledgePackTierSummary, list[str]]:
     """Audit hot-tier footprint and validate any `cold_archive_manifest.json` in `pack_dir`."""
     violations: list[str] = []
@@ -118,6 +149,8 @@ def audit_knowledge_pack_tiering(
 
     cold_count = 0
     cold_bytes = 0
+    cold_content_verified: bool | None = None
+    protected_relpaths = _active_registry_protected_relpaths(pack_dir)
     manifest_path = pack_dir / COLD_ARCHIVE_MANIFEST_FILENAME
     if manifest_path.is_file():
         rel_manifest = f"knowledge_packs/{pack_dir.name}/{COLD_ARCHIVE_MANIFEST_FILENAME}"
@@ -147,9 +180,18 @@ def audit_knowledge_pack_tiering(
                     "ensures deterministic diffs and zero duplicate cold pointers | "
                     "Fix: deduplicate and sort `entries` by `run_id`."
                 )
+            if manifest.entries:
+                cold_content_verified = cold_archive_root is not None
             for entry in manifest.entries:
                 cold_count += 1
                 cold_bytes += entry.byte_size
+                if entry.receipt_relpath in protected_relpaths:
+                    violations.append(
+                        f"[Evolith-KDG-15] {rel_manifest}: `{entry.receipt_relpath}` is actively protected by "
+                        "`experiments/runs_registry.json` (`[Evolith-KDG-11]`) | active registry receipts "
+                        "must remain locally verifiable until `rebuild_benchmark_priors` supports cold-archive reads | "
+                        "Fix: keep active registry receipts in the hot tier and offload only non-registry raw evidence."
+                    )
                 hot_dup = pack_dir / entry.receipt_relpath
                 if hot_dup.exists():
                     violations.append(
@@ -157,6 +199,29 @@ def audit_knowledge_pack_tiering(
                         "still exists in the Git hot tier | dual hot+cold copies defeat tiering budget | "
                         f"Fix: remove `{pack_dir.name}/{entry.receipt_relpath}` after verifying archive SHA-256."
                     )
+                if cold_archive_root is not None:
+                    cold_blob = (cold_archive_root / pack_dir.name / entry.receipt_relpath).resolve()
+                    expected_root = (cold_archive_root / pack_dir.name).resolve()
+                    if not cold_blob.is_relative_to(expected_root) or not cold_blob.is_file():
+                        cold_content_verified = False
+                        violations.append(
+                            f"[Evolith-KDG-15] {rel_manifest}: cold archive blob missing at "
+                            f"`{pack_dir.name}/{entry.receipt_relpath}` under cold archive root | "
+                            "cannot verify offloaded content integrity | "
+                            "Fix: sync the read-only cold archive mirror before running content verification."
+                        )
+                    else:
+                        raw_blob = cold_blob.read_bytes()
+                        actual_sha = hashlib.sha256(raw_blob).hexdigest()
+                        if len(raw_blob) != entry.byte_size or actual_sha != entry.sha256:
+                            cold_content_verified = False
+                            violations.append(
+                                f"[Evolith-KDG-15] {rel_manifest}: cold archive blob `{entry.receipt_relpath}` "
+                                f"content mismatch (bytes {len(raw_blob)} vs {entry.byte_size}, "
+                                f"sha {actual_sha[:12]} vs {entry.sha256[:12]}) | "
+                                "cold archive content drifted from pinned manifest | "
+                                "Fix: restore the immutable receipt blob matching the pinned SHA-256."
+                            )
 
     warnings: list[str] = []
     if max_hot_bytes > 0 and hot_bytes > max_hot_bytes:
@@ -177,6 +242,7 @@ def audit_knowledge_pack_tiering(
         hot_raw_receipt_bytes=raw_receipt_bytes,
         cold_archived_count=cold_count,
         cold_archived_bytes=cold_bytes,
+        cold_content_verified=cold_content_verified,
         exceeds_hot_budget=bool(warnings),
         budget_warnings=tuple(warnings),
     )

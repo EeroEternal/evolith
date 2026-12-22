@@ -240,11 +240,19 @@ def register_knowledge(app: typer.Typer, console: Console) -> None:
             "--enforce-budget",
             help="Exit non-zero when any pack exceeds the hot-tier byte or receipt budget.",
         ),
+        cold_archive_root: Path | None = typer.Option(
+            None,
+            "--cold-archive-root",
+            exists=True,
+            file_okay=False,
+            help="Optional read-only local/mounted cold archive mirror for verifying offloaded receipt bytes & SHA-256.",
+        ),
     ) -> None:
         """Report hot/cold storage footprint and validate `cold_archive_manifest.json` per pack."""
         import json
 
         root = project_root.resolve()
+        cold_root = cold_archive_root.resolve() if cold_archive_root is not None else None
         summaries = []
         violations: list[str] = []
         over_budget = False
@@ -253,6 +261,7 @@ def register_knowledge(app: typer.Typer, console: Console) -> None:
                 pack_dir,
                 max_hot_bytes=max_hot_bytes,
                 max_hot_raw_receipts=max_hot_raw_receipts,
+                cold_archive_root=cold_root,
             )
             summaries.append(summary.model_dump(mode="json"))
             violations.extend(errs)

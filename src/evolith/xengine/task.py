@@ -237,6 +237,7 @@ class XEngineRSITask(BaseModel):
     enable_tier0_prescreen: bool = False
     workbench_rpc_endpoint: str = ""
     tier0_min_speedup: float = Field(default=1.005, gt=0.0)
+    tier0_rejection_audit_interval: int = Field(default=0, ge=0)
     enable_xengine_hot_reload: bool = False
     xengine_hot_reload_admin_url: str = ""
     xengine_hot_reload_public_url: str = ""
