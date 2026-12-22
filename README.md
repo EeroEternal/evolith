@@ -231,7 +231,7 @@ uv run evolith qwen4-megakernel-evolve \
 
 Each cycle profiles pure-decode operator-family shares (`(N-tok - 1-tok)` CUDA
 Graph differential trace) on the current approved incumbent, records unsupported
-bottlenecks (`lm_head_sampling`, `qsa_sparse_attn_indexer`,
+bottlenecks (`lm_head_projection`, `greedy_argmax`, `qsa_sparse_attn_indexer`,
 `gdn_recurrence_conv`, `ple_ngram_lookup`, `other_runtime_ops`) as explicit
 `capability_gaps`, verifies persistent megakernel decompositions via fractional
 `give`/`take` permission transfers and monotonic grid-barrier / asymmetric
@@ -264,6 +264,12 @@ decode throughput rose from 175.53 tok/s for Gen2 to 182.74 tok/s for
 Gen3. The paired speedup was 1.0407× with a 99% lower bound of 1.0395.
 All five 64-token greedy outputs matched. Each generation used a fresh
 paired baseline.
+
+[Generation 4 screening](docs/qwen4-sm120-gen4-screen.md) combined shared
+expert L2 prefetch with GDN tiling and projection views. Against a fresh
+Gen3 baseline, median throughput rose from 182.66 to 185.49 tok/s.
+The paired speedup was 1.0161× with a 99% lower bound of 1.0147, below
+the required 1.0300. Gen3 remains the approved incumbent.
 
 ### Individual experimental stages
 

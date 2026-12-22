@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from evolith.cli import app
+from evolith.lab.measurement import decide
 from evolith.lab.megaverify import VerificationReport
 from evolith.lab.qwen4_megakernel import (
     Qwen4MegakernelConfig,
@@ -30,8 +31,10 @@ from evolith.lab.qwen4_megakernel_worker import (
     QSA_GEMV_MODES,
     SHM_STRUCT,
     IsolatedWorkerIPC,
+    classify_kernel_family,
     compute_micro_accuracy_metrics,
     init_control_shm,
+    kernel_successors,
     read_control_counters,
     write_control_arm,
 )
@@ -557,6 +560,34 @@ def test_packed_component_win_does_not_replace_gen2_on_small_model_gain(tmp_path
     assert report["approved_incumbent"] == parent.model_dump()
 
 
+def test_qsa_projection_uses_same_stream_successor_before_duration() -> None:
+    gemv = "internal::gemvx::kernel<int>"
+    prep = "void sglang::qsa_index_q_prep_kernel<bf16>"
+    events = [
+        {"cat": "kernel", "tid": 2, "ts": 5, "name": prep},
+        {"cat": "kernel", "tid": 2, "ts": 1, "name": gemv},
+        {"cat": "kernel", "tid": 3, "ts": 2, "name": gemv},
+        {"cat": "kernel", "tid": 2, "pid": 1, "ts": 3, "name": "unrelated"},
+        {"cat": "cpu_op", "tid": 2, "ts": 4, "name": "unrelated"},
+    ]
+    assert kernel_successors(events) == {1: prep}
+    for duration in (5.0, 17.2, 260.0):
+        assert classify_kernel_family(gemv, duration, next_kernel=prep) == "qsa_index_proj"
+    assert classify_kernel_family(gemv, 10, False) == "other_runtime_ops"
+    assert classify_kernel_family(gemv, 10, next_kernel="grouped_gemma_rmsnorm_kernel") == "other_runtime_ops"
+    assert classify_kernel_family(gemv, 90, next_kernel="softcap_inplace_logits_kernel") == "lm_head_projection"
+
+
+def test_lm_head_and_greedy_reduction_have_separate_profile_buckets() -> None:
+    gemv = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int>"
+    argmax = "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::ArgMaxOps<float>>>"
+    assert classify_kernel_family(gemv, 771.57) == "lm_head_projection"
+    assert classify_kernel_family(gemv, 17.2) == "attn_gated_outproj"
+    assert classify_kernel_family(argmax, 6.06) == "greedy_argmax"
+    assert classify_kernel_family("at::native::reduce_kernel<sum_functor<float>>", 6.06) != "greedy_argmax"
+    assert classify_kernel_family("sglang::fast_topk_detail::fast_topk_kernel", 6.06) != "greedy_argmax"
+
+
 def test_ordered_qwen4_targets_uses_measured_cost_and_excludes_unsupported() -> None:
     families = [
         {"name": "qsa_sparse_attn_indexer", "supported": False, "total_us": 99999.0, "share": 0.50},
@@ -960,3 +991,31 @@ def test_gen3_published_pair_evidence_replays_against_gen2() -> None:
     assert result["approved"] and result["tokens_identical"] and result["dispatched"]
     assert result["timing"] == pairs["timing"]
     assert result["timing"]["lower_bound"] == pytest.approx(1.03952, abs=1e-5)
+
+
+def test_gen4_archived_timing_and_token_parity_against_gen3() -> None:
+    # The isolated experiment extended the policy schema. Replay the timing
+    # gate directly so the research backends stay outside the controller.
+    root = Path(__file__).resolve().parents[1] / "docs/benchmarks"
+    parent = json.loads((root / "qwen4-sm120-megakernel-gen3/gen3-policy.json").read_text())
+    raw = json.loads((root / "qwen4-sm120-megakernel-gen4/abba.json").read_text())
+    assert raw["incumbent_policy"] == parent | {"state_backend": "stock"}
+    assert raw["candidate_policy"] == parent | {
+        "state_backend": "vsplit_8",
+        "moe_backend": "sm120_megamoe_shl2_down",
+    }
+    pairs = raw["pairs"]
+    assert [p["order"] for p in pairs] == ["AB", "BA", "AB", "BA", "AB"]
+    tokens = pairs[0]["incumbent_token_ids"]
+    assert len(tokens) == 64
+    for pair in pairs:
+        assert pair["candidate_token_ids"] == pair["incumbent_token_ids"] == tokens
+        assert pair["candidate_counters"]["state_count"] == 1890
+        assert pair["incumbent_counters"]["state_count"] == 0
+        assert pair["candidate_counters"]["megamoe"] == pair["incumbent_counters"]["megamoe"] == 2520
+    result = decide(
+        raw["incumbent_decode_us"], raw["candidate_decode_us"], min_gain=0.03, max_cv=0.10, seed=0
+    )
+    assert result.model_dump() == raw["timing"]
+    assert result.lower_bound == pytest.approx(1.01466, abs=1e-5)
+    assert not result.accepted and not raw["approved"]
