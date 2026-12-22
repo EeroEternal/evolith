@@ -143,16 +143,24 @@ def _is_valid_new_relpath(rel: str, spec: EvoKernelsBackendSpec) -> bool:
     return any(pattern.fullmatch(rel) for pattern in spec.new_file_path_patterns)
 
 
-def _package_parts_for_rel(rel: str, spec: EvoKernelsBackendSpec) -> tuple[str, ...]:
+def _package_parts_for_rel(
+    rel: str, spec: EvoKernelsBackendSpec, *, library_namespace: bool = False
+) -> tuple[str, ...]:
     rel_parts = tuple(p for p in rel.strip().replace("\\", "/").split("/") if p)
     subdirs = rel_parts[:-1] if rel_parts else ()
+    if library_namespace:
+        return ("evokernels", spec.backend, *subdirs)
     return ("xengine_worker", f"kernels_{spec.backend}", *subdirs)
 
 
 def find_non_portable_engine_imports(
-    text: str, *, rel: str = "op.py", backend: str = DEFAULT_BACKEND
+    text: str,
+    *,
+    rel: str = "op.py",
+    backend: str = DEFAULT_BACKEND,
+    library_namespace: bool = False,
 ) -> tuple[str, ...]:
-    """Parse Python AST imports (absolute and relative) and return non-portable engine dependencies."""
+    """Parse Python AST imports (absolute and relative) and return non-portable dependencies."""
     spec = backend_spec(backend)
     if not rel.endswith(".py"):
         return ()
@@ -163,7 +171,8 @@ def find_non_portable_engine_imports(
 
     allowed_engine_top = PORTABLE_SHARED_MODULES | {f"kernels_{spec.backend}"}
     allowed_lib_top = PORTABLE_SHARED_MODULES | {spec.backend}
-    pkg_parts = _package_parts_for_rel(rel, spec)
+    pkg_parts = _package_parts_for_rel(rel, spec, library_namespace=library_namespace)
+    root_name = pkg_parts[0]
 
     found: list[str] = []
     seen: set[str] = set()
@@ -197,8 +206,8 @@ def find_non_portable_engine_imports(
                 base = pkg_parts[: len(pkg_parts) - up]
                 if node.module:
                     resolved = base + tuple(node.module.split("."))
-                    if resolved[0] == "xengine_worker" and len(resolved) >= 2:
-                        _check_root_member("xengine_worker", resolved[1])
+                    if resolved[0] == root_name and len(resolved) >= 2:
+                        _check_root_member(root_name, resolved[1])
                 else:
                     for alias in node.names:
                         if alias.name == "*":
@@ -206,8 +215,8 @@ def find_non_portable_engine_imports(
                                 _record(f"wildcard relative import from {base[0]} in {rel}")
                         else:
                             resolved = base + (alias.name,)
-                            if resolved[0] == "xengine_worker" and len(resolved) >= 2:
-                                _check_root_member("xengine_worker", resolved[1])
+                            if resolved[0] == root_name and len(resolved) >= 2:
+                                _check_root_member(root_name, resolved[1])
             elif node.module:
                 parts = node.module.split(".")
                 if parts[0] in ("xengine_worker", "evokernels"):
@@ -225,15 +234,24 @@ def find_non_portable_engine_imports(
 def verify_portable_source(
     text: str, *, rel: str, backend: str = DEFAULT_BACKEND
 ) -> str:
-    """Validate whole-file portability (AST imports + reversible mapping) and return library text."""
-    non_portable = find_non_portable_engine_imports(text, rel=rel, backend=backend)
-    if non_portable:
+    """Validate whole-file portability in both engine & projected library namespaces."""
+    non_portable_engine = find_non_portable_engine_imports(
+        text, rel=rel, backend=backend, library_namespace=False
+    )
+    if non_portable_engine:
         raise ValueError(
-            f"Non-portable engine import(s) {list(non_portable)} in {rel}"
+            f"Non-portable engine import(s) {list(non_portable_engine)} in {rel}"
         )
     normalized = library_source(text, backend=backend)
     if engine_source(normalized, backend=backend) != text:
         raise ValueError(f"Non-reversible EvoKernels source mapping: {rel}")
+    non_portable_lib = find_non_portable_engine_imports(
+        normalized, rel=rel, backend=backend, library_namespace=True
+    )
+    if non_portable_lib:
+        raise ValueError(
+            f"Non-portable projected library import(s) {list(non_portable_lib)} in {rel}"
+        )
     return normalized
 
 
@@ -379,6 +397,7 @@ def _read_post_patch_file_from_source_root(
     old_oid: str,
     new_oid: str,
 ) -> str:
+    raw: bytes | None = None
     if source_root.is_file():
         with tarfile.open(source_root, mode="r:*") as archive:
             for member in archive.getmembers():
@@ -389,16 +408,18 @@ def _read_post_patch_file_from_source_root(
                     extracted = archive.extractfile(member)
                     if extracted is None:
                         raise ValueError(f"Unreadable archived file: {engine_relpath}")
-                    return extracted.read().decode()
-        raise ValueError(f"Missing archived file for portability check: {engine_relpath}")
-
-    if not source_root.is_dir():
+                    raw = extracted.read()
+                    break
+        if raw is None:
+            raise ValueError(f"Missing archived file for portability check: {engine_relpath}")
+    elif source_root.is_dir():
+        file_path = source_root / engine_relpath
+        if not file_path.is_file() or file_path.resolve() != source_root.resolve() / engine_relpath:
+            raise ValueError(f"Missing or unsafe source file for portability check: {engine_relpath}")
+        raw = file_path.read_bytes()
+    else:
         raise ValueError(f"Invalid source_root for portability check: {source_root}")
 
-    file_path = source_root / engine_relpath
-    if not file_path.is_file() or file_path.resolve() != source_root.resolve() / engine_relpath:
-        raise ValueError(f"Missing or unsafe source file for portability check: {engine_relpath}")
-    raw = file_path.read_bytes()
     blob_sha = _git_blob_sha1(raw)
     if blob_sha == new_oid or blob_sha.startswith(new_oid):
         return raw.decode()
@@ -573,16 +594,6 @@ def _translate_patch_with_meta(
         for line in lines[4:]:
             if not line.startswith((" ", "+", "-", "@@ ", "\\ No newline")):
                 raise ValueError("Unsupported diff metadata")
-            if not incoming and rel.endswith(".py") and line.startswith("+"):
-                stripped = line[1:].strip()
-                if stripped.startswith(("import ", "from ")):
-                    bad = find_non_portable_engine_imports(
-                        stripped + "\n", rel=rel, backend=spec.backend
-                    )
-                    if bad:
-                        raise ValueError(
-                            f"Non-portable engine import(s) {list(bad)} in {rel}"
-                        )
             mapped = rewrite(line)
             if inverse(mapped) != line:
                 raise ValueError("Ambiguous engine identifier mapping")

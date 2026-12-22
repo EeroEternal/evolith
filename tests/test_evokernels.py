@@ -780,3 +780,76 @@ def test_2nd_review_p2_existing_engine_dependency_in_unmodified_top_lines_blocks
     assert r_nosrc["status"] == "unsupported"
     assert "source_root" in r_nosrc["reason"]
 
+
+def test_3rd_review_projected_namespace_multiline_import_and_tar_blob_identity(
+    tmp_path: Path,
+) -> None:
+    """Reproduces PR #204 3rd-review P1 (`..kernels_sm120`), P2-1 (multiline import), and P2-2 (tar blob check)."""
+    import hashlib
+    import tarfile
+    from zipfile import ZipFile
+
+    from evolith.xengine.evokernels import PIN, backend_spec, frozen_wheel
+
+    spec = backend_spec("sm120")
+
+    # P1: `from ..kernels_sm120 import qwen35_ops` projects to invalid `evokernels.kernels_sm120`
+    # in library namespace -> MUST be rejected in BOTH export_patch AND frozen_wheel!
+    engine_p1 = tmp_path / "engine_p1"
+    checkout(engine_p1, spec.engine_prefix + "base_op.py", "X = 1\n")
+    git(engine_p1, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+    bad_rel = engine_p1 / (spec.engine_prefix + "bad_self_rel.py")
+    bad_rel.write_text("from ..kernels_sm120 import qwen35_ops\nY = 1\n")
+    git(engine_p1, "add", "-N", "--", spec.engine_prefix + "bad_self_rel.py")
+    p1_patch = git(engine_p1, "diff", "--full-index", "HEAD")
+
+    ev_p1 = tmp_path / "ev_p1"
+    export_patch("self-rel-cand", p1_patch, ev_p1, source_root=engine_p1)
+    assert not (ev_p1 / "candidate.evokernels.patch").exists()
+    r_p1 = json.loads((ev_p1 / "evokernels.json").read_text())
+    assert r_p1["status"] == "unsupported"
+    assert "evokernels.kernels_sm120" in r_p1["reason"]
+
+    version = "0.2.5"
+    wheel_path = engine_p1 / f"worker/third_party/evokernels-{version}-py3-none-any.whl"
+    wheel_path.parent.mkdir(parents=True, exist_ok=True)
+    (engine_p1 / "worker/pyproject.toml").write_text(
+        f'[project.optional-dependencies]\ngpu = ["evokernels=={version}"]\n'
+    )
+    info = f"evokernels-{version}.dist-info"
+    with ZipFile(wheel_path, "w") as bundle:
+        bundle.writestr(f"{info}/METADATA", f"Name: evokernels\nVersion: {version}\n")
+        bundle.writestr("evokernels/__init__.py", "")
+        bundle.writestr("evokernels/sm120/base_op.py", "X = 1\n")
+        bundle.writestr(f"{info}/RECORD", "")
+    raw = wheel_path.read_bytes()
+    (engine_p1 / PIN).write_text(f"{hashlib.sha256(raw).hexdigest()}  {wheel_path.name}\n")
+    with pytest.raises(ValueError, match="evokernels.kernels_sm120"):
+        frozen_wheel(engine_p1)
+
+    # P2-1: Legitimate multi-line relative import `from . import (\n    topk_canon,\n)` MUST export cleanly!
+    engine_ml = tmp_path / "engine_ml"
+    op_ml = checkout(engine_ml, spec.engine_prefix + "op.py", "X = 1\n")
+    git(engine_ml, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+    op_ml.write_text("from . import (\n    topk_canon,\n)\nX = 2\n")
+    ml_patch = git(engine_ml, "diff", "--full-index", "HEAD")
+
+    ev_ml = tmp_path / "ev_ml"
+    export_patch("multiline-cand", ml_patch, ev_ml, source_root=engine_ml)
+    assert (ev_ml / "candidate.evokernels.patch").is_file()
+    r_ml = json.loads((ev_ml / "evokernels.json").read_text())
+    assert r_ml["status"] == "review_required"
+
+    # P2-2: Frozen .tar.gz archive whose file content disagrees with the patch blob ID MUST fail closed!
+    stale_file = tmp_path / "stale_op.py"
+    stale_file.write_text("X = 999\n")
+    bad_tar = tmp_path / "mismatch.tar.gz"
+    with tarfile.open(bad_tar, "w:gz") as tf:
+        tf.add(stale_file, arcname=spec.engine_prefix + "op.py")
+    ev_bad_tar = tmp_path / "ev_bad_tar"
+    export_patch("tar-mismatch", ml_patch, ev_bad_tar, source_root=bad_tar)
+    assert not (ev_bad_tar / "candidate.evokernels.patch").exists()
+    r_bad_tar = json.loads((ev_bad_tar / "evokernels.json").read_text())
+    assert r_bad_tar["status"] == "unsupported"
+    assert "pre-image nor post-image" in r_bad_tar["reason"]
+
