@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 
@@ -158,3 +158,80 @@ def strip_cpp_comments(src: str) -> str:
         return "\n" * text.count("\n")
 
     return re.sub(r"//[^\n]*|/\*.*?\*/", _repl, src, flags=re.S)
+
+
+def run_z3_smt2_raw(
+    z3_bin: str,
+    smt2_query: str,
+    *,
+    timeout_sec: float = 10.0,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> tuple[str, str]:
+    """Execute a complete SMT-LIB2 script on `z3 -in -smt2` and return `(first_line, full_output)`."""
+    res = run_fn(
+        [z3_bin, "-in", "-smt2"],
+        input=smt2_query,
+        text=True,
+        capture_output=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+    first = out.splitlines()[0].strip() if out else ""
+    return first, out
+
+
+def strip_rust_comments(src: str) -> str:
+    """Strip Rust `//` and nested `/* ... */` comments while preserving line numbers and strings."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)

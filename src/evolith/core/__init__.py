@@ -26,34 +26,6 @@ from evolith.core.envelope import (
     save_capability_unlock_rfcs,
     synthesize_capability_unlock_rfcs,
 )
-from evolith.core.guard_dsl import (
-    DeclarativeGuardSpec,
-    DistilledGuardRegistry,
-    GuardMatch,
-    canonical_guard_registry_sha256,
-    evaluate_guard_on_patch,
-    evaluate_guard_on_source_tree,
-    glob_matches_path,
-    load_distilled_guards,
-    save_distilled_guards,
-    verify_guard_self_test,
-)
-from evolith.core.knowledge import (
-    CausalEvidenceKind,
-    DistilledFact,
-    EpochCompactionReport,
-    FactFreshness,
-    FactKind,
-    FactLedger,
-    FrozenFactSnapshot,
-    HardwareEvidenceAttribution,
-    InvalidationFingerprint,
-    compute_fact_id,
-    distill_fact_from_regime_seesaw,
-    distill_facts_from_scout_telemetry,
-    distill_facts_from_two_strike_niches,
-    evaluate_fact_freshness,
-)
 from evolith.core.formal_replay import (
     DoubleBufferSlotTracker,
     KvPrefixSpecLedger,
@@ -74,6 +46,18 @@ from evolith.core.graph_coverage import (
     analyze_kineto_graph_coverage,
     scan_source_graph_breaks,
 )
+from evolith.core.guard_dsl import (
+    DeclarativeGuardSpec,
+    DistilledGuardRegistry,
+    GuardMatch,
+    canonical_guard_registry_sha256,
+    evaluate_guard_on_patch,
+    evaluate_guard_on_source_tree,
+    glob_matches_path,
+    load_distilled_guards,
+    save_distilled_guards,
+    verify_guard_self_test,
+)
 from evolith.core.hot_screen_rpc import (
     HotScreenClientProtocol,
     HotScreenRpcClient,
@@ -86,10 +70,43 @@ from evolith.core.identity import (
     diff_identities,
     materialize_readonly_snapshot,
 )
+from evolith.core.knowledge import (
+    CausalEvidenceKind,
+    DistilledFact,
+    EpochCompactionReport,
+    FactFreshness,
+    FactKind,
+    FactLedger,
+    FrozenFactSnapshot,
+    HardwareEvidenceAttribution,
+    InvalidationFingerprint,
+    compute_fact_id,
+    distill_fact_from_regime_seesaw,
+    distill_facts_from_scout_telemetry,
+    distill_facts_from_two_strike_niches,
+    evaluate_fact_freshness,
+)
+from evolith.core.knowledge_tiering import (
+    COLD_ARCHIVE_MANIFEST_FILENAME,
+    DEFAULT_HOT_PACK_BUDGET_BYTES,
+    DEFAULT_HOT_RAW_RECEIPT_LIMIT,
+    ColdArchiveManifest,
+    ColdArchiveReceiptEntry,
+    KnowledgePackTierSummary,
+    audit_knowledge_pack_tiering,
+)
 from evolith.core.lossy_sensitivity import (
     LayerKlMeasurement,
     MixedPrecisionPlan,
     synthesize_mixed_precision_plan,
+)
+from evolith.core.patch_safety import (
+    SEVEN_BOUNDARY_CATEGORIES,
+    PatchStats,
+    RedTeamFinding,
+    RedTeamReport,
+    scan_patch_boundaries,
+    scan_pdl_and_megakernel_safety,
 )
 from evolith.core.regime import (
     BackendCellMeasurement,
@@ -132,14 +149,6 @@ from evolith.core.surface import (
     are_patches_closure_orthogonal,
     default_xengine_surface,
 )
-from evolith.core.patch_safety import (
-    SEVEN_BOUNDARY_CATEGORIES,
-    PatchStats,
-    RedTeamFinding,
-    RedTeamReport,
-    scan_patch_boundaries,
-    scan_pdl_and_megakernel_safety,
-)
 from evolith.core.topology import (
     HardwareTopologySnapshot,
     InterconnectTier,
@@ -154,10 +163,15 @@ __all__ = [
     "BUILTIN_KERNEL_DSL_TEMPLATES",
     "BackendCellMeasurement",
     "BlastRadiusPlan",
+    "COLD_ARCHIVE_MANIFEST_FILENAME",
     "CapabilityUnlockRFC",
     "CausalEvidenceKind",
+    "ColdArchiveManifest",
+    "ColdArchiveReceiptEntry",
     "ConfigBindingMode",
     "ConfigKeyDecl",
+    "DEFAULT_HOT_PACK_BUDGET_BYTES",
+    "DEFAULT_HOT_RAW_RECEIPT_LIMIT",
     "DeclarativeGuardSpec",
     "DisaggregatedRegimeOutcome",
     "DisaggregatedRegimeSample",
@@ -192,6 +206,7 @@ __all__ = [
     "KernelDslBackend",
     "KernelDslTemplate",
     "KernelRegisterAudit",
+    "KnowledgePackTierSummary",
     "KvPrefixSpecLedger",
     "KvTransferChannelSpec",
     "LayerKlMeasurement",
@@ -228,6 +243,7 @@ __all__ = [
     "analyze_changeset_blast_radius",
     "analyze_kineto_graph_coverage",
     "are_patches_closure_orthogonal",
+    "audit_knowledge_pack_tiering",
     "audit_operator_dispatch",
     "build_protocol_witness_certificate",
     "canonical_guard_registry_sha256",

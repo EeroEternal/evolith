@@ -658,10 +658,13 @@ class Qwen4MegakernelEvolution:
         raise ValueError(f"Missing {marker} payload in remote worker output.")
 
     def _controller_fingerprint(self) -> str:
+        from evolith.formal import megaverify as formal_megaverify
+
         digest = hashlib.sha256()
         for path in (
             Path(__file__).resolve(),
             self.worker_path.resolve(),
+            Path(formal_megaverify.__file__).resolve(),
             Path(__file__).with_name("megaverify.py").resolve(),
         ):
             digest.update(path.name.encode())
