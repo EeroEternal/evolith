@@ -180,10 +180,15 @@ def ingest_evalith_receipt_into_archive(
         archive_status = CandidateStatus.ACCEPTED.value
 
         if patch_bytes:
+            configured = os.environ.get("EVOLITH_XENGINE_REPO", "").strip()
+            resolved_xengine = xengine_repo or (
+                Path(configured).expanduser() if configured else None
+            )
             receipt_bundle = export_patch(
                 candidate_id=cid,
                 patch=patch_bytes,
                 evidence_dir=ev_dir,
+                source_root=resolved_xengine,
             )
             xengine_patch_path = receipt_bundle.xengine_patch_path
 
@@ -193,10 +198,6 @@ def ingest_evalith_receipt_into_archive(
                 else os.environ.get("EVOLITH_AUTO_SYNC_ENGINES", "1") != "0"
             )
             if should_sync:
-                configured = os.environ.get("EVOLITH_XENGINE_REPO", "").strip()
-                resolved_xengine = xengine_repo or (
-                    Path(configured).expanduser() if configured else None
-                )
                 if resolved_xengine is not None:
                     sync_res = promote_patch(
                         archive=archive,
@@ -479,10 +480,15 @@ def ingest_endurance_certification_into_archive(
         archive_status = CandidateStatus.ACCEPTED.value
 
         if patch_bytes:
+            configured = os.environ.get("EVOLITH_XENGINE_REPO", "").strip()
+            resolved_xengine = xengine_repo or (
+                Path(configured).expanduser() if configured else None
+            )
             receipt_bundle = export_patch(
                 candidate_id=cid,
                 patch=patch_bytes,
                 evidence_dir=ev_dir,
+                source_root=resolved_xengine,
             )
             xengine_patch_path = receipt_bundle.xengine_patch_path
 
@@ -492,10 +498,6 @@ def ingest_endurance_certification_into_archive(
                 else os.environ.get("EVOLITH_AUTO_SYNC_ENGINES", "1") != "0"
             )
             if should_sync:
-                configured = os.environ.get("EVOLITH_XENGINE_REPO", "").strip()
-                resolved_xengine = xengine_repo or (
-                    Path(configured).expanduser() if configured else None
-                )
                 if resolved_xengine is not None:
                     sync_res = promote_patch(
                         archive=archive,

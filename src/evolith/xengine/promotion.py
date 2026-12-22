@@ -9,7 +9,11 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from evolith.xengine.archive import XEngineArchive
-from evolith.xengine.evokernels import ENGINE, export_kernel_patch, frozen_wheel
+from evolith.xengine.evokernels import (
+    export_kernel_patch,
+    frozen_wheel,
+    patch_touches_evokernels,
+)
 from evolith.xengine.task import CandidateStatus
 
 
@@ -29,7 +33,13 @@ class AutoBranchSyncResult(BaseModel):
     error: str = ""
 
 
-def export_patch(candidate_id: str, patch: bytes, evidence_dir: Path) -> PatchReceipt:
+def export_patch(
+    candidate_id: str,
+    patch: bytes,
+    evidence_dir: Path,
+    *,
+    source_root: Path | None = None,
+) -> PatchReceipt:
     evidence_dir.mkdir(parents=True, exist_ok=True)
     path = evidence_dir / "candidate.xengine.patch"
     path.write_bytes(patch)
@@ -40,7 +50,7 @@ def export_patch(candidate_id: str, patch: bytes, evidence_dir: Path) -> PatchRe
         changed_files_xengine=_extract_patch_files(patch.decode()),
     )
     (evidence_dir / "xengine-manifest.json").write_text(receipt.model_dump_json(indent=2) + "\n")
-    export_kernel_patch(patch, evidence_dir, candidate_id)
+    export_kernel_patch(patch, evidence_dir, candidate_id, source_root=source_root)
     return receipt
 
 
@@ -197,7 +207,7 @@ def promote_patch(
                 for layer in reversed(layers):
                     _git_apply_patch(wt, layer, check_only=True)
                     _git_apply_patch(wt, layer, check_only=False)
-                if any(ENGINE.encode() in layer for layer in layers):
+                if any(patch_touches_evokernels(layer) for layer in layers):
                     for rel, data in frozen_wheel(wt).items():
                         (wt / rel).write_bytes(data)
                 _git(wt, "add", "-A")

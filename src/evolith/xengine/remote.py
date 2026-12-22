@@ -767,7 +767,7 @@ fi"""
             + 'rm -f /tmp/evolith_vram_stop /tmp/evolith_peak_vram\n'
             + 'EVOLITH_VRAM_PID=""\n'
             + 'trap \'touch /tmp/evolith_vram_stop >/dev/null 2>&1 || true; [ -n "$EVOLITH_VRAM_PID" ] && kill "$EVOLITH_VRAM_PID" >/dev/null 2>&1 || true; rm -rf /dev/shm/xengine* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace /root/.cache >/dev/null 2>&1 || true\' EXIT\n'
-            + ("" if is_non_nvidia else _install_evokernels(py_bin))
+            + _install_evokernels(py_bin)
             + ("" if is_non_nvidia else vram_probe_snip)
             + greedy
             + benchmark
@@ -910,7 +910,7 @@ fi
             "set -euo pipefail\n"
             + 'trap \'rm -rf /dev/shm/xengine* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
             + "mkdir -p /workspace/results\n"
-            + ("" if is_non_nvidia else _install_evokernels(py_bin))
+            + _install_evokernels(py_bin)
             + f"PYTHONPATH=/workspace/worker {py_bin} "
             + f"{shlex.quote(probe_rel_path)} --output {shlex.quote(output_rel_path)}\n"
         )
@@ -1045,7 +1045,7 @@ cd {shlex.quote(source_dir)}
         inner_cmd = (
             "set -euo pipefail\n"
             + 'trap \'rm -rf /dev/shm/xengine* >/dev/null 2>&1 || true; chown -R "${HOST_UID}:${HOST_GID}" /workspace >/dev/null 2>&1 || true\' EXIT\n'
-            + ("" if is_non_nvidia else _install_evokernels(py_bin))
+            + _install_evokernels(py_bin)
             + f"PYTHONPATH=/workspace/worker {py_bin} -m pytest -q -p no:cacheprovider "
             + f"{test_args}\n"
         )

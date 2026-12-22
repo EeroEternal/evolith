@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import tarfile
 import threading
 import time
@@ -378,7 +379,7 @@ def _classify_source_pairs(
 
 def _wheel_requires_restart(paths: list[str], candidate_dir: Path) -> bool:
     return (candidate_dir / "worker/third_party/evokernels.sha256").is_file() and any(
-        path.startswith("worker/xengine_worker/kernels_sm120/") for path in paths
+        re.match(r"^worker/xengine_worker/kernels_[a-z0-9_]+/", path) for path in paths
     )
 
 

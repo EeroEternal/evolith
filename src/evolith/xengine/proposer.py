@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 
-from evolith.xengine.evokernels import LIB, translate_patch
+from evolith.xengine.evokernels import patch_touches_evokernels, translate_patch
 from evolith.xengine.task import ProposalMetadata, XEngineRSITask
 
 _ALLOWED_PROPOSER_ENV: frozenset[str] = frozenset(
@@ -242,7 +242,7 @@ class PatchProposer:
         evidence_dir.mkdir(parents=True, exist_ok=True)
         (evidence_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
 
-        if re.search(rb"(?m)^diff --git (?:[a-z]/)?" + LIB.encode(), patch_bytes):
+        if patch_touches_evokernels(patch_bytes, incoming=True):
             (evidence_dir / "submitted.evokernels.patch").write_bytes(patch_bytes)
             patch_bytes = translate_patch(patch_bytes, candidate_dir=candidate_dir)
 
