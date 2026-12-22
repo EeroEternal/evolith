@@ -1,0 +1,44 @@
+{
+  "date": "2026-12-22",
+  "hardware": "8x Hygon DCU BW1000_H (gfx936, 64 GiB HBM/card, HSW All-to-All, NUMA 0: HCU 0-3 / NUMA 1: HCU 4-7)",
+  "model": "Qwen3.5-35B-A3B (qwen3_5_moe)",
+  "runtime": "XEngine v1.7.4 (xe-server + xengine_worker, DTK 26.10, Python 3.12, PR #119 + #122) + Nebula v3.0.0",
+  "apc_gdn_prefix_cache": {
+    "prefix_4k_cold_ttft_ms": 823.2,
+    "prefix_4k_warm_ttft_ms": 114.9,
+    "prefix_4k_speedup": 7.17,
+    "prefix_2k_cold_ttft_ms": 2272.1,
+    "prefix_2k_warm_ttft_ms": 66.8,
+    "prefix_2k_speedup": 34.04
+  },
+  "mtp_k3_single_stream": {
+    "bf16_base_think_tok_s": 197.04,
+    "bf16_base_code_tok_s": 205.66,
+    "bf16_mtp3_direct_think_tok_s": 299.24,
+    "bf16_mtp3_direct_code_tok_s": 274.85,
+    "bf16_mtp3_nebula_think_tok_s": 291.1,
+    "bf16_mtp3_nebula_code_tok_s": 278.02,
+    "w8a16_mtp3_think_tok_s": 314.03,
+    "w8a16_mtp3_code_tok_s": 265.52,
+    "think_speedup_bf16_mtp3": 1.52,
+    "think_speedup_w8a16_mtp3": 1.59
+  },
+  "w8a16_moe_microbench_gfx936": [
+    {"m": 16, "bf16_us": 91.9, "w8a16_us": 80.7, "speedup": 1.14, "cosine_sim": 0.999939, "rel_err": 0.01106},
+    {"m": 32, "bf16_us": 150.7, "w8a16_us": 113.2, "speedup": 1.33, "cosine_sim": 0.999938, "rel_err": 0.01115},
+    {"m": 64, "bf16_us": 213.9, "w8a16_us": 148.9, "speedup": 1.44, "cosine_sim": 0.999932, "rel_err": 0.01169},
+    {"m": 128, "bf16_us": 290.3, "w8a16_us": 202.3, "speedup": 1.44, "cosine_sim": 0.999934, "rel_err": 0.01147}
+  ],
+  "w8a16_e2e_tiers": [
+    {"tier": "in512_c32", "topology": "TP=8", "tok_s": 3071.98, "vs_bf16_tp8": 1.13, "vs_vllm_hcu": 2.06},
+    {"tier": "in512_c64", "topology": "TP=8", "tok_s": 4288.55, "vs_bf16_tp8": 1.15, "vs_vllm_hcu": 1.85},
+    {"tier": "in512_c64", "topology": "TP4x2 NUMA", "tok_s": 4755.26, "reps": [4795.85, 4714.67], "total_tok_s": 23776.3, "vs_bf16_tp4x2": 1.15, "vs_vllm_hcu": 2.05},
+    {"tier": "in512_c128", "topology": "TP4x2 NUMA", "tok_s": 6738.29, "reps": [6692.0, 6784.59], "total_tok_s": 33691.5, "vs_bf16_tp4x2": 1.24, "vs_vllm_hcu": 1.93},
+    {"tier": "in512_c256", "topology": "TP4x2 NUMA", "tok_s": 8789.4, "reps": [8775.68, 8803.13], "total_tok_s": 43947.0, "vs_bf16_tp4x2": 1.32, "vs_vllm_hcu": 1.96}
+  ],
+  "vllm_hcu_tp8_high_conc": {
+    "init_s": 148.33,
+    "in512_c128_tok_s": 3498.93,
+    "in512_c256_tok_s": 4485.41
+  }
+}
