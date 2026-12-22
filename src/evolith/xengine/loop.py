@@ -1010,6 +1010,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     candidate_id=candidate_id,
                     patch=accepted_patch_bytes,
                     evidence_dir=evidence_dir,
+                    source_root=candidate_archive,
                 )
                 if eff_task.auto_sync_accepted_branches:
                     promote_patch(

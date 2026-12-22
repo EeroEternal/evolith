@@ -44,7 +44,7 @@ def test_library_to_sandbox_and_back(tmp_path: Path, rel: str) -> None:
     assert (evidence / "submitted.evokernels.patch").read_bytes() == patch.read_bytes()
     assert target.read_text() == engine_source(src.read_text())
     zpatch = git(engine, "diff", "--full-index")
-    export_patch("example", zpatch, evidence)
+    export_patch("example", zpatch, evidence, source_root=engine)
     assert json.loads((evidence / "evokernels.json").read_text())["status"] == "review_required"
     expected = src.read_bytes()
     git(lib, "restore", ".")
@@ -260,7 +260,7 @@ def test_multibackend_projection_and_cli_check(
     assert target.read_text() == engine_source(src.read_text(), backend=backend)
 
     zpatch = git(engine, "diff", "--full-index")
-    export_patch(f"{backend}-cand", zpatch, evidence)
+    export_patch(f"{backend}-cand", zpatch, evidence, source_root=engine)
     receipt = json.loads((evidence / "evokernels.json").read_text())
     assert receipt["status"] == "review_required"
     assert receipt["backend"] == backend
@@ -576,7 +576,7 @@ def test_p1_2_dcu_module_boundary_reversibility_and_engine_import_guard(tmp_path
     ev.mkdir()
     dcu_ops = checkout(engine, spec.engine_prefix + "dcu_ops.py", "X = 1\n")
     dcu_ops.write_text("from xengine_worker.dcu_config import DcuRuntimeConfig\nX = 2\n")
-    export_patch("dcu-coupled", git(engine, "diff", "--full-index"), ev)
+    export_patch("dcu-coupled", git(engine, "diff", "--full-index"), ev, source_root=engine)
     assert not (ev / "candidate.evokernels.patch").exists()
     receipt = json.loads((ev / "evokernels.json").read_text())
     assert receipt["status"] == "unsupported"
@@ -637,4 +637,146 @@ def test_p1_3_sail_real_csrc_kernels_directory_layout(tmp_path: Path) -> None:
     ).encode()
     with pytest.raises(ValueError, match="Unsupported"):
         translate_patch(bad_sm120, backend="sm120")
+
+
+def test_2nd_review_p1_relative_imports_caught_by_ast_in_export_and_wheel(tmp_path: Path) -> None:
+    """Reproduces PR #204 2nd-review P1: `from ..runtime_loop import RuntimeLoop` must be rejected."""
+    import hashlib
+    from zipfile import ZipFile
+
+    from evolith.xengine.evokernels import (
+        PIN,
+        backend_spec,
+        find_non_portable_engine_imports,
+        frozen_wheel,
+    )
+
+    # Portable relative imports stay allowed; engine-coupled relative/absolute imports are flagged.
+    assert (
+        find_non_portable_engine_imports(
+            "from . import helpers\nfrom ..env_config import get_flag\n",
+            rel="new_op.py",
+            backend="sm120",
+        )
+        == ()
+    )
+    assert (
+        find_non_portable_engine_imports(
+            "from ..norm_quant import fn\nfrom ...env_config import get_flag\n",
+            rel="primitives/new_op.py",
+            backend="sm120",
+        )
+        == ()
+    )
+    assert find_non_portable_engine_imports(
+        "from ..runtime_loop import RuntimeLoop\n",
+        rel="new_op.py",
+        backend="sm120",
+    ) == ("xengine_worker.runtime_loop",)
+    assert find_non_portable_engine_imports(
+        "from ...runtime_loop import RuntimeLoop\n",
+        rel="primitives/new_op.py",
+        backend="sm120",
+    ) == ("xengine_worker.runtime_loop",)
+    assert find_non_portable_engine_imports(
+        "from .. import runtime_loop\nfrom xengine_worker import dcu_config\n",
+        rel="new_op.py",
+        backend="dcu",
+    ) == ("xengine_worker.runtime_loop", "xengine_worker.dcu_config")
+
+    # End-to-end: new SM120 operator with `from ..runtime_loop import RuntimeLoop`
+    # must fail BOTH `export_patch` AND `frozen_wheel`.
+    spec = backend_spec("sm120")
+    engine = tmp_path / "engine"
+    ev = tmp_path / "ev"
+    ev.mkdir()
+    checkout(engine, spec.engine_prefix + "base_op.py", "X = 1\n")
+    git(engine, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+
+    bad_op = engine / (spec.engine_prefix + "bad_rel_op.py")
+    bad_op.write_text("from ..runtime_loop import RuntimeLoop\nY = 1\n")
+    git(engine, "add", "-N", "--", spec.engine_prefix + "bad_rel_op.py")
+    patch = git(engine, "diff", "--full-index", "HEAD")
+
+    export_patch("rel-import-cand", patch, ev, source_root=engine)
+    assert not (ev / "candidate.evokernels.patch").exists()
+    receipt = json.loads((ev / "evokernels.json").read_text())
+    assert receipt["status"] == "unsupported"
+    assert "xengine_worker.runtime_loop" in receipt["reason"]
+
+    # Also verify `frozen_wheel` refuses to pack it into the wheel.
+    version = "0.2.5"
+    wheel_path = engine / f"worker/third_party/evokernels-{version}-py3-none-any.whl"
+    wheel_path.parent.mkdir(parents=True, exist_ok=True)
+    (engine / "worker/pyproject.toml").write_text(
+        f'[project.optional-dependencies]\ngpu = ["evokernels=={version}"]\n'
+    )
+    info = f"evokernels-{version}.dist-info"
+    with ZipFile(wheel_path, "w") as bundle:
+        bundle.writestr(f"{info}/METADATA", f"Name: evokernels\nVersion: {version}\n")
+        bundle.writestr("evokernels/__init__.py", "")
+        bundle.writestr("evokernels/sm120/base_op.py", "X = 1\n")
+        bundle.writestr(f"{info}/RECORD", "")
+    raw = wheel_path.read_bytes()
+    (engine / PIN).write_text(f"{hashlib.sha256(raw).hexdigest()}  {wheel_path.name}\n")
+
+    with pytest.raises(ValueError, match="xengine_worker.runtime_loop"):
+        frozen_wheel(engine)
+
+
+def test_2nd_review_p2_existing_engine_dependency_in_unmodified_top_lines_blocks_export(
+    tmp_path: Path,
+) -> None:
+    """Reproduces PR #204 2nd-review P2: editing only the tail of a file with top-of-file `dcu_config` import."""
+    import tarfile
+
+    from evolith.xengine.evokernels import backend_spec
+
+    spec = backend_spec("dcu")
+    engine = tmp_path / "engine"
+    top = "from xengine_worker.dcu_config import DcuRuntimeConfig\n"
+    filler = "".join(f"V_{i} = {i}\n" for i in range(25))
+    dcu_ops = checkout(engine, spec.engine_prefix + "dcu_ops.py", top + filler + "BLOCK = 128\n")
+    git(engine, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base")
+
+    # Edit ONLY the last line so the diff hunk does not contain `dcu_config`.
+    dcu_ops.write_text(top + filler + "BLOCK = 256\n")
+    patch = git(engine, "diff", "--full-index", "HEAD")
+    assert b"dcu_config" not in patch
+
+    # 1. Post-patch directory source_root catches existing top-of-file `dcu_config`.
+    ev_dir = tmp_path / "ev_dir"
+    export_patch("dcu-tail-dir", patch, ev_dir, source_root=engine)
+    assert not (ev_dir / "candidate.evokernels.patch").exists()
+    r_dir = json.loads((ev_dir / "evokernels.json").read_text())
+    assert r_dir["status"] == "unsupported"
+    assert "xengine_worker.dcu_config" in r_dir["reason"]
+
+    # 2. Frozen .tar.gz archive source_root catches it too.
+    tar_path = tmp_path / "cand.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(dcu_ops, arcname=spec.engine_prefix + "dcu_ops.py")
+    ev_tar = tmp_path / "ev_tar"
+    export_patch("dcu-tail-tar", patch, ev_tar, source_root=tar_path)
+    assert not (ev_tar / "candidate.evokernels.patch").exists()
+    r_tar = json.loads((ev_tar / "evokernels.json").read_text())
+    assert r_tar["status"] == "unsupported"
+    assert "xengine_worker.dcu_config" in r_tar["reason"]
+
+    # 3. Pre-patch checkout source_root reconstructs post-patch file and catches it too.
+    git(engine, "checkout", "--", spec.engine_prefix + "dcu_ops.py")
+    ev_pre = tmp_path / "ev_pre"
+    export_patch("dcu-tail-pre", patch, ev_pre, source_root=engine)
+    assert not (ev_pre / "candidate.evokernels.patch").exists()
+    r_pre = json.loads((ev_pre / "evokernels.json").read_text())
+    assert r_pre["status"] == "unsupported"
+    assert "xengine_worker.dcu_config" in r_pre["reason"]
+
+    # 4. Omitting source_root on a modified .py file also fails closed instead of claiming review_required.
+    ev_nosrc = tmp_path / "ev_nosrc"
+    export_patch("dcu-tail-nosrc", patch, ev_nosrc)
+    assert not (ev_nosrc / "candidate.evokernels.patch").exists()
+    r_nosrc = json.loads((ev_nosrc / "evokernels.json").read_text())
+    assert r_nosrc["status"] == "unsupported"
+    assert "source_root" in r_nosrc["reason"]
 
