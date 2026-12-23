@@ -799,7 +799,74 @@ def test_p0_rollout_issue208_failure_injections(tmp_path: Path) -> None:
             ).run()
         assert len(ep_proposer.called_endpoints) == 0
 
-    # 11. Codex review #4: SHA-512 OCI image-digest-only rollout (XEngine#130)!
+    # 11. Codex PR #209 review: a failed candidate_api_base in another endpoint's rolled_back
+    # receipt MUST NOT clear an unresolved rollback_failed halt on that endpoint!
+    # Repro:
+    #   (1) A -> C: post-switch probe fails & rollback raises => rollback_failed (active="")
+    #   (2) B -> A: post-switch probe fails & rolls back to B => rolled_back (active=B)
+    # After closing & reopening SQLite after each write, A and global MUST still stay halted!
+    cand_ep_db = tmp_path / "cand-ep-not-resolved.sqlite3"
+    ep_a2 = "http://127.0.0.1:8180/v1"
+    ep_b2 = "http://127.0.0.1:8280/v1"
+    ep_c2 = "http://127.0.0.1:8380/v1"
+    drv_a_fail = _FakeRolloutDriver(
+        incumbent_sha="aaaa1111",
+        incumbent_base=ep_a2,
+        candidate_base=ep_c2,
+        post_switch_fail=True,
+        rollback_raises=RuntimeError("rollback boom on A"),
+    )
+    rec_a_fail = execute_controlled_self_host_rollout(
+        candidate_id="g0001-a-to-c-fail",
+        candidate_status=CandidateStatus.ACCEPTED,
+        branch_name="evolith/accepted-g0001-a-to-c-fail",
+        target_commit_sha="cccc3333",
+        driver=drv_a_fail,
+        config=SelfHostRolloutConfig(enabled=True),
+    )
+    assert rec_a_fail.status == "rollback_failed"
+    assert rec_a_fail.previous_api_base == ep_a2
+    assert rec_a_fail.candidate_api_base == ep_c2
+    assert rec_a_fail.active_api_base == ""
+    with XEngineArchive(cand_ep_db) as arch1:
+        arch1.record_self_host_rollout(rec_a_fail)
+
+    with XEngineArchive(cand_ep_db) as arch1_check:
+        r_a = arch1_check.latest_unresolved_rollout_failure(ep_a2)
+        r_g = arch1_check.latest_unresolved_rollout_failure("")
+        assert r_a is not None and r_a["candidate_id"] == "g0001-a-to-c-fail"
+        assert r_g is not None and r_g["candidate_id"] == "g0001-a-to-c-fail"
+
+    drv_b_rb = _FakeRolloutDriver(
+        incumbent_sha="bbbb2222",
+        incumbent_base=ep_b2,
+        candidate_base=ep_a2,
+        post_switch_fail=True,
+    )
+    rec_b_rb = execute_controlled_self_host_rollout(
+        candidate_id="g0002-b-to-a-rb",
+        candidate_status=CandidateStatus.ACCEPTED,
+        branch_name="evolith/accepted-g0002-b-to-a-rb",
+        target_commit_sha="dddd4444",
+        driver=drv_b_rb,
+        config=SelfHostRolloutConfig(enabled=True),
+    )
+    assert rec_b_rb.status == "rolled_back"
+    assert rec_b_rb.rollback_verified is True
+    assert rec_b_rb.previous_api_base == ep_b2
+    assert rec_b_rb.candidate_api_base == ep_a2
+    assert rec_b_rb.active_api_base == ep_b2
+    with XEngineArchive(cand_ep_db) as arch2:
+        arch2.record_self_host_rollout(rec_b_rb)
+
+    with XEngineArchive(cand_ep_db) as arch2_check:
+        still_a = arch2_check.latest_unresolved_rollout_failure(ep_a2)
+        still_global = arch2_check.latest_unresolved_rollout_failure("")
+        assert still_a is not None and still_a["candidate_id"] == "g0001-a-to-c-fail"
+        assert still_global is not None and still_global["candidate_id"] == "g0001-a-to-c-fail"
+        assert arch2_check.latest_unresolved_rollout_failure(ep_b2) is None
+
+    # 12. Codex review #4: SHA-512 OCI image-digest-only rollout (XEngine#130)!
     dig_a = "sha512:" + "a1" * 64
     dig_b = "sha512:" + "b2" * 64
     dig_driver = _FakeRolloutDriver(incumbent_sha=dig_a)

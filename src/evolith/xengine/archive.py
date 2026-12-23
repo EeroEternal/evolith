@@ -1901,10 +1901,11 @@ class XEngineArchive:
     def latest_unresolved_rollout_failure(self, api_base: str = "") -> dict[str, Any] | None:
         """Return the latest unresolved `rollback_failed` row for `api_base` (or across all endpoints if empty).
 
-        Tracks failure/recovery per endpoint so a verified recovery on endpoint B never masks
-        an unresolved `rollback_failed` halt on endpoint A. A `rollback_failed` halt stays active
-        across loop restarts and SQLite reopens until a newer verified `recovered` (or verified
-        `rolled_out`/`rolled_back`) receipt is recorded for that same endpoint.
+        Tracks failure/recovery per endpoint strictly by the verified `active_api_base` of a
+        resolution receipt (`recovered`, `rolled_out`, or verified `rolled_back`). A failed
+        `candidate_api_base` (or non-active `previous_api_base`) is NEVER treated as resolved.
+        A `rollback_failed` halt stays active across loop restarts and SQLite reopens until a
+        newer verified receipt explicitly attests that endpoint as `active_api_base`.
         """
         norm = api_base.strip().rstrip("/")
         rows = self._conn.execute(
@@ -1921,26 +1922,33 @@ class XEngineArchive:
             prev_ep = str(row.get("previous_api_base") or "").strip().rstrip("/")
             cand_ep = str(row.get("candidate_api_base") or "").strip().rstrip("/")
             active_ep = str(row.get("active_api_base") or "").strip().rstrip("/")
-            row_endpoints = {ep for ep in (prev_ep, cand_ep, active_ep) if ep}
             is_verified_resolution = status in {"recovered", "rolled_out", "rolled_back"} and (
                 status == "rolled_out" or bool(row.get("rollback_verified"))
             )
+            verified_ep = active_ep if is_verified_resolution else ""
+            is_legacy_empty_resolution = (
+                is_verified_resolution and not active_ep and not prev_ep and not cand_ep
+            )
+            failed_endpoints = {ep for ep in (prev_ep, cand_ep) if ep}
 
             if norm:
-                if row_endpoints and norm not in row_endpoints:
-                    continue
                 if status == "rollback_failed":
-                    return row
-                if is_verified_resolution:
+                    if not failed_endpoints or norm in failed_endpoints:
+                        return row
+                    continue
+                if verified_ep and norm == verified_ep:
+                    return None
+                if is_legacy_empty_resolution:
                     return None
                 continue
 
-            # Global check across all endpoints: match recoveries per endpoint so endpoint B
-            # recovering cannot mask an unresolved failure on endpoint A.
+            # Global check across all endpoints: match recoveries strictly by the verified
+            # active endpoint so recovering endpoint B (even when endpoint A was a failed
+            # candidate in B's receipt) can never mask an unresolved failure on endpoint A.
             if is_verified_resolution:
-                if row_endpoints:
-                    resolved_endpoints.update(row_endpoints)
-                else:
+                if verified_ep:
+                    resolved_endpoints.add(verified_ep)
+                elif is_legacy_empty_resolution:
                     legacy_global_resolved = True
                 continue
             if status == "rollback_failed":
