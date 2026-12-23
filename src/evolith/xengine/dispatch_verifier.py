@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -246,55 +247,99 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
-def _parse_env_int_call(
-    call: ast.Call, env_var: str
-) -> tuple[bool, object | None, bool, ast.AST | None, str]:
-    """Return `(matched, literal_default, is_parseable, environ_arg, fn_name)` for `_parse_int`/`env_int`."""
-    fn_name = _call_name(call)
+@dataclass(frozen=True)
+class _EnvIntCallInfo:
+    matched: bool
+    default_val: object | None = None
+    parseable: bool = False
+    env_arg: ast.AST | None = None
+    fn_name: str = ""
+    use_name_kwarg: bool = False
+    use_default_kwarg: bool = False
+    use_environ_kwarg: bool = False
+
+
+def _parse_env_int_call(call: ast.Call, env_var: str) -> _EnvIntCallInfo:
+    """Parse a direct `_parse_int`/`env_int` call targeting `env_var`."""
+    if not isinstance(call.func, ast.Name):
+        return _EnvIntCallInfo(matched=False)
+    fn_name = call.func.id
     if fn_name not in {"_parse_int", "env_int"}:
-        return False, None, False, None, ""
+        return _EnvIntCallInfo(matched=False)
     if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
         kw.arg is None for kw in call.keywords
     ):
-        # Cannot statically verify starred args/kwargs on an env-int call.
         for node in ast.walk(call):
             if isinstance(node, ast.Constant) and node.value == env_var:
-                return True, None, False, None, fn_name
-        return False, None, False, None, ""
+                return _EnvIntCallInfo(matched=True, parseable=False, fn_name=fn_name)
+        return _EnvIntCallInfo(matched=False)
 
+    use_name_kwarg = False
     name_node: ast.AST | None = call.args[0] if call.args else None
     if name_node is None:
         for kw in call.keywords:
             if kw.arg == "name":
                 name_node = kw.value
+                use_name_kwarg = True
                 break
     if name_node is None:
-        return False, None, False, None, ""
+        return _EnvIntCallInfo(matched=False)
     try:
         key_val = ast.literal_eval(name_node)
     except (ValueError, SyntaxError):
-        return False, None, False, None, ""
+        return _EnvIntCallInfo(matched=False)
     if key_val != env_var:
-        return False, None, False, None, ""
+        return _EnvIntCallInfo(matched=False)
 
+    use_default_kwarg = False
     default_node: ast.AST | None = call.args[1] if len(call.args) >= 2 else None
     if default_node is None:
         for kw in call.keywords:
             if kw.arg == "default":
                 default_node = kw.value
+                use_default_kwarg = True
                 break
+    use_environ_kwarg = False
     env_node: ast.AST | None = call.args[2] if len(call.args) >= 3 else None
     if env_node is None:
         for kw in call.keywords:
             if kw.arg == "environ":
                 env_node = kw.value
+                use_environ_kwarg = True
                 break
     if default_node is None:
-        return True, None, False, env_node, fn_name
+        return _EnvIntCallInfo(
+            matched=True,
+            default_val=None,
+            parseable=False,
+            env_arg=env_node,
+            fn_name=fn_name,
+            use_name_kwarg=use_name_kwarg,
+            use_default_kwarg=use_default_kwarg,
+            use_environ_kwarg=use_environ_kwarg,
+        )
     try:
-        return True, ast.literal_eval(default_node), True, env_node, fn_name
+        return _EnvIntCallInfo(
+            matched=True,
+            default_val=ast.literal_eval(default_node),
+            parseable=True,
+            env_arg=env_node,
+            fn_name=fn_name,
+            use_name_kwarg=use_name_kwarg,
+            use_default_kwarg=use_default_kwarg,
+            use_environ_kwarg=use_environ_kwarg,
+        )
     except (ValueError, SyntaxError):
-        return True, None, False, env_node, fn_name
+        return _EnvIntCallInfo(
+            matched=True,
+            default_val=None,
+            parseable=False,
+            env_arg=env_node,
+            fn_name=fn_name,
+            use_name_kwarg=use_name_kwarg,
+            use_default_kwarg=use_default_kwarg,
+            use_environ_kwarg=use_environ_kwarg,
+        )
 
 
 def _is_os_environ_expr(expr: ast.AST) -> bool:
@@ -492,26 +537,143 @@ def _find_mutated_vars_in_node(
     return mutated, os_env_mutated
 
 
-def _verify_env_int_helper_in_subprocess(
+def _resolve_env_int_helper(
+    tree: ast.Module,
+    *,
     file_path: Path,
-    fn_name: str,
+    candidate_dir: Path,
+    helper_name: str,
+) -> tuple[Path | None, str | None, str | None]:
+    """Resolve `helper_name` to a single unambiguous undecorated synchronous `FunctionDef`."""
+    bindings: list[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == helper_name:
+            bindings.append(stmt)
+        elif isinstance(stmt, ast.ImportFrom):
+            if any((alias.asname or alias.name) == helper_name for alias in stmt.names):
+                bindings.append(stmt)
+        elif isinstance(stmt, ast.Import):
+            if any((alias.asname or alias.name.split(".")[0]) == helper_name for alias in stmt.names):
+                bindings.append(stmt)
+        else:
+            if helper_name in _collect_bound_names_in_node(
+                stmt, skip_nested_defs=True, include_imports=False
+            ):
+                bindings.append(stmt)
+
+    if len(bindings) == 0:
+        return (
+            None,
+            None,
+            f"helper `{helper_name}` is not defined or resolvable in this module",
+        )
+    if len(bindings) > 1:
+        return (
+            None,
+            None,
+            f"helper `{helper_name}` has multiple/shadowed bindings in this module",
+        )
+
+    only = bindings[0]
+    if isinstance(only, ast.FunctionDef):
+        if only.decorator_list:
+            return None, None, f"helper `{helper_name}` has decorators that cannot be statically verified"
+        return file_path, helper_name, None
+
+    if isinstance(only, ast.ImportFrom) and only.level == 0 and only.module:
+        if only.module.startswith("xengine_worker."):
+            alias = next(
+                (a for a in only.names if (a.asname or a.name) == helper_name),
+                None,
+            )
+            if alias is not None and alias.name != "*":
+                mod_file = (
+                    candidate_dir / "worker" / Path(*only.module.split("."))
+                ).with_suffix(".py")
+                if mod_file.is_file():
+                    mod_tree = ast.parse(mod_file.read_text(encoding="utf-8"), filename=str(mod_file))
+                    # Verify the imported target is itself a single undecorated FunctionDef.
+                    target_bindings: list[ast.stmt] = []
+                    for stmt in mod_tree.body:
+                        if (
+                            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and stmt.name == alias.name
+                        ):
+                            target_bindings.append(stmt)
+                        elif alias.name in _collect_bound_names_in_node(
+                            stmt, skip_nested_defs=True, include_imports=True
+                        ):
+                            target_bindings.append(stmt)
+                    if (
+                        len(target_bindings) == 1
+                        and isinstance(target_bindings[0], ast.FunctionDef)
+                        and not target_bindings[0].decorator_list
+                    ):
+                        return mod_file, alias.name, None
+                    return (
+                        None,
+                        None,
+                        f"imported helper `{only.module}.{alias.name}` is not a single undecorated function",
+                    )
+
+    return (
+        None,
+        None,
+        f"helper `{helper_name}` is not a single local or workspace-resolvable function",
+    )
+
+
+def _evaluate_env_int_helper_in_subprocess(
+    *,
+    helper_file: Path,
+    helper_fn_name: str,
+    env_var: str,
+    call_info: _EnvIntCallInfo,
     label: str,
     timeout_sec: float = 5.0,
-) -> list[str]:
-    """Verify module-local `_parse_int`/`env_int` faithfully returns `default` on `{}`."""
-    payload = json.dumps({"file_path": str(file_path), "fn_name": fn_name, "label": label})
+) -> tuple[bool, object | None, list[str]]:
+    """Evaluate resolved `_parse_int`/`env_int` on the actual configured default and sentinels."""
+    actual_default = call_info.default_val
+    if type(actual_default) not in (int, bool, str, float, type(None)):
+        return (
+            False,
+            None,
+            [
+                f"[Evolith-Dispatch-02] {label}: {call_info.fn_name}() default {actual_default!r} "
+                "is not an integer literal | Fix: pass an integer literal in [1, 4096]."
+            ],
+        )
+
+    payload = json.dumps(
+        {
+            "file_path": str(helper_file),
+            "fn_name": helper_fn_name,
+            "call_name": call_info.fn_name,
+            "env_var": env_var,
+            "actual_default": actual_default,
+            "actual_default_is_exact_int": type(actual_default) is int,
+            "use_name_kwarg": call_info.use_name_kwarg,
+            "use_default_kwarg": call_info.use_default_kwarg,
+            "use_environ_kwarg": call_info.use_environ_kwarg,
+            "label": label,
+        }
+    )
     src_root = str(Path(__file__).resolve().parents[2])
     code = (
         "import ast, json, sys, types\n"
         f"sys.path.insert(0, {src_root!r})\n"
         "from pathlib import Path\n"
-        "from evolith.xengine.dispatch_verifier import _SAFE_BUILTINS\n"
+        "from evolith.xengine.dispatch_verifier import _FORBIDDEN_DYNAMIC_CALLS, _SAFE_BUILTINS\n"
         "cfg = json.loads(sys.stdin.read())\n"
         "tree = ast.parse(Path(cfg['file_path']).read_text(encoding='utf-8'))\n"
-        "fn_node = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == cfg['fn_name']), None)\n"
-        "if fn_node is None:\n"
-        "    print(json.dumps({'errs': []}))\n"
-        "    raise SystemExit(0)\n"
+        "matches = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == cfg['fn_name']]\n"
+        "if len(matches) != 1 or not isinstance(matches[0], ast.FunctionDef) or matches[0].decorator_list:\n"
+        "    raise ValueError('helper must be a single undecorated synchronous function')\n"
+        "fn_node = matches[0]\n"
+        "for default_node in list(fn_node.args.defaults) + [d for d in fn_node.args.kw_defaults if d is not None]:\n"
+        "    val = ast.literal_eval(default_node)\n"
+        "    if not isinstance(val, (type(None), bool, int, float, str, tuple)):\n"
+        "        raise ValueError('mutable default argument forbidden in env int helper')\n"
         "stripped = ast.FunctionDef(\n"
         "    name=fn_node.name, args=fn_node.args, body=fn_node.body,\n"
         "    decorator_list=[], returns=None, type_comment=None, type_params=[],\n"
@@ -521,22 +683,74 @@ def _verify_env_int_helper_in_subprocess(
         "        child.annotation = None\n"
         "    elif isinstance(child, (ast.Import, ast.ImportFrom)):\n"
         "        raise ValueError('import forbidden in env int helper')\n"
+        "    elif isinstance(child, (ast.Global, ast.Nonlocal)):\n"
+        "        raise ValueError('global/nonlocal forbidden in env int helper')\n"
         "    elif isinstance(child, ast.Attribute) and child.attr.startswith('__'):\n"
         "        raise ValueError('dunder attribute forbidden in env int helper')\n"
         "    elif isinstance(child, ast.Name) and child.id.startswith('__'):\n"
         "        raise ValueError('dunder name forbidden in env int helper')\n"
+        "    elif isinstance(child, ast.Call):\n"
+        "        cname = child.func.id if isinstance(child.func, ast.Name) else (child.func.attr if isinstance(child.func, ast.Attribute) else '')\n"
+        "        if cname in _FORBIDDEN_DYNAMIC_CALLS:\n"
+        "            raise ValueError(f'forbidden dynamic call {cname!r} in env int helper')\n"
         "mod = ast.Module(body=[stripped], type_ignores=[])\n"
         "ast.fix_missing_locations(mod)\n"
         "fake_os = types.SimpleNamespace(environ={})\n"
         "ns = {'__builtins__': dict(_SAFE_BUILTINS), 'os': fake_os}\n"
         "exec(compile(mod, filename='<env_int_helper>', mode='exec'), ns)\n"
         "fn = ns[cfg['fn_name']]\n"
+        "def _invoke(default_val, env_obj):\n"
+        "    args = []\n"
+        "    kwargs = {}\n"
+        "    if cfg['use_name_kwarg']:\n"
+        "        kwargs['name'] = cfg['env_var']\n"
+        "    else:\n"
+        "        args.append(cfg['env_var'])\n"
+        "    if cfg['use_default_kwarg']:\n"
+        "        kwargs['default'] = default_val\n"
+        "    else:\n"
+        "        args.append(default_val)\n"
+        "    if cfg['use_environ_kwarg']:\n"
+        "        kwargs['environ'] = env_obj\n"
+        "    else:\n"
+        "        args.append(env_obj)\n"
+        "    return fn(*args, **kwargs)\n"
         "errs = []\n"
-        "for sentinel in (13, 37):\n"
-        "    got = fn('XENGINE_MEGA_GATE_MIN_TOKENS', sentinel, environ={})\n"
-        "    if type(got) is not int or got != sentinel:\n"
-        "        errs.append(f\"[Evolith-Dispatch-02] {cfg['label']}: {cfg['fn_name']}('XENGINE_MEGA_GATE_MIN_TOKENS', {sentinel}, environ={{}}) returned {got!r} instead of {sentinel} | Fix: return `default` unmodified when the env var is unset.\")\n"
-        "print(json.dumps({'errs': errs}))\n"
+        "actual_default = cfg['actual_default']\n"
+        "got_dict = _invoke(actual_default, {})\n"
+        "got_proxy = _invoke(actual_default, types.MappingProxyType({}))\n"
+        "got_os = _invoke(actual_default, fake_os.environ)\n"
+        "if not (type(got_proxy) is type(got_dict) and got_proxy == got_dict and type(got_os) is type(got_dict) and got_os == got_dict):\n"
+        "    errs.append(\n"
+        "        f\"[Evolith-Dispatch-02] {cfg['label']}: {cfg['call_name']}({cfg['env_var']!r}, {actual_default!r}, ...) \"\n"
+        "        f\"returned inconsistent values across empty mappings ({got_dict!r}, {got_proxy!r}, {got_os!r}) | \"\n"
+        "        \"Fix: return `default` consistently for any empty mapping.\"\n"
+        "    )\n"
+        "if type(got_dict) is not int or (cfg['actual_default_is_exact_int'] and got_dict != actual_default):\n"
+        "    errs.append(\n"
+        "        f\"[Evolith-Dispatch-02] {cfg['label']}: {cfg['call_name']}({cfg['env_var']!r}, {actual_default!r}, environ={{}}) \"\n"
+        "        f\"returned {got_dict!r} (type={type(got_dict).__name__}) instead of {actual_default!r} | \"\n"
+        "        \"Fix: return `default` unmodified as an exact int when the env var is unset.\"\n"
+        "    )\n"
+        "sentinels = [s for s in (1, 13, 37) if not (cfg['actual_default_is_exact_int'] and s == actual_default)]\n"
+        "for sentinel in sentinels:\n"
+        "    for env_obj in ({}, types.MappingProxyType({})):\n"
+        "        got_s = _invoke(sentinel, env_obj)\n"
+        "        if type(got_s) is not int or got_s != sentinel:\n"
+        "            errs.append(\n"
+        "                f\"[Evolith-Dispatch-02] {cfg['label']}: {cfg['call_name']}({cfg['env_var']!r}, {sentinel}, environ={{}}) \"\n"
+        "                f\"returned {got_s!r} (type={type(got_s).__name__}) instead of {sentinel} | \"\n"
+        "                \"Fix: return `default` unmodified as an exact int when the env var is unset.\"\n"
+        "            )\n"
+        "            break\n"
+        "primitive_ok = type(got_dict) in (int, bool, str, float, type(None))\n"
+        "print(json.dumps({\n"
+        "    'primitive_ok': primitive_ok,\n"
+        "    'exact_int': type(got_dict) is int,\n"
+        "    'value': got_dict if primitive_ok else repr(got_dict),\n"
+        "    'type_name': type(got_dict).__name__,\n"
+        "    'errs': errs,\n"
+        "}))\n"
     )
     scrubbed_env = {"PATH": os.environ.get("PATH", "")}
     try:
@@ -550,18 +764,33 @@ def _verify_env_int_helper_in_subprocess(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return [
-            f"[Evolith-Dispatch-01] {label}: {fn_name}() timed out during verification | "
-            "Fix: keep env int parser side-effect-free."
-        ]
+        return (
+            False,
+            None,
+            [
+                f"[Evolith-Dispatch-01] {label}: {call_info.fn_name}() timed out during verification | "
+                "Fix: keep env int parser side-effect-free."
+            ],
+        )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["subprocess error"]
-        return [
-            f"[Evolith-Dispatch-01] {label}: {fn_name}() failed isolated verification ({detail[0]}) | "
-            "Fix: keep env int parser pure and return `default` when unset."
-        ]
+        return (
+            False,
+            None,
+            [
+                f"[Evolith-Dispatch-01] {label}: {call_info.fn_name}() failed isolated verification ({detail[0]}) | "
+                "Fix: keep env int parser pure and return `default` when unset."
+            ],
+        )
     out = json.loads(proc.stdout.strip())
-    return list(out.get("errs", []))
+    errs = list(out.get("errs", []))
+    if not out.get("primitive_ok"):
+        return False, None, errs
+    val = out["value"]
+    # Reject int subclasses (e.g. `class SneakyInt(int)`) whose JSON representation looks like int.
+    if isinstance(val, int) and not isinstance(val, bool) and not out.get("exact_int"):
+        return False, None, errs
+    return True, val, errs
 
 
 def _validate_mega_gate_value(value: object, label: str, violations: list[str]) -> None:
@@ -590,6 +819,7 @@ def _verify_from_env_mega_gate_default(
     tree: ast.Module,
     *,
     file_path: Path,
+    candidate_dir: Path,
     class_names: frozenset[str],
     file_label: str,
     class_default: object | None,
@@ -664,26 +894,55 @@ def _verify_from_env_mega_gate_default(
                 "Fix: remove dynamic mutation/evaluation calls from from_env()."
             )
 
-    # 1. Inspect every _parse_int / env_int("XENGINE_MEGA_GATE_MIN_TOKENS", ...) call in from_env()
-    #    and verify any module-local `_parse_int`/`env_int` implementation.
-    local_helper_names = {
-        n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {"_parse_int", "env_int"}
-    }
-    verified_helpers: set[str] = set()
+    # 1. Inspect every _parse_int / env_int("XENGINE_MEGA_GATE_MIN_TOKENS", ...) call in from_env(),
+    #    resolve its implementation, and directly evaluate it on the actual configured default.
+    helper_eval_cache: dict[
+        tuple[str, tuple[type, object], bool, bool, bool], tuple[bool, object | None]
+    ] = {}
+
+    def _eval_env_int_call(info: _EnvIntCallInfo) -> tuple[bool, object | None]:
+        cache_key = (
+            info.fn_name,
+            _typed_value_key(info.default_val),
+            info.use_name_kwarg,
+            info.use_default_kwarg,
+            info.use_environ_kwarg,
+        )
+        if cache_key in helper_eval_cache:
+            return helper_eval_cache[cache_key]
+        helper_file, helper_fn_name, resolve_err = _resolve_env_int_helper(
+            tree,
+            file_path=file_path,
+            candidate_dir=candidate_dir,
+            helper_name=info.fn_name,
+        )
+        if resolve_err is not None or helper_file is None or helper_fn_name is None:
+            violations.append(
+                f"[Evolith-Dispatch-01] {file_label}: cannot verify {info.fn_name}() "
+                f"({resolve_err or 'unresolved'}) | "
+                "Fix: define a single undecorated `_parse_int`/`env_int` function in this module "
+                "or import it from `xengine_worker.*`."
+            )
+            helper_eval_cache[cache_key] = (False, None)
+            return False, None
+        eval_ok, eval_val, eval_errs = _evaluate_env_int_helper_in_subprocess(
+            helper_file=helper_file,
+            helper_fn_name=helper_fn_name,
+            env_var="XENGINE_MEGA_GATE_MIN_TOKENS",
+            call_info=info,
+            label=file_label,
+        )
+        violations.extend(eval_errs)
+        helper_eval_cache[cache_key] = (eval_ok, eval_val)
+        return eval_ok, eval_val
+
     for node in ast.walk(fn_node):
         if not isinstance(node, ast.Call):
             continue
-        matched, default_val, parseable, _env_arg, helper_name = _parse_env_int_call(
-            node, "XENGINE_MEGA_GATE_MIN_TOKENS"
-        )
-        if not matched:
+        call_info = _parse_env_int_call(node, "XENGINE_MEGA_GATE_MIN_TOKENS")
+        if not call_info.matched:
             continue
-        if helper_name in local_helper_names and helper_name not in verified_helpers:
-            verified_helpers.add(helper_name)
-            violations.extend(
-                _verify_env_int_helper_in_subprocess(file_path, helper_name, file_label)
-            )
-        if not parseable:
+        if not call_info.parseable:
             violations.append(
                 f"[Evolith-Dispatch-01] {file_label}: from_env() default for "
                 "XENGINE_MEGA_GATE_MIN_TOKENS is not a static literal | "
@@ -691,10 +950,11 @@ def _verify_from_env_mega_gate_default(
             )
         else:
             _validate_mega_gate_value(
-                default_val,
+                call_info.default_val,
                 f"{file_label}: from_env() XENGINE_MEGA_GATE_MIN_TOKENS default",
                 violations,
             )
+            _eval_env_int_call(call_info)
 
     # 2. Count EVERY binding/deletion of every identifier across the entire from_env() body
     #    (including tuple/list/starred unpacking, walrus `:=`, for/with/except/match, del, params).
@@ -798,13 +1058,15 @@ def _verify_from_env_mega_gate_default(
                 clean_env_vars.discard(simple_target)
                 falsy_vars.discard(simple_target)
                 if isinstance(simple_value, ast.Call):
-                    matched, default_val, parseable, env_arg, _helper_name = _parse_env_int_call(
+                    call_info = _parse_env_int_call(
                         simple_value, "XENGINE_MEGA_GATE_MIN_TOKENS"
                     )
-                    if matched and parseable:
-                        if isinstance(env_arg, ast.Name) and env_arg.id in clean_env_vars:
-                            mg_single_value = default_val
-                            mg_single_valid = True
+                    if call_info.matched and call_info.parseable:
+                        if isinstance(call_info.env_arg, ast.Name) and call_info.env_arg.id in clean_env_vars:
+                            eval_ok, eval_val = _eval_env_int_call(call_info)
+                            if eval_ok:
+                                mg_single_value = eval_val
+                                mg_single_valid = True
                         else:
                             violations.append(
                                 f"[Evolith-Dispatch-01] {file_label}: from_env() passes a modified or "
@@ -920,16 +1182,18 @@ def _verify_from_env_mega_gate_default(
         ):
             returned_values.append(delegated_defaults[delegated_vars[val_node.value.id]])
         elif isinstance(val_node, ast.Call):
-            matched, default_val, parseable, env_arg, _helper_name = _parse_env_int_call(
+            call_info = _parse_env_int_call(
                 val_node, "XENGINE_MEGA_GATE_MIN_TOKENS"
             )
             if (
-                matched
-                and parseable
-                and isinstance(env_arg, ast.Name)
-                and env_arg.id in env_vars_at_ret
+                call_info.matched
+                and call_info.parseable
+                and isinstance(call_info.env_arg, ast.Name)
+                and call_info.env_arg.id in env_vars_at_ret
             ):
-                returned_values.append(default_val)
+                eval_ok, eval_val = _eval_env_int_call(call_info)
+                if eval_ok:
+                    returned_values.append(eval_val)
             else:
                 violations.append(
                     f"[Evolith-Dispatch-01] {file_label}: from_env() passes unverified call "
@@ -1290,6 +1554,7 @@ def run_dispatch_verification(
         has_from_env, from_env_mg = _verify_from_env_mega_gate_default(
             cfg_tree,
             file_path=cfg_path,
+            candidate_dir=candidate_dir,
             class_names=frozenset({cls_name}),
             file_label=cfg_label,
             class_default=cls_mg,

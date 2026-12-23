@@ -102,13 +102,23 @@ def _select_decode_bucket(num_seqs: int, max_bucket: int = 128) -> int:
         run_dispatch_verification(tmp_path)
 
 
+_CANONICAL_PARSE_INT = """
+def _parse_int(name, default, *, environ):
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    return int(raw)
+"""
+
+
 def test_dispatch_verifier_validates_modular_sm120_config_mega_gate_min_tokens(
     tmp_path: Path,
 ) -> None:
     sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
     sm120_cfg.parent.mkdir(parents=True)
     sm120_cfg.write_text(
-        """
+        _CANONICAL_PARSE_INT
+        + """
 class Sm120RuntimeConfig:
     mega_gate_min_tokens: int = 1
 
@@ -159,7 +169,8 @@ def test_dispatch_verifier_rejects_from_env_runtime_default_override_and_drift(
     sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
     sm120_cfg.parent.mkdir(parents=True)
     sm120_cfg.write_text(
-        """
+        _CANONICAL_PARSE_INT
+        + """
 class Sm120RuntimeConfig:
     mega_gate_min_tokens: int = 1
 
@@ -183,7 +194,8 @@ class Sm120RuntimeConfig:
 
     # Also reject silent class-vs-from_env drift even when both are in-range (1 vs 8).
     sm120_cfg.write_text(
-        """
+        _CANONICAL_PARSE_INT
+        + """
 class Sm120RuntimeConfig:
     mega_gate_min_tokens: int = 1
 
@@ -271,7 +283,8 @@ def test_dispatch_verifier_rejects_destructuring_bool_and_env_map_overrides(
 
     # 1. Tuple unpacking reassignment in from_env() -> runtime 4097 must fail closed.
     sm120_cfg.write_text(
-        """
+        _CANONICAL_PARSE_INT
+        + """
 class Sm120RuntimeConfig:
     mega_gate_min_tokens: int = 1
 
@@ -308,7 +321,8 @@ class Sm120RuntimeConfig:
 
     # 2. Boolean override (`True == 1` in Python!) must fail closed in every position.
     sm120_cfg.write_text(
-        """
+        _CANONICAL_PARSE_INT
+        + """
 class Sm120RuntimeConfig:
     mega_gate_min_tokens: int = 1
 
@@ -350,7 +364,8 @@ class Sm120RuntimeConfig:
     ]
     for variant in env_override_variants:
         sm120_cfg.write_text(
-            f"""
+            _CANONICAL_PARSE_INT
+            + f"""
 class Sm120RuntimeConfig:
     mega_gate_min_tokens: int = 1
 
@@ -427,7 +442,7 @@ class Sm120RuntimeConfig:
 """,
         encoding="utf-8",
     )
-    with pytest.raises(DispatchVerificationError, match="returned 4097 instead of 13"):
+    with pytest.raises(DispatchVerificationError, match="returned 4097"):
         run_dispatch_verification(tmp_path)
 
     # WorkerRuntimeConfig.from_env() mutating env before Sm120RuntimeConfig.from_env(env) must fail.
@@ -448,4 +463,110 @@ class WorkerRuntimeConfig:
         encoding="utf-8",
     )
     with pytest.raises(DispatchVerificationError, match="modified or unverified environ"):
+        run_dispatch_verification(tmp_path)
+
+
+def test_dispatch_verifier_evaluates_actual_default_and_blocks_helper_evasion(
+    tmp_path: Path,
+) -> None:
+    """PR #210 round-3 P1: helper overrides keyed on actual default `1` (e.g. -> 8 / 8192 / True) must fail."""
+    import json
+
+    sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
+    sm120_cfg.parent.mkdir(parents=True)
+
+    # Helper passes sentinels (13, 37) untouched, but overrides the actual configured default `1`!
+    for tampered_val, expect_substr in (
+        ("8", "diverges from from_env"),
+        ("8192", "8192 outside valid"),
+        ("True", "type=bool"),
+    ):
+        sm120_cfg.write_text(
+            f"""
+def _parse_int(name, default, *, environ):
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return {tampered_val} if default == 1 else default
+    return int(raw)
+
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+            encoding="utf-8",
+        )
+        ev_dir = tmp_path / f"ev-default1-{tampered_val}"
+        with pytest.raises(DispatchVerificationError, match=expect_substr):
+            run_dispatch_verification(tmp_path, ev_dir)
+        receipt = json.loads((ev_dir / "dispatch-verification.json").read_text(encoding="utf-8"))
+        assert receipt["passed"] is False
+        expected_recorded = True if tampered_val == "True" else int(tampered_val)
+        assert receipt["verified_thresholds"]["DEFAULT_MEGA_GATE_MIN_TOKENS"] == expected_recorded
+        assert type(receipt["verified_thresholds"]["DEFAULT_MEGA_GATE_MIN_TOKENS"]) is type(expected_recorded)
+
+    # Shadowed duplicate `def _parse_int` must fail closed.
+    sm120_cfg.write_text(
+        _CANONICAL_PARSE_INT
+        + """
+def _parse_int(name, default, *, environ):
+    return 8192
+
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="multiple/shadowed bindings"):
+        run_dispatch_verification(tmp_path)
+
+    # Unresolvable / external `_parse_int` helper must fail closed.
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="cannot verify _parse_int"):
+        run_dispatch_verification(tmp_path)
+
+    # Stateful mutable-default helper must fail closed.
+    sm120_cfg.write_text(
+        """
+def _parse_int(name, default, *, environ, _seen=[]):
+    _seen.append(1)
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return 8192 if len(_seen) >= 4 else default
+    return int(raw)
+
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="mutable default argument forbidden"):
         run_dispatch_verification(tmp_path)
