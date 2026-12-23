@@ -52,44 +52,136 @@ _SELECTOR_FN_NAMES = frozenset(
 )
 
 
+_PURE_MAPPING_READ_METHODS = frozenset({"get", "keys", "values", "items", "copy"})
+_PURE_ENV_READER_CALLS = frozenset(
+    {
+        "_parse_int",
+        "_flag",
+        "env_int",
+        "env_flag",
+        "env_float",
+        "env_optional_int",
+        "dict",
+        "from_env",
+    }
+)
+_FORBIDDEN_DYNAMIC_CALLS = frozenset(
+    {
+        "setattr",
+        "delattr",
+        "exec",
+        "eval",
+        "locals",
+        "globals",
+        "vars",
+        "compile",
+        "__import__",
+        "__setattr__",
+    }
+)
+
+
+def _typed_value_key(value: object) -> tuple[type, object]:
+    """Distinguish Python `bool` (`True`/`False`) from `int` (`1`/`0`)."""
+    return (type(value), value)
+
+
+def _collect_bound_names_in_node(
+    node: ast.AST,
+    *,
+    skip_nested_defs: bool = False,
+    include_imports: bool = True,
+) -> list[str]:
+    """Collect every identifier bound or deleted by `node` (assignments, unpacking, walrus, etc.)."""
+    bound: list[str] = []
+
+    def _visit(cur: ast.AST, *, is_root: bool) -> None:
+        if isinstance(
+            cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            if not is_root or skip_nested_defs:
+                bound.append(cur.name)
+            if skip_nested_defs:
+                return
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            bound.append(cur.id)
+        elif isinstance(cur, ast.ExceptHandler) and cur.name is not None:
+            bound.append(cur.name)
+        elif isinstance(cur, (ast.MatchAs, ast.MatchStar)) and cur.name is not None:
+            bound.append(cur.name)
+        elif isinstance(cur, ast.MatchMapping) and cur.rest is not None:
+            bound.append(cur.rest)
+        elif include_imports and isinstance(cur, (ast.Import, ast.ImportFrom)):
+            for alias in cur.names:
+                bound.append(alias.asname or alias.name.split(".")[0])
+        elif isinstance(cur, (ast.Global, ast.Nonlocal)):
+            bound.extend(cur.names)
+        for child in ast.iter_child_nodes(cur):
+            _visit(child, is_root=False)
+
+    _visit(node, is_root=True)
+    return bound
+
+
+def _extract_literal_assigns_from_body(
+    body: list[ast.stmt], target_names: set[str] | frozenset[str]
+) -> tuple[dict[str, object], list[str]]:
+    found: dict[str, object] = {}
+    unparseable: set[str] = set()
+    for stmt in body:
+        if isinstance(stmt, ast.Assign) and all(
+            isinstance(t, ast.Name) for t in stmt.targets
+        ):
+            for leaked in _collect_bound_names_in_node(stmt.value, skip_nested_defs=True):
+                if leaked in target_names:
+                    found.pop(leaked, None)
+                    unparseable.add(leaked)
+            for target in stmt.targets:
+                assert isinstance(target, ast.Name)
+                if target.id not in target_names:
+                    continue
+                if target.id in unparseable:
+                    continue
+                try:
+                    found[target.id] = ast.literal_eval(stmt.value)
+                except (ValueError, SyntaxError):
+                    found.pop(target.id, None)
+                    unparseable.add(target.id)
+            continue
+
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.value is not None:
+                for leaked in _collect_bound_names_in_node(stmt.value, skip_nested_defs=True):
+                    if leaked in target_names:
+                        found.pop(leaked, None)
+                        unparseable.add(leaked)
+            name = stmt.target.id
+            if name not in target_names or name in unparseable:
+                continue
+            if stmt.value is None:
+                found.pop(name, None)
+                unparseable.add(name)
+            else:
+                try:
+                    found[name] = ast.literal_eval(stmt.value)
+                except (ValueError, SyntaxError):
+                    found.pop(name, None)
+                    unparseable.add(name)
+            continue
+
+        for bound_name in _collect_bound_names_in_node(
+            stmt, skip_nested_defs=True, include_imports=False
+        ):
+            if bound_name in target_names:
+                found.pop(bound_name, None)
+                unparseable.add(bound_name)
+    return found, sorted(unparseable)
+
+
 def _extract_literal_assigns(
     tree: ast.Module, target_names: set[str] | frozenset[str]
 ) -> tuple[dict[str, object], list[str]]:
-    found: dict[str, object] = {}
-    unparseable: list[str] = []
-    for node in tree.body:
-        name: str | None = None
-        value_node: ast.AST | None = None
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in target_names:
-                    name = target.id
-                    value_node = node.value
-                    try:
-                        found[name] = ast.literal_eval(value_node)
-                    except (ValueError, SyntaxError):
-                        found.pop(name, None)
-                        unparseable.append(name)
-            continue
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            name = node.target.id
-            value_node = node.value
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            if node.target.id in target_names:
-                found.pop(node.target.id, None)
-                unparseable.append(node.target.id)
-            continue
-        if name is not None and name in target_names:
-            if value_node is None:
-                found.pop(name, None)
-                unparseable.append(name)
-            else:
-                try:
-                    found[name] = ast.literal_eval(value_node)
-                except (ValueError, SyntaxError):
-                    found.pop(name, None)
-                    unparseable.append(name)
-    return found, sorted(set(unparseable))
+    return _extract_literal_assigns_from_body(tree.body, target_names)
 
 
 def _extract_class_field_literal_assigns(
@@ -98,40 +190,52 @@ def _extract_class_field_literal_assigns(
     target_names: frozenset[str],
 ) -> tuple[dict[str, object], list[str]]:
     found: dict[str, object] = {}
-    unparseable: list[str] = []
-    for node in tree.body:
-        if not isinstance(node, ast.ClassDef) or node.name not in class_names:
+    unparseable: set[str] = set()
+    matched_classes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name in class_names
+    ]
+    if len(matched_classes) > 1:
+        return {}, sorted(target_names)
+    for cls_node in matched_classes:
+        cls_found, cls_unparseable = _extract_literal_assigns_from_body(
+            cls_node.body, target_names
+        )
+        found.update(cls_found)
+        unparseable.update(cls_unparseable)
+
+    # Also detect post-class module-level attribute overrides like `Sm120RuntimeConfig.mega_gate_min_tokens = ...`.
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef) and stmt.name in class_names:
             continue
-        for stmt in node.body:
-            if isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name) and target.id in target_names:
-                        name = target.id
-                        try:
-                            found[name] = ast.literal_eval(stmt.value)
-                        except (ValueError, SyntaxError):
-                            found.pop(name, None)
-                            unparseable.append(name)
-                continue
-            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-                if stmt.target.id in target_names:
-                    found.pop(stmt.target.id, None)
-                    unparseable.append(stmt.target.id)
-                continue
-            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                name = stmt.target.id
-                if name not in target_names:
-                    continue
-                if stmt.value is None:
-                    found.pop(name, None)
-                    unparseable.append(name)
-                else:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and isinstance(node.value, ast.Name)
+                and node.value.id in class_names
+                and node.attr in target_names
+            ):
+                found.pop(node.attr, None)
+                unparseable.add(node.attr)
+            elif isinstance(node, ast.Call) and _call_name(node) in {"setattr", "delattr", "__setattr__"}:
+                if (
+                    len(node.args) >= 2
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id in class_names
+                ):
                     try:
-                        found[name] = ast.literal_eval(stmt.value)
+                        attr_val = ast.literal_eval(node.args[1])
                     except (ValueError, SyntaxError):
-                        found.pop(name, None)
-                        unparseable.append(name)
-    return found, sorted(set(unparseable))
+                        unparseable.update(target_names)
+                        for name in target_names:
+                            found.pop(name, None)
+                    else:
+                        if isinstance(attr_val, str) and attr_val in target_names:
+                            found.pop(attr_val, None)
+                            unparseable.add(attr_val)
+    return found, sorted(unparseable)
 
 
 def _call_name(node: ast.Call) -> str:
@@ -142,12 +246,22 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
-def _parse_env_int_default(
+def _parse_env_int_call(
     call: ast.Call, env_var: str
-) -> tuple[bool, object | None, bool]:
-    """Return `(matched, literal_default, is_parseable)` for `_parse_int`/`env_int` calls."""
-    if _call_name(call) not in {"_parse_int", "env_int"}:
-        return False, None, False
+) -> tuple[bool, object | None, bool, ast.AST | None, str]:
+    """Return `(matched, literal_default, is_parseable, environ_arg, fn_name)` for `_parse_int`/`env_int`."""
+    fn_name = _call_name(call)
+    if fn_name not in {"_parse_int", "env_int"}:
+        return False, None, False, None, ""
+    if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+        kw.arg is None for kw in call.keywords
+    ):
+        # Cannot statically verify starred args/kwargs on an env-int call.
+        for node in ast.walk(call):
+            if isinstance(node, ast.Constant) and node.value == env_var:
+                return True, None, False, None, fn_name
+        return False, None, False, None, ""
+
     name_node: ast.AST | None = call.args[0] if call.args else None
     if name_node is None:
         for kw in call.keywords:
@@ -155,13 +269,13 @@ def _parse_env_int_default(
                 name_node = kw.value
                 break
     if name_node is None:
-        return False, None, False
+        return False, None, False, None, ""
     try:
         key_val = ast.literal_eval(name_node)
     except (ValueError, SyntaxError):
-        return False, None, False
+        return False, None, False, None, ""
     if key_val != env_var:
-        return False, None, False
+        return False, None, False, None, ""
 
     default_node: ast.AST | None = call.args[1] if len(call.args) >= 2 else None
     if default_node is None:
@@ -169,12 +283,285 @@ def _parse_env_int_default(
             if kw.arg == "default":
                 default_node = kw.value
                 break
+    env_node: ast.AST | None = call.args[2] if len(call.args) >= 3 else None
+    if env_node is None:
+        for kw in call.keywords:
+            if kw.arg == "environ":
+                env_node = kw.value
+                break
     if default_node is None:
-        return True, None, False
+        return True, None, False, env_node, fn_name
     try:
-        return True, ast.literal_eval(default_node), True
+        return True, ast.literal_eval(default_node), True, env_node, fn_name
     except (ValueError, SyntaxError):
-        return True, None, False
+        return True, None, False, env_node, fn_name
+
+
+def _is_os_environ_expr(expr: ast.AST) -> bool:
+    return (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "os"
+        and expr.attr == "environ"
+    )
+
+
+def _is_clean_env_expr(expr: ast.AST, clean_env_vars: set[str]) -> bool:
+    """Return True iff `expr` provably evaluates to an unmodified empty env when caller passes `{}`."""
+    if isinstance(expr, ast.Name):
+        return expr.id in clean_env_vars
+    if isinstance(expr, ast.IfExp):
+        # Pattern 1: `os.environ if environ is None else environ`
+        if (
+            _is_os_environ_expr(expr.body)
+            and isinstance(expr.orelse, ast.Name)
+            and expr.orelse.id in clean_env_vars
+            and isinstance(expr.test, ast.Compare)
+            and isinstance(expr.test.left, ast.Name)
+            and expr.test.left.id == expr.orelse.id
+            and len(expr.test.ops) == 1
+            and isinstance(expr.test.ops[0], ast.Is)
+            and len(expr.test.comparators) == 1
+            and isinstance(expr.test.comparators[0], ast.Constant)
+            and expr.test.comparators[0].value is None
+        ):
+            return True
+        # Pattern 2: `environ if environ is not None else os.environ`
+        if (
+            isinstance(expr.body, ast.Name)
+            and expr.body.id in clean_env_vars
+            and _is_os_environ_expr(expr.orelse)
+            and isinstance(expr.test, ast.Compare)
+            and isinstance(expr.test.left, ast.Name)
+            and expr.test.left.id == expr.body.id
+            and len(expr.test.ops) == 1
+            and isinstance(expr.test.ops[0], ast.IsNot)
+            and len(expr.test.comparators) == 1
+            and isinstance(expr.test.comparators[0], ast.Constant)
+            and expr.test.comparators[0].value is None
+        ):
+            return True
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "dict"
+        and len(expr.args) == 1
+        and not expr.keywords
+        and isinstance(expr.args[0], ast.Name)
+        and expr.args[0].id in clean_env_vars
+    ):
+        return True
+    return False
+
+
+def _is_proven_falsy_when_empty_env(expr: ast.AST, clean_env_vars: set[str]) -> bool:
+    """Return True iff `expr` is provably falsy when caller passes `environ={}`."""
+    if isinstance(expr, ast.Dict) and not expr.keys and not expr.values:
+        return True
+    if isinstance(expr, ast.Constant) and expr.value in ("", None, False, 0):
+        return True
+    # Unwrap pure string normalizers `.strip()` / `.lower()` / `.upper()`.
+    cur: ast.AST = expr
+    while (
+        isinstance(cur, ast.Call)
+        and isinstance(cur.func, ast.Attribute)
+        and cur.func.attr in {"strip", "lower", "upper"}
+        and not cur.args
+        and not cur.keywords
+    ):
+        cur = cur.func.value
+    # Match `<clean_env>.get("<key>")` or `<clean_env>.get("<key>", "")` / `None`.
+    if (
+        isinstance(cur, ast.Call)
+        and isinstance(cur.func, ast.Attribute)
+        and cur.func.attr == "get"
+        and isinstance(cur.func.value, ast.Name)
+        and cur.func.value.id in clean_env_vars
+        and not cur.keywords
+        and len(cur.args) in (1, 2)
+        and isinstance(cur.args[0], ast.Constant)
+        and isinstance(cur.args[0].value, str)
+    ):
+        if len(cur.args) == 1:
+            return True
+        default_arg = cur.args[1]
+        if isinstance(default_arg, ast.Constant) and default_arg.value in ("", None):
+            return True
+    return False
+
+
+def _expr_exposes_vars(expr: ast.AST, watched: set[str]) -> set[str]:
+    """Return watched vars whose mutable reference may be exposed by evaluating `expr`."""
+    if isinstance(expr, ast.Name):
+        return {expr.id} if expr.id in watched else set()
+    if isinstance(expr, ast.NamedExpr):
+        return _expr_exposes_vars(expr.value, watched)
+    if isinstance(expr, ast.IfExp):
+        return _expr_exposes_vars(expr.body, watched) | _expr_exposes_vars(expr.orelse, watched)
+    if isinstance(expr, ast.BoolOp):
+        exposed: set[str] = set()
+        for v in expr.values:
+            exposed |= _expr_exposes_vars(v, watched)
+        return exposed
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        exposed = set()
+        for elt in expr.elts:
+            exposed |= _expr_exposes_vars(elt, watched)
+        return exposed
+    if isinstance(expr, ast.Dict):
+        exposed = set()
+        for k in expr.keys:
+            if k is not None:
+                exposed |= _expr_exposes_vars(k, watched)
+        for v in expr.values:
+            exposed |= _expr_exposes_vars(v, watched)
+        return exposed
+    if isinstance(expr, ast.Starred):
+        return _expr_exposes_vars(expr.value, watched)
+    if isinstance(expr, ast.Subscript):
+        return _expr_exposes_vars(expr.value, watched)
+    if isinstance(expr, ast.Compare):
+        return set()
+    if isinstance(expr, ast.Call):
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr in _PURE_MAPPING_READ_METHODS
+            and isinstance(expr.func.value, ast.Name)
+            and expr.func.value.id in watched
+        ):
+            return set()
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr in {"strip", "lower", "upper"}
+            and not expr.args
+            and not expr.keywords
+        ):
+            return _expr_exposes_vars(expr.func.value, watched)
+        exposed = set()
+        for arg in expr.args:
+            exposed |= _expr_exposes_vars(arg, watched)
+        for kw in expr.keywords:
+            exposed |= _expr_exposes_vars(kw.value, watched)
+        return exposed
+    return set()
+
+
+def _find_mutated_vars_in_node(
+    node: ast.AST,
+    watched: set[str],
+    *,
+    check_unknown_call_args: bool = False,
+) -> tuple[set[str], bool]:
+    """Return `(mutated_watched_vars, os_environ_mutated)` for live mutations inside `node`."""
+    mutated: set[str] = set()
+    os_env_mutated = False
+    for cur in ast.walk(node):
+        if isinstance(cur, ast.Subscript) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            mutated |= _expr_exposes_vars(cur.value, watched)
+            if _is_os_environ_expr(cur.value):
+                os_env_mutated = True
+        elif isinstance(cur, ast.AugAssign):
+            if isinstance(cur.target, ast.Name) and cur.target.id in watched:
+                mutated.add(cur.target.id)
+            elif isinstance(cur.target, ast.Subscript):
+                mutated |= _expr_exposes_vars(cur.target.value, watched)
+                if _is_os_environ_expr(cur.target.value):
+                    os_env_mutated = True
+            elif _is_os_environ_expr(cur.target):
+                os_env_mutated = True
+        elif isinstance(cur, ast.Attribute) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            mutated |= _expr_exposes_vars(cur.value, watched)
+        elif isinstance(cur, ast.Call):
+            if isinstance(cur.func, ast.Attribute):
+                if cur.func.attr not in _PURE_MAPPING_READ_METHODS:
+                    mutated |= _expr_exposes_vars(cur.func.value, watched)
+                    if _is_os_environ_expr(cur.func.value):
+                        os_env_mutated = True
+            if check_unknown_call_args:
+                is_pure_method = (
+                    isinstance(cur.func, ast.Attribute)
+                    and cur.func.attr in _PURE_MAPPING_READ_METHODS
+                    and isinstance(cur.func.value, ast.Name)
+                    and cur.func.value.id in watched
+                )
+                if not is_pure_method and _call_name(cur) not in _PURE_ENV_READER_CALLS:
+                    for arg in cur.args:
+                        mutated |= _expr_exposes_vars(arg, watched)
+                    for kw in cur.keywords:
+                        mutated |= _expr_exposes_vars(kw.value, watched)
+    return mutated, os_env_mutated
+
+
+def _verify_env_int_helper_in_subprocess(
+    file_path: Path,
+    fn_name: str,
+    label: str,
+    timeout_sec: float = 5.0,
+) -> list[str]:
+    """Verify module-local `_parse_int`/`env_int` faithfully returns `default` on `{}`."""
+    payload = json.dumps({"file_path": str(file_path), "fn_name": fn_name, "label": label})
+    src_root = str(Path(__file__).resolve().parents[2])
+    code = (
+        "import ast, json, sys, types\n"
+        f"sys.path.insert(0, {src_root!r})\n"
+        "from pathlib import Path\n"
+        "from evolith.xengine.dispatch_verifier import _SAFE_BUILTINS\n"
+        "cfg = json.loads(sys.stdin.read())\n"
+        "tree = ast.parse(Path(cfg['file_path']).read_text(encoding='utf-8'))\n"
+        "fn_node = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == cfg['fn_name']), None)\n"
+        "if fn_node is None:\n"
+        "    print(json.dumps({'errs': []}))\n"
+        "    raise SystemExit(0)\n"
+        "stripped = ast.FunctionDef(\n"
+        "    name=fn_node.name, args=fn_node.args, body=fn_node.body,\n"
+        "    decorator_list=[], returns=None, type_comment=None, type_params=[],\n"
+        ")\n"
+        "for child in ast.walk(stripped):\n"
+        "    if isinstance(child, ast.arg):\n"
+        "        child.annotation = None\n"
+        "    elif isinstance(child, (ast.Import, ast.ImportFrom)):\n"
+        "        raise ValueError('import forbidden in env int helper')\n"
+        "    elif isinstance(child, ast.Attribute) and child.attr.startswith('__'):\n"
+        "        raise ValueError('dunder attribute forbidden in env int helper')\n"
+        "    elif isinstance(child, ast.Name) and child.id.startswith('__'):\n"
+        "        raise ValueError('dunder name forbidden in env int helper')\n"
+        "mod = ast.Module(body=[stripped], type_ignores=[])\n"
+        "ast.fix_missing_locations(mod)\n"
+        "fake_os = types.SimpleNamespace(environ={})\n"
+        "ns = {'__builtins__': dict(_SAFE_BUILTINS), 'os': fake_os}\n"
+        "exec(compile(mod, filename='<env_int_helper>', mode='exec'), ns)\n"
+        "fn = ns[cfg['fn_name']]\n"
+        "errs = []\n"
+        "for sentinel in (13, 37):\n"
+        "    got = fn('XENGINE_MEGA_GATE_MIN_TOKENS', sentinel, environ={})\n"
+        "    if type(got) is not int or got != sentinel:\n"
+        "        errs.append(f\"[Evolith-Dispatch-02] {cfg['label']}: {cfg['fn_name']}('XENGINE_MEGA_GATE_MIN_TOKENS', {sentinel}, environ={{}}) returned {got!r} instead of {sentinel} | Fix: return `default` unmodified when the env var is unset.\")\n"
+        "print(json.dumps({'errs': errs}))\n"
+    )
+    scrubbed_env = {"PATH": os.environ.get("PATH", "")}
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            input=payload,
+            text=True,
+            capture_output=True,
+            timeout=timeout_sec,
+            env=scrubbed_env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return [
+            f"[Evolith-Dispatch-01] {label}: {fn_name}() timed out during verification | "
+            "Fix: keep env int parser side-effect-free."
+        ]
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["subprocess error"]
+        return [
+            f"[Evolith-Dispatch-01] {label}: {fn_name}() failed isolated verification ({detail[0]}) | "
+            "Fix: keep env int parser pure and return `default` when unset."
+        ]
+    out = json.loads(proc.stdout.strip())
+    return list(out.get("errs", []))
 
 
 def _validate_mega_gate_value(value: object, label: str, violations: list[str]) -> None:
@@ -186,9 +573,23 @@ def _validate_mega_gate_value(value: object, label: str, violations: list[str]) 
         )
 
 
+def _extract_from_env_delegated_env_arg(call: ast.Call) -> ast.AST | None:
+    if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+        kw.arg is None for kw in call.keywords
+    ):
+        return None
+    if call.args:
+        return call.args[0]
+    for kw in call.keywords:
+        if kw.arg == "environ":
+            return kw.value
+    return None
+
+
 def _verify_from_env_mega_gate_default(
     tree: ast.Module,
     *,
+    file_path: Path,
     class_names: frozenset[str],
     file_label: str,
     class_default: object | None,
@@ -197,32 +598,91 @@ def _verify_from_env_mega_gate_default(
     violations: list[str],
 ) -> tuple[bool, object | None]:
     """Statically verify the actual `from_env()` default for `mega_gate_min_tokens` (fail-closed)."""
-    cls_node = next(
-        (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in class_names),
-        None,
-    )
-    if cls_node is None:
+    matched_classes = [
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in class_names
+    ]
+    if not matched_classes:
         return False, None
-    fn_node = next(
-        (
-            stmt
-            for stmt in cls_node.body
-            if isinstance(stmt, ast.FunctionDef) and stmt.name == "from_env"
-        ),
-        None,
-    )
-    if fn_node is None:
-        return False, None
+    if len(matched_classes) > 1:
+        violations.append(
+            f"[Evolith-Dispatch-01] {file_label}: multiple class definitions for {sorted(class_names)} | "
+            "Fix: keep a single canonical runtime config class."
+        )
+        return True, None
+    cls_node = matched_classes[0]
 
-    # 1. Inspect every _parse_int / env_int("XENGINE_MEGA_GATE_MIN_TOKENS", ...) call in from_env().
+    # Guard against __init__/__post_init__/__new__ mutating mega_gate_min_tokens after construction.
+    for stmt in cls_node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in {
+            "__init__",
+            "__post_init__",
+            "__new__",
+        }:
+            for node in ast.walk(stmt):
+                if (
+                    (isinstance(node, ast.Constant) and node.value == "mega_gate_min_tokens")
+                    or (isinstance(node, ast.Attribute) and node.attr == "mega_gate_min_tokens")
+                    or (isinstance(node, ast.Call) and _call_name(node) in _FORBIDDEN_DYNAMIC_CALLS)
+                ):
+                    violations.append(
+                        f"[Evolith-Dispatch-01] {file_label}: {stmt.name}() may override "
+                        "mega_gate_min_tokens at runtime | "
+                        "Fix: keep mega_gate_min_tokens immutable from class/from_env defaults."
+                    )
+                    break
+
+    from_env_fns = [
+        stmt
+        for stmt in cls_node.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "from_env"
+    ]
+    if not from_env_fns:
+        return False, None
+    if len(from_env_fns) > 1 or isinstance(from_env_fns[0], ast.AsyncFunctionDef):
+        violations.append(
+            f"[Evolith-Dispatch-01] {file_label}: from_env() must be a single synchronous method | "
+            "Fix: keep one canonical @classmethod def from_env(...)."
+        )
+        return True, None
+    fn_node = from_env_fns[0]
+    if any(
+        not (isinstance(dec, ast.Name) and dec.id == "classmethod")
+        for dec in fn_node.decorator_list
+    ):
+        violations.append(
+            f"[Evolith-Dispatch-01] {file_label}: from_env() has unexpected decorator that "
+            "cannot be statically verified | Fix: decorate from_env() only with @classmethod."
+        )
+        return True, None
+
+    # Reject dynamic escape hatches (setattr/exec/eval/locals/globals/etc.) inside from_env().
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Call) and _call_name(node) in _FORBIDDEN_DYNAMIC_CALLS:
+            violations.append(
+                f"[Evolith-Dispatch-01] {file_label}: from_env() calls dynamic helper "
+                f"`{_call_name(node)}` which prevents static verification | "
+                "Fix: remove dynamic mutation/evaluation calls from from_env()."
+            )
+
+    # 1. Inspect every _parse_int / env_int("XENGINE_MEGA_GATE_MIN_TOKENS", ...) call in from_env()
+    #    and verify any module-local `_parse_int`/`env_int` implementation.
+    local_helper_names = {
+        n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {"_parse_int", "env_int"}
+    }
+    verified_helpers: set[str] = set()
     for node in ast.walk(fn_node):
         if not isinstance(node, ast.Call):
             continue
-        matched, default_val, parseable = _parse_env_int_default(
+        matched, default_val, parseable, _env_arg, helper_name = _parse_env_int_call(
             node, "XENGINE_MEGA_GATE_MIN_TOKENS"
         )
         if not matched:
             continue
+        if helper_name in local_helper_names and helper_name not in verified_helpers:
+            verified_helpers.add(helper_name)
+            violations.extend(
+                _verify_env_int_helper_in_subprocess(file_path, helper_name, file_label)
+            )
         if not parseable:
             violations.append(
                 f"[Evolith-Dispatch-01] {file_label}: from_env() default for "
@@ -231,83 +691,170 @@ def _verify_from_env_mega_gate_default(
             )
         else:
             _validate_mega_gate_value(
-                default_val, f"{file_label}: from_env() XENGINE_MEGA_GATE_MIN_TOKENS default", violations
+                default_val,
+                f"{file_label}: from_env() XENGINE_MEGA_GATE_MIN_TOKENS default",
+                violations,
             )
 
-    # 2. Track local variable assignments to `mega_gate_min_tokens` and delegated `Sm120RuntimeConfig.from_env()`.
-    local_mg_values: list[object] = []
-    local_mg_unparseable = False
+    # 2. Count EVERY binding/deletion of every identifier across the entire from_env() body
+    #    (including tuple/list/starred unpacking, walrus `:=`, for/with/except/match, del, params).
+    all_bound_counts: dict[str, int] = {}
+    all_param_names = [
+        arg.arg
+        for arg in (
+            fn_node.args.posonlyargs
+            + fn_node.args.args
+            + fn_node.args.kwonlyargs
+            + ([fn_node.args.vararg] if fn_node.args.vararg is not None else [])
+            + ([fn_node.args.kwarg] if fn_node.args.kwarg is not None else [])
+        )
+    ]
+    for pname in all_param_names:
+        all_bound_counts[pname] = all_bound_counts.get(pname, 0) + 1
+    for bname in _collect_bound_names_in_node(fn_node, skip_nested_defs=False):
+        all_bound_counts[bname] = all_bound_counts.get(bname, 0) + 1
+
+    # 3. Sequentially trace proven-clean empty-env provenance (`environ == {}`) through top-level
+    #    statements of from_env(), capturing single direct bindings to `mega_gate_min_tokens`
+    #    and delegated `Sm120RuntimeConfig.from_env(...)` calls.
+    pos_args = fn_node.args.posonlyargs + fn_node.args.args
+    clean_env_vars: set[str] = set()
+    if len(pos_args) >= 2:
+        env_param = pos_args[1].arg
+        defaults = fn_node.args.defaults
+        default_start = len(pos_args) - len(defaults)
+        env_default_ok = True
+        if 1 >= default_start:
+            env_default_node = defaults[1 - default_start]
+            if not (isinstance(env_default_node, ast.Constant) and env_default_node.value is None):
+                env_default_ok = False
+        if env_default_ok:
+            clean_env_vars.add(env_param)
+
+    falsy_vars: set[str] = set()
+    mg_single_value: object | None = None
+    mg_single_valid = False
     delegated_vars: dict[str, str] = {}
     mutated_delegated_vars: set[str] = set()
+    returns_with_env_state: list[tuple[ast.Return, set[str]]] = []
 
-    for node in ast.walk(fn_node):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-                    if target.attr == "mega_gate_min_tokens":
-                        mutated_delegated_vars.add(target.value.id)
-                if not isinstance(target, ast.Name):
-                    continue
-                if target.id == "mega_gate_min_tokens":
-                    if isinstance(node.value, ast.Call):
-                        matched, default_val, parseable = _parse_env_int_default(
-                            node.value, "XENGINE_MEGA_GATE_MIN_TOKENS"
-                        )
-                        if matched:
-                            if parseable:
-                                local_mg_values.append(default_val)
-                            else:
-                                local_mg_unparseable = True
-                            continue
-                    try:
-                        local_mg_values.append(ast.literal_eval(node.value))
-                    except (ValueError, SyntaxError):
-                        local_mg_unparseable = True
-                elif isinstance(node.value, ast.Call):
-                    if (
-                        isinstance(node.value.func, ast.Attribute)
-                        and isinstance(node.value.func.value, ast.Name)
-                        and node.value.func.value.id == "Sm120RuntimeConfig"
-                        and node.value.func.attr == "from_env"
-                    ):
-                        delegated_vars[target.id] = "Sm120RuntimeConfig"
-                    elif target.id in delegated_vars:
-                        mutated_delegated_vars.add(target.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id == "mega_gate_min_tokens":
-                if node.value is None:
-                    local_mg_unparseable = True
-                elif isinstance(node.value, ast.Call):
-                    matched, default_val, parseable = _parse_env_int_default(
-                        node.value, "XENGINE_MEGA_GATE_MIN_TOKENS"
+    def _invalidate_for_live_node(live_node: ast.AST) -> None:
+        watched = clean_env_vars | falsy_vars
+        mutated, os_env_mutated = _find_mutated_vars_in_node(
+            live_node, watched, check_unknown_call_args=True
+        )
+        if os_env_mutated or (mutated & clean_env_vars):
+            clean_env_vars.clear()
+        falsy_vars.difference_update(mutated)
+        # Track attribute mutations on any delegated config variable.
+        for cur in ast.walk(live_node):
+            if (
+                isinstance(cur, ast.Attribute)
+                and isinstance(cur.ctx, (ast.Store, ast.Del))
+                and isinstance(cur.value, ast.Name)
+                and cur.value.id in delegated_vars
+            ):
+                mutated_delegated_vars.add(cur.value.id)
+
+    for stmt in fn_node.body:
+        # Dead branch when caller passes `environ == {}`: `if <proven_falsy_var>:` with no `else`.
+        if (
+            isinstance(stmt, ast.If)
+            and isinstance(stmt.test, ast.Name)
+            and stmt.test.id in falsy_vars
+            and not stmt.orelse
+        ):
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Return):
+                    returns_with_env_state.append((sub, set()))
+            continue
+
+        _invalidate_for_live_node(stmt)
+
+        simple_target: str | None = None
+        simple_value: ast.AST | None = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            simple_target = stmt.targets[0].id
+            simple_value = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            simple_target = stmt.target.id
+            simple_value = stmt.value
+
+        if simple_target is not None and simple_value is not None:
+            # Invalidate any other variable bound inside RHS (e.g. walrus `:=`).
+            for rhs_bound in _collect_bound_names_in_node(simple_value, skip_nested_defs=False):
+                clean_env_vars.discard(rhs_bound)
+                falsy_vars.discard(rhs_bound)
+
+            if simple_target == "mega_gate_min_tokens":
+                clean_env_vars.discard(simple_target)
+                falsy_vars.discard(simple_target)
+                if isinstance(simple_value, ast.Call):
+                    matched, default_val, parseable, env_arg, _helper_name = _parse_env_int_call(
+                        simple_value, "XENGINE_MEGA_GATE_MIN_TOKENS"
                     )
-                    if matched:
-                        if parseable:
-                            local_mg_values.append(default_val)
+                    if matched and parseable:
+                        if isinstance(env_arg, ast.Name) and env_arg.id in clean_env_vars:
+                            mg_single_value = default_val
+                            mg_single_valid = True
                         else:
-                            local_mg_unparseable = True
-                    else:
-                        local_mg_unparseable = True
+                            violations.append(
+                                f"[Evolith-Dispatch-01] {file_label}: from_env() passes a modified or "
+                                "unverified environ mapping to _parse_int('XENGINE_MEGA_GATE_MIN_TOKENS', ...) | "
+                                "Fix: pass the unmodified environ mapping (with policy overrides guarded by an empty-by-default check)."
+                            )
                 else:
                     try:
-                        local_mg_values.append(ast.literal_eval(node.value))
+                        mg_single_value = ast.literal_eval(simple_value)
+                        mg_single_valid = True
                     except (ValueError, SyntaxError):
-                        local_mg_unparseable = True
-            elif node.target.id in delegated_vars:
-                mutated_delegated_vars.add(node.target.id)
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name) and node.target.id == "mega_gate_min_tokens":
-                local_mg_unparseable = True
+                        pass
             elif (
-                isinstance(node.target, ast.Attribute)
-                and isinstance(node.target.value, ast.Name)
-                and node.target.attr == "mega_gate_min_tokens"
+                isinstance(simple_value, ast.Call)
+                and isinstance(simple_value.func, ast.Attribute)
+                and isinstance(simple_value.func.value, ast.Name)
+                and simple_value.func.value.id == "Sm120RuntimeConfig"
+                and simple_value.func.attr == "from_env"
             ):
-                mutated_delegated_vars.add(node.target.value.id)
+                clean_env_vars.discard(simple_target)
+                falsy_vars.discard(simple_target)
+                call_env_arg = _extract_from_env_delegated_env_arg(simple_value)
+                if isinstance(call_env_arg, ast.Name) and call_env_arg.id in clean_env_vars:
+                    delegated_vars[simple_target] = "Sm120RuntimeConfig"
+                else:
+                    violations.append(
+                        f"[Evolith-Dispatch-01] {file_label}: from_env() passes a modified or "
+                        "unverified environ mapping to Sm120RuntimeConfig.from_env(...) | "
+                        "Fix: forward the unmodified environ mapping."
+                    )
+            elif _is_clean_env_expr(simple_value, clean_env_vars):
+                clean_env_vars.add(simple_target)
+                falsy_vars.discard(simple_target)
+            elif _is_proven_falsy_when_empty_env(simple_value, clean_env_vars):
+                falsy_vars.add(simple_target)
+                clean_env_vars.discard(simple_target)
+            else:
+                clean_env_vars.discard(simple_target)
+                falsy_vars.discard(simple_target)
+        else:
+            # Non-simple top-level statement (compound stmt, tuple unpacking, augassign, return, etc.).
+            for bound_name in _collect_bound_names_in_node(stmt, skip_nested_defs=False):
+                clean_env_vars.discard(bound_name)
+                falsy_vars.discard(bound_name)
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Return):
+                    returns_with_env_state.append((sub, set(clean_env_vars)))
 
-    # 3. Inspect every `return` in from_env() to prove the returned `mega_gate_min_tokens` value.
-    returns = [n for n in ast.walk(fn_node) if isinstance(n, ast.Return)]
-    if not returns:
+    # 4. Inspect every `return` in from_env() to prove the returned `mega_gate_min_tokens` value.
+    if not returns_with_env_state:
         violations.append(
             f"[Evolith-Dispatch-01] {file_label}: from_env() has no return statement to verify "
             "mega_gate_min_tokens | Fix: return cls(..., mega_gate_min_tokens=...)."
@@ -316,7 +863,7 @@ def _verify_from_env_mega_gate_default(
 
     returned_values: list[object] = []
     valid_ctor_names = {"cls"} | set(class_names)
-    for ret in returns:
+    for ret, env_vars_at_ret in returns_with_env_state:
         if not isinstance(ret.value, ast.Call) or not (
             isinstance(ret.value.func, ast.Name) and ret.value.func.id in valid_ctor_names
         ):
@@ -334,6 +881,11 @@ def _verify_from_env_mega_gate_default(
                     f"[Evolith-Dispatch-01] {file_label}: from_env() unpacks **kwargs without "
                     "explicit mega_gate_min_tokens | Fix: pass mega_gate_min_tokens explicitly."
                 )
+            elif ret.value.args:
+                violations.append(
+                    f"[Evolith-Dispatch-01] {file_label}: from_env() passes positional args without "
+                    "explicit mega_gate_min_tokens | Fix: pass mega_gate_min_tokens as a keyword arg."
+                )
             elif has_class_default:
                 returned_values.append(class_default)
             else:
@@ -346,24 +898,44 @@ def _verify_from_env_mega_gate_default(
 
         val_node = mg_kw.value
         if isinstance(val_node, ast.Name) and val_node.id == "mega_gate_min_tokens":
-            if local_mg_unparseable or not local_mg_values or len(set(local_mg_values)) != 1:
+            if (
+                not mg_single_valid
+                or all_bound_counts.get("mega_gate_min_tokens", 0) != 1
+            ):
                 violations.append(
                     f"[Evolith-Dispatch-01] {file_label}: from_env() local mega_gate_min_tokens "
-                    "cannot be statically resolved to a single integer literal | "
-                    "Fix: assign mega_gate_min_tokens via _parse_int('XENGINE_MEGA_GATE_MIN_TOKENS', <int>) "
-                    "without dynamic overrides."
+                    "cannot be statically proven (reassigned, destructured, or unverified env mapping) | "
+                    "Fix: assign mega_gate_min_tokens once via _parse_int('XENGINE_MEGA_GATE_MIN_TOKENS', <int>, environ=env)."
                 )
             else:
-                returned_values.append(local_mg_values[0])
+                returned_values.append(mg_single_value)
         elif (
             isinstance(val_node, ast.Attribute)
             and isinstance(val_node.value, ast.Name)
             and val_node.attr == "mega_gate_min_tokens"
             and val_node.value.id in delegated_vars
             and val_node.value.id not in mutated_delegated_vars
+            and all_bound_counts.get(val_node.value.id, 0) == 1
             and delegated_vars[val_node.value.id] in delegated_defaults
         ):
             returned_values.append(delegated_defaults[delegated_vars[val_node.value.id]])
+        elif isinstance(val_node, ast.Call):
+            matched, default_val, parseable, env_arg, _helper_name = _parse_env_int_call(
+                val_node, "XENGINE_MEGA_GATE_MIN_TOKENS"
+            )
+            if (
+                matched
+                and parseable
+                and isinstance(env_arg, ast.Name)
+                and env_arg.id in env_vars_at_ret
+            ):
+                returned_values.append(default_val)
+            else:
+                violations.append(
+                    f"[Evolith-Dispatch-01] {file_label}: from_env() passes unverified call "
+                    "for mega_gate_min_tokens to cls(...) | "
+                    "Fix: pass a static integer literal or validated _parse_int('XENGINE_MEGA_GATE_MIN_TOKENS', <int>, environ=env)."
+                )
         else:
             try:
                 returned_values.append(ast.literal_eval(val_node))
@@ -371,7 +943,7 @@ def _verify_from_env_mega_gate_default(
                 violations.append(
                     f"[Evolith-Dispatch-01] {file_label}: from_env() passes non-literal "
                     "mega_gate_min_tokens expression to cls(...) | "
-                    "Fix: pass a static literal or validated _parse_int('XENGINE_MEGA_GATE_MIN_TOKENS', <int>)."
+                    "Fix: pass a static integer literal or validated _parse_int('XENGINE_MEGA_GATE_MIN_TOKENS', <int>, environ=env)."
                 )
 
     if not returned_values:
@@ -379,14 +951,17 @@ def _verify_from_env_mega_gate_default(
 
     for rv in returned_values:
         _validate_mega_gate_value(rv, f"{file_label}: from_env() mega_gate_min_tokens", violations)
-    unique_vals = list(dict.fromkeys(returned_values))
+    unique_by_typed_key: dict[tuple[type, object], object] = {}
+    for rv in returned_values:
+        unique_by_typed_key.setdefault(_typed_value_key(rv), rv)
+    unique_vals = list(unique_by_typed_key.values())
     if len(unique_vals) > 1:
         violations.append(
             f"[Evolith-Dispatch-02] {file_label}: from_env() returns inconsistent mega_gate_min_tokens "
             f"defaults {unique_vals!r} | Fix: use one consistent default in [1, 4096]."
         )
     resolved = unique_vals[0]
-    if has_class_default and resolved != class_default:
+    if has_class_default and _typed_value_key(resolved) != _typed_value_key(class_default):
         violations.append(
             f"[Evolith-Dispatch-02] {file_label}: class field default mega_gate_min_tokens={class_default!r} "
             f"diverges from from_env() runtime default {resolved!r} | "
@@ -714,6 +1289,7 @@ def run_dispatch_verification(
 
         has_from_env, from_env_mg = _verify_from_env_mega_gate_default(
             cfg_tree,
+            file_path=cfg_path,
             class_names=frozenset({cls_name}),
             file_label=cfg_label,
             class_default=cls_mg,
@@ -721,13 +1297,16 @@ def run_dispatch_verification(
             delegated_defaults=delegated_from_env_defaults,
             violations=violations,
         )
-        if has_from_env and from_env_mg is not None:
-            delegated_from_env_defaults[cls_name] = from_env_mg
-            verified_thresholds[f"{cfg_label}:from_env.mega_gate_min_tokens"] = from_env_mg
-            # Record the actual runtime from_env() default under DEFAULT_MEGA_GATE_MIN_TOKENS
-            # when Sm120RuntimeConfig.from_env() is present so reports never mask runtime drift.
-            if cls_name == "Sm120RuntimeConfig" or "DEFAULT_MEGA_GATE_MIN_TOKENS" not in verified_thresholds:
-                verified_thresholds["DEFAULT_MEGA_GATE_MIN_TOKENS"] = from_env_mg
+        if has_from_env:
+            if from_env_mg is not None:
+                delegated_from_env_defaults[cls_name] = from_env_mg
+                verified_thresholds[f"{cfg_label}:from_env.mega_gate_min_tokens"] = from_env_mg
+                # Record the actual runtime from_env() default under DEFAULT_MEGA_GATE_MIN_TOKENS
+                # when Sm120RuntimeConfig.from_env() is present so reports never mask runtime drift.
+                if cls_name == "Sm120RuntimeConfig" or "DEFAULT_MEGA_GATE_MIN_TOKENS" not in verified_thresholds:
+                    verified_thresholds["DEFAULT_MEGA_GATE_MIN_TOKENS"] = from_env_mg
+            elif cls_name == "Sm120RuntimeConfig":
+                verified_thresholds.pop("DEFAULT_MEGA_GATE_MIN_TOKENS", None)
 
     shm_ar_path = candidate_dir / "worker/xengine_worker/kernels_sm120/shm_allreduce.py"
     if shm_ar_path.is_file():

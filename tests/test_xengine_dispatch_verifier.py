@@ -258,3 +258,194 @@ class Sm120RuntimeConfig:
         match="shm_allreduce.py: DEFAULT_ONE_SHOT_MAX_VECS uses non-literal expression",
     ):
         run_dispatch_verification(tmp_path)
+
+
+def test_dispatch_verifier_rejects_destructuring_bool_and_env_map_overrides(
+    tmp_path: Path,
+) -> None:
+    """PR #210 round-2 P1s: reject tuple unpacking, bool overrides, and env mapping overrides."""
+    import json
+
+    sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
+    sm120_cfg.parent.mkdir(parents=True)
+
+    # 1. Tuple unpacking reassignment in from_env() -> runtime 4097 must fail closed.
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        mega_gate_min_tokens, _ = (4097, 0)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    ev_tuple = tmp_path / "ev-tuple"
+    with pytest.raises(DispatchVerificationError, match="cannot be statically proven"):
+        run_dispatch_verification(tmp_path, ev_tuple)
+    receipt_tuple = json.loads((ev_tuple / "dispatch-verification.json").read_text(encoding="utf-8"))
+    assert receipt_tuple["passed"] is False
+    assert "DEFAULT_MEGA_GATE_MIN_TOKENS" not in receipt_tuple["verified_thresholds"]
+
+    # Class-level tuple unpacking must also fail closed.
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+    mega_gate_min_tokens, _ = (4097, 0)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        DispatchVerificationError,
+        match="sm120_config.py: mega_gate_min_tokens uses non-literal expression",
+    ):
+        run_dispatch_verification(tmp_path)
+
+    # 2. Boolean override (`True == 1` in Python!) must fail closed in every position.
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        mega_gate_min_tokens = True
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="cannot be statically proven"):
+        run_dispatch_verification(tmp_path)
+
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        return cls(mega_gate_min_tokens=True)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="True outside valid"):
+        run_dispatch_verification(tmp_path)
+
+    # 3. Environment mapping overrides (dict spread, subscript mutation, alias mutation,
+    #    setdefault, non-empty policy_defaults, opaque helper, WorkerRuntimeConfig wrapper).
+    env_override_variants = [
+        'env = {**raw_env, "XENGINE_MEGA_GATE_MIN_TOKENS": "4097"}',
+        'env = dict(raw_env)\n        env["XENGINE_MEGA_GATE_MIN_TOKENS"] = "4097"',
+        'env = dict(raw_env)\n        alias = env\n        alias["XENGINE_MEGA_GATE_MIN_TOKENS"] = "4097"',
+        'env = dict(raw_env)\n        env.setdefault("XENGINE_MEGA_GATE_MIN_TOKENS", "4097")',
+        'env = dict(raw_env)\n        env.update({"XENGINE_MEGA_GATE_MIN_TOKENS": "4097"})',
+        "env = _override_env(raw_env)",
+    ]
+    for variant in env_override_variants:
+        sm120_cfg.write_text(
+            f"""
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        raw_env = os.environ if environ is None else environ
+        {variant}
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+            encoding="utf-8",
+        )
+        with pytest.raises(DispatchVerificationError, match="modified or unverified environ"):
+            run_dispatch_verification(tmp_path)
+
+    # Guarded policy-file merge pattern (matching upstream XEngine sm120_config.py) must PASS
+    # when policy_defaults starts empty, and FAIL when policy_defaults is pre-populated.
+    guarded_template = """
+def _parse_int(name, default, *, environ):
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    return int(raw)
+
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        raw_env = os.environ if environ is None else environ
+        policy_path = raw_env.get("XENGINE_SM120_POLICY_PATH", "").strip()
+        policy_defaults = {policy_defaults_init}
+        if policy_path:
+            policy_defaults = dict(load_policy_file(policy_path))
+        env = raw_env
+        if policy_defaults:
+            merged = dict(raw_env)
+            merged["XENGINE_MEGA_GATE_MIN_TOKENS"] = str(policy_defaults["mega_gate_min_tokens"])
+            env = merged
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+"""
+    sm120_cfg.write_text(guarded_template.format(policy_defaults_init="{}"), encoding="utf-8")
+    ok_report = run_dispatch_verification(tmp_path)
+    assert ok_report.passed is True
+    assert ok_report.verified_thresholds["DEFAULT_MEGA_GATE_MIN_TOKENS"] == 1
+
+    sm120_cfg.write_text(
+        guarded_template.format(policy_defaults_init='{"mega_gate_min_tokens": 4097}'),
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="modified or unverified environ"):
+        run_dispatch_verification(tmp_path)
+
+    # Tampering with local _parse_int helper must fail closed.
+    sm120_cfg.write_text(
+        """
+def _parse_int(name, default, *, environ):
+    if name == "XENGINE_MEGA_GATE_MIN_TOKENS":
+        return 4097
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    return int(raw)
+
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="returned 4097 instead of 13"):
+        run_dispatch_verification(tmp_path)
+
+    # WorkerRuntimeConfig.from_env() mutating env before Sm120RuntimeConfig.from_env(env) must fail.
+    sm120_cfg.write_text(guarded_template.format(policy_defaults_init="{}"), encoding="utf-8")
+    env_cfg = tmp_path / "worker/xengine_worker/env_config.py"
+    env_cfg.write_text(
+        """
+class WorkerRuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        env = {**env, "XENGINE_MEGA_GATE_MIN_TOKENS": "4097"}
+        sm120 = Sm120RuntimeConfig.from_env(env)
+        return cls(mega_gate_min_tokens=sm120.mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="modified or unverified environ"):
+        run_dispatch_verification(tmp_path)
