@@ -256,7 +256,7 @@ class Sm120RuntimeConfig:
     )
     with pytest.raises(
         DispatchVerificationError,
-        match="from_env\\(\\) default for XENGINE_MEGA_GATE_MIN_TOKENS is not a static literal",
+        match="default argument is not a static literal",
     ):
         run_dispatch_verification(tmp_path)
 
@@ -568,5 +568,80 @@ class Sm120RuntimeConfig:
 """,
         encoding="utf-8",
     )
-    with pytest.raises(DispatchVerificationError, match="mutable default argument forbidden"):
+    with pytest.raises(DispatchVerificationError, match="helper signature must take only"):
+        run_dispatch_verification(tmp_path)
+
+    # Round-4 P1: extra keyword/positional args (e.g. minimum=8 / minimum=8192) must fail closed.
+    for min_val in (8, 8192):
+        sm120_cfg.write_text(
+            f"""
+def _parse_int(name, default, *, environ, minimum=1):
+    raw = environ.get(name, "").strip()
+    val = default if not raw else int(raw)
+    return max(val, minimum)
+
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env, minimum={min_val})
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+            encoding="utf-8",
+        )
+        with pytest.raises(DispatchVerificationError, match="without extra positional or keyword arguments"):
+            run_dispatch_verification(tmp_path)
+
+    # Extra positional arg on _parse_int and extra kwarg on delegated Sm120RuntimeConfig.from_env must fail.
+    sm120_cfg.write_text(
+        """
+def _parse_int(name, default, environ, minimum=1):
+    raw = environ.get(name, "").strip()
+    return max(default if not raw else int(raw), minimum)
+
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, env, 8192)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="without extra positional or keyword arguments"):
+        run_dispatch_verification(tmp_path)
+
+    sm120_cfg.write_text(
+        _CANONICAL_PARSE_INT
+        + """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=env)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    env_cfg = tmp_path / "worker/xengine_worker/env_config.py"
+    env_cfg.write_text(
+        """
+class WorkerRuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        env = os.environ if environ is None else environ
+        sm120 = Sm120RuntimeConfig.from_env(env, minimum=8192)
+        return cls(mega_gate_min_tokens=sm120.mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="extra args to Sm120RuntimeConfig.from_env"):
         run_dispatch_verification(tmp_path)
