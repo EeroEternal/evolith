@@ -472,3 +472,46 @@ def test_evolith_has_zero_unwired_production_modules() -> None:
         "DYNAMIC_ENTRYPOINT_MODULES" in h
         for h in scan_unwired_production_modules(wired, dynamic_entrypoints=frozenset({"evolith.xengine.live"}))
     )
+
+
+_FORBIDDEN_SELF_HOSTED_LABELS: frozenset[str] = frozenset({"openai", "local_openai"})
+
+
+def scan_self_hosting_allowlist_hygiene(source: str, rel_path: str) -> list[str]:
+    """Ensure self-hosting metrics never classify bare `openai` transport strings as self-hosted."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        target_names: list[str] = []
+        value_node: ast.AST | None = None
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    target_names.append(t.id)
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_names.append(node.target.id)
+            value_node = node.value
+        if value_node is None or not any("SELF_HOSTED" in name.upper() for name in target_names):
+            continue
+        for sub in ast.walk(value_node):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                if sub.value.strip().lower() in _FORBIDDEN_SELF_HOSTED_LABELS:
+                    violations.append(
+                        f"[Evolith-INF4-03] {rel_path}:{sub.lineno}: self-hosted allowlist `{target_names}` "
+                        f"includes transport label `{sub.value}` | "
+                        "misclassifies external OpenAI-compatible APIs as self-hosted XEngine/Nebula | "
+                        "Fix: require attested `ProposerSessionAttestation` with verified `xengine`/`nebula` engine identity."
+                    )
+    return violations
+
+
+def test_self_hosting_allowlist_forbids_bare_openai_transport_label() -> None:
+    rel_path = "xengine/shadow_calibration.py"
+    source = (SRC_ROOT / rel_path).read_text(encoding="utf-8")
+    violations = scan_self_hosting_allowlist_hygiene(source, rel_path)
+    assert not violations, "\n".join(violations)
+
+    # Synthetic negative control.
+    bad = '_SELF_HOSTED_PROPOSERS = frozenset({"openai", "xengine"})\n'
+    assert any("[Evolith-INF4-03]" in v for v in scan_self_hosting_allowlist_hygiene(bad, rel_path))

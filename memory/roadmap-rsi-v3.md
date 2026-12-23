@@ -42,5 +42,6 @@
   - 已在 [agent_replay.py](src/evolith/xengine/agent_replay.py) 落地 `LockstepClock`、`mean_residual_idle_time`（`-m(τ)` 淘汰策略集成进 `BranchAwareBlockCache`）、`HostKvDedupRegistry`（`TP=8` Host KV 8× 单副本去重契约）以及 `validate_agent_replay_run` 的 `actual_output` + `stationary` 稳态预热切入校验。
 - [x] **VS-1（`veriserve` 设计先行扼流点）：在启动 `T2-1 / T2-3 / T2-4` 前落地锁死版 `XeLedger`（原 `ZsLedger`）**
   - 已在引擎 KV 账本中落地 5 态（`Free / Private / Shared / Draining / Quarantined`）物理页状态机、双缓冲 `(slot, generation)` 栅栏、`restore_slot` 哨兵与生产级 `LedgerViolation` 前置条件检查；在 `evolith` 侧除 `TRACE_XE_LEDGER_CONFORMANCE` 实时轨迹回放与 `STATIC_RUST_LEDGER_WRITER_CENSUS` 静态审计外，已在 [task.py](src/evolith/xengine/task.py) 将账本核心源码加入默认全局 `pinned_spec_files` 锁死，仅允许演化循环修改账本外围调度与算子。
-- [x] **INF-4：线上影子流量校准 + `XEngine` ↔ `evolith.lab (vLLM)` 双轨回流 + 自托管飞轮（> 70% Sessions）**
-  - 已在 [shadow_calibration.py](src/evolith/xengine/shadow_calibration.py) 落地脱敏 `ShadowRequestSample` 分位数采样与 `synthesize_agent_verify_tiers`（动态生成 `32K–128K` Agent 评测档避免向静态 `in512/in1024` 过拟合）、`evaluate_self_hosting_flywheel`（`>= 70%` 自托管比例审计）与 fail-closed `build_vllm_backport_manifest`（`[Evolith-INF4-01]`）。
+- [ ] **INF-4：线上影子流量校准 + `XEngine` ↔ `evolith.lab (vLLM)` 双轨回流 + 自托管飞轮（> 70% Sessions）**
+  - 代码框架已落地：[shadow_calibration.py](src/evolith/xengine/shadow_calibration.py)（脱敏 `ShadowRequestSample`、`synthesize_agent_verify_tiers`、fail-closed `ProposerSessionAttestation` 与 `evaluate_self_hosting_flywheel` 严禁将外部 `openai` 误判为自托管、`build_vllm_backport_manifest`）、[self_host_rollout.py](src/evolith/xengine/self_host_rollout.py)（受控 `ACCEPTED` 赢家灰度升级、金丝雀一致性/延迟门控与自动回滚）及 [meta_eval.py](src/evolith/xengine/meta_eval.py)（`build_rsi_flywheel_summary` 分代际统计实验吞吐/成本/成功率/Agent 推理加速比）。
+  - 待真机实证：需在隔离 GPU 环境完成连续多代无人值守自托管实测并归档真实 `>= 70%` 已验真自托管会话及代际加速回执后方可勾选完成。

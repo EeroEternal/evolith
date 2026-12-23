@@ -11,6 +11,8 @@ from evolith.core.envelope import EnvelopeFailureLog, EnvelopeGap
 from evolith.core.stepping_stones import SteppingStonesArchive
 from evolith.models import EvolutionPlane, LineageNode
 from evolith.xengine.research import failure_lesson
+from evolith.xengine.self_host_rollout import SelfHostRolloutReceipt
+from evolith.xengine.shadow_calibration import ProposerSessionAttestation
 from evolith.xengine.task import CandidateStatus
 
 _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -33,6 +35,17 @@ _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("composition_key", "TEXT NOT NULL DEFAULT ''"),
     ("primitive_id", "TEXT NOT NULL DEFAULT ''"),
     ("proposer_backend", "TEXT NOT NULL DEFAULT ''"),
+    ("proposer_api_base", "TEXT NOT NULL DEFAULT ''"),
+    ("proposer_serving_engine", "TEXT NOT NULL DEFAULT ''"),
+    ("proposer_engine_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("proposer_engine_image_digest", "TEXT NOT NULL DEFAULT ''"),
+    ("proposer_engine_instance_id", "TEXT NOT NULL DEFAULT ''"),
+    ("proposer_self_hosted_verified", "INTEGER NOT NULL DEFAULT 0"),
+    ("proposer_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("proposer_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("proposer_wall_s", "REAL NOT NULL DEFAULT 0"),
+    ("proposer_decode_tok_s", "REAL"),
+    ("proposer_ttft_ms", "REAL"),
     ("target_segment", "TEXT NOT NULL DEFAULT ''"),
     ("expected_cut_us", "REAL"),
     ("theoretical_floor_us", "REAL"),
@@ -305,6 +318,67 @@ class XEngineArchive:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS self_host_rollouts (
+                rollout_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                candidate_id TEXT NOT NULL,
+                branch_name TEXT NOT NULL DEFAULT '',
+                target_commit_sha TEXT NOT NULL DEFAULT '',
+                previous_commit_sha TEXT NOT NULL DEFAULT '',
+                previous_api_base TEXT NOT NULL DEFAULT '',
+                candidate_api_base TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                canary_parity_rate REAL,
+                canary_speedup_ratio REAL,
+                rollback_executed INTEGER NOT NULL DEFAULT 0,
+                rollback_verified INTEGER NOT NULL DEFAULT 0,
+                active_api_base TEXT NOT NULL DEFAULT '',
+                active_commit_sha TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        rollout_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(self_host_rollouts)").fetchall()
+        }
+        for col_name, col_ddl in (
+            ("previous_api_base", "TEXT NOT NULL DEFAULT ''"),
+            ("candidate_api_base", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in rollout_cols:
+                self._conn.execute(
+                    f"ALTER TABLE self_host_rollouts ADD COLUMN {col_name} {col_ddl}"
+                )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS proposer_sessions (
+                session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                candidate_id TEXT NOT NULL DEFAULT '',
+                generation INTEGER,
+                role TEXT NOT NULL DEFAULT 'builder',
+                outcome TEXT NOT NULL DEFAULT 'succeeded',
+                proposer_backend TEXT NOT NULL DEFAULT '',
+                api_base TEXT NOT NULL DEFAULT '',
+                serving_engine TEXT NOT NULL DEFAULT '',
+                engine_commit_sha TEXT NOT NULL DEFAULT '',
+                engine_image_digest TEXT NOT NULL DEFAULT '',
+                engine_instance_id TEXT NOT NULL DEFAULT '',
+                endpoint_verified INTEGER NOT NULL DEFAULT 0,
+                attestation_conflict INTEGER NOT NULL DEFAULT 0,
+                attestation_error TEXT NOT NULL DEFAULT '',
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                propose_wall_s REAL NOT NULL DEFAULT 0,
+                decode_tok_s REAL,
+                ttft_ms REAL,
+                error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         self._conn.commit()
 
     def _log_event(
@@ -448,11 +522,38 @@ class XEngineArchive:
         composition_key: str = "",
         primitive_id: str = "",
         proposer_backend: str = "",
+        proposer_attestation: ProposerSessionAttestation | None = None,
         target_segment: str = "",
         expected_cut_us: float | None = None,
         theoretical_floor_us: float | None = None,
     ) -> None:
         files_json = json.dumps(list(changed_files))
+        eff_backend = proposer_backend or (
+            proposer_attestation.proposer_backend if proposer_attestation is not None else ""
+        )
+        att_api_base = proposer_attestation.api_base if proposer_attestation is not None else ""
+        att_engine = proposer_attestation.serving_engine if proposer_attestation is not None else ""
+        att_sha = proposer_attestation.engine_commit_sha if proposer_attestation is not None else ""
+        att_digest = (
+            proposer_attestation.engine_image_digest if proposer_attestation is not None else ""
+        )
+        att_inst = (
+            proposer_attestation.engine_instance_id if proposer_attestation is not None else ""
+        )
+        att_verified = (
+            1
+            if (proposer_attestation is not None and proposer_attestation.is_verified_self_hosted)
+            else 0
+        )
+        att_comp_toks = (
+            proposer_attestation.completion_tokens if proposer_attestation is not None else 0
+        )
+        att_prompt_toks = (
+            proposer_attestation.prompt_tokens if proposer_attestation is not None else 0
+        )
+        att_wall_s = proposer_attestation.propose_wall_s if proposer_attestation is not None else 0.0
+        att_tok_s = proposer_attestation.decode_tok_s if proposer_attestation is not None else None
+        att_ttft_ms = proposer_attestation.ttft_ms if proposer_attestation is not None else None
         self._conn.execute(
             """
             INSERT INTO candidates (
@@ -460,8 +561,15 @@ class XEngineArchive:
                 evidence_dir, plane, niche_key, changed_lines, changed_files,
                 hypothesis, patch_summary, stage, baseline_hash, upstream_sha,
                 origin, gate_contract_sha256, repair_of, composition_key, primitive_id,
-                proposer_backend, target_segment, expected_cut_us, theoretical_floor_us
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                proposer_backend, proposer_api_base, proposer_serving_engine,
+                proposer_engine_sha, proposer_engine_image_digest, proposer_engine_instance_id,
+                proposer_self_hosted_verified, proposer_completion_tokens,
+                proposer_prompt_tokens, proposer_wall_s, proposer_decode_tok_s,
+                proposer_ttft_ms, target_segment, expected_cut_us, theoretical_floor_us
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
             ON CONFLICT(candidate_id) DO UPDATE SET
                 patch = excluded.patch,
                 source_hash = excluded.source_hash,
@@ -482,6 +590,17 @@ class XEngineArchive:
                 composition_key = CASE WHEN excluded.composition_key != '' THEN excluded.composition_key ELSE candidates.composition_key END,
                 primitive_id = CASE WHEN excluded.primitive_id != '' THEN excluded.primitive_id ELSE candidates.primitive_id END,
                 proposer_backend = CASE WHEN excluded.proposer_backend != '' THEN excluded.proposer_backend ELSE candidates.proposer_backend END,
+                proposer_api_base = CASE WHEN excluded.proposer_api_base != '' THEN excluded.proposer_api_base ELSE candidates.proposer_api_base END,
+                proposer_serving_engine = CASE WHEN excluded.proposer_serving_engine != '' THEN excluded.proposer_serving_engine ELSE candidates.proposer_serving_engine END,
+                proposer_engine_sha = CASE WHEN excluded.proposer_engine_sha != '' THEN excluded.proposer_engine_sha ELSE candidates.proposer_engine_sha END,
+                proposer_engine_image_digest = CASE WHEN excluded.proposer_engine_image_digest != '' THEN excluded.proposer_engine_image_digest ELSE candidates.proposer_engine_image_digest END,
+                proposer_engine_instance_id = CASE WHEN excluded.proposer_engine_instance_id != '' THEN excluded.proposer_engine_instance_id ELSE candidates.proposer_engine_instance_id END,
+                proposer_self_hosted_verified = CASE WHEN excluded.proposer_self_hosted_verified != 0 THEN excluded.proposer_self_hosted_verified ELSE candidates.proposer_self_hosted_verified END,
+                proposer_completion_tokens = CASE WHEN excluded.proposer_completion_tokens > 0 THEN excluded.proposer_completion_tokens ELSE candidates.proposer_completion_tokens END,
+                proposer_prompt_tokens = CASE WHEN excluded.proposer_prompt_tokens > 0 THEN excluded.proposer_prompt_tokens ELSE candidates.proposer_prompt_tokens END,
+                proposer_wall_s = CASE WHEN excluded.proposer_wall_s > 0 THEN excluded.proposer_wall_s ELSE candidates.proposer_wall_s END,
+                proposer_decode_tok_s = COALESCE(excluded.proposer_decode_tok_s, candidates.proposer_decode_tok_s),
+                proposer_ttft_ms = COALESCE(excluded.proposer_ttft_ms, candidates.proposer_ttft_ms),
                 target_segment = CASE WHEN excluded.target_segment != '' THEN excluded.target_segment ELSE candidates.target_segment END,
                 expected_cut_us = COALESCE(excluded.expected_cut_us, candidates.expected_cut_us),
                 theoretical_floor_us = COALESCE(excluded.theoretical_floor_us, candidates.theoretical_floor_us)
@@ -507,7 +626,18 @@ class XEngineArchive:
                 repair_of,
                 composition_key,
                 primitive_id,
-                proposer_backend,
+                eff_backend,
+                att_api_base,
+                att_engine,
+                att_sha,
+                att_digest,
+                att_inst,
+                att_verified,
+                att_comp_toks,
+                att_prompt_toks,
+                att_wall_s,
+                att_tok_s,
+                att_ttft_ms,
                 target_segment,
                 expected_cut_us,
                 theoretical_floor_us,
@@ -1548,6 +1678,287 @@ class XEngineArchive:
             """
         ).fetchall()
         return [str(r["proposer_backend"]) for r in rows]
+
+    def record_proposer_session(
+        self,
+        attestation: ProposerSessionAttestation,
+        *,
+        candidate_id: str = "",
+        generation: int | None = None,
+        role: str = "builder",
+        outcome: str = "succeeded",
+        error: str = "",
+    ) -> int:
+        """Append one actual proposer invocation (scout/advisor/builder/worker/fixer/failed)."""
+        cid = candidate_id or attestation.candidate_id
+        gen = generation if generation is not None else attestation.generation
+        eff_role = (role or attestation.session_role or "builder").strip().lower()
+        eff_outcome = (outcome or attestation.session_outcome or "succeeded").strip().lower()
+        cur = self._conn.execute(
+            """
+            INSERT INTO proposer_sessions (
+                candidate_id, generation, role, outcome, proposer_backend, api_base,
+                serving_engine, engine_commit_sha, engine_image_digest, engine_instance_id,
+                endpoint_verified, attestation_conflict, attestation_error,
+                completion_tokens, prompt_tokens, propose_wall_s,
+                decode_tok_s, ttft_ms, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid,
+                gen,
+                eff_role,
+                eff_outcome,
+                attestation.proposer_backend.strip().lower(),
+                attestation.api_base.strip(),
+                attestation.serving_engine.strip().lower(),
+                attestation.engine_commit_sha.strip(),
+                attestation.engine_image_digest.strip(),
+                attestation.engine_instance_id.strip(),
+                1 if attestation.is_verified_self_hosted else 0,
+                1 if attestation.attestation_conflict else 0,
+                attestation.attestation_error[:400],
+                max(0, int(attestation.completion_tokens)),
+                max(0, int(attestation.prompt_tokens)),
+                max(0.0, float(attestation.propose_wall_s)),
+                attestation.decode_tok_s,
+                attestation.ttft_ms,
+                error[:400],
+            ),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid or 0)
+
+    def list_proposer_sessions(self) -> list[dict[str, Any]]:
+        """Return raw append-only proposer session rows in chronological order."""
+        rows = self._conn.execute(
+            "SELECT * FROM proposer_sessions ORDER BY session_id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_proposer_attestations(
+        self, *, include_legacy_unknown: bool = True
+    ) -> list[ProposerSessionAttestation]:
+        """Return attested proposer session records from append-only `proposer_sessions` (INF-4).
+
+        Historical `candidates` rows created before `proposer_sessions` existed (excluding
+        zero-call `auto_compose` candidates) are appended with `legacy_candidate_fallback=True`
+        when `include_legacy_unknown=True` so historical denominators remain explicit and
+        unverified rather than silently dropped or falsely promoted.
+        """
+        out: list[ProposerSessionAttestation] = []
+        recorded_cids: set[str] = set()
+        sess_rows = self._conn.execute(
+            "SELECT * FROM proposer_sessions ORDER BY session_id ASC"
+        ).fetchall()
+        for r in sess_rows:
+            cid = str(r["candidate_id"] or "")
+            if cid:
+                recorded_cids.add(cid)
+            raw_tok_s = r["decode_tok_s"]
+            tok_s = (
+                float(raw_tok_s)
+                if isinstance(raw_tok_s, (int, float))
+                and not isinstance(raw_tok_s, bool)
+                and float(raw_tok_s) > 0.0
+                else None
+            )
+            raw_ttft = r["ttft_ms"]
+            ttft = (
+                float(raw_ttft)
+                if isinstance(raw_ttft, (int, float))
+                and not isinstance(raw_ttft, bool)
+                and float(raw_ttft) >= 0.0
+                else None
+            )
+            out.append(
+                ProposerSessionAttestation(
+                    candidate_id=cid,
+                    generation=int(r["generation"]) if r["generation"] is not None else None,
+                    proposer_backend=str(r["proposer_backend"] or ""),
+                    api_base=str(r["api_base"] or ""),
+                    serving_engine=str(r["serving_engine"] or ""),
+                    engine_commit_sha=str(r["engine_commit_sha"] or ""),
+                    engine_image_digest=str(r["engine_image_digest"] or ""),
+                    engine_instance_id=str(r["engine_instance_id"] or ""),
+                    endpoint_verified=bool(r["endpoint_verified"]),
+                    attestation_conflict=bool(r["attestation_conflict"]),
+                    attestation_error=str(r["attestation_error"] or ""),
+                    completion_tokens=max(0, int(r["completion_tokens"] or 0)),
+                    prompt_tokens=max(0, int(r["prompt_tokens"] or 0)),
+                    propose_wall_s=max(0.0, float(r["propose_wall_s"] or 0.0)),
+                    decode_tok_s=tok_s,
+                    ttft_ms=ttft,
+                    session_role=str(r["role"] or "builder"),
+                    session_outcome=str(r["outcome"] or "succeeded"),
+                    legacy_candidate_fallback=False,
+                )
+            )
+
+        if include_legacy_unknown:
+            cand_rows = self._conn.execute(
+                """
+                SELECT candidate_id, generation, origin, proposer_backend, proposer_api_base,
+                       proposer_serving_engine, proposer_engine_sha,
+                       proposer_engine_image_digest, proposer_engine_instance_id,
+                       proposer_self_hosted_verified, proposer_completion_tokens,
+                       proposer_prompt_tokens, proposer_wall_s,
+                       proposer_decode_tok_s, proposer_ttft_ms
+                FROM candidates
+                WHERE (proposer_backend != '' OR proposer_serving_engine != '')
+                  AND LOWER(COALESCE(origin, '')) != 'auto_compose'
+                ORDER BY generation ASC, candidate_id ASC
+                """
+            ).fetchall()
+            for r in cand_rows:
+                cid = str(r["candidate_id"] or "")
+                if cid and cid in recorded_cids:
+                    continue
+                raw_tok_s = r["proposer_decode_tok_s"]
+                tok_s = (
+                    float(raw_tok_s)
+                    if isinstance(raw_tok_s, (int, float))
+                    and not isinstance(raw_tok_s, bool)
+                    and float(raw_tok_s) > 0.0
+                    else None
+                )
+                raw_ttft = r["proposer_ttft_ms"]
+                ttft = (
+                    float(raw_ttft)
+                    if isinstance(raw_ttft, (int, float))
+                    and not isinstance(raw_ttft, bool)
+                    and float(raw_ttft) >= 0.0
+                    else None
+                )
+                out.append(
+                    ProposerSessionAttestation(
+                        candidate_id=cid,
+                        generation=int(r["generation"]) if r["generation"] is not None else None,
+                        proposer_backend=str(r["proposer_backend"] or ""),
+                        api_base=str(r["proposer_api_base"] or ""),
+                        serving_engine=str(r["proposer_serving_engine"] or ""),
+                        engine_commit_sha=str(r["proposer_engine_sha"] or ""),
+                        engine_image_digest=str(r["proposer_engine_image_digest"] or ""),
+                        engine_instance_id=str(r["proposer_engine_instance_id"] or ""),
+                        endpoint_verified=bool(r["proposer_self_hosted_verified"]),
+                        completion_tokens=max(0, int(r["proposer_completion_tokens"] or 0)),
+                        prompt_tokens=max(0, int(r["proposer_prompt_tokens"] or 0)),
+                        propose_wall_s=max(0.0, float(r["proposer_wall_s"] or 0.0)),
+                        decode_tok_s=tok_s,
+                        ttft_ms=ttft,
+                        session_role="legacy_candidate",
+                        session_outcome="succeeded",
+                        legacy_candidate_fallback=True,
+                    )
+                )
+        return out
+
+    def record_self_host_rollout(self, receipt: SelfHostRolloutReceipt) -> int:
+        """Persist an auditable self-hosted XEngine rollout/rollback/recovery receipt."""
+        cur = self._conn.execute(
+            """
+            INSERT INTO self_host_rollouts (
+                candidate_id, branch_name, target_commit_sha, previous_commit_sha,
+                previous_api_base, candidate_api_base,
+                status, canary_parity_rate, canary_speedup_ratio,
+                rollback_executed, rollback_verified, active_api_base,
+                active_commit_sha, detail
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                receipt.candidate_id,
+                receipt.branch_name,
+                receipt.target_commit_sha,
+                receipt.previous_commit_sha,
+                receipt.previous_api_base.rstrip("/"),
+                receipt.candidate_api_base.rstrip("/"),
+                receipt.status,
+                receipt.canary_parity_rate,
+                receipt.canary_speedup_ratio,
+                1 if receipt.rollback_executed else 0,
+                1 if receipt.rollback_verified else 0,
+                receipt.active_api_base.rstrip("/"),
+                receipt.active_commit_sha,
+                "; ".join(receipt.reasons)[:600],
+            ),
+        )
+        self._log_event(
+            receipt.candidate_id,
+            "self_host_rollout",
+            stage="rollout",
+            status=receipt.status,
+            detail=f"target={receipt.target_commit_sha[:12]} active={receipt.active_commit_sha[:12]}",
+        )
+        self._conn.commit()
+        return int(cur.lastrowid or 0)
+
+    def list_self_host_rollouts(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM self_host_rollouts ORDER BY rollout_id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def latest_unresolved_rollout_failure(self, api_base: str = "") -> dict[str, Any] | None:
+        """Return the latest unresolved `rollback_failed` row for `api_base` (or across all endpoints if empty).
+
+        Tracks failure/recovery per endpoint strictly by the verified `active_api_base` of a
+        resolution receipt (`recovered`, `rolled_out`, or verified `rolled_back`). A failed
+        `candidate_api_base` (or non-active `previous_api_base`) is NEVER treated as resolved.
+        A `rollback_failed` halt stays active across loop restarts and SQLite reopens until a
+        newer verified receipt explicitly attests that endpoint as `active_api_base`.
+        """
+        norm = api_base.strip().rstrip("/")
+        rows = self._conn.execute(
+            "SELECT * FROM self_host_rollouts ORDER BY rollout_id DESC"
+        ).fetchall()
+        resolved_endpoints: set[str] = set()
+        legacy_global_resolved = False
+
+        for raw in rows:
+            row = dict(raw)
+            status = str(row.get("status") or "").strip().lower()
+            if status in {"skipped_disabled", "blocked_fail_closed"}:
+                continue
+            prev_ep = str(row.get("previous_api_base") or "").strip().rstrip("/")
+            cand_ep = str(row.get("candidate_api_base") or "").strip().rstrip("/")
+            active_ep = str(row.get("active_api_base") or "").strip().rstrip("/")
+            is_verified_resolution = status in {"recovered", "rolled_out", "rolled_back"} and (
+                status == "rolled_out" or bool(row.get("rollback_verified"))
+            )
+            verified_ep = active_ep if is_verified_resolution else ""
+            is_legacy_empty_resolution = (
+                is_verified_resolution and not active_ep and not prev_ep and not cand_ep
+            )
+            failed_endpoints = {ep for ep in (prev_ep, cand_ep) if ep}
+
+            if norm:
+                if status == "rollback_failed":
+                    if not failed_endpoints or norm in failed_endpoints:
+                        return row
+                    continue
+                if verified_ep and norm == verified_ep:
+                    return None
+                if is_legacy_empty_resolution:
+                    return None
+                continue
+
+            # Global check across all endpoints: match recoveries strictly by the verified
+            # active endpoint so recovering endpoint B (even when endpoint A was a failed
+            # candidate in B's receipt) can never mask an unresolved failure on endpoint A.
+            if is_verified_resolution:
+                if verified_ep:
+                    resolved_endpoints.add(verified_ep)
+                elif is_legacy_empty_resolution:
+                    legacy_global_resolved = True
+                continue
+            if status == "rollback_failed":
+                primary_ep = prev_ep or cand_ep
+                if primary_ep:
+                    if primary_ep not in resolved_endpoints:
+                        return row
+                elif not legacy_global_resolved:
+                    return row
+        return None
 
     def list_evidence_dirs(self) -> list[Path]:
         """Return existing evidence directories recorded across candidates."""
