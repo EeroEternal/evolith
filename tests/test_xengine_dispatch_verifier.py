@@ -108,12 +108,28 @@ def test_dispatch_verifier_validates_modular_sm120_config_mega_gate_min_tokens(
     sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
     sm120_cfg.parent.mkdir(parents=True)
     sm120_cfg.write_text(
-        "class Sm120RuntimeConfig:\n    mega_gate_min_tokens: int = 1\n",
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 1, environ=environ)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
         encoding="utf-8",
     )
     env_cfg = tmp_path / "worker/xengine_worker/env_config.py"
     env_cfg.write_text(
-        "class WorkerRuntimeConfig:\n    mega_gate_min_tokens: int = 1\n",
+        """
+class WorkerRuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        sm120 = Sm120RuntimeConfig.from_env(environ)
+        return cls(mega_gate_min_tokens=sm120.mega_gate_min_tokens)
+""",
         encoding="utf-8",
     )
 
@@ -121,14 +137,124 @@ def test_dispatch_verifier_validates_modular_sm120_config_mega_gate_min_tokens(
     assert report.passed is True
     assert report.verified_thresholds["DEFAULT_MEGA_GATE_MIN_TOKENS"] == 1
     assert report.verified_thresholds["sm120_config.py:mega_gate_min_tokens"] == 1
+    assert report.verified_thresholds["sm120_config.py:from_env.mega_gate_min_tokens"] == 1
     assert report.verified_thresholds["env_config.py:mega_gate_min_tokens"] == 1
+    assert report.verified_thresholds["env_config.py:from_env.mega_gate_min_tokens"] == 1
 
-    # Out-of-bounds value in modular Sm120RuntimeConfig must fail closed.
+    # Out-of-bounds class field default in Sm120RuntimeConfig must fail closed.
     sm120_cfg.write_text(
         "class Sm120RuntimeConfig:\n    mega_gate_min_tokens: int = 0\n",
         encoding="utf-8",
     )
     with pytest.raises(
         DispatchVerificationError, match="sm120_config.py: mega_gate_min_tokens=0 outside valid"
+    ):
+        run_dispatch_verification(tmp_path)
+
+
+def test_dispatch_verifier_rejects_from_env_runtime_default_override_and_drift(
+    tmp_path: Path,
+) -> None:
+    """PR #210 P1 #1: out-of-range or drifted from_env() default must fail closed."""
+    sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
+    sm120_cfg.parent.mkdir(parents=True)
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 4097, environ=environ)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    ev_dir = tmp_path / "ev-from-env-4097"
+    with pytest.raises(DispatchVerificationError, match="4097 outside valid"):
+        run_dispatch_verification(tmp_path, ev_dir)
+
+    import json
+
+    receipt = json.loads((ev_dir / "dispatch-verification.json").read_text(encoding="utf-8"))
+    assert receipt["passed"] is False
+    assert receipt["verified_thresholds"]["DEFAULT_MEGA_GATE_MIN_TOKENS"] == 4097
+    assert receipt["verified_thresholds"]["sm120_config.py:from_env.mega_gate_min_tokens"] == 4097
+
+    # Also reject silent class-vs-from_env drift even when both are in-range (1 vs 8).
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 8, environ=environ)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="diverges from from_env"):
+        run_dispatch_verification(tmp_path)
+
+    # Also reject direct **kwargs unpacking or non-constructor return in from_env().
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        return cls(**{"mega_gate_min_tokens": 4097})
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(DispatchVerificationError, match="unpacks \\*\\*kwargs"):
+        run_dispatch_verification(tmp_path)
+
+
+def test_dispatch_verifier_rejects_non_literal_threshold_expressions(
+    tmp_path: Path,
+) -> None:
+    """PR #210 P1 #2: non-literal target fields (e.g. `4096 + 1`) must fail closed."""
+    sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
+    sm120_cfg.parent.mkdir(parents=True)
+    sm120_cfg.write_text(
+        "class Sm120RuntimeConfig:\n    mega_gate_min_tokens: int = 4096 + 1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        DispatchVerificationError,
+        match="sm120_config.py: mega_gate_min_tokens uses non-literal expression",
+    ):
+        run_dispatch_verification(tmp_path)
+
+    # Non-literal default inside from_env() must also fail closed.
+    sm120_cfg.write_text(
+        """
+class Sm120RuntimeConfig:
+    mega_gate_min_tokens: int = 1
+
+    @classmethod
+    def from_env(cls, environ=None):
+        mega_gate_min_tokens = _parse_int("XENGINE_MEGA_GATE_MIN_TOKENS", 4096 + 1, environ=environ)
+        return cls(mega_gate_min_tokens=mega_gate_min_tokens)
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        DispatchVerificationError,
+        match="from_env\\(\\) default for XENGINE_MEGA_GATE_MIN_TOKENS is not a static literal",
+    ):
+        run_dispatch_verification(tmp_path)
+
+    # Non-literal module-level threshold in shm_allreduce.py must also fail closed.
+    sm120_cfg.unlink()
+    shm_ar = tmp_path / "worker/xengine_worker/kernels_sm120/shm_allreduce.py"
+    shm_ar.parent.mkdir(parents=True)
+    shm_ar.write_text("DEFAULT_ONE_SHOT_MAX_VECS = 4096 + 8\n", encoding="utf-8")
+    with pytest.raises(
+        DispatchVerificationError,
+        match="shm_allreduce.py: DEFAULT_ONE_SHOT_MAX_VECS uses non-literal expression",
     ):
         run_dispatch_verification(tmp_path)
