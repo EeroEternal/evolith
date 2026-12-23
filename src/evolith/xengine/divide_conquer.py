@@ -345,6 +345,7 @@ def _run_single_worker(
     surface: TargetSurface | None = None,
     judge_callback: JudgeCallback | None = None,
     max_fix_attempts: int = 1,
+    session_records: list[tuple[Any, Path, str, str, str]] | None = None,
 ) -> WorkerOutcome:
     worker_ev = workers_root_ev / assignment.worker_id
     worker_ev.mkdir(parents=True, exist_ok=True)
@@ -386,7 +387,14 @@ def _run_single_worker(
     try:
         with workspace.isolated_proposer_sandbox(base_candidate_dir) as sandbox_dir:
             try:
-                proposer_out = proposer.propose(sandbox_dir, worker_prompt, worker_ev)
+                try:
+                    proposer_out = proposer.propose(sandbox_dir, worker_prompt, worker_ev)
+                except Exception as prop_err:
+                    if session_records is not None:
+                        session_records.append((proposer, worker_ev, "worker", "failed", str(prop_err)))
+                    raise
+                if session_records is not None:
+                    session_records.append((proposer, worker_ev, "worker", "succeeded", ""))
                 patch_stats = _capture_in_sandbox(sandbox_dir)
                 (worker_ev / "worker.patch").write_bytes(patch_stats.patch)
                 stage = "local_gate"
@@ -416,7 +424,16 @@ def _run_single_worker(
                             workspace.apply_patch(fix_sandbox, prior_patch)
                         try:
                             stage = "propose" if not prior_patch else "local_gate"
-                            fixer_out = fixer_proposer.propose(fix_sandbox, fixer_prompt, fixer_ev)
+                            try:
+                                fixer_out = fixer_proposer.propose(fix_sandbox, fixer_prompt, fixer_ev)
+                            except Exception as fix_prop_err:
+                                if session_records is not None:
+                                    session_records.append(
+                                        (fixer_proposer, fixer_ev, "fixer", "failed", str(fix_prop_err))
+                                    )
+                                raise
+                            if session_records is not None:
+                                session_records.append((fixer_proposer, fixer_ev, "fixer", "succeeded", ""))
                             fixed_stats = _capture_in_sandbox(fix_sandbox)
                             (fixer_ev / "fixed.patch").write_bytes(fixed_stats.patch)
                             stage = "local_gate"
@@ -518,6 +535,7 @@ def run_divide_and_conquer_round(
     surface: TargetSurface | None = None,
     judge_callback: JudgeCallback | None = None,
     event_recorder: EventRecorder | None = None,
+    session_recorder: Callable[[Any, Path, str, str, str], None] | None = None,
 ) -> DivideConquerResult:
     """Execute one Phase-Map Divide-and-Conquer pre-tournament and orthogonal composition."""
     plan = build_divide_conquer_plan(
@@ -544,6 +562,9 @@ def run_divide_and_conquer_round(
     active_surface = surface or default_xengine_surface()
 
     outcomes_by_id: dict[str, WorkerOutcome] = {}
+    records_by_id: dict[str, list[tuple[Any, Path, str, str, str]]] = {
+        a.worker_id: [] for a in plan.assignments
+    }
     if len(plan.assignments) == 1:
         only = plan.assignments[0]
         outcomes_by_id[only.worker_id] = _run_single_worker(
@@ -559,6 +580,7 @@ def run_divide_and_conquer_round(
             surface=active_surface,
             judge_callback=judge_callback,
             max_fix_attempts=active_task.fanout_max_fix_attempts,
+            session_records=records_by_id[only.worker_id],
         )
     else:
         with ThreadPoolExecutor(max_workers=len(plan.assignments)) as pool:
@@ -577,12 +599,18 @@ def run_divide_and_conquer_round(
                     surface=active_surface,
                     judge_callback=judge_callback,
                     max_fix_attempts=active_task.fanout_max_fix_attempts,
+                    session_records=records_by_id[assignment.worker_id],
                 ): assignment
                 for assignment in plan.assignments
             }
             for fut in as_completed(future_map):
                 assignment = future_map[fut]
                 outcomes_by_id[assignment.worker_id] = fut.result()
+
+    if session_recorder is not None:
+        for assignment in plan.assignments:
+            for prop_obj, ev_dir, role, outcome_lbl, err_txt in records_by_id[assignment.worker_id]:
+                session_recorder(prop_obj, ev_dir, role, outcome_lbl, err_txt)
 
     ordered_outcomes = tuple(outcomes_by_id[a.worker_id] for a in plan.assignments)
     if event_recorder is not None:

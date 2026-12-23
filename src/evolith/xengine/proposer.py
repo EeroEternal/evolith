@@ -4,11 +4,19 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from evolith.xengine.evokernels import patch_touches_evokernels, translate_patch
+from evolith.xengine.shadow_calibration import (
+    ProposerSessionAttestation,
+    extract_proposer_attestation_from_http,
+    is_external_commercial_api_base,
+)
 from evolith.xengine.task import ProposalMetadata, XEngineRSITask
 
 _ALLOWED_PROPOSER_ENV: frozenset[str] = frozenset(
@@ -106,10 +114,12 @@ class KimiCodeProposer:
     def __init__(self, task: XEngineRSITask, executable: str = "kimi") -> None:
         self.task = task
         self.executable = executable
+        self.last_attestation: ProposerSessionAttestation | None = None
 
     def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
         import signal
 
+        t0 = time.monotonic()
         env = _build_safe_proposer_env()
         evidence_dir.mkdir(parents=True, exist_ok=True)
         log_path = evidence_dir / "proposer.log"
@@ -135,6 +145,18 @@ class KimiCodeProposer:
                     proc.kill()
                 proc.wait(timeout=5)
                 raise
+        wall_s = max(0.0, time.monotonic() - t0)
+        self.last_attestation = ProposerSessionAttestation(
+            proposer_backend="kimi",
+            api_base=os.environ.get("KIMI_BASE_URL", ""),
+            serving_engine="kimi",
+            endpoint_verified=False,
+            propose_wall_s=round(wall_s, 6),
+        )
+        (evidence_dir / "proposer-telemetry.json").write_text(
+            self.last_attestation.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
         output = log_path.read_text(encoding="utf-8", errors="replace")
         if returncode:
             raise RuntimeError(f"Kimi proposer exited {returncode}")
@@ -161,6 +183,7 @@ class AgyCodeProposer:
     def __init__(self, task: XEngineRSITask, executable: str = "agy") -> None:
         self.task = task
         self.executable = executable
+        self.last_attestation: ProposerSessionAttestation | None = None
 
     def _build_cmd(self, prompt: str) -> list[str]:
         cmd = [
@@ -181,6 +204,7 @@ class AgyCodeProposer:
     def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
         import signal
 
+        t0 = time.monotonic()
         env = _build_safe_proposer_env()
         evidence_dir.mkdir(parents=True, exist_ok=True)
         log_path = evidence_dir / "proposer.log"
@@ -204,6 +228,17 @@ class AgyCodeProposer:
                     proc.kill()
                 proc.wait(timeout=5)
                 raise
+        wall_s = max(0.0, time.monotonic() - t0)
+        self.last_attestation = ProposerSessionAttestation(
+            proposer_backend="agy",
+            serving_engine="agy",
+            endpoint_verified=False,
+            propose_wall_s=round(wall_s, 6),
+        )
+        (evidence_dir / "proposer-telemetry.json").write_text(
+            self.last_attestation.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
         output = log_path.read_text(encoding="utf-8", errors="replace")
         if returncode:
             raise RuntimeError(f"Agy proposer exited {returncode}")
@@ -452,6 +487,7 @@ class OpenAICompatibleProposer:
         presence_penalty: float = 0.6,
         enable_thinking: bool | None = None,
         transport: httpx.BaseTransport | None = None,
+        probe_engine_metadata: bool | None = None,
     ) -> None:
         self.task = task
         self.api_base = (api_base or task.proposer_api_base).rstrip("/")
@@ -476,6 +512,30 @@ class OpenAICompatibleProposer:
             raw_think = os.environ.get("EVOLITH_PROPOSER_ENABLE_THINKING", "").strip().lower()
             self.enable_thinking = False if raw_think in {"0", "false", "no", "off"} else None
         self.transport = transport
+        self.probe_engine_metadata = (
+            (transport is None) if probe_engine_metadata is None else bool(probe_engine_metadata)
+        )
+        self.last_attestation: ProposerSessionAttestation | None = None
+
+    def _probe_engine_metadata(self, client: httpx.Client, headers: dict[str, str]) -> dict[str, Any]:
+        """Best-effort fail-closed engine identity probe (`/version` or `/health`)."""
+        if is_external_commercial_api_base(self.api_base):
+            return {}
+        parsed = urlparse(self.api_base)
+        if not parsed.scheme or not parsed.netloc:
+            return {}
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        probe_headers = {k: v for k, v in headers.items() if k.lower() == "authorization"}
+        for probe_url in (f"{origin}/version", f"{origin}/health"):
+            try:
+                r = client.get(probe_url, headers=probe_headers, timeout=2.0)
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                continue
+        return {}
 
     def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
         evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -505,13 +565,57 @@ class OpenAICompatibleProposer:
         if self.enable_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
         url = f"{self.api_base}/chat/completions"
-        with httpx.Client(
-            timeout=float(self.task.local_timeout_sec),
-            transport=self.transport,
-        ) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            body = resp.json()
+        t0 = time.monotonic()
+        self.last_attestation = None
+        try:
+            with httpx.Client(
+                timeout=float(self.task.local_timeout_sec),
+                transport=self.transport,
+            ) as client:
+                resp = client.post(url, headers=headers, json=payload)
+                wall_s = max(0.0, time.monotonic() - t0)
+                parsed_body: dict[str, Any] | None = None
+                try:
+                    raw_json = resp.json()
+                    if isinstance(raw_json, dict):
+                        parsed_body = raw_json
+                except ValueError:
+                    parsed_body = None
+                probe_data: dict[str, Any] | None = None
+                if self.probe_engine_metadata and not is_external_commercial_api_base(self.api_base):
+                    probe_data = self._probe_engine_metadata(client, headers) or None
+                # Per XEngine#129: inference response must attest its own inline identity;
+                # an independent /version probe is used only for conflict cross-checking, never backfill.
+                attestation = extract_proposer_attestation_from_http(
+                    proposer_backend=self.task.proposer_backend,
+                    api_base=self.api_base,
+                    headers=resp.headers,
+                    response_body=parsed_body if parsed_body is not None else {},
+                    probe_payload=probe_data,
+                    propose_wall_s=wall_s,
+                )
+                self.last_attestation = attestation
+                (evidence_dir / "proposer-telemetry.json").write_text(
+                    attestation.model_dump_json(indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                resp.raise_for_status()
+                body = parsed_body if parsed_body is not None else resp.json()
+        except Exception:
+            if self.last_attestation is None:
+                wall_s = max(0.0, time.monotonic() - t0)
+                self.last_attestation = ProposerSessionAttestation(
+                    proposer_backend=self.task.proposer_backend.strip().lower(),
+                    api_base=self.api_base,
+                    endpoint_verified=False,
+                    propose_wall_s=round(wall_s, 6),
+                    session_outcome="failed",
+                )
+                (evidence_dir / "proposer-telemetry.json").write_text(
+                    self.last_attestation.model_dump_json(indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            raise
 
         choices = body.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
@@ -595,10 +699,12 @@ class GeminiProposer:
         self.thinking_level = thinking_level
         self.include_apc_snapshot = include_apc_snapshot
         self.transport = transport
+        self.last_attestation: ProposerSessionAttestation | None = None
 
     def propose(self, candidate_dir: Path, prompt: str, evidence_dir: Path) -> str:
         if not self.api_key:
             raise RuntimeError("GeminiProposer requires GEMINI_API_KEY or EVOLITH_PROPOSER_API_KEY")
+        t0 = time.monotonic()
         evidence_dir.mkdir(parents=True, exist_ok=True)
         (evidence_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
 
@@ -684,6 +790,18 @@ class GeminiProposer:
                             raise
             content = "".join(visible_parts)
 
+        wall_s = max(0.0, time.monotonic() - t0)
+        self.last_attestation = ProposerSessionAttestation(
+            proposer_backend="gemini",
+            api_base=self.api_base,
+            serving_engine="external_gemini",
+            endpoint_verified=False,
+            propose_wall_s=round(wall_s, 6),
+        )
+        (evidence_dir / "proposer-telemetry.json").write_text(
+            self.last_attestation.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
         (evidence_dir / "proposer.log").write_text(content, encoding="utf-8")
         if not content.strip():
             raise RuntimeError(
@@ -732,10 +850,11 @@ def build_proposer(
         return KimiCodeProposer(task)
     if backend == "agy":
         return AgyCodeProposer(task)
-    if backend == "openai":
+    if backend in {"openai", "xengine", "nebula"}:
         return OpenAICompatibleProposer(task)
     if backend == "gemini":
         return GeminiProposer(task)
     raise ValueError(
-        f"Unknown proposer_backend `{task.proposer_backend}`; expected 'kimi', 'agy', 'openai', or 'gemini'"
+        f"Unknown proposer_backend `{task.proposer_backend}`; "
+        "expected 'kimi', 'agy', 'openai', 'xengine', 'nebula', or 'gemini'"
     )

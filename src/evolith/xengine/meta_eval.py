@@ -22,6 +22,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from evolith.xengine.archive import XEngineArchive, compute_patch_stack_hash
+from evolith.xengine.shadow_calibration import (
+    ProposerSessionAttestation,
+    evaluate_self_hosting_flywheel,
+)
 from evolith.xengine.stage_costs import summarize_stage_costs
 from evolith.xengine.task import XEngineRSITask
 from evolith.xengine.tier0_prescreen import HotScreenAgreementLedger
@@ -338,6 +342,52 @@ class StagePruningHint(BaseModel):
     recommendation: str
 
 
+class ServingEpochRsiMetrics(BaseModel):
+    """Per-serving-engine-version RSI throughput, cost, and success-rate telemetry."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    serving_engine: str
+    engine_version_id: str
+    verified_self_hosted: bool
+    session_count: int = Field(default=0, ge=0)
+    candidate_count: int = Field(ge=0)
+    accepted_count: int = Field(ge=0)
+    accept_rate: float = Field(ge=0.0, le=1.0)
+    valid_verifications: int = Field(ge=0)
+    total_wall_s: float = Field(ge=0.0)
+    total_gpu_hours: float = Field(ge=0.0)
+    experiments_per_hour: float | None = None
+    valid_verifications_per_gpu_hour: float | None = None
+    mean_propose_wall_s: float | None = None
+    median_propose_decode_tok_s: float | None = None
+    median_propose_ttft_ms: float | None = None
+
+
+class RsiFlywheelSummary(BaseModel):
+    """Per-epoch RSI self-hosting & acceleration scorecard (P0/P1)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal["evolith.rsi_flywheel_metrics.v1"] = "evolith.rsi_flywheel_metrics.v1"
+    total_sessions: int = Field(ge=0)
+    verified_self_hosted_sessions: int = Field(ge=0)
+    unverified_openai_sessions: int = Field(default=0, ge=0)
+    legacy_unknown_sessions: int = Field(default=0, ge=0)
+    failed_sessions: int = Field(default=0, ge=0)
+    verified_self_hosted_ratio: float = Field(ge=0.0, le=1.0)
+    target_self_hosted_ratio: float = Field(default=0.70, gt=0.0, le=1.0)
+    meets_self_hosting_target: bool = False
+    rollout_count: int = Field(default=0, ge=0)
+    successful_rollout_count: int = Field(default=0, ge=0)
+    rollback_count: int = Field(default=0, ge=0)
+    rollback_failed_count: int = Field(default=0, ge=0)
+    verified_self_hosted_epochs: int = Field(default=0, ge=0)
+    decode_tok_s_acceleration_ratio: float | None = None
+    experiments_per_hour_acceleration_ratio: float | None = None
+    epochs: tuple[ServingEpochRsiMetrics, ...] = ()
+
+
 class HarnessRoiReport(BaseModel):
     """Closed-loop ROI report unifying `stage-costs.json`, archive outcomes, and Tier-0 agreement."""
 
@@ -384,6 +434,7 @@ class HarnessRoiReport(BaseModel):
     gpu_hours_by_stage: dict[str, float] = Field(default_factory=dict)
     unmeasured_substage_counts: dict[str, int] = Field(default_factory=dict)
     prune_candidates: tuple[StagePruningHint, ...] = ()
+    rsi_flywheel: RsiFlywheelSummary | None = None
 
 
 _GPU_REACHED_STATUSES: frozenset[str] = frozenset(
@@ -701,6 +752,182 @@ def _compute_lineage_compounded_net_gain(
     return gain, True, "", lineage
 
 
+def build_rsi_flywheel_summary(
+    archive: XEngineArchive,
+    *,
+    target_self_hosted_ratio: float = 0.70,
+) -> RsiFlywheelSummary:
+    """Measure per-serving-engine-epoch RSI experiment throughput, cost, success rate & speedup."""
+    sessions = archive.list_proposer_attestations()
+    flywheel = evaluate_self_hosting_flywheel(sessions, target_ratio=target_self_hosted_ratio)
+    rollouts = archive.list_self_host_rollouts()
+    successful_rollouts = sum(1 for r in rollouts if str(r.get("status") or "") == "rolled_out")
+    rollback_failed_count = sum(
+        1 for r in rollouts if str(r.get("status") or "") == "rollback_failed"
+    )
+    rollback_count = sum(
+        1
+        for r in rollouts
+        if str(r.get("status") or "") in {"rolled_back", "rollback_failed"}
+        or bool(r.get("rollback_executed"))
+    )
+
+    candidates = archive.list_candidates()
+    cand_by_id = {
+        str(c.get("candidate_id") or ""): c
+        for c in candidates
+        if str(c.get("candidate_id") or "")
+    }
+    wall_by_cid: dict[str, float] = {}
+    gpu_by_cid: dict[str, float] = {}
+    for row in candidates:
+        cid = str(row.get("candidate_id") or "").strip()
+        if not cid:
+            continue
+        raw_gh = row.get("gpu_hours")
+        gpu_by_cid[cid] = (
+            max(0.0, float(raw_gh))
+            if isinstance(raw_gh, (int, float)) and not isinstance(raw_gh, bool)
+            else 0.0
+        )
+        ev_raw = str(row.get("evidence_dir") or "").strip()
+        if ev_raw:
+            cost_file = Path(ev_raw) / "stage-costs.json"
+            if cost_file.is_file():
+                try:
+                    payload = json.loads(cost_file.read_text(encoding="utf-8"))
+                    if isinstance(payload, dict):
+                        tw = payload.get("total_wall_s")
+                        if isinstance(tw, (int, float)) and not isinstance(tw, bool) and tw >= 0:
+                            wall_by_cid[cid] = float(tw)
+                        tg = payload.get("total_gpu_hours")
+                        if isinstance(tg, (int, float)) and not isinstance(tg, bool) and tg >= 0:
+                            gpu_by_cid[cid] = max(gpu_by_cid[cid], float(tg))
+                except (OSError, ValueError):
+                    pass
+
+    epoch_order: list[tuple[str, str, bool]] = []
+    epoch_buckets: dict[tuple[str, str, bool], list[ProposerSessionAttestation]] = {}
+    for sess in sessions:
+        eng = (sess.serving_engine or sess.proposer_backend or "unknown").strip().lower()
+        ver = sess.engine_version_id if sess.is_verified_self_hosted else "unverified"
+        key = (eng, ver, sess.is_verified_self_hosted)
+        if key not in epoch_buckets:
+            epoch_order.append(key)
+            epoch_buckets[key] = []
+        epoch_buckets[key].append(sess)
+
+    epochs: list[ServingEpochRsiMetrics] = []
+    for eng, ver, verified in epoch_order:
+        items = epoch_buckets[(eng, ver, verified)]
+        sess_count = len(items)
+        distinct_cids: list[str] = []
+        seen_cids: set[str] = set()
+        prop_walls: list[float] = []
+        tok_rates: list[float] = []
+        ttfts: list[float] = []
+        unattributed_wall = 0.0
+        for s in items:
+            if s.candidate_id and s.candidate_id not in seen_cids:
+                seen_cids.add(s.candidate_id)
+                distinct_cids.append(s.candidate_id)
+            elif not s.candidate_id and s.propose_wall_s > 0.0:
+                unattributed_wall += s.propose_wall_s
+            if s.propose_wall_s > 0.0:
+                prop_walls.append(s.propose_wall_s)
+            if s.decode_tok_s is not None and s.decode_tok_s > 0.0:
+                tok_rates.append(s.decode_tok_s)
+            if s.ttft_ms is not None and s.ttft_ms >= 0.0:
+                ttfts.append(s.ttft_ms)
+
+        c_count = len(distinct_cids)
+        acc_count = 0
+        valid_verifs = 0
+        total_wall = unattributed_wall
+        total_gpu_h = 0.0
+        for cid in distinct_cids:
+            row = cand_by_id.get(cid, {})
+            st = str(row.get("status") or "").strip().lower()
+            if st == "accepted":
+                acc_count += 1
+            if st in {"accepted", "verify_rejected"}:
+                valid_verifs += 1
+            total_gpu_h += gpu_by_cid.get(cid, 0.0)
+            cand_wall = wall_by_cid.get(cid, 0.0)
+            if cand_wall <= 0.0:
+                cand_wall = sum(s.propose_wall_s for s in items if s.candidate_id == cid)
+            total_wall += cand_wall
+
+        epochs.append(
+            ServingEpochRsiMetrics(
+                serving_engine=eng,
+                engine_version_id=ver,
+                verified_self_hosted=verified,
+                session_count=sess_count,
+                candidate_count=c_count,
+                accepted_count=acc_count,
+                accept_rate=round(acc_count / c_count, 4) if c_count > 0 else 0.0,
+                valid_verifications=valid_verifs,
+                total_wall_s=round(total_wall, 4),
+                total_gpu_hours=round(total_gpu_h, 6),
+                experiments_per_hour=(
+                    round(c_count / (total_wall / 3600.0), 4)
+                    if total_wall > 0.0 and c_count > 0
+                    else None
+                ),
+                valid_verifications_per_gpu_hour=(
+                    round(valid_verifs / total_gpu_h, 4) if total_gpu_h > 0.0 else None
+                ),
+                mean_propose_wall_s=(
+                    round(statistics.mean(prop_walls), 4) if prop_walls else None
+                ),
+                median_propose_decode_tok_s=(
+                    round(statistics.median(tok_rates), 4) if tok_rates else None
+                ),
+                median_propose_ttft_ms=(
+                    round(statistics.median(ttfts), 4) if ttfts else None
+                ),
+            )
+        )
+
+    verified_epochs = [e for e in epochs if e.verified_self_hosted]
+    tok_accel: float | None = None
+    exp_accel: float | None = None
+    verified_tok = [
+        e.median_propose_decode_tok_s
+        for e in verified_epochs
+        if e.median_propose_decode_tok_s is not None and e.median_propose_decode_tok_s > 0.0
+    ]
+    if len(verified_tok) >= 2:
+        tok_accel = round(verified_tok[-1] / verified_tok[0], 4)
+    verified_exp = [
+        e.experiments_per_hour
+        for e in verified_epochs
+        if e.experiments_per_hour is not None and e.experiments_per_hour > 0.0
+    ]
+    if len(verified_exp) >= 2:
+        exp_accel = round(verified_exp[-1] / verified_exp[0], 4)
+
+    return RsiFlywheelSummary(
+        total_sessions=flywheel.total_sessions,
+        verified_self_hosted_sessions=flywheel.self_hosted_sessions,
+        unverified_openai_sessions=flywheel.unverified_openai_sessions,
+        legacy_unknown_sessions=flywheel.legacy_unknown_sessions,
+        failed_sessions=flywheel.failed_sessions,
+        verified_self_hosted_ratio=round(flywheel.self_hosted_ratio, 4),
+        target_self_hosted_ratio=target_self_hosted_ratio,
+        meets_self_hosting_target=flywheel.meets_target,
+        rollout_count=len(rollouts),
+        successful_rollout_count=successful_rollouts,
+        rollback_count=rollback_count,
+        rollback_failed_count=rollback_failed_count,
+        verified_self_hosted_epochs=len(verified_epochs),
+        decode_tok_s_acceleration_ratio=tok_accel,
+        experiments_per_hour_acceleration_ratio=exp_accel,
+        epochs=tuple(epochs),
+    )
+
+
 def build_harness_roi_report(
     archive: XEngineArchive,
     *,
@@ -930,6 +1157,7 @@ def build_harness_roi_report(
         gpu_hours_by_stage=dict(sorted(gpu_hours_by_stage.items())),
         unmeasured_substage_counts=unmeasured_counts,
         prune_candidates=tuple(prune_hints),
+        rsi_flywheel=build_rsi_flywheel_summary(archive),
     )
 
 

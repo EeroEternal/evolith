@@ -12,6 +12,7 @@ from evolith.xengine.agent_replay import (
     validate_agent_replay_run,
 )
 from evolith.xengine.shadow_calibration import (
+    ProposerSessionAttestation,
     ShadowRequestSample,
     build_vllm_backport_manifest,
     evaluate_self_hosting_flywheel,
@@ -121,13 +122,53 @@ def test_inf4_shadow_traffic_tiers_flywheel_and_vllm_backport() -> None:
     with pytest.raises(ValueError, match="Evolith-INF4-01"):
         synthesize_agent_verify_tiers(samples[:3])
 
+    # Bare backend strings (e.g. "openai") MUST be rejected fail-closed.
+    bare_labels: object = ["openai"] * 10
+    with pytest.raises(TypeError, match="Evolith-INF4-02"):
+        evaluate_self_hosting_flywheel(bare_labels)  # passing unattested strings fails closed
+
+    attested_xengine = ProposerSessionAttestation(
+        proposer_backend="openai",
+        api_base="http://127.0.0.1:8080/v1",
+        serving_engine="xengine",
+        engine_commit_sha="a1b2c3d4",
+        engine_instance_id="xe-replica-01",
+        endpoint_verified=True,
+    )
+    attested_nebula = ProposerSessionAttestation(
+        proposer_backend="nebula",
+        api_base="http://127.0.0.1:8081/v1",
+        serving_engine="nebula",
+        engine_commit_sha="f00dbabe",
+        engine_instance_id="nb-replica-01",
+        endpoint_verified=True,
+    )
+    external_openai = ProposerSessionAttestation(
+        proposer_backend="openai",
+        api_base="https://api.openai.com/v1",
+        serving_engine="external_openai",
+        endpoint_verified=False,
+    )
+    external_gemini = ProposerSessionAttestation(
+        proposer_backend="gemini",
+        api_base="https://generativelanguage.googleapis.com/v1beta",
+        serving_engine="external_gemini",
+        endpoint_verified=False,
+    )
+
     flywheel_ok = evaluate_self_hosting_flywheel(
-        ["openai", "nebula", "xengine", "openai", "openai", "openai", "openai", "claude", "gemini", "openai"]
+        [attested_xengine] * 6 + [attested_nebula] * 2 + [external_openai, external_gemini]
     )
     assert flywheel_ok.self_hosted_sessions == 8
+    assert flywheel_ok.unverified_openai_sessions == 1
     assert flywheel_ok.meets_target is True
+    assert flywheel_ok.attested_engine_versions == ("nebula@f00dbabe", "xengine@a1b2c3d4")
 
-    flywheel_low = evaluate_self_hosting_flywheel(["openai", "claude", "gemini", "claude"])
+    flywheel_low = evaluate_self_hosting_flywheel(
+        [external_openai, external_openai, attested_xengine, external_gemini]
+    )
+    assert flywheel_low.self_hosted_sessions == 1
+    assert flywheel_low.unverified_openai_sessions == 2
     assert flywheel_low.meets_target is False
 
     manifest = build_vllm_backport_manifest(

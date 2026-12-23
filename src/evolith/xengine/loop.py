@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -86,6 +87,7 @@ from evolith.xengine.memory_ring import (
     load_memory_ring_with_ids,
     load_session_knowledge_delta_with_ids,
 )
+from evolith.xengine.meta_eval import build_rsi_flywheel_summary
 from evolith.xengine.policy_pipeline import (
     audit_xengine_execution_path,
     rank_multi_regime_workload,
@@ -118,7 +120,16 @@ from evolith.xengine.research import (
     scope_key,
     screen_result,
 )
-from evolith.xengine.shadow_calibration import evaluate_self_hosting_flywheel
+from evolith.xengine.self_host_rollout import (
+    SelfHostEngineDriver,
+    SelfHostRolloutConfig,
+    SelfHostRolloutHaltedError,
+    execute_controlled_self_host_rollout,
+)
+from evolith.xengine.shadow_calibration import (
+    ProposerSessionAttestation,
+    evaluate_self_hosting_flywheel,
+)
 from evolith.xengine.stage_costs import StageCostLedger, summarize_stage_costs
 from evolith.xengine.task import (
     CandidateStatus,
@@ -208,6 +219,7 @@ class XEngineRSILoop:
         hot_reload_probe_fn: Callable[[], tuple[bool, str]] | None = None,
         hot_reload_bench_fn: Callable[[], tuple[bool, dict[str, Any], str]] | None = None,
         advisor_proposer: Any | None = None,
+        self_host_driver: SelfHostEngineDriver | None = None,
     ) -> None:
         self.task = task
         self.workspace = workspace or XEngineWorkspace(task)
@@ -222,7 +234,100 @@ class XEngineRSILoop:
         self.hot_reload_probe_fn = hot_reload_probe_fn
         self.hot_reload_bench_fn = hot_reload_bench_fn
         self.advisor_proposer = advisor_proposer
+        if task.enable_self_host_rollout and self_host_driver is None:
+            raise ValueError(
+                "[Evolith-Rollout-00] enable_self_host_rollout=True requires a configured self_host_driver "
+                "| cannot safely upgrade or roll back a live serving engine without lifecycle hooks "
+                "| Fix: pass `self_host_driver` or configure `--self-host-{deploy,switch,rollback}-cmd`."
+            )
+        self.self_host_driver = self_host_driver
+        self._active_proposer_api_base = task.proposer_api_base
+        self._last_proposer_attestation: ProposerSessionAttestation | None = None
+        self._rollout_halted = False
+        self._rollout_halt_reason = ""
+        self._session_lock = threading.Lock()
         self._tier0_rejection_count = 0
+
+    def _enforce_rollout_safety_gate(self) -> None:
+        """Fail closed before initiating any proposal or resume if `rollback_failed` is unresolved."""
+        if self._rollout_halted:
+            raise SelfHostRolloutHaltedError(
+                f"[Evolith-Rollout-Halt] Evolution halted after rollback_failed: "
+                f"{self._rollout_halt_reason or 'serving endpoint state unknown'} | "
+                "Fix: verify endpoint restoration via `verify_and_record_rollout_recovery()` and append a `recovered` receipt."
+            )
+        unresolved = self.archive.latest_unresolved_rollout_failure(
+            self._active_proposer_api_base
+        )
+        if unresolved is None and self.task.enable_self_host_rollout:
+            unresolved = self.archive.latest_unresolved_rollout_failure("")
+        if unresolved is not None:
+            self._rollout_halted = True
+            self._active_proposer_api_base = ""
+            detail = str(unresolved.get("detail") or "unknown serving state")
+            cid = str(unresolved.get("candidate_id") or "")
+            self._rollout_halt_reason = detail
+            raise SelfHostRolloutHaltedError(
+                f"[Evolith-Rollout-Halt] Unresolved `rollback_failed` recorded for `{cid}` "
+                f"({detail}) | refusing to initiate proposals against an unverified endpoint | "
+                "Fix: verify serving engine recovery via `verify_and_record_rollout_recovery()` and record it in archive."
+            )
+
+    def _record_proposer_invocation(
+        self,
+        proposer_obj: Any,
+        evidence_dir: Path,
+        *,
+        task_ref: XEngineRSITask,
+        candidate_id: str,
+        generation: int | None,
+        role: str,
+        outcome: str,
+        wall_s: float = 0.0,
+        error: str = "",
+    ) -> ProposerSessionAttestation:
+        att = getattr(proposer_obj, "last_attestation", None)
+        if not isinstance(att, ProposerSessionAttestation):
+            tel_file = evidence_dir / "proposer-telemetry.json"
+            if tel_file.is_file():
+                try:
+                    att = ProposerSessionAttestation.model_validate_json(
+                        tel_file.read_text(encoding="utf-8")
+                    )
+                except ValueError:
+                    att = None
+        if not isinstance(att, ProposerSessionAttestation):
+            api_base = getattr(proposer_obj, "api_base", "") or task_ref.proposer_api_base
+            att = ProposerSessionAttestation(
+                proposer_backend=task_ref.proposer_backend.strip().lower(),
+                api_base=str(api_base).strip(),
+                endpoint_verified=False,
+                propose_wall_s=round(max(0.0, wall_s), 6),
+                session_role=role,
+                session_outcome=outcome,
+            )
+        else:
+            att = att.model_copy(
+                update={
+                    "candidate_id": candidate_id,
+                    "generation": generation,
+                    "session_role": role,
+                    "session_outcome": outcome,
+                    "propose_wall_s": (
+                        att.propose_wall_s if att.propose_wall_s > 0.0 else round(max(0.0, wall_s), 6)
+                    ),
+                }
+            )
+        with self._session_lock:
+            self.archive.record_proposer_session(
+                att,
+                candidate_id=candidate_id,
+                generation=generation,
+                role=role,
+                outcome=outcome,
+                error=error,
+            )
+        return att
 
     def _resolve_hot_screen_client(
         self, active_task: XEngineRSITask
@@ -320,6 +425,13 @@ class XEngineRSILoop:
             raise ScreenRejectedError("; ".join(result.reasons))
 
     def _make_worker_proposer(self, worker_task: XEngineRSITask) -> Any:
+        if (
+            self._active_proposer_api_base
+            and worker_task.proposer_api_base != self._active_proposer_api_base
+        ):
+            worker_task = worker_task.model_copy(
+                update={"proposer_api_base": self._active_proposer_api_base}
+            )
         if self.proposer_factory is not None:
             return self.proposer_factory(worker_task)
         if not self._proposer_explicit:
@@ -659,12 +771,31 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         evidence_dir: Path,
         active_task: XEngineRSITask | None = None,
         seed_patch: bytes | None = None,
+        *,
+        candidate_id: str = "",
+        generation: int | None = None,
+        role: str | None = None,
     ) -> tuple[str, PatchStats]:
         task_override = active_task or self.task
+        if (
+            self._active_proposer_api_base
+            and task_override.proposer_api_base != self._active_proposer_api_base
+        ):
+            task_override = task_override.model_copy(
+                update={"proposer_api_base": self._active_proposer_api_base}
+            )
         has_prop_task = hasattr(self.proposer, "task")
         prev_prop_task = getattr(self.proposer, "task", None) if has_prop_task else None
         if has_prop_task:
             self.proposer.task = task_override
+        if hasattr(self.proposer, "api_base") and self._active_proposer_api_base:
+            self.proposer.api_base = self._active_proposer_api_base.rstrip("/")
+        self._last_proposer_attestation = None
+        eff_role = role or ("surgical_repair" if seed_patch is not None else "builder")
+        t0 = time.monotonic()
+        propose_err = ""
+        propose_called = False
+        propose_succeeded = False
         try:
             if (
                 hasattr(self.workspace, "isolated_proposer_sandbox")
@@ -682,7 +813,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             pre_digest = compute_working_tree_digest(
                                 sandbox_dir, allowed_roots=task_override.allowed_roots
                             )
+                        propose_called = True
                         proposer_out = self.proposer.propose(sandbox_dir, prompt, evidence_dir)
+                        propose_succeeded = True
                         if seed_patch is not None:
                             post_digest = compute_working_tree_digest(
                                 sandbox_dir, allowed_roots=task_override.allowed_roots
@@ -702,13 +835,31 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
 
             if seed_patch is not None and hasattr(self.workspace, "apply_patch"):
                 self.workspace.apply_patch(candidate_dir, seed_patch)
+            propose_called = True
             proposer_out = self.proposer.propose(candidate_dir, prompt, evidence_dir)
+            propose_succeeded = True
             raw_patch = self.workspace.capture_patch(candidate_dir)
             return proposer_out, PatchStats(
                 patch=raw_patch,
                 changed_lines=len(raw_patch.splitlines()),
             )
+        except Exception as exc:
+            propose_err = str(exc)
+            raise
         finally:
+            wall_s = max(0.0, time.monotonic() - t0)
+            if propose_called:
+                self._last_proposer_attestation = self._record_proposer_invocation(
+                    self.proposer,
+                    evidence_dir,
+                    task_ref=task_override,
+                    candidate_id=candidate_id,
+                    generation=generation,
+                    role=eff_role,
+                    outcome="succeeded" if propose_succeeded else "failed",
+                    wall_s=wall_s,
+                    error="" if propose_succeeded else propose_err,
+                )
             if has_prop_task:
                 self.proposer.task = prev_prop_task
 
@@ -1013,7 +1164,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     source_root=candidate_archive,
                 )
                 if eff_task.auto_sync_accepted_branches:
-                    promote_patch(
+                    sync_res = promote_patch(
                         archive=self.archive,
                         candidate_id=candidate_id,
                         patch=accepted_patch_bytes,
@@ -1021,6 +1172,38 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                         evidence_dir=evidence_dir,
                         branch_prefix=eff_task.auto_sync_branch_prefix,
                     )
+                    if (
+                        eff_task.enable_self_host_rollout
+                        and self.self_host_driver is not None
+                        and sync_res.synced
+                        and sync_res.xengine_commit_sha
+                    ):
+                        rollout_cfg = SelfHostRolloutConfig(
+                            enabled=True,
+                            max_latency_regression_ratio=eff_task.self_host_rollout_max_latency_regression,
+                        )
+                        rollout_receipt = execute_controlled_self_host_rollout(
+                            candidate_id=candidate_id,
+                            candidate_status=CandidateStatus.ACCEPTED,
+                            branch_name=sync_res.branch_name,
+                            target_commit_sha=sync_res.xengine_commit_sha,
+                            driver=self.self_host_driver,
+                            config=rollout_cfg,
+                            evidence_dir=evidence_dir,
+                        )
+                        self.archive.record_self_host_rollout(rollout_receipt)
+                        if (
+                            rollout_receipt.status == "rolled_out"
+                            and rollout_receipt.active_api_base
+                        ):
+                            self._active_proposer_api_base = rollout_receipt.active_api_base
+                            if hasattr(self.proposer, "api_base"):
+                                self.proposer.api_base = rollout_receipt.active_api_base.rstrip("/")
+                        elif rollout_receipt.status == "rollback_failed":
+                            # Stop further generations immediately: serving endpoint state is unknown.
+                            self._active_proposer_api_base = ""
+                            self._rollout_halted = True
+                            self._rollout_halt_reason = "; ".join(rollout_receipt.reasons)
             if eff_task.enable_second_order_distillation:
                 cand_row = accepted_row
                 hw = eff_task.resolved_hardware_profile()
@@ -1525,6 +1708,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         self,
         *,
         candidate_id: str,
+        generation: int | None = None,
         parent_id: str | None,
         upstream_sha: str,
         candidate_dir: Path,
@@ -1557,7 +1741,34 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 allow_scout_probe=True,
                 exclude_candidate_id=candidate_id,
             )
-            scout_out = self.proposer.propose(candidate_dir, scout_prompt, evidence_dir)
+            if hasattr(self.proposer, "api_base") and self._active_proposer_api_base:
+                self.proposer.api_base = self._active_proposer_api_base.rstrip("/")
+            scout_t0 = time.monotonic()
+            try:
+                scout_out = self.proposer.propose(candidate_dir, scout_prompt, evidence_dir)
+            except Exception as scout_err:
+                self._record_proposer_invocation(
+                    self.proposer,
+                    evidence_dir,
+                    task_ref=active_task,
+                    candidate_id=candidate_id,
+                    generation=generation,
+                    role="scout",
+                    outcome="failed",
+                    wall_s=time.monotonic() - scout_t0,
+                    error=str(scout_err),
+                )
+                raise
+            self._record_proposer_invocation(
+                self.proposer,
+                evidence_dir,
+                task_ref=active_task,
+                candidate_id=candidate_id,
+                generation=generation,
+                role="scout",
+                outcome="succeeded",
+                wall_s=time.monotonic() - scout_t0,
+            )
             scout_outcome = execute_stage1_scout_probe(
                 candidate_id=candidate_id,
                 proposer_output=scout_out,
@@ -1665,9 +1876,35 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 )
                 adv_dir = evidence_dir / "advisor"
                 adv_dir.mkdir(parents=True, exist_ok=True)
-                adv_text = str(
-                    self.advisor_proposer.propose(candidate_dir, adv_prompt, adv_dir) or ""
-                ).strip()
+                adv_task_ref = getattr(self.advisor_proposer, "task", active_task)
+                adv_t0 = time.monotonic()
+                try:
+                    adv_text = str(
+                        self.advisor_proposer.propose(candidate_dir, adv_prompt, adv_dir) or ""
+                    ).strip()
+                except Exception as adv_err:
+                    self._record_proposer_invocation(
+                        self.advisor_proposer,
+                        adv_dir,
+                        task_ref=adv_task_ref,
+                        candidate_id=candidate_id,
+                        generation=generation,
+                        role="advisor",
+                        outcome="failed",
+                        wall_s=time.monotonic() - adv_t0,
+                        error=str(adv_err),
+                    )
+                    raise
+                self._record_proposer_invocation(
+                    self.advisor_proposer,
+                    adv_dir,
+                    task_ref=adv_task_ref,
+                    candidate_id=candidate_id,
+                    generation=generation,
+                    role="advisor",
+                    outcome="succeeded",
+                    wall_s=time.monotonic() - adv_t0,
+                )
                 shutil.rmtree(candidate_dir, ignore_errors=True)
                 candidate_dir = self.workspace.create_candidate(
                     candidate_id, self.archive.accepted_patches(upstream_sha=upstream_sha)
@@ -1720,6 +1957,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         if tree_plan.kind == TreeBranchKind.AUTO_COMPOSE:
             assert tree_plan.compose_target is not None
             ct = tree_plan.compose_target
+            self._last_proposer_attestation = None
             self.workspace.apply_patch(candidate_dir, ct.composed_patch)
             patch_stats = compute_patch_stats_from_diff(
                 ct.composed_patch,
@@ -1758,6 +1996,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 evidence_dir,
                 active_task=active_task,
                 seed_patch=rt.patch_bytes,
+                candidate_id=candidate_id,
+                generation=generation,
+                role="surgical_repair",
             )
             proposal_meta = parse_proposal_metadata(
                 proposer_out,
@@ -1814,6 +2055,26 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     detail=det,
                 )
 
+            def _dc_record_session(
+                worker_proposer: Any,
+                worker_ev: Path,
+                role: str,
+                outcome: str,
+                err_text: str,
+            ) -> None:
+                att = self._record_proposer_invocation(
+                    worker_proposer,
+                    worker_ev,
+                    task_ref=getattr(worker_proposer, "task", active_task),
+                    candidate_id=candidate_id,
+                    generation=generation,
+                    role=role,
+                    outcome=outcome,
+                    error=err_text,
+                )
+                if outcome == "succeeded":
+                    self._last_proposer_attestation = att
+
             dc_result = run_divide_and_conquer_round(
                 base_candidate_dir=candidate_dir,
                 base_prompt=base_prompt,
@@ -1826,6 +2087,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 blocked_niches=blocked,
                 judge_callback=self.judge_callback,
                 event_recorder=_dc_record_event,
+                session_recorder=_dc_record_session,
             )
             assert dc_result.combined_stats is not None
             self.workspace.apply_patch(candidate_dir, dc_result.combined_patch)
@@ -1852,6 +2114,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 ),
                 evidence_dir,
                 active_task=active_task,
+                candidate_id=candidate_id,
+                generation=generation,
+                role="builder",
             )
             proposal_meta = parse_proposal_metadata(
                 proposer_out,
@@ -1878,6 +2143,14 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 json.dumps(list(injected_ids), indent=2) + "\n",
                 encoding="utf-8",
             )
+        is_auto_compose = candidate_origin == TreeBranchKind.AUTO_COMPOSE.value
+        proposer_att = None if is_auto_compose else self._last_proposer_attestation
+        if proposer_att is None and not is_auto_compose:
+            proposer_att = ProposerSessionAttestation(
+                proposer_backend=active_task.proposer_backend.strip().lower(),
+                api_base=(self._active_proposer_api_base or active_task.proposer_api_base).strip(),
+                endpoint_verified=False,
+            )
         self.archive.start_candidate(
             candidate_id,
             generation,
@@ -1897,7 +2170,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             gate_contract_sha256=gate_contract_sha,
             repair_of=repair_of,
             composition_key=composition_key,
-            proposer_backend=active_task.proposer_backend,
+            proposer_backend="" if is_auto_compose else active_task.proposer_backend,
+            proposer_attestation=proposer_att,
             target_segment=proposal_meta.target_segment,
             expected_cut_us=proposal_meta.expected_cut_us,
             theoretical_floor_us=proposal_meta.theoretical_floor_us,
@@ -2224,11 +2498,15 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         return status, should_stop
 
     def run(self) -> list[CandidateStatus]:
+        self._enforce_rollout_safety_gate()
         statuses: list[CandidateStatus] = []
         campaign_started_at = time.monotonic()
         for _ in range(self.task.max_generations):
+            if self._rollout_halted:
+                break
             if self._check_time_budget_cutoff(campaign_started_at):
                 break
+            self._last_proposer_attestation = None
             generation = self.archive.next_generation()
             candidate_id = f"g{generation:04d}-{uuid.uuid4().hex[:8]}"
             upstream_sha = self._upstream_sha()
@@ -2339,6 +2617,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     advisor_section,
                 ) = self._prepare_scout_phase_map_and_advisor(
                     candidate_id=candidate_id,
+                    generation=generation,
                     parent_id=parent_id,
                     upstream_sha=upstream_sha,
                     candidate_dir=candidate_dir,
@@ -2436,6 +2715,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     and (final_status == CandidateStatus.ACCEPTED or len(statuses) % 4 == 0)
                 ):
                     self._safe_run_distillation(evidence_dir=evidence_dir)
+                if self._rollout_halted:
+                    break
             except Exception as error:
                 status, should_stop = self._handle_generation_error(
                     candidate_id=candidate_id,
@@ -2593,20 +2874,29 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             json.dumps(stage_summary, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        recorded_backends = self.archive.list_proposer_backends()
-        flywheel = evaluate_self_hosting_flywheel(recorded_backends)
+        recorded_sessions = self.archive.list_proposer_attestations()
+        flywheel = evaluate_self_hosting_flywheel(recorded_sessions)
         (self.task.state_dir / "self-hosting-flywheel.json").write_text(
             json.dumps(
                 {
                     "total_sessions": flywheel.total_sessions,
                     "self_hosted_sessions": flywheel.self_hosted_sessions,
+                    "unverified_openai_sessions": flywheel.unverified_openai_sessions,
+                    "legacy_unknown_sessions": flywheel.legacy_unknown_sessions,
+                    "failed_sessions": flywheel.failed_sessions,
                     "self_hosted_ratio": round(flywheel.self_hosted_ratio, 4),
                     "target_ratio": flywheel.target_ratio,
                     "meets_target": flywheel.meets_target,
+                    "attested_engine_versions": list(flywheel.attested_engine_versions),
                 },
                 indent=2,
             )
             + "\n",
+            encoding="utf-8",
+        )
+        rsi_flywheel_metrics = build_rsi_flywheel_summary(self.archive)
+        (self.task.state_dir / "rsi-flywheel-metrics.json").write_text(
+            rsi_flywheel_metrics.model_dump_json(indent=2) + "\n",
             encoding="utf-8",
         )
 
@@ -2615,6 +2905,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         Resumes an interrupted remote screen/verify candidate from its frozen
         `baseline.tar.gz` and `candidate.tar.gz` archives and round-level checkpoints.
         """
+        self._enforce_rollout_safety_gate()
         row = self.archive.get_candidate(candidate_id)
         if str(row["status"]) not in {
             CandidateStatus.PROPOSED.value,

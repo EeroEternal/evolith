@@ -276,6 +276,8 @@ class XEngineRSITask(BaseModel):
     proposer_backend: str = "kimi"
     proposer_api_base: str = "http://127.0.0.1:8080/v1"
     proposer_model: str = "DeepSeek-V4.1-Flash"
+    enable_self_host_rollout: bool = False
+    self_host_rollout_max_latency_regression: float = Field(default=1.05, ge=0.5, le=2.0)
     enable_gpu_smoke: bool = False
     gpu_smoke_tests: tuple[str, ...] = (
         "worker/tests/test_shm_layout_parity.py",

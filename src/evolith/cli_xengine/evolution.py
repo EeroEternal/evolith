@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 from pathlib import Path
 
 import typer
@@ -11,6 +13,59 @@ from rich.table import Table
 
 from evolith.cli_xengine.common import build_xengine_task, detect_local_upstream_sha
 from evolith.models import EvolutionPlane
+from evolith.xengine.self_host_rollout import HttpCanaryCommandDriver
+from evolith.xengine.shadow_calibration import is_external_commercial_api_base
+from evolith.xengine.task import XEngineRSITask
+
+
+def build_self_host_driver_from_cli(
+    task: XEngineRSITask,
+    *,
+    deploy_cmd: str | None,
+    switch_cmd: str | None,
+    rollback_cmd: str | None,
+) -> HttpCanaryCommandDriver | None:
+    """Build `HttpCanaryCommandDriver` when `--enable-self-host-rollout` is explicitly authorized.
+
+    Fail-closed: returns `None` when rollout is disabled, and raises `typer.BadParameter`
+    when rollout is enabled without all three lifecycle commands or without a non-external
+    self-hosted `proposer_api_base`.
+    """
+    if not task.enable_self_host_rollout:
+        return None
+    missing = [
+        flag
+        for flag, val in (
+            ("--self-host-deploy-cmd", deploy_cmd),
+            ("--self-host-switch-cmd", switch_cmd),
+            ("--self-host-rollback-cmd", rollback_cmd),
+        )
+        if not val or not val.strip()
+    ]
+    if missing:
+        raise typer.BadParameter(
+            f"[Evolith-Rollout-CLI-01] `--enable-self-host-rollout` requires driver hooks {missing} "
+            "| refusing to authorize rollout without explicit deploy, switch, and rollback commands "
+            "| Fix: pass --self-host-deploy-cmd, --self-host-switch-cmd, and --self-host-rollback-cmd."
+        )
+    api_base = (task.proposer_api_base or "").strip()
+    if not api_base or is_external_commercial_api_base(api_base):
+        raise typer.BadParameter(
+            f"[Evolith-Rollout-CLI-02] `--enable-self-host-rollout` requires a non-external self-hosted "
+            f"`--proposer-api-base` (got {api_base!r}) "
+            "| cannot manage rollout/rollback against an external commercial API "
+            "| Fix: point `--proposer-api-base` at your local XEngine/Nebula `/v1` endpoint."
+        )
+    assert deploy_cmd is not None and switch_cmd is not None and rollback_cmd is not None
+    return HttpCanaryCommandDriver(
+        production_api_base=api_base,
+        model=task.proposer_model,
+        deploy_cmd=shlex.split(deploy_cmd),
+        switch_cmd=shlex.split(switch_cmd),
+        rollback_cmd=shlex.split(rollback_cmd),
+        api_key=os.environ.get("EVOLITH_PROPOSER_API_KEY", ""),
+        timeout_sec=float(task.local_timeout_sec),
+    )
 
 
 def register_evolution_commands(app: typer.Typer, console: Console) -> None:
@@ -48,12 +103,12 @@ def register_evolution_commands(app: typer.Typer, console: Console) -> None:
         proposer: str = typer.Option(
             "kimi",
             "--proposer",
-            help="Proposer backend: 'kimi', 'agy' (Antigravity CLI), 'openai', or 'gemini'.",
+            help="Proposer backend: 'kimi', 'agy' (Antigravity CLI), 'openai', 'xengine', 'nebula', or 'gemini'.",
         ),
         proposer_api_base: str | None = typer.Option(
             None,
             "--proposer-api-base",
-            help="OpenAI-compatible `/v1` base URL when `--proposer openai` is selected.",
+            help="OpenAI-compatible `/v1` base URL when `--proposer openai|xengine|nebula` is selected.",
         ),
         proposer_model: str | None = typer.Option(
             None,
@@ -166,8 +221,38 @@ def register_evolution_commands(app: typer.Typer, console: Console) -> None:
             None, "--fa4-execution", exists=True, dir_okay=False,
             help="Require a fresh FA4 GPU challenge using this trusted JSON entrypoint and key count.",
         ),
+        enable_self_host_rollout: bool = typer.Option(
+            False,
+            "--enable-self-host-rollout",
+            help="Explicitly authorize canary-gated upgrade & automatic rollback of the Agent-serving XEngine (default: disabled).",
+        ),
+        self_host_deploy_cmd: str | None = typer.Option(
+            None,
+            "--self-host-deploy-cmd",
+            envvar="EVOLITH_SELF_HOST_DEPLOY_CMD",
+            help="Shell command deploying an accepted branch to a staging XEngine endpoint (required with --enable-self-host-rollout).",
+        ),
+        self_host_switch_cmd: str | None = typer.Option(
+            None,
+            "--self-host-switch-cmd",
+            envvar="EVOLITH_SELF_HOST_SWITCH_CMD",
+            help="Shell command switching live Agent traffic to the verified staging XEngine endpoint.",
+        ),
+        self_host_rollback_cmd: str | None = typer.Option(
+            None,
+            "--self-host-rollback-cmd",
+            envvar="EVOLITH_SELF_HOST_ROLLBACK_CMD",
+            help="Shell command rolling back live Agent traffic to the previous verified XEngine commit.",
+        ),
+        self_host_max_slowdown: float | None = typer.Option(
+            None,
+            "--self-host-max-slowdown",
+            min=0.5,
+            max=2.0,
+            help="Maximum allowed canary slowdown ratio during self-host rollout (default: 1.05).",
+        ),
     ) -> None:
-        """Evaluate XEngine patches and create isolated local branches without deployment."""
+        """Evaluate XEngine patches and create isolated local branches without default deployment (opt-in self-host rollout)."""
         from evolith.xengine.archive import XEngineArchive
         from evolith.xengine.loop import XEngineRSILoop
         from evolith.xengine.proposer import build_proposer
@@ -204,7 +289,15 @@ def register_evolution_commands(app: typer.Typer, console: Console) -> None:
                 "max_repairs_per_candidate": max_repairs,
                 "xengine_hot_reload_admin_url": hot_reload_admin_url,
                 "xengine_hot_reload_public_url": hot_reload_public_url,
+                "enable_self_host_rollout": enable_self_host_rollout,
+                "self_host_rollout_max_latency_regression": self_host_max_slowdown,
             },
+        )
+        self_host_driver = build_self_host_driver_from_cli(
+            task,
+            deploy_cmd=self_host_deploy_cmd,
+            switch_cmd=self_host_switch_cmd,
+            rollback_cmd=self_host_rollback_cmd,
         )
         advisor_proposer = None
         if advisor_backend and advisor_backend.strip():
@@ -220,9 +313,20 @@ def register_evolution_commands(app: typer.Typer, console: Console) -> None:
             )
             advisor_proposer = build_proposer(advisor_task)
         with XEngineArchive(task.state_dir / "archive.sqlite3") as archive:
-            if advisor_proposer is not None:
+            if advisor_proposer is not None and self_host_driver is not None:
+                statuses = XEngineRSILoop(
+                    task,
+                    archive=archive,
+                    advisor_proposer=advisor_proposer,
+                    self_host_driver=self_host_driver,
+                ).run()
+            elif advisor_proposer is not None:
                 statuses = XEngineRSILoop(
                     task, archive=archive, advisor_proposer=advisor_proposer
+                ).run()
+            elif self_host_driver is not None:
+                statuses = XEngineRSILoop(
+                    task, archive=archive, self_host_driver=self_host_driver
                 ).run()
             else:
                 statuses = XEngineRSILoop(task, archive=archive).run()

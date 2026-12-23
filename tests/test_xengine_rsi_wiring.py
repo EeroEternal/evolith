@@ -339,9 +339,13 @@ def test_loop_gates_on_trace_violation_and_runs_stagnation_and_cost_estimator(
         flywheel = json.loads(
             (task.state_dir / "self-hosting-flywheel.json").read_text(encoding="utf-8")
         )
-        # 2 seeded kimi + 1 openai -> 3 total sessions (not fabricated 3x openai).
+        # 2 seeded kimi + 1 unverified openai stub -> 3 total, 0 verified self-hosted.
         assert flywheel["total_sessions"] == 3
+        assert flywheel["self_hosted_sessions"] == 0
+        assert flywheel["unverified_openai_sessions"] == 1
+        assert flywheel["meets_target"] is False
         assert (task.state_dir / "stage-costs-summary.json").is_file()
+        assert (task.state_dir / "rsi-flywheel-metrics.json").is_file()
 
 
 def test_recent_candidates_chronological_order_and_stagnation_accuracy(tmp_path: Path) -> None:
