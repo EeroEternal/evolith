@@ -187,6 +187,40 @@ def test_bw1000_profiles_nebula_export_and_hy_smi_probe_parser(tmp_path: Path) -
     )
     assert prof_pcie.interconnect == "pcie_sys"
 
+    # Fail-stop: conflicting duplicate device rows must return unknown regardless of row order.
+    conflict_row_0 = "HCU[0]    " + "  ".join("None" if j == 0 else "SYS" for j in range(8))
+    prof_conflict_first = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output=f"{conflict_row_0}\n{full_hsw_topo}",
+    )
+    assert prof_conflict_first.interconnect == "unknown"
+
+    prof_conflict_last = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output=f"{full_hsw_topo}\n{conflict_row_0}",
+    )
+    assert prof_conflict_last.interconnect == "unknown"
+
+    # Identical duplicate device rows remain unambiguous.
+    identical_row_0 = "HCU[0]    " + "  ".join("None" if j == 0 else "HSW" for j in range(8))
+    prof_identical_dup = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output=f"{full_hsw_topo}\n{identical_row_0}",
+    )
+    assert prof_identical_dup.interconnect == "hsw_all2all"
+
+    # Fail-stop: missing a single expected device row must return unknown.
+    missing_row_topo = "\n".join(full_hsw_topo.splitlines()[:-1])
+    prof_missing_row = infer_dcu_hardware_profile_from_probe(
+        sample_hy_smi,
+        hy_smi_mem_output=sample_mem,
+        hy_smi_topo_output=missing_row_topo,
+    )
+    assert prof_missing_row.interconnect == "unknown"
+
     policy_env = DcuBW1000Policy().to_env()
     assert policy_env["XENGINE_BACKEND"] == "dcu"
     assert policy_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
