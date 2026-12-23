@@ -71,6 +71,40 @@ def _extract_literal_assigns(tree: ast.Module, target_names: set[str] | frozense
     return found
 
 
+def _extract_class_field_literal_assigns(
+    tree: ast.Module,
+    class_names: frozenset[str],
+    target_names: frozenset[str],
+) -> dict[str, object]:
+    found: dict[str, object] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name not in class_names:
+            continue
+        for stmt in node.body:
+            name: str | None = None
+            value_node: ast.AST | None = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                name = stmt.targets[0].id
+                value_node = stmt.value
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.value is not None
+            ):
+                name = stmt.target.id
+                value_node = stmt.value
+            if name is not None and name in target_names and value_node is not None:
+                try:
+                    found[name] = ast.literal_eval(value_node)
+                except (ValueError, SyntaxError):
+                    pass
+    return found
+
+
 def _compile_isolated_selector(
     tree: ast.Module, fn_name: str, constants: dict[str, object]
 ) -> Callable[[int, int], object] | None:
@@ -343,6 +377,31 @@ def run_dispatch_verification(
                         violations.append(
                             f"dsv41_native_ops.py: _CUTLASS_LARGE_M_THRESHOLDS[{shape_key!r}]={thresh!r} outside [16, 65536]"
                         )
+
+    # XEngine modularized SM120 runtime config (PR #135 / #142): mega_gate_min_tokens moved
+    # from dsv41_native_ops.py into Sm120RuntimeConfig (sm120_config.py) / WorkerRuntimeConfig
+    # (env_config.py). Validate every present definition so regressions remain caught.
+    for cfg_rel, cls_names in (
+        ("worker/xengine_worker/sm120_config.py", frozenset({"Sm120RuntimeConfig"})),
+        ("worker/xengine_worker/env_config.py", frozenset({"WorkerRuntimeConfig"})),
+    ):
+        cfg_path = candidate_dir / cfg_rel
+        if not cfg_path.is_file():
+            continue
+        cfg_tree = ast.parse(cfg_path.read_text(encoding="utf-8"), filename=str(cfg_path))
+        cfg_fields = _extract_class_field_literal_assigns(
+            cfg_tree,
+            cls_names,
+            frozenset({"mega_gate_min_tokens"}),
+        )
+        if "mega_gate_min_tokens" in cfg_fields:
+            mg = cfg_fields["mega_gate_min_tokens"]
+            verified_thresholds.setdefault("DEFAULT_MEGA_GATE_MIN_TOKENS", mg)
+            verified_thresholds[f"{Path(cfg_rel).name}:mega_gate_min_tokens"] = mg
+            if not isinstance(mg, int) or isinstance(mg, bool) or not (1 <= mg <= 4096):
+                violations.append(
+                    f"{Path(cfg_rel).name}: mega_gate_min_tokens={mg!r} outside valid [1, 4096]"
+                )
 
     shm_ar_path = candidate_dir / "worker/xengine_worker/kernels_sm120/shm_allreduce.py"
     if shm_ar_path.is_file():

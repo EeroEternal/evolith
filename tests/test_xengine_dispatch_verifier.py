@@ -100,3 +100,35 @@ def _select_decode_bucket(num_seqs: int, max_bucket: int = 128) -> int:
     )
     with pytest.raises(DispatchVerificationError, match="crashed"):
         run_dispatch_verification(tmp_path)
+
+
+def test_dispatch_verifier_validates_modular_sm120_config_mega_gate_min_tokens(
+    tmp_path: Path,
+) -> None:
+    sm120_cfg = tmp_path / "worker/xengine_worker/sm120_config.py"
+    sm120_cfg.parent.mkdir(parents=True)
+    sm120_cfg.write_text(
+        "class Sm120RuntimeConfig:\n    mega_gate_min_tokens: int = 1\n",
+        encoding="utf-8",
+    )
+    env_cfg = tmp_path / "worker/xengine_worker/env_config.py"
+    env_cfg.write_text(
+        "class WorkerRuntimeConfig:\n    mega_gate_min_tokens: int = 1\n",
+        encoding="utf-8",
+    )
+
+    report = run_dispatch_verification(tmp_path)
+    assert report.passed is True
+    assert report.verified_thresholds["DEFAULT_MEGA_GATE_MIN_TOKENS"] == 1
+    assert report.verified_thresholds["sm120_config.py:mega_gate_min_tokens"] == 1
+    assert report.verified_thresholds["env_config.py:mega_gate_min_tokens"] == 1
+
+    # Out-of-bounds value in modular Sm120RuntimeConfig must fail closed.
+    sm120_cfg.write_text(
+        "class Sm120RuntimeConfig:\n    mega_gate_min_tokens: int = 0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        DispatchVerificationError, match="sm120_config.py: mega_gate_min_tokens=0 outside valid"
+    ):
+        run_dispatch_verification(tmp_path)
