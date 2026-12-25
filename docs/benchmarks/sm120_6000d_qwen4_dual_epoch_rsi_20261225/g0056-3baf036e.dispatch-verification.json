@@ -1,0 +1,36 @@
+{
+  "passed": true,
+  "checked_pairs": 8640,
+  "verified_selectors": [
+    "worker/xengine_worker/shm_bridge.py:select_decode_bucket"
+  ],
+  "verified_thresholds": {
+    "worker/xengine_worker/shm_bridge.py:ladder": [
+      1,
+      2,
+      4,
+      8,
+      10,
+      12,
+      16,
+      20,
+      24,
+      32,
+      48,
+      64,
+      96,
+      128,
+      192,
+      256,
+      384,
+      512
+    ],
+    "DEFAULT_MEGA_GATE_MIN_TOKENS": 1,
+    "sm120_config.py:mega_gate_min_tokens": 1,
+    "sm120_config.py:from_env.mega_gate_min_tokens": 1,
+    "env_config.py:mega_gate_min_tokens": 1,
+    "env_config.py:from_env.mega_gate_min_tokens": 1,
+    "DEFAULT_ONE_SHOT_MAX_VECS": 4096
+  },
+  "violations": []
+}

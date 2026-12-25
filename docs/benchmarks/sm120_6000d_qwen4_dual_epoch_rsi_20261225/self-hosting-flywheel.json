@@ -1,0 +1,14 @@
+{
+  "total_sessions": 80,
+  "self_hosted_sessions": 80,
+  "unverified_openai_sessions": 0,
+  "legacy_unknown_sessions": 0,
+  "failed_sessions": 10,
+  "self_hosted_ratio": 1.0,
+  "target_ratio": 0.7,
+  "meets_target": true,
+  "attested_engine_versions": [
+    "xengine@1d3522683ef9548cd12876b8b1e3923420952565",
+    "xengine@752e9119bf29692a76c208db13a0d241ee817eee"
+  ]
+}

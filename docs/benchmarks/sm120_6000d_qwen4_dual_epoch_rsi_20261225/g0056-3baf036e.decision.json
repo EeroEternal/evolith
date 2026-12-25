@@ -1,0 +1,8 @@
+{
+  "accepted": true,
+  "geomean_gain": 0.03636635137689148,
+  "net_gate_ratio": 1.0364,
+  "paired_lcb_2se": 0.0340819590598546,
+  "metric_delta": "geomean=+3.64% (net_gate=1.0364, lcb_2se=+3.41%) [in512_c16_v:+5.87%(TTFT 357.1 vs 391.4ms, TPOT 19.00 vs 20.00ms), in512_c1_v:+2.28%(TTFT 121.8 vs 133.1ms, TPOT 3.27 vs 3.28ms), in512_c8_v:+2.80%(TTFT 268.9 vs 290.4ms, TPOT 12.13 vs 12.26ms)]",
+  "reasons": []
+}
