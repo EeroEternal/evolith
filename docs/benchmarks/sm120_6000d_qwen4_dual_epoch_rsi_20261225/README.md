@@ -31,24 +31,29 @@
 
 `g0056-3baf036e` 准入后自动触发 `HttpCanaryCommandDriver` 蓝绿受控升级（[self-host-rollout-receipt.json](self-host-rollout-receipt.json)）：
 - 引擎版本跃迁：`xengine@752e9119...`（Slot 0）→ **`xengine@1d352268...`**（Slot 1）
-- 灰度与切流结果：`status="rolled_out"`、`canary_parity_rate=1.0`、`post_switch_parity_rate=1.0`、`canary_speedup_ratio=0.9859`（端到端灰度延迟降低 **1.41%**）、`rollback_count=0`。
+- 灰度与切流结果：`status="rolled_out"`、`canary_parity_rate=1.0`、`post_switch_parity_rate=1.0`、`rollback_count=0`；
+  - 切流前 Canary（`canary_candidate` vs `canary_baseline`）：`canary_speedup_ratio=0.9859`（解码吞吐 `94.67` vs `96.03 tok/s`，**-1.41%**），平均延迟 `0.3583s` vs `0.3541s`（**+1.18%**，处于 `<= 1.05` 延迟门禁内）；
+  - 切流后二次 Canary 复验（`canary_post_switch` vs `canary_baseline`）：解码吞吐 `97.81` vs `96.03 tok/s`（**+1.86%**），平均延迟 `0.3441s` vs `0.3541s`（**-2.84%**）。
 
 80 代完整飞轮统计（[rsi-flywheel-metrics.json](rsi-flywheel-metrics.json) / [self-hosting-flywheel.json](self-hosting-flywheel.json)）：
 
 | 指标 | Epoch 1 (`xengine@752e9119`) | Epoch 2 (`xengine@1d352268`) | 合计 |
 |---|---:|---:|---:|
 | 代数 / 认证自托管会话 | 56 / 56（100%） | 24 / 24（100%，全继承 `g0056`） | **80 / 80（100.0%）** |
+| 会话执行结果（成功 / 失败） | 50 / 6（89.3%） | 20 / 4（83.3%） | **70 / 10（87.5%）** |
 | 有效 3 轮 GPU Verify | 25 次（44.6%） | 15 次（62.5%） | **40 次** |
 | 接受赢家 / 成功蓝绿 Rollout | 1 / 1 | 0 / 0 | **1 / 1** |
 | 累计 GPU 时 | 14.22 GPU-h | 9.22 GPU-h | **23.43 GPU-h** |
 | 中位单流 Proposer 解码速度 | 89.11 tok/s | 88.10 tok/s | ratio `0.9886` |
 | 实验吞吐（`exp/h`） | 6.58 exp/h | 4.59 exp/h | ratio `0.6972` |
 
+> 注：80 次会话全部通过自托管引擎端点认证（`verified_self_hosted_sessions=80/80`，零外部 API 混入）；其中 `failed_sessions=10`（Epoch 1 占 6 次，Epoch 2 占 4 次）均为自托管模型生成补丁时的 `SEARCH/REPLACE` 匹配或 `git apply` 格式失败，并非端点认证失败。
+
 ## 4. 能力边界与客观结论
 
-- **已完整闭合**：Evolith 已在真实 GPU 上无人值守跑通完整端到端自托管 RSI 闭环（`Propose → Local/Formal/RedTeam/Dispatch Gate → Screen → 3-Round AB/BA/AB Verify → Accept → Build & EvoKernels Wheel → Blue-Green Deploy → Canary Parity/Latency Gate → Traffic Switch → Epoch 2 继承赢家继续演化`），认证自托管率 **100%（80/80）**，零外部 API 混入。
+- **已完整闭合**：Evolith 已在真实 GPU 上无人值守跑通完整端到端自托管 RSI 闭环（`Propose → Local/Formal/RedTeam/Dispatch Gate → Screen → 3-Round AB/BA/AB Verify → Accept → Build & EvoKernels Wheel → Blue-Green Deploy → Canary Parity/Latency Gate → Traffic Switch → Epoch 2 继承赢家继续演化`），认证自托管率 **100%（80/80，其中 70 次成功生成有效补丁、10 次补丁格式失败）**，零外部 API 混入。
 - **如实边界**：
-  1. `g0056` 针对 `rows>=32`（Prefill 与高并发批处理），刻意保留 `rows<32` 单流 Decode 原路径，因此 Canary 端到端延迟改善 `-1.41%`、高并发吞吐 `+5.87%`，但单流 Proposer 解码速率基本持平（`ratio=0.9886`）；Epoch 2 的 `exp/h` 较低是因为进入重度 3 轮 GPU Verify 的候选占比由 `44.6%` 升至 `62.5%` 且上下文增长至 ~36k tokens。
+  1. `g0056` 针对 `rows>=32`（Prefill 与高并发批处理），刻意保留 `rows<32` 单流 Decode 原路径，因此高并发吞吐提升 `+5.87%`，但短 prompt 单流 Canary（切流前解码吞吐 `-1.41%`、平均延迟 `+1.18%`，切流后延迟 `-2.84%`）与单流 Proposer 解码速率整体基本持平（`ratio=0.9886`）；Epoch 2 的 `exp/h` 较低是因为进入重度 3 轮 GPU Verify 的候选占比由 `44.6%` 升至 `62.5%` 且上下文增长至 ~36k tokens。
   2. `g0056` 优化的 `qwen4_bi_linear.py` 属于本地 TP=2 无损 batch-invariant 基线算子，尚未合入上游 `XEngine` / `EvoKernels`，因此本归档仅记录 Evolith 闭环实证，不直接作为上游 `XEngine` 合并补丁。
 
 ## 5. 归档文件清单
