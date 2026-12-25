@@ -47,7 +47,7 @@
 | 中位单流 Proposer 解码速度 | 89.11 tok/s | 88.10 tok/s | ratio `0.9886` |
 | 实验吞吐（`exp/h`） | 6.58 exp/h | 4.59 exp/h | ratio `0.6972` |
 
-> 注：80 次会话全部通过自托管引擎端点认证（`verified_self_hosted_sessions=80/80`，零外部 API 混入）；其中 `failed_sessions=10`（Epoch 1 占 6 次，Epoch 2 占 4 次）均为自托管模型生成补丁时的 `SEARCH/REPLACE` 匹配或 `git apply` 格式失败，并非端点认证失败。
+> 注：80 次会话全部通过自托管引擎端点认证（`verified_self_hosted_sessions=80/80`，零外部 API 混入）；其中 `failed_sessions=10`（Epoch 1 占 6 次，Epoch 2 占 4 次）均为自托管模型生成补丁时的格式/匹配错误（`search_block_mismatch`: 6、`missing_file_header`: 2、`git_apply_corrupt_patch`: 1、`missing_unified_diff`: 1），并非端点认证失败。完整 80 条逐代脱敏记录与 10 条失败明细见 [proposer-sessions-audit.json](proposer-sessions-audit.json)，全流程分阶段状态与耗时统计见 [stage-costs-summary.json](stage-costs-summary.json)（`accepted: 1`、`verify_rejected: 39`、`screen_rejected: 9`、`local_rejected: 25`、`formal_inconclusive: 3`、`failed: 3`）。
 
 ## 4. 能力边界与客观结论
 
@@ -60,6 +60,8 @@
 
 - [rsi-flywheel-metrics.json](rsi-flywheel-metrics.json) — 80 代双 Epoch 飞轮指标回执
 - [self-hosting-flywheel.json](self-hosting-flywheel.json) — 自托管认证汇总回执
+- [proposer-sessions-audit.json](proposer-sessions-audit.json) — 从 `archive.sqlite3` 导出的 80 条逐代脱敏会话审计明细（含分 Epoch 统计、候选分阶段状态分布及 10 条失败会话完整错误原文）
+- [stage-costs-summary.json](stage-costs-summary.json) — 80 代全流程分阶段耗时占比与状态汇总回执
 - [self-host-rollout-receipt.json](self-host-rollout-receipt.json) — `g0056-3baf036e` 蓝绿部署、灰度校验与切流回执
 - [g0056-3baf036e.decision.json](g0056-3baf036e.decision.json) — 3 轮交错 AB/BA/AB 准入决策回执
 - [g0056-3baf036e.dispatch-verification.json](g0056-3baf036e.dispatch-verification.json) — PR #210 Dispatch Verifier（8,640 组）回执
