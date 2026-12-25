@@ -880,8 +880,9 @@ def _parse_dcu_interconnect_from_topo(
 
     Returns `"hsw_all2all"` only when all `N` expected devices appear with complete
     `N`-column rows and every off-diagonal device pair (`N * (N - 1)` links) is HSW.
-    Empty or incomplete topology output fails stop as `"unknown"`; complete matrices
-    with any non-HSW off-diagonal link (including HSW+SYS islands) return `"pcie_sys"`.
+    Empty, incomplete, or conflicting duplicate device rows fail stop as `"unknown"`;
+    complete matrices with any non-HSW off-diagonal link (including HSW+SYS islands)
+    return `"pcie_sys"`.
     """
     import re
 
@@ -912,7 +913,12 @@ def _parse_dcu_interconnect_from_topo(
         if len(tokens) < n:
             return "unknown"
         # Take the first N device-link columns (ignore any trailing NUMA/CPU affinity columns).
-        row_links[row_id] = [tok.upper() for tok in tokens[:n]]
+        links = [tok.upper() for tok in tokens[:n]]
+        if row_id in row_links:
+            if row_links[row_id] != links:
+                return "unknown"
+            continue
+        row_links[row_id] = links
 
     if any(dev_id not in row_links for dev_id in unique_ids):
         return "unknown"
