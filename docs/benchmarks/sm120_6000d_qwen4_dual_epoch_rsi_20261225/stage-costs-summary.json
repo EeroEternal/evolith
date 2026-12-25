@@ -1,0 +1,36 @@
+{
+  "candidates": 80,
+  "estimated_cold_verify_sec": 795.866,
+  "statuses": {
+    "accepted": 1,
+    "failed": 3,
+    "formal_inconclusive": 3,
+    "local_rejected": 25,
+    "screen_rejected": 9,
+    "verify_rejected": 39
+  },
+  "total_gpu_hours": 23.433849,
+  "unmeasured_substage_counts": {
+    "graph_capture": 80,
+    "load": 80,
+    "replay": 80
+  },
+  "valid_verifications": 40,
+  "valid_verifications_per_gpu_hour": 1.7069,
+  "wall_s_by_stage": {
+    "baseline_screen": 290.2704940000001,
+    "build_local_gates": 5170.113508999998,
+    "cold_verify": 32630.50833200001,
+    "preflight": 163.88612899999998,
+    "propose": 1960.8509980000001,
+    "screen": 9260.149675
+  },
+  "wall_share_by_stage": {
+    "baseline_screen": 0.0059,
+    "build_local_gates": 0.1045,
+    "cold_verify": 0.6595,
+    "preflight": 0.0033,
+    "propose": 0.0396,
+    "screen": 0.1872
+  }
+}

@@ -1,0 +1,28 @@
+diff --git a/src/evokernels/sm120/qwen4_bi_linear.py b/src/evokernels/sm120/qwen4_bi_linear.py
+--- a/src/evokernels/sm120/qwen4_bi_linear.py
++++ b/src/evokernels/sm120/qwen4_bi_linear.py
+@@ -71,8 +71,14 @@ def bi_linear(x: torch.Tensor, w: torch.Tensor, *, out: torch.Tensor) -> torch.T
+     n_out, k = w.shape
+     if k % 256 != 0 or not x.is_cuda or x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
+         return torch.matmul(x, w.t(), out=out)
+-    block_m = 16
+-    block_n = 16
++    if rows >= 32:
++        block_m = 32
++        block_n = 32
++        num_stages = 2
++    else:
++        block_m = 16
++        block_n = 16
++        num_stages = 3
+     _bi_linear_kernel[(triton.cdiv(n_out, block_n), triton.cdiv(rows, block_m))](
+         x,
+         w,
+@@ -87,6 +93,6 @@ def bi_linear(x: torch.Tensor, w: torch.Tensor, *, out: torch.Tensor) -> torch.T
+         BLOCK_N=block_n,
+         BLOCK_K=256,
+         num_warps=4,
+-        num_stages=3,
++        num_stages=num_stages,
+     )
+     return out
