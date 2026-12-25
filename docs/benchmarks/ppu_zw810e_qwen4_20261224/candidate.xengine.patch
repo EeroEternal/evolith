@@ -1,0 +1,2526 @@
+diff --git c/Cargo.lock w/Cargo.lock
+index 69b5e2e..91e9ee7 100644
+--- c/Cargo.lock
++++ w/Cargo.lock
+@@ -651,6 +651,15 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "linux-raw-sys"
+ version = "0.12.1"
+@@ -700,6 +709,15 @@ version = "2.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "mime"
+ version = "0.3.17"
+@@ -1568,6 +1586,7 @@ version = "1.7.7"
+ dependencies = [
+  "axum",
+  "futures-util",
++ "mimalloc",
+  "rmpv",
+  "serde",
+  "serde_json",
+diff --git c/crates/xe-kv/src/ledger.rs w/crates/xe-kv/src/ledger.rs
+index 7fcf578..817dbce 100644
+--- c/crates/xe-kv/src/ledger.rs
++++ w/crates/xe-kv/src/ledger.rs
+@@ -534,13 +534,10 @@ impl XeLedger {
+                     owner_req,
+                     inflight_fence: Some(f),
+                 } if f == token => {
+-                    self.set_page_state(
+-                        pid_usize,
+-                        KvPageState::Private {
+-                            owner_req,
+-                            inflight_fence: None,
+-                        },
+-                    );
++                    self.pages[pid_usize] = KvPageState::Private {
++                        owner_req,
++                        inflight_fence: None,
++                    };
+                 }
+                 KvPageState::Draining { fence } if fence == token => {
+                     self.set_page_state(pid_usize, KvPageState::Free);
+@@ -647,6 +644,20 @@ impl XeLedger {
+         req_id: u64,
+         fence: SlotToken,
+     ) -> Result<(), LedgerViolation> {
++        self.bind_private_to_fence_batch(&[page_id], req_id, fence)
++    }
++
++    /// Bind a slice of owned `Private` pages to an active `InflightGpu` slot fence,
++    /// validating the slot fence and conservation once for the batch.
++    pub fn bind_private_to_fence_batch(
++        &mut self,
++        page_ids: &[i32],
++        req_id: u64,
++        fence: SlotToken,
++    ) -> Result<(), LedgerViolation> {
++        if page_ids.is_empty() {
++            return Ok(());
++        }
+         match self.slot_state(fence.slot)? {
+             SlotState::InflightGpu { generation } if generation == fence.generation => {}
+             SlotState::InflightGpu { generation }
+@@ -661,35 +672,38 @@ impl XeLedger {
+                 });
+             }
+         }
+-        let idx = self.page_index(page_id)?;
+-        match self.pages[idx] {
+-            KvPageState::Private { owner_req, .. } if owner_req == req_id => {
+-                self.set_page_state(
+-                    idx,
+-                    KvPageState::Private {
++        let slot_idx = usize::from(fence.slot);
++        let tracing = self.trace_id.is_some();
++        for &page_id in page_ids {
++            let idx = self.page_index(page_id)?;
++            match self.pages[idx] {
++                KvPageState::Private { owner_req, .. } if owner_req == req_id => {
++                    self.pages[idx] = KvPageState::Private {
+                         owner_req,
+                         inflight_fence: Some(fence),
+-                    },
+-                );
+-                self.slot_bound_pages[usize::from(fence.slot)].push(page_id);
++                    };
++                    self.slot_bound_pages[slot_idx].push(page_id);
++                }
++                KvPageState::Private { owner_req, .. } => {
++                    return Err(LedgerViolation::OwnerMismatch {
++                        page_id,
++                        expected_req: owner_req,
++                        got_req: req_id,
++                    });
++                }
++                other => {
++                    return Err(LedgerViolation::IllegalPageTransition {
++                        page_id,
++                        from: Self::state_label(other),
++                        action: "bind_private_to_fence",
++                    });
++                }
+             }
+-            KvPageState::Private { owner_req, .. } => {
+-                return Err(LedgerViolation::OwnerMismatch {
+-                    page_id,
+-                    expected_req: owner_req,
+-                    got_req: req_id,
+-                });
+-            }
+-            other => {
+-                return Err(LedgerViolation::IllegalPageTransition {
+-                    page_id,
+-                    from: Self::state_label(other),
+-                    action: "bind_private_to_fence",
+-                });
++            if tracing {
++                self.record_event("bind_fence", Some(page_id), Some(req_id), Some(fence));
+             }
+         }
+         self.assert_conservation()?;
+-        self.record_event("bind_fence", Some(page_id), Some(req_id), Some(fence));
+         Ok(())
+     }
+ 
+@@ -737,65 +751,93 @@ impl XeLedger {
+ 
+     /// Increment shared reader count on a `Shared` APC page.
+     pub fn acquire_shared_reader(&mut self, page_id: i32) -> Result<(), LedgerViolation> {
+-        let idx = self.page_index(page_id)?;
+-        match self.pages[idx] {
+-            KvPageState::Shared {
+-                ref_count,
+-                inflight_readers,
+-            } => {
+-                self.set_page_state(
+-                    idx,
+-                    KvPageState::Shared {
++        self.acquire_shared_readers_batch(&[page_id])
++    }
++
++    /// Increment shared reader counts across a slice of `Shared` APC pages,
++    /// preserving all state checks, conservation, and optional trace records.
++    pub fn acquire_shared_readers_batch(
++        &mut self,
++        page_ids: &[i32],
++    ) -> Result<(), LedgerViolation> {
++        if page_ids.is_empty() {
++            return Ok(());
++        }
++        let tracing = self.trace_id.is_some();
++        for &page_id in page_ids {
++            let idx = self.page_index(page_id)?;
++            match self.pages[idx] {
++                KvPageState::Shared {
++                    ref_count,
++                    inflight_readers,
++                } => {
++                    self.pages[idx] = KvPageState::Shared {
+                         ref_count,
+                         inflight_readers: inflight_readers + 1,
+-                    },
+-                );
++                    };
++                }
++                other => {
++                    return Err(LedgerViolation::IllegalPageTransition {
++                        page_id,
++                        from: Self::state_label(other),
++                        action: "acquire_shared_reader",
++                    });
++                }
+             }
+-            other => {
+-                return Err(LedgerViolation::IllegalPageTransition {
+-                    page_id,
+-                    from: Self::state_label(other),
+-                    action: "acquire_shared_reader",
+-                });
++            if tracing {
++                self.record_event("acquire_shared_reader", Some(page_id), None, None);
+             }
+         }
+         self.assert_conservation()?;
+-        self.record_event("acquire_shared_reader", Some(page_id), None, None);
+         Ok(())
+     }
+ 
+     /// Decrement shared reader count on a `Shared` APC page.
+     pub fn release_shared_reader(&mut self, page_id: i32) -> Result<(), LedgerViolation> {
+-        let idx = self.page_index(page_id)?;
+-        match self.pages[idx] {
+-            KvPageState::Shared {
+-                ref_count,
+-                inflight_readers,
+-            } if inflight_readers > 0 => {
+-                let next_readers = inflight_readers - 1;
+-                if ref_count == 0 && next_readers == 0 {
+-                    self.set_page_state(idx, KvPageState::Free);
+-                    self.push_free_queue(page_id, idx);
+-                } else {
+-                    self.set_page_state(
+-                        idx,
+-                        KvPageState::Shared {
++        self.release_shared_readers_batch(&[page_id])
++    }
++
++    /// Decrement shared reader counts across a slice of `Shared` APC pages,
++    /// reclaiming any unreferenced page (`ref_count == 0 && inflight_readers == 0`) to `Free`.
++    pub fn release_shared_readers_batch(
++        &mut self,
++        page_ids: &[i32],
++    ) -> Result<(), LedgerViolation> {
++        if page_ids.is_empty() {
++            return Ok(());
++        }
++        let tracing = self.trace_id.is_some();
++        for &page_id in page_ids {
++            let idx = self.page_index(page_id)?;
++            match self.pages[idx] {
++                KvPageState::Shared {
++                    ref_count,
++                    inflight_readers,
++                } if inflight_readers > 0 => {
++                    let next_readers = inflight_readers - 1;
++                    if ref_count == 0 && next_readers == 0 {
++                        self.set_page_state(idx, KvPageState::Free);
++                        self.push_free_queue(page_id, idx);
++                    } else {
++                        self.pages[idx] = KvPageState::Shared {
+                             ref_count,
+                             inflight_readers: next_readers,
+-                        },
+-                    );
++                        };
++                    }
++                }
++                other => {
++                    return Err(LedgerViolation::IllegalPageTransition {
++                        page_id,
++                        from: Self::state_label(other),
++                        action: "release_shared_reader",
++                    });
+                 }
+             }
+-            other => {
+-                return Err(LedgerViolation::IllegalPageTransition {
+-                    page_id,
+-                    from: Self::state_label(other),
+-                    action: "release_shared_reader",
+-                });
++            if tracing {
++                self.record_event("release_shared_reader", Some(page_id), None, None);
+             }
+         }
+         self.assert_conservation()?;
+-        self.record_event("release_shared_reader", Some(page_id), None, None);
+         Ok(())
+     }
+ 
+@@ -1558,4 +1600,109 @@ mod tests {
+         assert_eq!(ledger.free_queue_len(), cap);
+         ledger.verify_full_conservation().expect("conservation");
+     }
++
++    #[test]
++    fn batch_fence_and_shared_reader_ops_match_per_page_semantics_and_traces() {
++        let mut ledger = XeLedger::new(8, 2, true)
++            .expect("ledger")
++            .with_tracing("batch_parity");
++        let priv_pages = ledger.allocate_private(7, 3).expect("alloc priv");
++        let shared_pages = ledger.allocate_private(8, 3).expect("alloc shared");
++        for &pid in &shared_pages {
++            ledger.promote_to_shared(pid, 8).expect("promote");
++        }
++        let tok = ledger.acquire_slot().expect("slot");
++        ledger
++            .bind_private_to_fence_batch(&priv_pages, 7, tok)
++            .expect("bind batch");
++        ledger
++            .acquire_shared_readers_batch(&shared_pages)
++            .expect("acquire batch");
++        for &pid in &priv_pages {
++            assert_eq!(
++                ledger.page_state(pid).expect("priv state"),
++                KvPageState::Private {
++                    owner_req: 7,
++                    inflight_fence: Some(tok),
++                }
++            );
++        }
++        for &pid in &shared_pages {
++            assert_eq!(
++                ledger.page_state(pid).expect("shared state"),
++                KvPageState::Shared {
++                    ref_count: 1,
++                    inflight_readers: 1,
++                }
++            );
++        }
++        // Dropping the shared cache ref while in-flight keeps the page Shared until release_batch.
++        ledger
++            .release_shared_ref(shared_pages[0])
++            .expect("drop ref while reading");
++        assert_eq!(
++            ledger.page_state(shared_pages[0]).expect("still shared"),
++            KvPageState::Shared {
++                ref_count: 0,
++                inflight_readers: 1,
++            }
++        );
++        ledger
++            .release_shared_readers_batch(&shared_pages)
++            .expect("release batch");
++        assert_eq!(
++            ledger.page_state(shared_pages[0]).expect("reclaimed"),
++            KvPageState::Free
++        );
++        for &pid in &shared_pages[1..] {
++            assert_eq!(
++                ledger.page_state(pid).expect("idle shared"),
++                KvPageState::Shared {
++                    ref_count: 1,
++                    inflight_readers: 0,
++                }
++            );
++        }
++        ledger.mark_gpu_done(tok).expect("done");
++        ledger.finish_slot(tok).expect("finish");
++        ledger.verify_full_conservation().expect("conservation");
++
++        let bind_traces = ledger
++            .trace_events()
++            .iter()
++            .filter(|e| e.action == "bind_fence")
++            .count();
++        let acq_traces = ledger
++            .trace_events()
++            .iter()
++            .filter(|e| e.action == "acquire_shared_reader")
++            .count();
++        let rel_traces = ledger
++            .trace_events()
++            .iter()
++            .filter(|e| e.action == "release_shared_reader")
++            .count();
++        assert_eq!(bind_traces, 3);
++        assert_eq!(acq_traces, 3);
++        assert_eq!(rel_traces, 3);
++
++        // Error paths still fail closed with exact violations.
++        assert!(matches!(
++            ledger.acquire_shared_readers_batch(&[priv_pages[0]]),
++            Err(LedgerViolation::IllegalPageTransition {
++                from: "private",
++                action: "acquire_shared_reader",
++                ..
++            })
++        ));
++        let tok2 = ledger.acquire_slot().expect("slot2");
++        assert!(matches!(
++            ledger.bind_private_to_fence_batch(&priv_pages, 999, tok2),
++            Err(LedgerViolation::OwnerMismatch {
++                expected_req: 7,
++                got_req: 999,
++                ..
++            })
++        ));
++    }
+ }
+diff --git c/crates/xe-kv/src/prefix_cache.rs w/crates/xe-kv/src/prefix_cache.rs
+index 7668c0d..52894a4 100644
+--- c/crates/xe-kv/src/prefix_cache.rs
++++ w/crates/xe-kv/src/prefix_cache.rs
+@@ -1441,6 +1441,14 @@ impl PrefixLease {
+         &self.block_ids
+     }
+ 
++    /// Node index of the matched prefix leaf in [`PrefixTree`] (`0` if empty).
++    ///
++    /// Live leases sharing the same non-zero `leaf_node_id` with `!has_retained_blocks()`
++    /// pin the same ancestor chain (`pin_count >= 2`), so their `block_ids()` are identical.
++    pub fn leaf_node_id(&self) -> usize {
++        self.leaf_node
++    }
++
+     pub fn matched_nodes(&self) -> usize {
+         self.matched_nodes
+     }
+@@ -1474,6 +1482,11 @@ impl PrefixLease {
+             .collect()
+     }
+ 
++    /// Returns `true` if this lease holds any sequence-exclusive private blocks in `retained_blocks`.
++    pub fn has_retained_blocks(&self) -> bool {
++        !self.retained_blocks.is_empty()
++    }
++
+     /// Returns `true` if `page_id` is held exclusively inside `retained_blocks` on this lease.
+     pub fn has_retained_block(&self, page_id: i32) -> bool {
+         self.retained_blocks
+diff --git c/crates/xe-scheduler/src/serving.rs w/crates/xe-scheduler/src/serving.rs
+index a240c3d..f446bfb 100644
+--- c/crates/xe-scheduler/src/serving.rs
++++ w/crates/xe-scheduler/src/serving.rs
+@@ -280,7 +280,7 @@ impl ActiveSequence {
+         max_pages_per_seq: usize,
+         kv_pool: &BlockPool,
+         shadow_page_table: &mut [i32],
+-        dirty_pt_slots: &mut [DirtyPtMask; 2],
++        dirty_pt_slots: &mut DirtyPtSlots,
+     ) -> Result<()> {
+         let mut ignored_evictions = 0u64;
+         self.ensure_kv_pages_with_cache(
+@@ -310,7 +310,7 @@ impl ActiveSequence {
+         evictions_pages: &mut u64,
+         ledger: Option<&mut XeLedger>,
+         shadow_page_table: &mut [i32],
+-        dirty_pt_slots: &mut [DirtyPtMask; 2],
++        dirty_pt_slots: &mut DirtyPtSlots,
+     ) -> Result<()> {
+         let needed_pages = target_seq_len.div_ceil(page_block_tokens);
+         if needed_pages > max_pages_per_seq {
+@@ -336,12 +336,13 @@ impl ActiveSequence {
+             })?;
+             let slot_id = self.slot_lease.id() as usize;
+             let slot_row_base = slot_id * max_pages_per_seq;
++            let start_col = self.page_ids.len();
+             for &pid in lease.ids() {
+                 let page_col = self.page_ids.len();
+                 self.page_ids.push(pid);
+                 shadow_page_table[slot_row_base + page_col] = pid;
+             }
+-            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
++            mark_dirty_pt_range(dirty_pt_slots, slot_id, start_col, self.page_ids.len());
+             if lease.len() == 1 {
+                 self.kv_leases.push(lease);
+             } else {
+@@ -447,6 +448,7 @@ pub struct ServingEngine {
+     pub(crate) ledger: XeLedger,
+     inflight_step_fences: [Option<(u64, SlotToken)>; 2],
+     inflight_shared_readers: [Vec<i32>; 2],
++    seen_prefix_leaves_scratch: Vec<usize>,
+     prefix_tree: Option<PrefixTree>,
+     dram_cache: Option<DramPrefixCache>,
+     shared_l2: Option<SharedL2Config>,
+@@ -464,7 +466,7 @@ pub struct ServingEngine {
+     prefix_cache_hits_tokens: u64,
+     prefix_cache_evictions_pages: u64,
+     shadow_page_table: Vec<i32>,
+-    dirty_pt_slots: [DirtyPtMask; 2],
++    dirty_pt_slots: DirtyPtSlots,
+     decode_scratch: DecodeScratch,
+     decode_mask_scratch: Vec<u32>,
+     step_cursor: u64,
+@@ -501,6 +503,62 @@ fn validate_serving_max_seqs(max_seqs: u32) -> Result<()> {
+     Ok(())
+ }
+ 
++/// Bind all private KV leases and deduplicated shared prefix leases for one GPU step fence.
++///
++/// Sequences sharing an identical `PrefixLease::leaf_node_id()` (with no sequence-exclusive
++/// retained private blocks) pin the exact same ancestor chain of immutable `Shared` pages;
++/// acquiring one step-scoped reader reference per unique leaf keeps `inflight_readers >= 1`
++/// across the entire GPU step while avoiding O(batch * prefix_pages) redundant ledger transitions.
++fn bind_step_pages_fenced(
++    ledger: &mut XeLedger,
++    active: &[ActiveSequence],
++    token: SlotToken,
++    shared_readers: &mut Vec<i32>,
++    seen_prefix_leaves: &mut Vec<usize>,
++) -> Result<()> {
++    shared_readers.clear();
++    seen_prefix_leaves.clear();
++    for seq in active {
++        let req_id = seq.request_id as u64;
++        for lease in &seq.kv_leases {
++            ledger
++                .bind_private_to_fence_batch(lease.ids(), req_id, token)
++                .map_err(ledger_err)?;
++        }
++        if let Some(ref prefix) = seq.prefix_lease {
++            let block_ids = prefix.block_ids();
++            if block_ids.is_empty() {
++                continue;
++            }
++            if !prefix.has_retained_blocks() {
++                let leaf_id = prefix.leaf_node_id();
++                if leaf_id != 0 && seen_prefix_leaves.contains(&leaf_id) {
++                    continue;
++                }
++                if leaf_id != 0 {
++                    seen_prefix_leaves.push(leaf_id);
++                }
++                ledger
++                    .acquire_shared_readers_batch(block_ids)
++                    .map_err(ledger_err)?;
++                shared_readers.extend_from_slice(block_ids);
++            } else {
++                for &pid in block_ids {
++                    if prefix.has_retained_block(pid) {
++                        ledger
++                            .bind_private_to_fence(pid, req_id, token)
++                            .map_err(ledger_err)?;
++                    } else {
++                        ledger.acquire_shared_reader(pid).map_err(ledger_err)?;
++                        shared_readers.push(pid);
++                    }
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
+ impl ServingEngine {
+     pub fn launch(config: EngineConfig) -> Result<Self> {
+         let geometry = config.geometry;
+@@ -537,6 +595,7 @@ impl ServingEngine {
+             ledger,
+             inflight_step_fences: [None, None],
+             inflight_shared_readers: [Vec::new(), Vec::new()],
++            seen_prefix_leaves_scratch: Vec::with_capacity(geometry.max_seqs as usize),
+             prefix_tree: None,
+             dram_cache: None,
+             shared_l2: None,
+@@ -603,30 +662,13 @@ impl ServingEngine {
+     fn publish_step_fenced(&mut self, step_id: u64, active: &[ActiveSequence]) -> Result<()> {
+         let token = self.ledger.acquire_slot().map_err(ledger_err)?;
+         let slot_idx = (step_id & 1) as usize;
+-        let shared_readers = &mut self.inflight_shared_readers[slot_idx];
+-        shared_readers.clear();
+-        for seq in active {
+-            let req_id = seq.request_id as u64;
+-            for lease in &seq.kv_leases {
+-                for &pid in lease.ids() {
+-                    self.ledger
+-                        .bind_private_to_fence(pid, req_id, token)
+-                        .map_err(ledger_err)?;
+-                }
+-            }
+-            if let Some(ref prefix) = seq.prefix_lease {
+-                for &pid in prefix.block_ids() {
+-                    if prefix.has_retained_block(pid) {
+-                        self.ledger
+-                            .bind_private_to_fence(pid, req_id, token)
+-                            .map_err(ledger_err)?;
+-                    } else {
+-                        self.ledger.acquire_shared_reader(pid).map_err(ledger_err)?;
+-                        shared_readers.push(pid);
+-                    }
+-                }
+-            }
+-        }
++        bind_step_pages_fenced(
++            &mut self.ledger,
++            active,
++            token,
++            &mut self.inflight_shared_readers[slot_idx],
++            &mut self.seen_prefix_leaves_scratch,
++        )?;
+         self.inflight_step_fences[slot_idx] = Some((step_id, token));
+         self.coordinator.publish_step(step_id)
+     }
+@@ -645,9 +687,9 @@ impl ServingEngine {
+             && stored_sid == step_id
+         {
+             self.inflight_step_fences[slot_idx] = None;
+-            for &pid in &self.inflight_shared_readers[slot_idx] {
+-                self.ledger.release_shared_reader(pid).map_err(ledger_err)?;
+-            }
++            self.ledger
++                .release_shared_readers_batch(&self.inflight_shared_readers[slot_idx])
++                .map_err(ledger_err)?;
+             self.inflight_shared_readers[slot_idx].clear();
+             self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+             let _drained = self.ledger.finish_slot(token).map_err(ledger_err)?;
+@@ -1636,7 +1678,7 @@ impl ServingEngine {
+                     let row_start = freed_slot * max_pages_per_seq;
+                     self.shadow_page_table[row_start..row_start + max_pages_per_seq]
+                         .fill(dummy_page);
+-                    mark_dirty_pt_slot(&mut self.dirty_pt_slots, freed_slot);
++                    mark_dirty_pt_range(&mut self.dirty_pt_slots, freed_slot, 0, max_pages_per_seq);
+                     if idx < active.len() {
+                         let moved_slot = active[idx].slot_lease.id() as usize;
+                         slot_to_active[moved_slot] = idx;
+diff --git c/crates/xe-scheduler/src/serving/admission.rs w/crates/xe-scheduler/src/serving/admission.rs
+index a0306ad..a2c58e6 100644
+--- c/crates/xe-scheduler/src/serving/admission.rs
++++ w/crates/xe-scheduler/src/serving/admission.rs
+@@ -9,8 +9,8 @@ use std::time::Instant;
+ use xe_kv::{BlockPool, PrefixTree, XeLedger};
+ 
+ use super::{
+-    ActiveSequence, DirtyPtMask, PendingRequest, ShadowPageTableHandle, SlotLease, SlotPool,
+-    ledger_err, mark_dirty_pt_slot,
++    ActiveSequence, DirtyPtSlots, PendingRequest, ShadowPageTableHandle, SlotLease, SlotPool,
++    ledger_err, mark_dirty_pt_range,
+ };
+ use crate::coordinator::{EngineError, Result};
+ 
+@@ -223,7 +223,7 @@ pub(super) fn admit_request_into_sequence(
+     queries_tokens: &mut u64,
+     hits_tokens: &mut u64,
+     shadow_page_table: &mut [i32],
+-    dirty_pt_slots: &mut [DirtyPtMask; 2],
++    dirty_pt_slots: &mut DirtyPtSlots,
+ ) -> Result<ActiveSequence> {
+     let slot_id = slot_lease.id() as usize;
+     let last_token = *req.prompt_tokens.last().unwrap_or(&0);
+@@ -269,7 +269,7 @@ pub(super) fn admit_request_into_sequence(
+             page_ids.extend_from_slice(lease.block_ids());
+             let row_base = slot_id * max_pages_per_seq;
+             shadow_page_table[row_base..row_base + page_ids.len()].copy_from_slice(&page_ids);
+-            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
++            mark_dirty_pt_range(dirty_pt_slots, slot_id, 0, page_ids.len());
+         }
+         prefix_lease = Some(lease);
+     }
+diff --git c/crates/xe-scheduler/src/serving/kv_lifecycle.rs w/crates/xe-scheduler/src/serving/kv_lifecycle.rs
+index aaf5825..9ab7992 100644
+--- c/crates/xe-scheduler/src/serving/kv_lifecycle.rs
++++ w/crates/xe-scheduler/src/serving/kv_lifecycle.rs
+@@ -18,8 +18,8 @@ use xe_wire::{
+ };
+ 
+ use super::{
+-    ActiveSequence, DirtyPtMask, PendingRequest, ServingEngine, ShadowPageTableHandle,
+-    mark_dirty_pt_slot, peek_request_admission_with_mode, preempt_active_sequence_for_recompute,
++    ActiveSequence, DirtyPtSlots, PendingRequest, ServingEngine, ShadowPageTableHandle,
++    mark_dirty_pt_range, peek_request_admission_with_mode, preempt_active_sequence_for_recompute,
+     select_next_waiting_candidate, select_preemption_victim, step_extra_kv_pages_needed,
+ };
+ use crate::coordinator::{EngineError, Result, SpeculativeMethod};
+@@ -108,7 +108,7 @@ pub(super) fn promote_completed_prefixes_in_batch(
+     max_pages_per_seq: usize,
+     ledger: Option<&mut XeLedger>,
+     shadow_page_table: &mut [i32],
+-    dirty_pt_slots: &mut [DirtyPtMask; 2],
++    dirty_pt_slots: &mut DirtyPtSlots,
+ ) -> Result<()> {
+     let _ = promote_completed_prefixes_in_batch_with_l2(
+         active,
+@@ -138,7 +138,7 @@ pub(super) fn promote_completed_prefixes_in_batch_with_l2(
+     max_pages_per_seq: usize,
+     mut ledger: Option<&mut XeLedger>,
+     shadow_page_table: &mut [i32],
+-    dirty_pt_slots: &mut [DirtyPtMask; 2],
++    dirty_pt_slots: &mut DirtyPtSlots,
+     shared_l2_seed: Option<&str>,
+ ) -> Result<Vec<(i32, [u8; 32])>> {
+     let mut newly_promoted_blocks: Vec<(i32, [u8; 32])> = Vec::new();
+@@ -260,7 +260,7 @@ pub(super) fn promote_completed_prefixes_in_batch_with_l2(
+             seq.page_ids[..canonical_pages.len()].copy_from_slice(canonical_pages);
+             shadow_page_table[row_base..row_base + canonical_pages.len()]
+                 .copy_from_slice(canonical_pages);
+-            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
++            mark_dirty_pt_range(dirty_pt_slots, slot_id, 0, canonical_pages.len());
+         }
+         if let Some(seed) = shared_l2_seed
+             && pages_per_node == 1
+diff --git c/crates/xe-scheduler/src/serving/slot_pool.rs w/crates/xe-scheduler/src/serving/slot_pool.rs
+index b4f7856..f3a97da 100644
+--- c/crates/xe-scheduler/src/serving/slot_pool.rs
++++ w/crates/xe-scheduler/src/serving/slot_pool.rs
+@@ -137,7 +137,60 @@ impl Drop for SlotLease {
+ 
+ pub(super) const DIRTY_PT_WORDS: usize = (MAX_DECODE_GRAPH_SEQS as usize).div_ceil(128);
+ pub(super) type DirtyPtMask = [u128; DIRTY_PT_WORDS];
+-pub(super) const EMPTY_DIRTY_PT_SLOTS: [DirtyPtMask; 2] = [[0; DIRTY_PT_WORDS]; 2];
++
++/// Per-buffer dirty row bitmask and inclusive-exclusive `[lo, hi)` column range for the
++/// shadow KV page table, avoiding full-row (`32 KiB`) SHM copies on single-page growth.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(super) struct DirtyPtSlots {
++    masks: [DirtyPtMask; 2],
++    ranges: [[(u32, u32); MAX_DECODE_GRAPH_SEQS as usize]; 2],
++}
++
++impl DirtyPtSlots {
++    pub(super) const fn empty() -> Self {
++        Self {
++            masks: [[0; DIRTY_PT_WORDS]; 2],
++            ranges: [[(0, 0); MAX_DECODE_GRAPH_SEQS as usize]; 2],
++        }
++    }
++
++    #[inline]
++    pub(super) fn mark_range(&mut self, slot_id: usize, col_lo: usize, col_hi: usize) {
++        if col_lo >= col_hi {
++            return;
++        }
++        let word = slot_id >> 7;
++        let bit = 1u128 << (slot_id & 127);
++        let lo = col_lo as u32;
++        let hi = col_hi as u32;
++        for buf in 0..2 {
++            if (self.masks[buf][word] & bit) == 0 {
++                self.masks[buf][word] |= bit;
++                self.ranges[buf][slot_id] = (lo, hi);
++            } else {
++                let (cur_lo, cur_hi) = self.ranges[buf][slot_id];
++                self.ranges[buf][slot_id] = (cur_lo.min(lo), cur_hi.max(hi));
++            }
++        }
++    }
++
++    #[cfg(test)]
++    #[inline]
++    pub(super) fn is_dirty(&self, buf: usize, slot_id: usize) -> bool {
++        (self.masks[buf][slot_id >> 7] & (1u128 << (slot_id & 127))) != 0
++    }
++
++    #[cfg(test)]
++    #[inline]
++    pub(super) fn range(&self, buf: usize, slot_id: usize) -> Option<(usize, usize)> {
++        self.is_dirty(buf, slot_id).then(|| {
++            let (lo, hi) = self.ranges[buf][slot_id];
++            (lo as usize, hi as usize)
++        })
++    }
++}
++
++pub(super) const EMPTY_DIRTY_PT_SLOTS: DirtyPtSlots = DirtyPtSlots::empty();
+ 
+ #[inline]
+ pub(super) fn dirty_pt_mask_is_empty(words: &DirtyPtMask) -> bool {
+@@ -145,19 +198,21 @@ pub(super) fn dirty_pt_mask_is_empty(words: &DirtyPtMask) -> bool {
+ }
+ 
+ #[inline]
+-pub(super) fn mark_dirty_pt_slot(dirty_pt_slots: &mut [DirtyPtMask; 2], slot_id: usize) {
+-    let word = slot_id >> 7;
+-    let bit = 1u128 << (slot_id & 127);
+-    dirty_pt_slots[0][word] |= bit;
+-    dirty_pt_slots[1][word] |= bit;
++pub(super) fn mark_dirty_pt_range(
++    dirty_pt_slots: &mut DirtyPtSlots,
++    slot_id: usize,
++    col_lo: usize,
++    col_hi: usize,
++) {
++    dirty_pt_slots.mark_range(slot_id, col_lo, col_hi);
+ }
+ 
+-/// Controlled mutable handle coupling shadow page-table writes with atomic dirty-slot marking.
++/// Controlled mutable handle coupling shadow page-table writes with atomic dirty-range marking.
+ ///
+-/// Prevents forgetting `mark_dirty_pt_slot(...)` after mutating `shadow_page_table` (Issue #60 AN-5a).
++/// Prevents forgetting `mark_dirty_pt_range(...)` after mutating `shadow_page_table` (Issue #60 AN-5a).
+ pub(crate) struct ShadowPageTableHandle<'a> {
+     shadow_page_table: &'a mut [i32],
+-    dirty_pt_slots: &'a mut [DirtyPtMask; 2],
++    dirty_pt_slots: &'a mut DirtyPtSlots,
+     page_block_tokens: usize,
+     max_pages_per_seq: usize,
+     dummy_page: i32,
+@@ -167,7 +222,7 @@ impl<'a> ShadowPageTableHandle<'a> {
+     #[inline]
+     pub(crate) fn new(
+         shadow_page_table: &'a mut [i32],
+-        dirty_pt_slots: &'a mut [DirtyPtMask; 2],
++        dirty_pt_slots: &'a mut DirtyPtSlots,
+         page_block_tokens: usize,
+         max_pages_per_seq: usize,
+         dummy_page: i32,
+@@ -188,9 +243,12 @@ impl<'a> ShadowPageTableHandle<'a> {
+ 
+     #[inline]
+     pub(crate) fn clear_suffix(&mut self, slot_id: usize, from_col: usize, to_col: usize) {
++        if from_col >= to_col {
++            return;
++        }
+         let row_base = slot_id * self.max_pages_per_seq;
+         self.shadow_page_table[row_base + from_col..row_base + to_col].fill(self.dummy_page);
+-        mark_dirty_pt_slot(self.dirty_pt_slots, slot_id);
++        mark_dirty_pt_range(self.dirty_pt_slots, slot_id, from_col, to_col);
+     }
+ 
+     #[inline]
+@@ -199,10 +257,35 @@ impl<'a> ShadowPageTableHandle<'a> {
+     }
+ }
+ 
+-#[cfg(test)]
+-#[inline]
+-pub(super) fn is_dirty_pt_slot(mask: &DirtyPtMask, slot_id: usize) -> bool {
+-    (mask[slot_id >> 7] & (1u128 << (slot_id & 127))) != 0
++pub(super) fn sync_dirty_page_table_slice(
++    dst_table: &mut [i32],
++    step_id: u64,
++    max_pages_per_seq: usize,
++    shadow_page_table: &[i32],
++    dirty_pt_slots: &mut DirtyPtSlots,
++) {
++    let slot_idx = (step_id & 1) as usize;
++    let words = dirty_pt_slots.masks[slot_idx];
++    if dirty_pt_mask_is_empty(&words) {
++        return;
++    }
++    for (word_idx, mut mask) in words.into_iter().enumerate() {
++        let base_row = word_idx * 128;
++        while mask != 0 {
++            let row = base_row + mask.trailing_zeros() as usize;
++            mask &= mask - 1;
++            let (raw_lo, raw_hi) = dirty_pt_slots.ranges[slot_idx][row];
++            let lo = (raw_lo as usize).min(max_pages_per_seq);
++            let hi = (raw_hi as usize).min(max_pages_per_seq);
++            if lo < hi {
++                let row_base = row * max_pages_per_seq;
++                dst_table[row_base + lo..row_base + hi]
++                    .copy_from_slice(&shadow_page_table[row_base + lo..row_base + hi]);
++            }
++            dirty_pt_slots.ranges[slot_idx][row] = (0, 0);
++        }
++    }
++    dirty_pt_slots.masks[slot_idx] = [0; DIRTY_PT_WORDS];
+ }
+ 
+ pub(super) fn sync_dirty_page_table_rows(
+@@ -210,24 +293,19 @@ pub(super) fn sync_dirty_page_table_rows(
+     step_id: u64,
+     max_pages_per_seq: usize,
+     shadow_page_table: &[i32],
+-    dirty_pt_slots: &mut [DirtyPtMask; 2],
++    dirty_pt_slots: &mut DirtyPtSlots,
+ ) -> Result<()> {
+     let slot_idx = (step_id & 1) as usize;
+-    let words = dirty_pt_slots[slot_idx];
+-    if dirty_pt_mask_is_empty(&words) {
++    if dirty_pt_mask_is_empty(&dirty_pt_slots.masks[slot_idx]) {
+         return Ok(());
+     }
+     let dst_table = plan.global_kv_page_table_mut()?;
+-    for (word_idx, mut mask) in words.into_iter().enumerate() {
+-        let base_row = word_idx * 128;
+-        while mask != 0 {
+-            let row = base_row + mask.trailing_zeros() as usize;
+-            mask &= mask - 1;
+-            let start = row * max_pages_per_seq;
+-            let end = start + max_pages_per_seq;
+-            dst_table[start..end].copy_from_slice(&shadow_page_table[start..end]);
+-        }
+-    }
+-    dirty_pt_slots[slot_idx] = [0; DIRTY_PT_WORDS];
++    sync_dirty_page_table_slice(
++        dst_table,
++        step_id,
++        max_pages_per_seq,
++        shadow_page_table,
++        dirty_pt_slots,
++    );
+     Ok(())
+ }
+diff --git c/crates/xe-scheduler/src/serving/tests.rs w/crates/xe-scheduler/src/serving/tests.rs
+index 437740c..51a0b66 100644
+--- c/crates/xe-scheduler/src/serving/tests.rs
++++ w/crates/xe-scheduler/src/serving/tests.rs
+@@ -8,11 +8,13 @@ use crate::select_graph_bucket;
+ 
+ #[test]
+ fn dirty_pt_mask_detects_every_row() {
+-    assert!(dirty_pt_mask_is_empty(&EMPTY_DIRTY_PT_SLOTS[0]));
++    assert!(dirty_pt_mask_is_empty(&[0; DIRTY_PT_WORDS]));
+     for row in 0..MAX_DECODE_GRAPH_SEQS as usize {
+         let mut slots = EMPTY_DIRTY_PT_SLOTS;
+-        mark_dirty_pt_slot(&mut slots, row);
+-        assert!(!dirty_pt_mask_is_empty(&slots[0]), "row {row}");
++        mark_dirty_pt_range(&mut slots, row, 3, 5);
++        assert!(slots.is_dirty(0, row), "row {row}");
++        assert!(slots.is_dirty(1, row), "row {row}");
++        assert_eq!(slots.range(0, row), Some((3, 5)), "row {row}");
+     }
+     assert!(!dirty_pt_mask_is_empty(&[u128::MAX; DIRTY_PT_WORDS]));
+ }
+@@ -124,8 +126,8 @@ fn active_sequence_kv_page_growth_and_raii_release() {
+         assert_eq!(kv_pool.available(), 6);
+         assert_eq!(shadow_pt[0], seq.page_ids[0]);
+         assert_eq!(shadow_pt[1], seq.page_ids[1]);
+-        assert!(is_dirty_pt_slot(&dirty_pt_slots[0], 0));
+-        assert!(is_dirty_pt_slot(&dirty_pt_slots[1], 0));
++        assert_eq!(dirty_pt_slots.range(0, 0), Some((0, 2)));
++        assert_eq!(dirty_pt_slots.range(1, 0), Some((0, 2)));
+ 
+         dirty_pt_slots = EMPTY_DIRTY_PT_SLOTS;
+         // Growing from 17 -> 32 stays within the existing 2 pages (2 * 16 = 32)
+@@ -139,8 +141,8 @@ fn active_sequence_kv_page_growth_and_raii_release() {
+             .expect("allocate 3rd page");
+         assert_eq!(seq.page_ids.len(), 3);
+         assert_eq!(kv_pool.available(), 5);
+-        assert!(is_dirty_pt_slot(&dirty_pt_slots[0], 0));
+-        assert!(is_dirty_pt_slot(&dirty_pt_slots[1], 0));
++        assert_eq!(dirty_pt_slots.range(0, 0), Some((2, 3)));
++        assert_eq!(dirty_pt_slots.range(1, 0), Some((2, 3)));
+     }
+ 
+     // Dropping `seq` releases all 3 KV blocks and the sequence slot
+@@ -161,19 +163,19 @@ fn max_seqs_above_decode_graph_limit_is_rejected() {
+ #[test]
+ fn dirty_pt_slot_bitset_handles_slots_above_127_without_aliasing() {
+     let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+-    mark_dirty_pt_slot(&mut dirty, 0);
+-    mark_dirty_pt_slot(&mut dirty, 127);
+-    mark_dirty_pt_slot(&mut dirty, 128);
+-    mark_dirty_pt_slot(&mut dirty, 255);
+-    mark_dirty_pt_slot(&mut dirty, 384);
+-    mark_dirty_pt_slot(&mut dirty, 511);
++    mark_dirty_pt_range(&mut dirty, 0, 0, 1);
++    mark_dirty_pt_range(&mut dirty, 127, 0, 1);
++    mark_dirty_pt_range(&mut dirty, 128, 0, 1);
++    mark_dirty_pt_range(&mut dirty, 255, 0, 1);
++    mark_dirty_pt_range(&mut dirty, 384, 0, 1);
++    mark_dirty_pt_range(&mut dirty, 511, 0, 1);
+     for slot in [0usize, 127, 128, 255, 384, 511] {
+-        assert!(is_dirty_pt_slot(&dirty[0], slot));
+-        assert!(is_dirty_pt_slot(&dirty[1], slot));
++        assert!(dirty.is_dirty(0, slot));
++        assert!(dirty.is_dirty(1, slot));
+     }
+     for slot in [1usize, 64, 126, 129, 200, 254, 383, 385, 510] {
+-        assert!(!is_dirty_pt_slot(&dirty[0], slot));
+-        assert!(!is_dirty_pt_slot(&dirty[1], slot));
++        assert!(!dirty.is_dirty(0, slot));
++        assert!(!dirty.is_dirty(1, slot));
+     }
+ }
+ 
+@@ -1101,7 +1103,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
+         &shadow_pt[slot1 * 8..slot1 * 8 + 2],
+         &active[0].page_ids[..2]
+     );
+-    assert!(is_dirty_pt_slot(&dirty[0], slot1));
++    assert!(dirty.is_dirty(0, slot1));
+     active.clear();
+     assert_eq!(kv_pool.available(), 14); // 2 prefix pages stay cached in `tree`
+     assert_eq!(tree.evictable_kv_pages(), 2);
+@@ -1321,7 +1323,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
+     assert_eq!(kv_pool.available(), 6);
+     let slot = active[0].slot_lease.id() as usize;
+     assert_eq!(shadow_pt[slot * 8 + 2], 99);
+-    assert!(is_dirty_pt_slot(&dirty[0], slot));
++    assert!(dirty.is_dirty(0, slot));
+ }
+ 
+ #[test]
+@@ -3090,3 +3092,160 @@ fn slot_pool_dp_filter_balances_and_routes_to_fitting_dp_group() {
+     drop((s0, s1, s2));
+     assert_eq!(pool.available_by_dp(2), [4, 4, 0, 0]);
+ }
++
++#[test]
++fn dirty_pt_slots_coalesces_column_ranges_and_syncs_only_dirty_slice() {
++    let mut dst0 = vec![-1i32; 4 * 8];
++    let mut dst1 = vec![-1i32; 4 * 8];
++    let mut shadow_pt = vec![99i32; 4 * 8];
++    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
++
++    // Row 1 updates column 5, then columns [3..5) -> coalesced range [3, 6).
++    shadow_pt[8 + 5] = 50;
++    mark_dirty_pt_range(&mut dirty, 1, 5, 6);
++    shadow_pt[8 + 3] = 30;
++    shadow_pt[8 + 4] = 40;
++    mark_dirty_pt_range(&mut dirty, 1, 3, 5);
++    assert_eq!(dirty.range(0, 1), Some((3, 6)));
++    assert_eq!(dirty.range(1, 1), Some((3, 6)));
++
++    // Syncing step 0 copies ONLY columns [3..6) of row 1 into slot 0, leaving untouched
++    // sentinel columns (-1) and slot 1 pending.
++    sync_dirty_page_table_slice(&mut dst0, 0, 8, &shadow_pt, &mut dirty);
++    assert_eq!(&dst0[8..16], &[-1, -1, -1, 30, 40, 50, -1, -1]);
++    assert!(!dirty.is_dirty(0, 1));
++    assert_eq!(dirty.range(1, 1), Some((3, 6)));
++
++    // Syncing step 1 copies the pending range into slot 1 and clears it completely.
++    sync_dirty_page_table_slice(&mut dst1, 1, 8, &shadow_pt, &mut dirty);
++    assert_eq!(&dst1[8..16], &[-1, -1, -1, 30, 40, 50, -1, -1]);
++    assert_eq!(dirty, EMPTY_DIRTY_PT_SLOTS);
++}
++
++#[test]
++fn bind_step_pages_fenced_deduplicates_shared_prefix_leaves_while_keeping_pages_pinned() {
++    let slot_pool = SlotPool::new(4);
++    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
++    let tree = PrefixTree::new(16).expect("tree");
++    let mut ledger = XeLedger::new(16, 2, true).expect("ledger");
++
++    // Populate 3 shared prefix nodes (3 physical pages) and promote them in ledger.
++    let prefix_tokens: Vec<i32> = (0..48).collect();
++    let shared_leases: Vec<BlockLease> = (0..3)
++        .map(|_| {
++            let l = kv_pool.allocate(1).expect("page");
++            ledger
++                .sync_allocate_private(1, l.ids())
++                .expect("alloc private");
++            ledger.promote_to_shared(l.ids()[0], 1).expect("promote");
++            l
++        })
++        .collect();
++    let seed_lease = tree
++        .extend_prefix(tree.match_prefix(&[]), &prefix_tokens, shared_leases)
++        .expect("seed prefix");
++    let shared_ids = seed_lease.block_ids().to_vec();
++    drop(seed_lease);
++
++    // Admit 3 concurrent sequences matching the exact same shared prefix leaf plus 1 private page each.
++    let mut active = Vec::new();
++    let now = Instant::now();
++    for i in 0..3usize {
++        let req_id = 10 + i;
++        let p_lease = tree.match_prefix(&prefix_tokens);
++        assert_eq!(p_lease.block_ids(), shared_ids.as_slice());
++        assert!(!p_lease.has_retained_blocks());
++        let priv_lease = kv_pool.allocate(1).expect("private page");
++        ledger
++            .sync_allocate_private(req_id as u64, priv_lease.ids())
++            .expect("sync private");
++        let mut page_ids = shared_ids.clone();
++        page_ids.extend_from_slice(priv_lease.ids());
++        active.push(ActiveSequence {
++            request_id: req_id,
++            slot_lease: slot_pool.allocate().expect("slot"),
++            prefix_lease: Some(p_lease),
++            kv_leases: vec![priv_lease],
++            page_ids,
++            prompt_tokens: prefix_tokens.clone(),
++            cache_key_tokens: None,
++            multimodal: None,
++            prefilled_tokens: 48,
++            computed_prompt_tokens: 48,
++            cached_prefix_tokens: 48,
++            initial_uncached_prompt_tokens: 0,
++            chunk_share_ceded_tokens: 0,
++            restore_checkpoint_id: -1,
++            pending_checkpoints: Vec::new(),
++            checkpoint_alloc_stopped: false,
++            current_seq_len: 49,
++            last_token: 1,
++            generated_tokens: Vec::new(),
++            generated_top2: Vec::new(),
++            pending_draft_tokens: Vec::new(),
++            dspark_ctx_valid: true,
++            staged_verify: None,
++            sampling: SamplingParams::default(),
++            constraint: None,
++            target_output_len: 4,
++            reserved_pages: 1,
++            permit_time: now,
++            submit_time: now,
++            first_token_time: None,
++            last_token_time: None,
++        });
++    }
++
++    let token = ledger.acquire_slot().expect("slot fence");
++    let mut shared_readers = Vec::new();
++    let mut seen_leaves = Vec::new();
++    bind_step_pages_fenced(
++        &mut ledger,
++        &active,
++        token,
++        &mut shared_readers,
++        &mut seen_leaves,
++    )
++    .expect("bind fenced step");
++
++    // Deduplication records each shared page exactly once for the step (3, not 3 * 3 = 9),
++    // while every shared page is protected by `inflight_readers == 1` and every private page is fenced.
++    assert_eq!(shared_readers, shared_ids);
++    for &pid in &shared_ids {
++        assert_eq!(
++            ledger.page_state(pid).expect("state"),
++            xe_kv::KvPageState::Shared {
++                ref_count: 1,
++                inflight_readers: 1,
++            }
++        );
++    }
++    for seq in &active {
++        let priv_pid = seq.kv_leases[0].ids()[0];
++        assert_eq!(
++            ledger.page_state(priv_pid).expect("priv state"),
++            xe_kv::KvPageState::Private {
++                owner_req: seq.request_id as u64,
++                inflight_fence: Some(token),
++            }
++        );
++    }
++
++    // Releasing the step restores `inflight_readers == 0` and clears all private fences.
++    ledger
++        .release_shared_readers_batch(&shared_readers)
++        .expect("release shared");
++    ledger.mark_gpu_done(token).expect("gpu done");
++    let drained = ledger.finish_slot(token).expect("finish");
++    assert!(drained.is_empty());
++    for &pid in &shared_ids {
++        assert_eq!(
++            ledger.page_state(pid).expect("state"),
++            xe_kv::KvPageState::Shared {
++                ref_count: 1,
++                inflight_readers: 0,
++            }
++        );
++    }
++    ledger.verify_full_conservation().expect("conservation");
++}
+diff --git c/crates/xe-server/Cargo.toml w/crates/xe-server/Cargo.toml
+index 415723e..8bd8273 100644
+--- c/crates/xe-server/Cargo.toml
++++ w/crates/xe-server/Cargo.toml
+@@ -31,5 +31,8 @@ xe-scheduler = { path = "../xe-scheduler" }
+ xe-tokenizer = { path = "../xe-tokenizer" }
+ xe-wire = { path = "../xe-wire" }
+ 
++[target.'cfg(not(target_env = "msvc"))'.dependencies]
++mimalloc = { version = "0.1", default-features = false }
++
+ [lints]
+ workspace = true
+diff --git c/crates/xe-server/src/bin/xe-server.rs w/crates/xe-server/src/bin/xe-server.rs
+index abcbc70..4c0aa4e 100644
+--- c/crates/xe-server/src/bin/xe-server.rs
++++ w/crates/xe-server/src/bin/xe-server.rs
+@@ -1,5 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ 
++#[cfg(not(target_env = "msvc"))]
++#[global_allocator]
++static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
+ fn main() -> std::process::ExitCode {
+     xe_server::cli_main()
+ }
+diff --git c/crates/xe-server/src/bin/xengine.rs w/crates/xe-server/src/bin/xengine.rs
+index abcbc70..4c0aa4e 100644
+--- c/crates/xe-server/src/bin/xengine.rs
++++ w/crates/xe-server/src/bin/xengine.rs
+@@ -1,5 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ 
++#[cfg(not(target_env = "msvc"))]
++#[global_allocator]
++static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
+ fn main() -> std::process::ExitCode {
+     xe_server::cli_main()
+ }
+diff --git c/worker/tests/test_qwen4_sail_mtp.py w/worker/tests/test_qwen4_sail_mtp.py
+index b386145..de1cbc1 100644
+--- c/worker/tests/test_qwen4_sail_mtp.py
++++ w/worker/tests/test_qwen4_sail_mtp.py
+@@ -404,7 +404,7 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
+     assert "qwen4_batch_rollback_states(" in sail_src
+     assert "qwen4_ple_ngram_varlen(" in sail_src
+     assert "is_qwen4_verify_graph_eligible(" in sail_src
+-    assert "pt_np[:, :mtp_active_pages].copy()" in sail_src
++    assert "mtp_pt_view[mtp_slots] = pt_np[mtp_slots, :mtp_active_pages]" in sail_src
+     assert "pt_np=pt_np.copy()" not in sail_src
+     assert "select_qwen4_mtp_full_bucket(" in mtp_src
+     assert "self.block_table_gpu[:b, :pt_cols].copy_(" in mtp_src
+@@ -814,3 +814,19 @@ def test_apc_prefill_warms_short_gdn_paths_before_serving() -> None:
+         "| a prefix hit can leave fewer than four GDN chunks "
+         "| Fix: exercise scalar and single-kernel WY paths before the regular warmup."
+     )
++
++
++def test_mtp_page_table_snapshot_reuses_preallocated_active_slot_buffer() -> None:
++    sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
++    mtp_src = QWEN4_MTP_SAIL_PATH.read_text(encoding="utf-8")
++    assert "self._mtp_pt_buf = np.full(" in sail_src
++    assert "pt_np[:, :mtp_active_pages].copy()" not in sail_src, (
++        "[XEngine-SAIL-MTP-PT-01] avoid full-table per-step page-table heap copy in launch() "
++        "| copying all rows allocates/frees ~1 MB per step across 8 ranks at 60K context "
++        "| Fix: copy only active mtp_slots into preallocated double-buffered self._mtp_pt_buf."
++    )
++    assert "mtp_pt_view[mtp_slots] = pt_np[mtp_slots, :mtp_active_pages]" in sail_src
++    assert "class _PackedH2DSlab:" in sail_src
++    assert "self._vg_slab.copy_to_device()" in sail_src
++    assert "self._rb_slab.copy_to_device()" in sail_src
++    assert "self._full_slab.copy_to_device()" in mtp_src
+diff --git c/worker/xengine_worker/models/qwen4_exp_sail.py w/worker/xengine_worker/models/qwen4_exp_sail.py
+index ba36391..e0cc358 100644
+--- c/worker/xengine_worker/models/qwen4_exp_sail.py
++++ w/worker/xengine_worker/models/qwen4_exp_sail.py
+@@ -105,6 +105,43 @@ from xengine_worker.shm_bridge import (
+ )
+ from xengine_worker.spec_decode import VerifiedSequence, seq_results, verify_batch
+ 
++
++class _PackedH2DSlab:
++    """Packs multiple small metadata tensors into one contiguous pinned-CPU + GPU byte slab.
++
++    Collapses per-tensor H2D `.copy_()` launch overhead (~45 us/call on SAIL HGGC) into one
++    DMA transfer while preserving aligned contiguous GPU views for CUDA Graph capture/replay.
++    """
++
++    def __init__(
++        self,
++        specs: list[tuple[str, tuple[int, ...], torch.dtype]],
++        device: torch.device,
++        align: int = 64,
++    ) -> None:
++        offsets: list[tuple[str, int, int, tuple[int, ...], torch.dtype]] = []
++        cursor = 0
++        for name, shape, dtype in specs:
++            nbytes = int(math.prod(shape)) * torch.empty((), dtype=dtype).element_size()
++            cursor = (cursor + align - 1) & ~(align - 1)
++            offsets.append((name, cursor, nbytes, shape, dtype))
++            cursor += nbytes
++        total = max(align, (cursor + align - 1) & ~(align - 1))
++        self.cpu_buf = torch.zeros(total, dtype=torch.uint8, pin_memory=True)
++        self.gpu_buf = torch.zeros(total, dtype=torch.uint8, device=device)
++        self.cpu: dict[str, torch.Tensor] = {}
++        self.gpu: dict[str, torch.Tensor] = {}
++        self.np: dict[str, np.ndarray] = {}
++        for name, off, nbytes, shape, dtype in offsets:
++            c_view = self.cpu_buf[off : off + nbytes].view(dtype).view(shape)
++            g_view = self.gpu_buf[off : off + nbytes].view(dtype).view(shape)
++            self.cpu[name] = c_view
++            self.gpu[name] = g_view
++            self.np[name] = c_view.numpy()
++
++    def copy_to_device(self) -> None:
++        self.gpu_buf.copy_(self.cpu_buf, non_blocking=True)
++
+ QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (*DECODE_GRAPH_BUCKETS, 160, 192, 256)
+ 
+ 
+@@ -508,6 +545,8 @@ class Qwen4ExpSailStepRunner:
+         self._rb_hist_t1_gpu: torch.Tensor | None = None
+         self._rb_hist_snap_flag_cpu: torch.Tensor | None = None
+         self._rb_hist_snap_flag_gpu: torch.Tensor | None = None
++        self._rb_slab: _PackedH2DSlab | None = None
++        self._vg_slab: _PackedH2DSlab | None = None
+         self.target_multi_hidden_buf: torch.Tensor | None = None
+         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+         self.longctx_verify_graphs: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
+@@ -605,20 +644,43 @@ class Qwen4ExpSailStepRunner:
+             self._verify_save_slot_ids_gpu = torch.full(
+                 (verify_save_cap,), -1, dtype=torch.int32, device=self.device
+             )
+-            self._rb_dst_slots_cpu = torch.zeros(self.max_seqs, dtype=torch.int32, pin_memory=True)
+-            self._rb_dst_slots_gpu = torch.zeros(self.max_seqs, dtype=torch.int32, device=self.device)
+-            self._rb_src_slots_cpu = torch.zeros(self.max_seqs, dtype=torch.int32, pin_memory=True)
+-            self._rb_src_slots_gpu = torch.zeros(self.max_seqs, dtype=torch.int32, device=self.device)
+-            self._rb_hist_t0_cpu = torch.zeros(self.max_seqs, dtype=torch.int64, pin_memory=True)
+-            self._rb_hist_t0_gpu = torch.zeros(self.max_seqs, dtype=torch.int64, device=self.device)
+-            self._rb_hist_t1_cpu = torch.zeros(self.max_seqs, dtype=torch.int64, pin_memory=True)
+-            self._rb_hist_t1_gpu = torch.zeros(self.max_seqs, dtype=torch.int64, device=self.device)
+-            self._rb_hist_snap_flag_cpu = torch.zeros(
+-                self.max_seqs, dtype=torch.int32, pin_memory=True
++            max_vg_rows = self.max_seqs * (self.num_spec_tokens + 1)
++            self._vg_slab = _PackedH2DSlab(
++                [
++                    ("token_ids", (max_vg_rows,), torch.int64),
++                    ("positions", (max_vg_rows,), torch.int32),
++                    ("rope_positions", (max_vg_rows,), torch.int32),
++                    ("req_slots", (max_vg_rows,), torch.int32),
++                    ("row_seq_ids", (max_vg_rows,), torch.int32),
++                    ("slot_mapping", (max_vg_rows,), torch.int64),
++                    ("save_slot_ids", (max_vg_rows,), torch.int32),
++                    ("query_start_loc", (self.max_seqs + 1,), torch.int32),
++                    ("seq_lens", (self.max_seqs,), torch.int32),
++                ],
++                device=self.device,
+             )
+-            self._rb_hist_snap_flag_gpu = torch.zeros(
+-                self.max_seqs, dtype=torch.int32, device=self.device
++            self._vg_slab.cpu["save_slot_ids"].fill_(-1)
++            self._vg_slab.gpu["save_slot_ids"].fill_(-1)
++            self._rb_slab = _PackedH2DSlab(
++                [
++                    ("dst_slots", (self.max_seqs,), torch.int32),
++                    ("src_slots", (self.max_seqs,), torch.int32),
++                    ("hist_t0", (self.max_seqs,), torch.int64),
++                    ("hist_t1", (self.max_seqs,), torch.int64),
++                    ("hist_snap_flag", (self.max_seqs,), torch.int32),
++                ],
++                device=self.device,
+             )
++            self._rb_dst_slots_cpu = self._rb_slab.cpu["dst_slots"]
++            self._rb_dst_slots_gpu = self._rb_slab.gpu["dst_slots"]
++            self._rb_src_slots_cpu = self._rb_slab.cpu["src_slots"]
++            self._rb_src_slots_gpu = self._rb_slab.gpu["src_slots"]
++            self._rb_hist_t0_cpu = self._rb_slab.cpu["hist_t0"]
++            self._rb_hist_t0_gpu = self._rb_slab.gpu["hist_t0"]
++            self._rb_hist_t1_cpu = self._rb_slab.cpu["hist_t1"]
++            self._rb_hist_t1_gpu = self._rb_slab.gpu["hist_t1"]
++            self._rb_hist_snap_flag_cpu = self._rb_slab.cpu["hist_snap_flag"]
++            self._rb_hist_snap_flag_gpu = self._rb_slab.gpu["hist_snap_flag"]
+             self.mtp_drafter = Qwen4MtpSailDrafter(self)
+             if self.decode_graph_enabled:
+                 self._capture_verify_and_mtp_graphs()
+@@ -1197,9 +1259,13 @@ class Qwen4ExpSailStepRunner:
+         self.block_table_cpu = torch.full(
+             (max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=torch.int32, pin_memory=True
+         )
++        self._block_table_np = self.block_table_cpu.numpy()
+         self.block_table_gpu = torch.full(
+             (max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=torch.int32, device=dev
+         )
++        self._mtp_pt_buf = np.full(
++            (2, max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=np.int32
++        )
+         self.sample_rows_cpu = torch.zeros(max_t, dtype=torch.int64, pin_memory=True)
+         self.sample_rows_gpu = torch.zeros(max_t, dtype=torch.int64, device=dev)
+         self.slots_cpu = torch.zeros(max_t, dtype=torch.int64, pin_memory=True)
+@@ -3052,89 +3118,144 @@ class Qwen4ExpSailStepRunner:
+         graph_pool = torch.cuda.graph_pool_handle()
+         max_verify_b = min(self.max_seqs, self.mtp_max_batch_size)
+         if not self.runtime_config.disable_verify_graphs:
+-            for b in QWEN4_VERIFY_GRAPH_BUCKETS:
+-                rows = b * width
+-                if b > max_verify_b or rows > self.max_step_tokens:
+-                    continue
+-                self.token_ids_gpu[:rows].zero_()
+-                self.positions_gpu[:rows].copy_(
+-                    torch.arange(1, width + 1, dtype=torch.int32, device=self.device).repeat(b)
+-                )
+-                self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
+-                self.req_slots_gpu[:rows].copy_(
+-                    torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+-                )
+-                self.row_seq_ids_gpu[:rows].copy_(
+-                    torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+-                )
+-                self.query_start_loc_gpu[: b + 1].copy_(
+-                    torch.arange(0, rows + 1, width, dtype=torch.int32, device=self.device)
+-                )
+-                self.seq_lens_gpu[:b].fill_(width + 1)
+-                self.block_table_gpu[:b].fill_(self.dummy_kv_page)
+-                dummy_slot_base = self.dummy_kv_page * self.page_block_tokens
+-                self.slot_mapping_gpu[:rows].copy_(
+-                    (
+-                        dummy_slot_base
+-                        + torch.arange(1, width + 1, dtype=torch.int64, device=self.device)
+-                    ).repeat(b)
+-                )
+-                save_slots = torch.full((rows,), -1, dtype=torch.int32, device=self.device)
+-                for s_i in range(b):
+-                    for j in range(width - 1):
+-                        save_slots[s_i * width + j] = s_i * self._verify_scratch_stride + j
+-                self._verify_save_slot_ids_gpu[:rows].copy_(save_slots)
++            assert self._vg_slab is not None
++            vg = self._vg_slab.gpu
++            saved_gpu_bufs = (
++                self.token_ids_gpu,
++                self.positions_gpu,
++                self.rope_positions_gpu,
++                self.req_slots_gpu,
++                self.row_seq_ids_gpu,
++                self.slot_mapping_gpu,
++                self.query_start_loc_gpu,
++                self.seq_lens_gpu,
++            )
++            self.token_ids_gpu = vg["token_ids"]
++            self.positions_gpu = vg["positions"]
++            self.rope_positions_gpu = vg["rope_positions"]
++            self.req_slots_gpu = vg["req_slots"]
++            self.row_seq_ids_gpu = vg["row_seq_ids"]
++            self.slot_mapping_gpu = vg["slot_mapping"]
++            self.query_start_loc_gpu = vg["query_start_loc"]
++            self.seq_lens_gpu = vg["seq_lens"]
++            vg_save_slots_gpu = vg["save_slot_ids"]
++            snap_ple_in_graph = self.ple is not None and self._verify_ple_hist_snap is not None
++            try:
++                for b in QWEN4_VERIFY_GRAPH_BUCKETS:
++                    rows = b * width
++                    if b > max_verify_b or rows > self.max_step_tokens:
++                        continue
++                    self.token_ids_gpu[:rows].zero_()
++                    self.positions_gpu[:rows].copy_(
++                        torch.arange(1, width + 1, dtype=torch.int32, device=self.device).repeat(b)
++                    )
++                    self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
++                    self.req_slots_gpu[:rows].copy_(
++                        torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(
++                            width
++                        )
++                    )
++                    self.row_seq_ids_gpu[:rows].copy_(
++                        torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(
++                            width
++                        )
++                    )
++                    self.query_start_loc_gpu[: b + 1].copy_(
++                        torch.arange(0, rows + 1, width, dtype=torch.int32, device=self.device)
++                    )
++                    self.seq_lens_gpu[:b].fill_(width + 1)
++                    self.block_table_gpu[:b].fill_(self.dummy_kv_page)
++                    dummy_slot_base = self.dummy_kv_page * self.page_block_tokens
++                    self.slot_mapping_gpu[:rows].copy_(
++                        (
++                            dummy_slot_base
++                            + torch.arange(1, width + 1, dtype=torch.int64, device=self.device)
++                        ).repeat(b)
++                    )
++                    save_slots = torch.full((rows,), -1, dtype=torch.int32, device=self.device)
++                    for s_i in range(b):
++                        for j in range(width - 1):
++                            save_slots[s_i * width + j] = s_i * self._verify_scratch_stride + j
++                    vg_save_slots_gpu[:rows].copy_(save_slots)
+ 
+-                with torch.cuda.stream(capture_stream):
+-                    for _ in range(2):
++                    with torch.cuda.stream(capture_stream):
++                        for _ in range(2):
++                            if snap_ple_in_graph and self._verify_ple_hist_snap is not None:
++                                self._verify_ple_hist_snap.copy_(self.ple_tok_hist[: self.max_seqs])
++                            h = self._forward_backbone(
++                                rows=rows,
++                                num_active_rows=rows,
++                                is_decode=False,
++                                num_seqs=b,
++                                save_slot_ids_gpu=vg_save_slots_gpu[:rows],
++                                capture_multi_hidden=True,
++                                verify_width=width,
++                            )
++                            self._sample_rows_into_argmax(h, None, rows, all_ranks=True)
++                    capture_stream.synchronize()
++
++                    g = torch.cuda.CUDAGraph()
++                    with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
++                        if snap_ple_in_graph and self._verify_ple_hist_snap is not None:
++                            self._verify_ple_hist_snap.copy_(self.ple_tok_hist[: self.max_seqs])
+                         h = self._forward_backbone(
+                             rows=rows,
+                             num_active_rows=rows,
+                             is_decode=False,
+                             num_seqs=b,
+-                            save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
++                            save_slot_ids_gpu=vg_save_slots_gpu[:rows],
+                             capture_multi_hidden=True,
+                             verify_width=width,
+                         )
+                         self._sample_rows_into_argmax(h, None, rows, all_ranks=True)
+-                capture_stream.synchronize()
++                    capture_stream.synchronize()
++                    self.verify_graphs[b] = g
+ 
+-                g = torch.cuda.CUDAGraph()
+-                with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
+-                    h = self._forward_backbone(
+-                        rows=rows,
+-                        num_active_rows=rows,
+-                        is_decode=False,
+-                        num_seqs=b,
+-                        save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
+-                        capture_multi_hidden=True,
+-                        verify_width=width,
+-                    )
+-                    self._sample_rows_into_argmax(h, None, rows, all_ranks=True)
+-                capture_stream.synchronize()
+-                self.verify_graphs[b] = g
+-
+-                # Capture length-bucketed long-context (>2048) sparse verify CUDA Graphs
+-                if (
+-                    not self._disable_sparse_indexer
+-                    and self.max_model_len > self.cfg.indexer_budget
+-                ):
+-                    lc_tiers = resolve_qwen4_longctx_seq_tiers(
+-                        self.max_model_len, indexer_budget=self.cfg.indexer_budget
+-                    )
+-                    lc_base = self.cfg.indexer_budget + 8
+-                    for tier_len in lc_tiers:
+-                        if b > qwen4_longctx_tier_max_batch(tier_len, max_verify_b):
+-                            continue
+-                        self.positions_gpu[:rows].copy_(
+-                            torch.arange(
+-                                lc_base, lc_base + width, dtype=torch.int32, device=self.device
+-                            ).repeat(b)
++                    # Capture length-bucketed long-context (>2048) sparse verify CUDA Graphs
++                    if (
++                        not self._disable_sparse_indexer
++                        and self.max_model_len > self.cfg.indexer_budget
++                    ):
++                        lc_tiers = resolve_qwen4_longctx_seq_tiers(
++                            self.max_model_len, indexer_budget=self.cfg.indexer_budget
+                         )
+-                        self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
+-                        self.seq_lens_gpu[:b].fill_(lc_base + width)
+-                        with torch.cuda.stream(capture_stream):
+-                            for _ in range(2):
++                        lc_base = self.cfg.indexer_budget + 8
++                        for tier_len in lc_tiers:
++                            if b > qwen4_longctx_tier_max_batch(tier_len, max_verify_b):
++                                continue
++                            self.positions_gpu[:rows].copy_(
++                                torch.arange(
++                                    lc_base, lc_base + width, dtype=torch.int32, device=self.device
++                                ).repeat(b)
++                            )
++                            self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
++                            self.seq_lens_gpu[:b].fill_(lc_base + width)
++                            with torch.cuda.stream(capture_stream):
++                                for _ in range(2):
++                                    if snap_ple_in_graph and self._verify_ple_hist_snap is not None:
++                                        self._verify_ple_hist_snap.copy_(
++                                            self.ple_tok_hist[: self.max_seqs]
++                                        )
++                                    h_lc = self._forward_backbone(
++                                        rows=rows,
++                                        num_active_rows=rows,
++                                        is_decode=False,
++                                        num_seqs=b,
++                                        is_longctx=True,
++                                        max_decode_seq_len=tier_len,
++                                        save_slot_ids_gpu=vg_save_slots_gpu[:rows],
++                                        capture_multi_hidden=True,
++                                        verify_width=width,
++                                    )
++                                    self._sample_rows_into_argmax(h_lc, None, rows, all_ranks=True)
++                            capture_stream.synchronize()
++
++                            g_lc = torch.cuda.CUDAGraph()
++                            with torch.cuda.graph(g_lc, pool=graph_pool, stream=capture_stream):
++                                if snap_ple_in_graph and self._verify_ple_hist_snap is not None:
++                                    self._verify_ple_hist_snap.copy_(
++                                        self.ple_tok_hist[: self.max_seqs]
++                                    )
+                                 h_lc = self._forward_backbone(
+                                     rows=rows,
+                                     num_active_rows=rows,
+@@ -3142,29 +3263,24 @@ class Qwen4ExpSailStepRunner:
+                                     num_seqs=b,
+                                     is_longctx=True,
+                                     max_decode_seq_len=tier_len,
+-                                    save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
++                                    save_slot_ids_gpu=vg_save_slots_gpu[:rows],
+                                     capture_multi_hidden=True,
+                                     verify_width=width,
+                                 )
+                                 self._sample_rows_into_argmax(h_lc, None, rows, all_ranks=True)
+-                        capture_stream.synchronize()
+-
+-                        g_lc = torch.cuda.CUDAGraph()
+-                        with torch.cuda.graph(g_lc, pool=graph_pool, stream=capture_stream):
+-                            h_lc = self._forward_backbone(
+-                                rows=rows,
+-                                num_active_rows=rows,
+-                                is_decode=False,
+-                                num_seqs=b,
+-                                is_longctx=True,
+-                                max_decode_seq_len=tier_len,
+-                                save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
+-                                capture_multi_hidden=True,
+-                                verify_width=width,
+-                            )
+-                            self._sample_rows_into_argmax(h_lc, None, rows, all_ranks=True)
+-                        capture_stream.synchronize()
+-                        self.longctx_verify_graphs.setdefault(tier_len, {})[b] = g_lc
++                            capture_stream.synchronize()
++                            self.longctx_verify_graphs.setdefault(tier_len, {})[b] = g_lc
++            finally:
++                (
++                    self.token_ids_gpu,
++                    self.positions_gpu,
++                    self.rope_positions_gpu,
++                    self.req_slots_gpu,
++                    self.row_seq_ids_gpu,
++                    self.slot_mapping_gpu,
++                    self.query_start_loc_gpu,
++                    self.seq_lens_gpu,
++                ) = saved_gpu_bufs
+ 
+         if self.mtp_drafter is not None:
+             self.mtp_drafter.capture_graphs(graph_pool, capture_stream)
+@@ -3600,6 +3716,7 @@ class Qwen4ExpSailStepRunner:
+             if (
+                 is_spec_verify
+                 and not need_stochastic_path
++                and apc_save_ids_np is None
+                 and is_qwen4_verify_graph_eligible(q_lens, width)
+             ):
+                 if verify_is_longctx:
+@@ -3671,163 +3788,257 @@ class Qwen4ExpSailStepRunner:
+                     is_fallback=False,
+                 )
+ 
+-            if use_dev_tok:
+-                self.slots_cpu[:num_seqs].numpy()[:] = seq_slots_np.astype(np.int64)
+-                self.slots_gpu[:num_seqs].copy_(self.slots_cpu[:num_seqs], non_blocking=True)
+-                torch.index_select(
+-                    self.slot_last_tok_gpu,
+-                    0,
+-                    self.slots_gpu[:num_seqs],
+-                    out=self.token_ids_gpu[:num_seqs],
+-                )
+-            else:
+-                t_c = self.token_ids_cpu[:copy_rows].numpy()
++            if use_verify_graph and self._vg_slab is not None:
++                vg_np = self._vg_slab.np
++                t_c = vg_np["token_ids"]
+                 t_c[:total_tokens] = tok_np
+                 if copy_rows > total_tokens:
+                     t_c[total_tokens:copy_rows] = 0
+-                self.token_ids_gpu[:copy_rows].copy_(
+-                    self.token_ids_cpu[:copy_rows], non_blocking=True
+-                )
+ 
+-            p_c = self.positions_cpu[:copy_rows].numpy()
+-            p_c[:total_tokens] = pos_np
+-            if copy_rows > total_tokens:
+-                p_c[total_tokens:copy_rows] = 0
+-            self.positions_gpu[:copy_rows].copy_(
+-                self.positions_cpu[:copy_rows], non_blocking=True
+-            )
++                p_c = vg_np["positions"]
++                p_c[:total_tokens] = pos_np
++                if copy_rows > total_tokens:
++                    p_c[total_tokens:copy_rows] = 0
+ 
+-            # Clear stale multimodal slot state when a recycled slot starts a fresh text-only prompt.
+-            if not is_decode and not is_spec_verify:
+-                for s_i in range(num_seqs):
+-                    beg = int(q_start_np[s_i])
+-                    if int(pos_np[beg]) == 0:
+-                        s_slot = int(slot_np[beg])
+-                        if s_slot in self._slot_mm_fresh:
+-                            self._slot_mm_fresh.discard(s_slot)
+-                        elif not is_multimodal:
+-                            self._slot_mm_states.pop(s_slot, None)
+-                            self._slot_mrope_deltas_np[s_slot] = 0
+-
+-            rp_c = self.rope_positions_cpu[:copy_rows].numpy()
+-            rp_c[:total_tokens] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
+-            if copy_rows > total_tokens:
+-                rp_c[total_tokens:copy_rows] = 0
+-            self.rope_positions_gpu[:copy_rows].copy_(
+-                self.rope_positions_cpu[:copy_rows], non_blocking=True
+-            )
+-
+-            rs_c = self.req_slots_cpu[:copy_rows].numpy()
+-            rs_c[:total_tokens] = slot_np
+-            if copy_rows > total_tokens:
+-                rs_c[total_tokens:copy_rows] = self.dummy_slot
+-            self.req_slots_gpu[:copy_rows].copy_(
+-                self.req_slots_cpu[:copy_rows], non_blocking=True
+-            )
+-
+-            qsl_c = self.query_start_loc_cpu[: copy_seqs + 1].numpy()
+-            qsl_c[: num_seqs + 1] = q_start_np
+-            if copy_seqs > num_seqs:
+-                qsl_c[num_seqs + 1 : copy_seqs + 1] = total_tokens
+-            self.query_start_loc_gpu[: copy_seqs + 1].copy_(
+-                self.query_start_loc_cpu[: copy_seqs + 1], non_blocking=True
+-            )
+-
+-            sl_c = self.seq_lens_cpu[:copy_seqs].numpy()
+-            sl_c[:num_seqs] = seq_lens_np
+-            if copy_seqs > num_seqs:
+-                sl_c[num_seqs:copy_seqs] = 1
+-            self.seq_lens_gpu[:copy_seqs].copy_(
+-                self.seq_lens_cpu[:copy_seqs], non_blocking=True
+-            )
+-
+-            active_pages = compute_qwen4_active_pages(
+-                int(seq_lens_np.max()), self.page_block_tokens, self.max_pages_per_seq
+-            )
+-            bt_c = self.block_table_cpu[:copy_seqs, :active_pages].numpy()
+-            bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
+-            if copy_seqs > num_seqs:
+-                bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
+-            self.block_table_gpu[:copy_seqs, :active_pages].copy_(
+-                self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
+-            )
+-
+-            rseq_c = self.row_seq_ids_cpu[:copy_rows].numpy()
+-            rseq_c[:total_tokens] = np.repeat(np.arange(num_seqs, dtype=np.int32), q_lens)
+-            if copy_rows > total_tokens:
+-                rseq_c[total_tokens:copy_rows] = 0
+-            self.row_seq_ids_gpu[:copy_rows].copy_(
+-                self.row_seq_ids_cpu[:copy_rows], non_blocking=True
+-            )
+-
+-            pos_i64 = pos_np.astype(np.int64)
+-            p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
+-            phys_p = pt_np[slot_np, p_col].astype(np.int64)
+-            sm_c = self.slot_mapping_cpu[:copy_rows].numpy()
+-            sm_c[:total_tokens] = phys_p * self.page_block_tokens + (
+-                pos_i64 % self.page_block_tokens
+-            )
+-            if copy_rows > total_tokens:
+-                sm_c[total_tokens:copy_rows] = -1
+-            self.slot_mapping_gpu[:copy_rows].copy_(
+-                self.slot_mapping_cpu[:copy_rows], non_blocking=True
+-            )
+-
+-            if num_sample > 0 and not is_decode and not use_verify_graph:
+-                self.sample_rows_cpu[:num_sample].numpy()[:] = sample_rows_np
+-                self.sample_rows_gpu[:num_sample].copy_(
+-                    self.sample_rows_cpu[:num_sample], non_blocking=True
+-                )
+-
+-            save_slot_ids_gpu: torch.Tensor | None = None
+-            save_slot_ids_np_arg: np.ndarray | None = None
+-            save_conv_arg: torch.Tensor | None = None
+-            save_ssm_arg: torch.Tensor | None = None
+-            save_ple_conv_arg: torch.Tensor | None = None
+-            save_ple_hist_arg: torch.Tensor | None = None
+-            save_ple_hist_slot_ids_gpu: torch.Tensor | None = None
+-            save_chunk_aligned = False
+-            aux_save_slot_ids_gpu: torch.Tensor | None = None
+-            aux_save_conv_arg: torch.Tensor | None = None
+-            aux_save_ssm_arg: torch.Tensor | None = None
+-            aux_save_ple_conv_arg: torch.Tensor | None = None
+-            aux_save_chunk_aligned = False
+-            if (
+-                has_spec_verify_seqs
+-                and self._verify_save_slot_ids_cpu is not None
+-                and self._verify_save_slot_ids_gpu is not None
+-            ):
+-                save_np = self._verify_save_slot_ids_cpu[:copy_rows].numpy()
+-                save_np.fill(-1)
+-                if is_spec_verify and num_seqs > 0 and bool(np.all(q_lens == q_lens[0])):
+-                    ql0 = int(q_lens[0])
+-                    if ql0 > 1:
+-                        base_s = (
+-                            np.arange(num_seqs, dtype=np.int32)[:, None]
+-                            * self._verify_scratch_stride
+-                        )
+-                        offs_s = np.arange(ql0 - 1, dtype=np.int32)[None, :]
+-                        save_np[: num_seqs * ql0].reshape(num_seqs, ql0)[:, :-1] = (
+-                            base_s + offs_s
+-                        )
++                rp_c = vg_np["rope_positions"]
++                if bool(np.any(self._slot_mrope_deltas_np)):
++                    rp_c[:total_tokens] = np.maximum(
++                        0, pos_np + self._slot_mrope_deltas_np[slot_np]
++                    )
+                 else:
+-                    for seq_idx in verify_seq_indices:
+-                        beg = int(q_start_np[seq_idx])
+-                        end = int(q_start_np[seq_idx + 1])
+-                        if end - beg > 1:
+-                            save_np[beg : end - 1] = seq_idx * self._verify_scratch_stride + np.arange(
+-                                end - beg - 1, dtype=np.int32
+-                            )
+-                self._verify_save_slot_ids_gpu[:copy_rows].copy_(
+-                    self._verify_save_slot_ids_cpu[:copy_rows], non_blocking=True
++                    rp_c[:total_tokens] = pos_np
++                if copy_rows > total_tokens:
++                    rp_c[total_tokens:copy_rows] = 0
++
++                rs_c = vg_np["req_slots"]
++                rs_c[:total_tokens] = slot_np
++                if copy_rows > total_tokens:
++                    rs_c[total_tokens:copy_rows] = self.dummy_slot
++
++                qsl_c = vg_np["query_start_loc"]
++                qsl_c[: num_seqs + 1] = q_start_np
++                if copy_seqs > num_seqs:
++                    qsl_c[num_seqs + 1 : copy_seqs + 1] = total_tokens
++
++                sl_c = vg_np["seq_lens"]
++                sl_c[:num_seqs] = seq_lens_np
++                if copy_seqs > num_seqs:
++                    sl_c[num_seqs:copy_seqs] = 1
++
++                rseq_c = vg_np["row_seq_ids"]
++                rseq_c[:total_tokens] = np.repeat(np.arange(num_seqs, dtype=np.int32), q_lens)
++                if copy_rows > total_tokens:
++                    rseq_c[total_tokens:copy_rows] = 0
++
++                pos_i64 = pos_np.astype(np.int64)
++                p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
++                phys_p = pt_np[slot_np, p_col].astype(np.int64)
++                sm_c = vg_np["slot_mapping"]
++                sm_c[:total_tokens] = phys_p * self.page_block_tokens + (
++                    pos_i64 % self.page_block_tokens
+                 )
+-                save_slot_ids_gpu = self._verify_save_slot_ids_gpu[:copy_rows]
+-                save_conv_arg = self._verify_conv_scratch
+-                save_ssm_arg = self._verify_ssm_scratch
+-                save_ple_conv_arg = self._verify_ple_conv_scratch
+-                if self.ple is not None and self._verify_ple_hist_snap is not None:
+-                    self._verify_ple_hist_snap.copy_(self.ple_tok_hist[: self.max_seqs])
++                if copy_rows > total_tokens:
++                    sm_c[total_tokens:copy_rows] = -1
++
++                save_np = vg_np["save_slot_ids"]
++                save_np[:copy_rows] = -1
++                if num_seqs > 0 and width > 1:
++                    base_s = (
++                        np.arange(num_seqs, dtype=np.int32)[:, None] * self._verify_scratch_stride
++                    )
++                    offs_s = np.arange(width - 1, dtype=np.int32)[None, :]
++                    save_np[: num_seqs * width].reshape(num_seqs, width)[:, :-1] = base_s + offs_s
++
++                active_pages = compute_qwen4_active_pages(
++                    int(seq_lens_np.max()), self.page_block_tokens, self.max_pages_per_seq
++                )
++                bt_c = self._block_table_np[:copy_seqs, :active_pages]
++                bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
++                if copy_seqs > num_seqs:
++                    bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
++
++                self._vg_slab.copy_to_device()
++                self.block_table_gpu[:copy_seqs, :active_pages].copy_(
++                    self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
++                )
++                assert active_verify_graph is not None
++                active_verify_graph.replay()
++            else:
++                if use_dev_tok:
++                    self.slots_cpu[:num_seqs].numpy()[:] = seq_slots_np.astype(np.int64)
++                    self.slots_gpu[:num_seqs].copy_(self.slots_cpu[:num_seqs], non_blocking=True)
++                    torch.index_select(
++                        self.slot_last_tok_gpu,
++                        0,
++                        self.slots_gpu[:num_seqs],
++                        out=self.token_ids_gpu[:num_seqs],
++                    )
++                else:
++                    t_c = self.token_ids_cpu[:copy_rows].numpy()
++                    t_c[:total_tokens] = tok_np
++                    if copy_rows > total_tokens:
++                        t_c[total_tokens:copy_rows] = 0
++                    self.token_ids_gpu[:copy_rows].copy_(
++                        self.token_ids_cpu[:copy_rows], non_blocking=True
++                    )
++
++                p_c = self.positions_cpu[:copy_rows].numpy()
++                p_c[:total_tokens] = pos_np
++                if copy_rows > total_tokens:
++                    p_c[total_tokens:copy_rows] = 0
++                self.positions_gpu[:copy_rows].copy_(
++                    self.positions_cpu[:copy_rows], non_blocking=True
++                )
++
++                # Clear stale multimodal slot state when a recycled slot starts a fresh text-only prompt.
++                if not is_decode and not is_spec_verify:
++                    for s_i in range(num_seqs):
++                        beg = int(q_start_np[s_i])
++                        if int(pos_np[beg]) == 0:
++                            s_slot = int(slot_np[beg])
++                            if s_slot in self._slot_mm_fresh:
++                                self._slot_mm_fresh.discard(s_slot)
++                            elif not is_multimodal:
++                                self._slot_mm_states.pop(s_slot, None)
++                                self._slot_mrope_deltas_np[s_slot] = 0
++
++                rp_c = self.rope_positions_cpu[:copy_rows].numpy()
++                rp_c[:total_tokens] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
++                if copy_rows > total_tokens:
++                    rp_c[total_tokens:copy_rows] = 0
++                self.rope_positions_gpu[:copy_rows].copy_(
++                    self.rope_positions_cpu[:copy_rows], non_blocking=True
++                )
++
++                rs_c = self.req_slots_cpu[:copy_rows].numpy()
++                rs_c[:total_tokens] = slot_np
++                if copy_rows > total_tokens:
++                    rs_c[total_tokens:copy_rows] = self.dummy_slot
++                self.req_slots_gpu[:copy_rows].copy_(
++                    self.req_slots_cpu[:copy_rows], non_blocking=True
++                )
++
++                qsl_c = self.query_start_loc_cpu[: copy_seqs + 1].numpy()
++                qsl_c[: num_seqs + 1] = q_start_np
++                if copy_seqs > num_seqs:
++                    qsl_c[num_seqs + 1 : copy_seqs + 1] = total_tokens
++                self.query_start_loc_gpu[: copy_seqs + 1].copy_(
++                    self.query_start_loc_cpu[: copy_seqs + 1], non_blocking=True
++                )
++
++                sl_c = self.seq_lens_cpu[:copy_seqs].numpy()
++                sl_c[:num_seqs] = seq_lens_np
++                if copy_seqs > num_seqs:
++                    sl_c[num_seqs:copy_seqs] = 1
++                self.seq_lens_gpu[:copy_seqs].copy_(
++                    self.seq_lens_cpu[:copy_seqs], non_blocking=True
++                )
++
++                active_pages = compute_qwen4_active_pages(
++                    int(seq_lens_np.max()), self.page_block_tokens, self.max_pages_per_seq
++                )
++                bt_c = self.block_table_cpu[:copy_seqs, :active_pages].numpy()
++                bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
++                if copy_seqs > num_seqs:
++                    bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
++                self.block_table_gpu[:copy_seqs, :active_pages].copy_(
++                    self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
++                )
++
++                rseq_c = self.row_seq_ids_cpu[:copy_rows].numpy()
++                rseq_c[:total_tokens] = np.repeat(np.arange(num_seqs, dtype=np.int32), q_lens)
++                if copy_rows > total_tokens:
++                    rseq_c[total_tokens:copy_rows] = 0
++                self.row_seq_ids_gpu[:copy_rows].copy_(
++                    self.row_seq_ids_cpu[:copy_rows], non_blocking=True
++                )
++
++                pos_i64 = pos_np.astype(np.int64)
++                p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
++                phys_p = pt_np[slot_np, p_col].astype(np.int64)
++                sm_c = self.slot_mapping_cpu[:copy_rows].numpy()
++                sm_c[:total_tokens] = phys_p * self.page_block_tokens + (
++                    pos_i64 % self.page_block_tokens
++                )
++                if copy_rows > total_tokens:
++                    sm_c[total_tokens:copy_rows] = -1
++                self.slot_mapping_gpu[:copy_rows].copy_(
++                    self.slot_mapping_cpu[:copy_rows], non_blocking=True
++                )
++
++                if num_sample > 0 and not is_decode and not use_verify_graph:
++                    self.sample_rows_cpu[:num_sample].numpy()[:] = sample_rows_np
++                    self.sample_rows_gpu[:num_sample].copy_(
++                        self.sample_rows_cpu[:num_sample], non_blocking=True
++                    )
++
++                save_slot_ids_gpu: torch.Tensor | None = None
++                save_slot_ids_np_arg: np.ndarray | None = None
++                save_conv_arg: torch.Tensor | None = None
++                save_ssm_arg: torch.Tensor | None = None
++                save_ple_conv_arg: torch.Tensor | None = None
++                save_ple_hist_arg: torch.Tensor | None = None
++                save_ple_hist_slot_ids_gpu: torch.Tensor | None = None
++                save_chunk_aligned = False
++                aux_save_slot_ids_gpu: torch.Tensor | None = None
++                aux_save_conv_arg: torch.Tensor | None = None
++                aux_save_ssm_arg: torch.Tensor | None = None
++                aux_save_ple_conv_arg: torch.Tensor | None = None
++                aux_save_chunk_aligned = False
+                 if (
++                    has_spec_verify_seqs
++                    and self._verify_save_slot_ids_cpu is not None
++                    and self._verify_save_slot_ids_gpu is not None
++                ):
++                    save_np = self._verify_save_slot_ids_cpu[:copy_rows].numpy()
++                    save_np.fill(-1)
++                    if is_spec_verify and num_seqs > 0 and bool(np.all(q_lens == q_lens[0])):
++                        ql0 = int(q_lens[0])
++                        if ql0 > 1:
++                            base_s = (
++                                np.arange(num_seqs, dtype=np.int32)[:, None]
++                                * self._verify_scratch_stride
++                            )
++                            offs_s = np.arange(ql0 - 1, dtype=np.int32)[None, :]
++                            save_np[: num_seqs * ql0].reshape(num_seqs, ql0)[:, :-1] = (
++                                base_s + offs_s
++                            )
++                    else:
++                        for seq_idx in verify_seq_indices:
++                            beg = int(q_start_np[seq_idx])
++                            end = int(q_start_np[seq_idx + 1])
++                            if end - beg > 1:
++                                save_np[beg : end - 1] = seq_idx * self._verify_scratch_stride + np.arange(
++                                    end - beg - 1, dtype=np.int32
++                                )
++                    self._verify_save_slot_ids_gpu[:copy_rows].copy_(
++                        self._verify_save_slot_ids_cpu[:copy_rows], non_blocking=True
++                    )
++                    save_slot_ids_gpu = self._verify_save_slot_ids_gpu[:copy_rows]
++                    save_conv_arg = self._verify_conv_scratch
++                    save_ssm_arg = self._verify_ssm_scratch
++                    save_ple_conv_arg = self._verify_ple_conv_scratch
++                    if self.ple is not None and self._verify_ple_hist_snap is not None:
++                        self._verify_ple_hist_snap.copy_(self.ple_tok_hist[: self.max_seqs])
++                    if (
++                        apc_save_ids_np is not None
++                        and self._apc_save_slot_ids_cpu is not None
++                        and self._apc_save_slot_ids_gpu is not None
++                    ):
++                        self._apc_save_slot_ids_cpu[:total_tokens].numpy()[:] = apc_save_ids_np
++                        self._apc_save_slot_ids_gpu[:total_tokens].copy_(
++                            self._apc_save_slot_ids_cpu[:total_tokens], non_blocking=True
++                        )
++                        aux_save_slot_ids_gpu = self._apc_save_slot_ids_gpu[:total_tokens]
++                        aux_save_conv_arg = self._apc_conv_states
++                        aux_save_ssm_arg = self._apc_ssm_states
++                        aux_save_ple_conv_arg = self._apc_ple_conv_state
++                        save_ple_hist_arg = self._apc_ple_tok_hist
++                        save_ple_hist_slot_ids_gpu = aux_save_slot_ids_gpu
++                        aux_save_chunk_aligned = are_qwen4_save_slots_chunk_aligned(
++                            apc_save_ids_np, q_start_np, chunk_size=64
++                        )
++                elif (
+                     apc_save_ids_np is not None
+                     and self._apc_save_slot_ids_cpu is not None
+                     and self._apc_save_slot_ids_gpu is not None
+@@ -3836,39 +4047,17 @@ class Qwen4ExpSailStepRunner:
+                     self._apc_save_slot_ids_gpu[:total_tokens].copy_(
+                         self._apc_save_slot_ids_cpu[:total_tokens], non_blocking=True
+                     )
+-                    aux_save_slot_ids_gpu = self._apc_save_slot_ids_gpu[:total_tokens]
+-                    aux_save_conv_arg = self._apc_conv_states
+-                    aux_save_ssm_arg = self._apc_ssm_states
+-                    aux_save_ple_conv_arg = self._apc_ple_conv_state
++                    save_slot_ids_gpu = self._apc_save_slot_ids_gpu[:total_tokens]
++                    save_slot_ids_np_arg = apc_save_ids_np
++                    save_conv_arg = self._apc_conv_states
++                    save_ssm_arg = self._apc_ssm_states
++                    save_ple_conv_arg = self._apc_ple_conv_state
+                     save_ple_hist_arg = self._apc_ple_tok_hist
+-                    save_ple_hist_slot_ids_gpu = aux_save_slot_ids_gpu
+-                    aux_save_chunk_aligned = are_qwen4_save_slots_chunk_aligned(
++                    save_ple_hist_slot_ids_gpu = save_slot_ids_gpu
++                    save_chunk_aligned = are_qwen4_save_slots_chunk_aligned(
+                         apc_save_ids_np, q_start_np, chunk_size=64
+                     )
+-            elif (
+-                apc_save_ids_np is not None
+-                and self._apc_save_slot_ids_cpu is not None
+-                and self._apc_save_slot_ids_gpu is not None
+-            ):
+-                self._apc_save_slot_ids_cpu[:total_tokens].numpy()[:] = apc_save_ids_np
+-                self._apc_save_slot_ids_gpu[:total_tokens].copy_(
+-                    self._apc_save_slot_ids_cpu[:total_tokens], non_blocking=True
+-                )
+-                save_slot_ids_gpu = self._apc_save_slot_ids_gpu[:total_tokens]
+-                save_slot_ids_np_arg = apc_save_ids_np
+-                save_conv_arg = self._apc_conv_states
+-                save_ssm_arg = self._apc_ssm_states
+-                save_ple_conv_arg = self._apc_ple_conv_state
+-                save_ple_hist_arg = self._apc_ple_tok_hist
+-                save_ple_hist_slot_ids_gpu = save_slot_ids_gpu
+-                save_chunk_aligned = are_qwen4_save_slots_chunk_aligned(
+-                    apc_save_ids_np, q_start_np, chunk_size=64
+-                )
+ 
+-            if use_verify_graph:
+-                assert active_verify_graph is not None
+-                active_verify_graph.replay()
+-            else:
+                 hidden = self._forward_backbone(
+                     rows=total_tokens,
+                     num_active_rows=total_tokens,
+@@ -3961,7 +4150,10 @@ class Qwen4ExpSailStepRunner:
+                 self.max_pages_per_seq,
+                 extra_tokens=self.num_spec_tokens + 1,
+             )
+-            mtp_pt_copy = pt_np[:, :mtp_active_pages].copy()
++            mtp_slots = slot_np if use_decode_graph else seq_slots_np
++            mtp_pt_view = self._mtp_pt_buf[parity, :, :mtp_active_pages]
++            mtp_pt_view[mtp_slots] = pt_np[mtp_slots, :mtp_active_pages]
++            mtp_pt_copy = mtp_pt_view
+         return _Qwen4LaunchedStep(
+             parity=parity,
+             num_out=num_out,
+@@ -3990,8 +4182,9 @@ class Qwen4ExpSailStepRunner:
+             return
+         assert step.tok_np is not None and step.pos_np is not None
+         eos_id = self.cfg.eos_token_id
+-        dst_np = self._rb_dst_slots_cpu.numpy()
+-        src_np = self._rb_src_slots_cpu.numpy()
++        rb_np = self._rb_slab.np if self._rb_slab is not None else None
++        dst_np = rb_np["dst_slots"] if rb_np is not None else self._rb_dst_slots_cpu.numpy()
++        src_np = rb_np["src_slots"] if rb_np is not None else self._rb_src_slots_cpu.numpy()
+         has_ple_hist = (
+             self.ple is not None
+             and self._verify_ple_conv_scratch is not None
+@@ -4003,12 +4196,32 @@ class Qwen4ExpSailStepRunner:
+             and self._rb_hist_snap_flag_cpu is not None
+             and self._rb_hist_snap_flag_gpu is not None
+         )
+-        t0_np = self._rb_hist_t0_cpu.numpy() if has_ple_hist and self._rb_hist_t0_cpu is not None else None
+-        t1_np = self._rb_hist_t1_cpu.numpy() if has_ple_hist and self._rb_hist_t1_cpu is not None else None
++        t0_np = (
++            rb_np["hist_t0"]
++            if (has_ple_hist and rb_np is not None)
++            else (
++                self._rb_hist_t0_cpu.numpy()
++                if has_ple_hist and self._rb_hist_t0_cpu is not None
++                else None
++            )
++        )
++        t1_np = (
++            rb_np["hist_t1"]
++            if (has_ple_hist and rb_np is not None)
++            else (
++                self._rb_hist_t1_cpu.numpy()
++                if has_ple_hist and self._rb_hist_t1_cpu is not None
++                else None
++            )
++        )
+         sf_np = (
+-            self._rb_hist_snap_flag_cpu.numpy()
+-            if has_ple_hist and self._rb_hist_snap_flag_cpu is not None
+-            else None
++            rb_np["hist_snap_flag"]
++            if (has_ple_hist and rb_np is not None)
++            else (
++                self._rb_hist_snap_flag_cpu.numpy()
++                if has_ple_hist and self._rb_hist_snap_flag_cpu is not None
++                else None
++            )
+         )
+         num_rb = 0
+         for sequence in verified:
+@@ -4037,22 +4250,33 @@ class Qwen4ExpSailStepRunner:
+         if num_rb == 0:
+             return
+ 
+-        self._rb_dst_slots_gpu[:num_rb].copy_(self._rb_dst_slots_cpu[:num_rb], non_blocking=True)
+-        self._rb_src_slots_gpu[:num_rb].copy_(self._rb_src_slots_cpu[:num_rb], non_blocking=True)
+-        if has_ple_hist:
+-            assert (
+-                self._rb_hist_t0_gpu is not None
+-                and self._rb_hist_t0_cpu is not None
+-                and self._rb_hist_t1_gpu is not None
+-                and self._rb_hist_t1_cpu is not None
+-                and self._rb_hist_snap_flag_gpu is not None
+-                and self._rb_hist_snap_flag_cpu is not None
++        if self._rb_slab is not None:
++            self._rb_slab.copy_to_device()
++        else:
++            self._rb_dst_slots_gpu[:num_rb].copy_(
++                self._rb_dst_slots_cpu[:num_rb], non_blocking=True
+             )
+-            self._rb_hist_t0_gpu[:num_rb].copy_(self._rb_hist_t0_cpu[:num_rb], non_blocking=True)
+-            self._rb_hist_t1_gpu[:num_rb].copy_(self._rb_hist_t1_cpu[:num_rb], non_blocking=True)
+-            self._rb_hist_snap_flag_gpu[:num_rb].copy_(
+-                self._rb_hist_snap_flag_cpu[:num_rb], non_blocking=True
++            self._rb_src_slots_gpu[:num_rb].copy_(
++                self._rb_src_slots_cpu[:num_rb], non_blocking=True
+             )
++            if has_ple_hist:
++                assert (
++                    self._rb_hist_t0_gpu is not None
++                    and self._rb_hist_t0_cpu is not None
++                    and self._rb_hist_t1_gpu is not None
++                    and self._rb_hist_t1_cpu is not None
++                    and self._rb_hist_snap_flag_gpu is not None
++                    and self._rb_hist_snap_flag_cpu is not None
++                )
++                self._rb_hist_t0_gpu[:num_rb].copy_(
++                    self._rb_hist_t0_cpu[:num_rb], non_blocking=True
++                )
++                self._rb_hist_t1_gpu[:num_rb].copy_(
++                    self._rb_hist_t1_cpu[:num_rb], non_blocking=True
++                )
++                self._rb_hist_snap_flag_gpu[:num_rb].copy_(
++                    self._rb_hist_snap_flag_cpu[:num_rb], non_blocking=True
++                )
+ 
+         qwen4_batch_rollback_states(
+             conv_states=self.conv_states,
+diff --git c/worker/xengine_worker/models/qwen4_mtp_sail.py w/worker/xengine_worker/models/qwen4_mtp_sail.py
+index 0c5ebde..08814ec 100644
+--- c/worker/xengine_worker/models/qwen4_mtp_sail.py
++++ w/worker/xengine_worker/models/qwen4_mtp_sail.py
+@@ -111,10 +111,8 @@ class Qwen4MtpSailDrafter:
+             dtype=torch.int32,
+             pin_memory=True,
+         )
+-        self.seq_lens_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+-        self.qsl_cpu = torch.zeros(max_b + 1, dtype=torch.int32, pin_memory=True)
++        self._block_table_np = self.block_table_cpu.numpy()
+         self.row_seq_ids_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+-        self.batch_last_rows_cpu = torch.zeros(max_b, dtype=torch.int64, pin_memory=True)
+ 
+         self.tokens_gpu = torch.zeros(mt, dtype=torch.int64, device=self.device)
+         self.positions_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
+@@ -127,14 +125,40 @@ class Qwen4MtpSailDrafter:
+             dtype=torch.int32,
+             device=self.device,
+         )
+-        self.seq_lens_gpu = torch.zeros(max_b, dtype=torch.int32, device=self.device)
+-        self.qsl_gpu = torch.zeros(max_b + 1, dtype=torch.int32, device=self.device)
+         self.row_seq_ids_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
+-        self.batch_last_rows_gpu = torch.zeros(max_b, dtype=torch.int64, device=self.device)
+ 
+         max_full_rows = min(mt, max_b * (k + 1))
+-        self.accept_src_rows_cpu = torch.zeros(max_full_rows, dtype=torch.int64, pin_memory=True)
+-        self.accept_src_rows_gpu = torch.zeros(max_full_rows, dtype=torch.int64, device=self.device)
++        tail_n = max(1, k - 1)
++        from xengine_worker.models.qwen4_exp_sail import _PackedH2DSlab
++
++        self._full_slab = _PackedH2DSlab(
++            [
++                ("tokens", (max_full_rows,), torch.int64),
++                ("positions", (max_full_rows,), torch.int32),
++                ("rope_positions", (max_full_rows,), torch.int32),
++                ("req_slots", (max_full_rows,), torch.int32),
++                ("slot_mapping", (max_full_rows,), torch.int64),
++                ("row_seq_ids", (max_full_rows,), torch.int32),
++                ("accept_src_rows", (max_full_rows,), torch.int64),
++                ("qsl", (max_b + 1,), torch.int32),
++                ("seq_lens", (max_b,), torch.int32),
++                ("batch_last_rows", (max_b,), torch.int64),
++                ("tail_req_slots", (max_b,), torch.int32),
++                ("tail_positions", (tail_n, max_b), torch.int32),
++                ("tail_rope_positions", (tail_n, max_b), torch.int32),
++                ("tail_slot_mapping", (tail_n, max_b), torch.int64),
++                ("tail_seq_lens", (tail_n, max_b), torch.int32),
++            ],
++            device=self.device,
++        )
++        self.accept_src_rows_cpu = self._full_slab.cpu["accept_src_rows"]
++        self.accept_src_rows_gpu = self._full_slab.gpu["accept_src_rows"]
++        self.qsl_cpu = self._full_slab.cpu["qsl"]
++        self.qsl_gpu = self._full_slab.gpu["qsl"]
++        self.seq_lens_cpu = self._full_slab.cpu["seq_lens"]
++        self.seq_lens_gpu = self._full_slab.gpu["seq_lens"]
++        self.batch_last_rows_cpu = self._full_slab.cpu["batch_last_rows"]
++        self.batch_last_rows_gpu = self._full_slab.gpu["batch_last_rows"]
+ 
+         self.hyper_buf = torch.empty((mt, hc * h), dtype=torch.bfloat16, device=self.device)
+         self.hc_norm_buf = torch.empty((mt, hc * h), dtype=torch.bfloat16, device=self.device)
+@@ -145,35 +169,23 @@ class Qwen4MtpSailDrafter:
+             (max_b, hc * h), dtype=torch.bfloat16, device=self.device
+         )
+ 
+-        tail_n = max(1, k - 1)
+         self.tail_tokens_gpu = torch.zeros(max_b, dtype=torch.int64, device=self.device)
+         self.tail_qsl_gpu = torch.arange(0, max_b + 1, dtype=torch.int32, device=self.device)
+         self.tail_row_seq_ids_gpu = torch.arange(0, max_b, dtype=torch.int32, device=self.device)
+-        self.tail_req_slots_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+-        self.tail_req_slots_gpu = torch.zeros(max_b, dtype=torch.int32, device=self.device)
+-        self.tail_positions_cpu = torch.zeros((tail_n, max_b), dtype=torch.int32, pin_memory=True)
+-        self.tail_positions_gpu = torch.zeros(
+-            (tail_n, max_b), dtype=torch.int32, device=self.device
+-        )
+-        self.tail_rope_positions_cpu = torch.zeros(
+-            (tail_n, max_b), dtype=torch.int32, pin_memory=True
+-        )
+-        self.tail_rope_positions_gpu = torch.zeros(
+-            (tail_n, max_b), dtype=torch.int32, device=self.device
+-        )
+-        self.tail_slot_mapping_cpu = torch.zeros(
+-            (tail_n, max_b), dtype=torch.int64, pin_memory=True
+-        )
+-        self.tail_slot_mapping_gpu = torch.zeros(
+-            (tail_n, max_b), dtype=torch.int64, device=self.device
+-        )
+-        self.tail_seq_lens_cpu = torch.zeros((tail_n, max_b), dtype=torch.int32, pin_memory=True)
+-        self.tail_seq_lens_gpu = torch.zeros(
+-            (tail_n, max_b), dtype=torch.int32, device=self.device
+-        )
++        self.tail_req_slots_cpu = self._full_slab.cpu["tail_req_slots"]
++        self.tail_req_slots_gpu = self._full_slab.gpu["tail_req_slots"]
++        self.tail_positions_cpu = self._full_slab.cpu["tail_positions"]
++        self.tail_positions_gpu = self._full_slab.gpu["tail_positions"]
++        self.tail_rope_positions_cpu = self._full_slab.cpu["tail_rope_positions"]
++        self.tail_rope_positions_gpu = self._full_slab.gpu["tail_rope_positions"]
++        self.tail_slot_mapping_cpu = self._full_slab.cpu["tail_slot_mapping"]
++        self.tail_slot_mapping_gpu = self._full_slab.gpu["tail_slot_mapping"]
++        self.tail_seq_lens_cpu = self._full_slab.cpu["tail_seq_lens"]
++        self.tail_seq_lens_gpu = self._full_slab.gpu["tail_seq_lens"]
+         self.tail_draft_out_gpu = torch.zeros((max_b, k), dtype=torch.int32, device=self.device)
+         self.draft_tokens_gpu = torch.zeros((max_b, k), dtype=torch.int32, device=self.device)
+         self.draft_tokens_cpu = torch.zeros((max_b, k), dtype=torch.int32, pin_memory=True)
++        self._draft_tokens_np = self.draft_tokens_cpu.numpy()
+         self._draft_done_event = torch.cuda.Event()
+         self._cpu_stage_event = torch.cuda.Event()
+         self._cpu_stage_dirty: bool = False
+@@ -349,15 +361,22 @@ class Qwen4MtpSailDrafter:
+ 
+         # 1. Fused batched MTP full graphs (Step 0 varlen accept + Steps 1..K-1 autoregressive tail)
+         if runner.target_multi_hidden_buf is not None and max_tail_b > 0:
++            fg = self._full_slab.gpu
++            fg_tokens = fg["tokens"]
++            fg_positions = fg["positions"]
++            fg_rope_positions = fg["rope_positions"]
++            fg_req_slots = fg["req_slots"]
++            fg_slot_mapping = fg["slot_mapping"]
++            fg_row_seq_ids = fg["row_seq_ids"]
+             for b in MTP_TAIL_BUCKETS:
+                 max_rows = b * width
+                 if b > max_tail_b or max_rows > runner.max_step_tokens:
+                     continue
+-                self.tokens_gpu[:max_rows].zero_()
+-                self.req_slots_gpu[:max_rows].copy_(
++                fg_tokens[:max_rows].zero_()
++                fg_req_slots[:max_rows].copy_(
+                     torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+                 )
+-                self.row_seq_ids_gpu[:max_rows].copy_(
++                fg_row_seq_ids[:max_rows].copy_(
+                     torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+                 )
+                 self.qsl_gpu[: b + 1].copy_(
+@@ -380,13 +399,13 @@ class Qwen4MtpSailDrafter:
+                 for tier_len, max_sl in full_specs:
+                     is_lc = tier_len > 0
+                     pos_start = lc_pos_base if is_lc else 1
+-                    self.positions_gpu[:max_rows].copy_(
++                    fg_positions[:max_rows].copy_(
+                         torch.arange(
+                             pos_start, pos_start + width, dtype=torch.int32, device=self.device
+                         ).repeat(b)
+                     )
+-                    self.rope_positions_gpu[:max_rows].copy_(self.positions_gpu[:max_rows])
+-                    self.slot_mapping_gpu[:max_rows].copy_(
++                    fg_rope_positions[:max_rows].copy_(fg_positions[:max_rows])
++                    fg_slot_mapping[:max_rows].copy_(
+                         (
+                             dummy_slot_base
+                             + torch.arange(1, width + 1, dtype=torch.int64, device=self.device)
+@@ -411,15 +430,15 @@ class Qwen4MtpSailDrafter:
+                             out=self.accept_multi_h_buf[:rows_val],
+                         )
+                         sh0, mh0 = self._forward_mtp(
+-                            tokens_gpu=self.tokens_gpu[:rows_val],
+-                            positions_gpu=self.positions_gpu[:rows_val],
+-                            rope_positions_gpu=self.rope_positions_gpu[:rows_val],
+-                            req_slots_gpu=self.req_slots_gpu[:rows_val],
+-                            slot_mapping_gpu=self.slot_mapping_gpu[:rows_val],
++                            tokens_gpu=fg_tokens[:rows_val],
++                            positions_gpu=fg_positions[:rows_val],
++                            rope_positions_gpu=fg_rope_positions[:rows_val],
++                            req_slots_gpu=fg_req_slots[:rows_val],
++                            slot_mapping_gpu=fg_slot_mapping[:rows_val],
+                             block_table_gpu=self.block_table_gpu[:b_val],
+                             seq_lens_gpu=self.seq_lens_gpu[:b_val],
+                             query_start_loc_gpu=self.qsl_gpu[: b_val + 1],
+-                            row_seq_ids_gpu=self.row_seq_ids_gpu[:rows_val],
++                            row_seq_ids_gpu=fg_row_seq_ids[:rows_val],
+                             multi_hidden_in=self.accept_multi_h_buf[:rows_val],
+                             rows=rows_val,
+                             num_seqs=b_val,
+@@ -1017,16 +1036,17 @@ class Qwen4MtpSailDrafter:
+                         torch.from_numpy(src_rows_np).to(self.device)
+                     ]
+ 
+-            valid_ctx = (mtp_positions >= 0) & (mtp_positions < max_ctx)
+-            if not bool(np.all(valid_ctx)):
+-                if not bool(np.any(valid_ctx)):
+-                    continue
+-                mtp_tokens = mtp_tokens[valid_ctx]
+-                mtp_positions = mtp_positions[valid_ctx]
+-                src_rows_np = src_rows_np[valid_ctx]
+-                mtp_hidden = mtp_hidden[
+-                    torch.from_numpy(np.flatnonzero(valid_ctx)).to(self.device)
+-                ]
++            if not (int(mtp_positions[0]) >= 0 and int(mtp_positions[-1]) < max_ctx):
++                valid_ctx = (mtp_positions >= 0) & (mtp_positions < max_ctx)
++                if not bool(np.all(valid_ctx)):
++                    if not bool(np.any(valid_ctx)):
++                        continue
++                    mtp_tokens = mtp_tokens[valid_ctx]
++                    mtp_positions = mtp_positions[valid_ctx]
++                    src_rows_np = src_rows_np[valid_ctx]
++                    mtp_hidden = mtp_hidden[
++                        torch.from_numpy(np.flatnonzero(valid_ctx)).to(self.device)
++                    ]
+ 
+             active_items.append(
+                 (req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden, src_rows_np)
+@@ -1079,22 +1099,23 @@ class Qwen4MtpSailDrafter:
+             b = full_bucket
+             width = k + 1
+             max_rows = b * width
+-            tok_c = self.tokens_cpu[:max_rows].numpy()
+-            pos_c = self.positions_cpu[:max_rows].numpy()
+-            rpos_c = self.rope_positions_cpu[:max_rows].numpy()
+-            rs_c = self.req_slots_cpu[:max_rows].numpy()
+-            sm_c = self.slot_mapping_cpu[:max_rows].numpy()
+-            rseq_c = self.row_seq_ids_cpu[:max_rows].numpy()
+-            src_r_c = self.accept_src_rows_cpu[:max_rows].numpy()
+-            qsl_c = self.qsl_cpu[: b + 1].numpy()
+-            sl_c = self.seq_lens_cpu[:b].numpy()
+-            bt_c = self.block_table_cpu[:b, :pt_cols].numpy()
+-            last_rows_c = self.batch_last_rows_cpu[:b].numpy()
+-            rs_t = self.tail_req_slots_cpu[:b].numpy()
+-            pos_t = self.tail_positions_cpu[: max(1, k - 1), :b].numpy()
+-            rpos_t = self.tail_rope_positions_cpu[: max(1, k - 1), :b].numpy()
+-            sm_t = self.tail_slot_mapping_cpu[: max(1, k - 1), :b].numpy()
+-            sl_t = self.tail_seq_lens_cpu[: max(1, k - 1), :b].numpy()
++            fnp = self._full_slab.np
++            tok_c = fnp["tokens"]
++            pos_c = fnp["positions"]
++            rpos_c = fnp["rope_positions"]
++            rs_c = fnp["req_slots"]
++            sm_c = fnp["slot_mapping"]
++            rseq_c = fnp["row_seq_ids"]
++            src_r_c = fnp["accept_src_rows"]
++            qsl_c = fnp["qsl"]
++            sl_c = fnp["seq_lens"]
++            bt_c = self._block_table_np[:b, :pt_cols]
++            last_rows_c = fnp["batch_last_rows"]
++            rs_t = fnp["tail_req_slots"]
++            pos_t = fnp["tail_positions"]
++            rpos_t = fnp["tail_rope_positions"]
++            sm_t = fnp["tail_slot_mapping"]
++            sl_t = fnp["tail_seq_lens"]
+ 
+             cur = 0
+             qsl_c[0] = 0
+@@ -1176,45 +1197,10 @@ class Qwen4MtpSailDrafter:
+                     sm_t[: k - 1, n_active:b] = -1
+                     sl_t[: k - 1, n_active:b] = 1
+ 
+-            self.tokens_gpu[:max_rows].copy_(self.tokens_cpu[:max_rows], non_blocking=True)
+-            self.positions_gpu[:max_rows].copy_(self.positions_cpu[:max_rows], non_blocking=True)
+-            self.rope_positions_gpu[:max_rows].copy_(
+-                self.rope_positions_cpu[:max_rows], non_blocking=True
+-            )
+-            self.req_slots_gpu[:max_rows].copy_(self.req_slots_cpu[:max_rows], non_blocking=True)
+-            self.slot_mapping_gpu[:max_rows].copy_(
+-                self.slot_mapping_cpu[:max_rows], non_blocking=True
+-            )
+-            self.row_seq_ids_gpu[:max_rows].copy_(
+-                self.row_seq_ids_cpu[:max_rows], non_blocking=True
+-            )
+-            self.accept_src_rows_gpu[:max_rows].copy_(
+-                self.accept_src_rows_cpu[:max_rows], non_blocking=True
+-            )
+-            self.qsl_gpu[: b + 1].copy_(self.qsl_cpu[: b + 1], non_blocking=True)
+-            self.seq_lens_gpu[:b].copy_(self.seq_lens_cpu[:b], non_blocking=True)
++            self._full_slab.copy_to_device()
+             self.block_table_gpu[:b, :pt_cols].copy_(
+                 self.block_table_cpu[:b, :pt_cols], non_blocking=True
+             )
+-            self.batch_last_rows_gpu[:b].copy_(
+-                self.batch_last_rows_cpu[:b], non_blocking=True
+-            )
+-            if k > 1:
+-                self.tail_req_slots_gpu[:b].copy_(
+-                    self.tail_req_slots_cpu[:b], non_blocking=True
+-                )
+-                self.tail_positions_gpu[: k - 1, :b].copy_(
+-                    self.tail_positions_cpu[: k - 1, :b], non_blocking=True
+-                )
+-                self.tail_rope_positions_gpu[: k - 1, :b].copy_(
+-                    self.tail_rope_positions_cpu[: k - 1, :b], non_blocking=True
+-                )
+-                self.tail_slot_mapping_gpu[: k - 1, :b].copy_(
+-                    self.tail_slot_mapping_cpu[: k - 1, :b], non_blocking=True
+-                )
+-                self.tail_seq_lens_gpu[: k - 1, :b].copy_(
+-                    self.tail_seq_lens_cpu[: k - 1, :b], non_blocking=True
+-                )
+ 
+             assert active_full_graph is not None
+             active_full_graph.replay()
+@@ -1223,7 +1209,7 @@ class Qwen4MtpSailDrafter:
+             )
+             self._draft_done_event.record()
+             self._draft_done_event.synchronize()
+-            drafts_np = self.draft_tokens_cpu[:n_active].numpy()
++            drafts_np = self._draft_tokens_np[:n_active]
+             return {
+                 active_items[i][0]: [int(drafts_np[i, j]) for j in range(k)]
+                 for i in range(n_active)
+diff --git c/worker/xengine_worker/spec_decode.py w/worker/xengine_worker/spec_decode.py
+index e050b3c..5a8955a 100644
+--- c/worker/xengine_worker/spec_decode.py
++++ w/worker/xengine_worker/spec_decode.py
+@@ -62,22 +62,48 @@ def verify_batch(
+     req_slot_ids: np.ndarray,
+ ) -> list[VerifiedSequence]:
+     """Group sampled varlen rows by sequence and verify each independently."""
+-    sample_lookup = {int(row): index for index, row in enumerate(sample_rows)}
++    n_tok = len(token_ids)
++    n_samp = len(sample_rows)
++    identity_samples = (
++        n_samp == n_tok
++        and n_samp > 0
++        and int(sample_rows[0]) == 0
++        and int(sample_rows[-1]) == n_samp - 1
++        and bool(np.all(np.diff(sample_rows) == 1))
++    )
++    sample_lookup = (
++        None
++        if identity_samples
++        else {int(row): index for index, row in enumerate(sample_rows)}
++    )
+     verified: list[VerifiedSequence] = []
+     for seq_idx in range(len(query_start_loc) - 1):
+         begin = int(query_start_loc[seq_idx])
+         end = int(query_start_loc[seq_idx + 1])
+-        rows = tuple(row for row in range(begin, end) if row in sample_lookup)
+-        if not rows:
+-            continue
+-        sample_indices = [sample_lookup[row] for row in rows]
+-        row_predictions = [int(predictions[index]) for index in sample_indices]
+-        row_inputs = [int(token_ids[row]) for row in rows]
+-        accepted = verify_greedy(row_predictions, row_inputs)
+-        accepted_bits = [
+-            int(logprob_bits[index]) & 0xFFFF_FFFF
+-            for index in sample_indices[: len(accepted)]
+-        ]
++        if identity_samples:
++            if end <= begin:
++                continue
++            rows = tuple(range(begin, end))
++            row_predictions = [int(predictions[r]) for r in rows]
++            row_inputs = [int(token_ids[r]) for r in rows]
++            accepted = verify_greedy(row_predictions, row_inputs)
++            accepted_bits = [
++                int(logprob_bits[r]) & 0xFFFF_FFFF
++                for r in range(begin, begin + len(accepted))
++            ]
++        else:
++            assert sample_lookup is not None
++            rows = tuple(row for row in range(begin, end) if row in sample_lookup)
++            if not rows:
++                continue
++            sample_indices = [sample_lookup[row] for row in rows]
++            row_predictions = [int(predictions[index]) for index in sample_indices]
++            row_inputs = [int(token_ids[row]) for row in rows]
++            accepted = verify_greedy(row_predictions, row_inputs)
++            accepted_bits = [
++                int(logprob_bits[index]) & 0xFFFF_FFFF
++                for index in sample_indices[: len(accepted)]
++            ]
+         verified.append(
+             VerifiedSequence(
+                 req_slot=int(req_slot_ids[rows[0]]),
