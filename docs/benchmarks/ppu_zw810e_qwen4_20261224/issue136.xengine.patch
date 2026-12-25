@@ -1,47 +1,60 @@
-From cdd32177992de46bee01a25b3cafe1a9eb073319 Mon Sep 17 00:00:00 2001
-From: lipi <songmqq@proton.me>
-Date: Fri, 25 Dec 2026 18:28:55 +0800
-Subject: [PATCH] perf(sail,scheduler,tokenizer): eliminate PPU-ZW810E cold JIT
- spikes, 60K tokenizer cliff, and verify overhead (#136)
-
----
- crates/xe-scheduler/src/serve_loop.rs         |   9 +-
- crates/xe-scheduler/src/serve_loop/tests.rs   |  39 ++
- crates/xe-tokenizer/src/lib.rs                |  60 ++-
- worker/tests/test_qwen4_sail_mtp.py           |  15 +
- .../kernels_sail/qwen4_exp_ops.py             | 438 +++++++++++++++---
- .../xengine_worker/models/qwen4_exp_sail.py   | 251 ++++++++--
- .../xengine_worker/models/qwen4_mtp_sail.py   |  49 +-
- 7 files changed, 721 insertions(+), 140 deletions(-)
-
 diff --git a/crates/xe-scheduler/src/serve_loop.rs b/crates/xe-scheduler/src/serve_loop.rs
-index 2e4e2c5..c2c9a51 100644
+index 2e4e2c5..0c9b0c9 100644
 --- a/crates/xe-scheduler/src/serve_loop.rs
 +++ b/crates/xe-scheduler/src/serve_loop.rs
-@@ -544,11 +544,16 @@ fn run_loop(
+@@ -544,12 +544,14 @@ fn run_loop(
                              let cfg = engine.coordinator.config();
                              let chunk_cap = cfg.max_prefill_chunk.max(1);
                              let step_cap = (cfg.geometry.max_step_tokens as usize).max(1);
 -                            let burst_tree = engine.prefix_tree.as_ref().filter(|_| {
-+                            let burst_tree = engine.prefix_tree.as_ref().filter(|tree| {
-                                 adaptive
-                                     && !single_dp_gap.is_zero()
-                                     && online.active.is_empty()
+-                                adaptive
+-                                    && !single_dp_gap.is_zero()
+-                                    && online.active.is_empty()
 -                                    && bursts.expect_overlap()
-+                                    && (bursts.expect_overlap()
-+                                        || online.waiting.front().is_some_and(|req| {
-+                                            req.multimodal.is_none()
-+                                                && req.uncached_prompt_tokens(tree)
-+                                                    < req.prompt_tokens.len()
-+                                        }))
-                             });
+-                            });
++                            let burst_tree = adaptive_idle_burst_tree(
++                                engine.prefix_tree.as_ref(),
++                                adaptive,
++                                single_dp_gap,
++                                online.active.is_empty(),
++                                &bursts,
++                                online.waiting.front(),
++                            );
                              let short_burst = burst_tree.is_some_and(|tree| {
                                  online.waiting.front().is_some_and(|req| {
+                                     bursts.should_wait(req, tree, chunk_cap, step_cap)
+@@ -1858,6 +1860,26 @@ impl BurstHistory {
+     }
+ }
+ 
++fn adaptive_idle_burst_tree<'a>(
++    prefix_tree: Option<&'a PrefixTree>,
++    adaptive: bool,
++    single_dp_gap: Duration,
++    active_empty: bool,
++    bursts: &BurstHistory,
++    front: Option<&PendingRequest>,
++) -> Option<&'a PrefixTree> {
++    prefix_tree.filter(|tree| {
++        adaptive
++            && !single_dp_gap.is_zero()
++            && active_empty
++            && (bursts.expect_overlap()
++                || front.is_some_and(|req| {
++                    req.multimodal.is_none()
++                        && req.uncached_prompt_tokens(tree) < req.prompt_tokens.len()
++                }))
++    })
++}
++
+ // Only refine the idle timer's estimate when raw lengths would end the wait.
+ // Admission independently accounts for actual KV availability and step capacity.
+ fn idle_prefill_estimate(
 diff --git a/crates/xe-scheduler/src/serve_loop/tests.rs b/crates/xe-scheduler/src/serve_loop/tests.rs
-index 5e543a5..386d1c8 100644
+index 5e543a5..df54b02 100644
 --- a/crates/xe-scheduler/src/serve_loop/tests.rs
 +++ b/crates/xe-scheduler/src/serve_loop/tests.rs
-@@ -1614,3 +1614,42 @@ fn isolated_requests_skip_idle_wait_until_overlap_is_observed() {
+@@ -1614,3 +1614,85 @@ fn isolated_requests_skip_idle_wait_until_overlap_is_observed() {
      history.observe_submit(true);
      assert!(!history.expect_overlap());
  }
@@ -68,7 +81,8 @@ index 5e543a5..386d1c8 100644
 +
 +    let mut prompt = shared_prefix;
 +    prompt.extend_from_slice(&[9i32; 527]);
-+    let req = PendingRequest {
++    let gap = Duration::from_millis(4);
++    let warm_req = PendingRequest {
 +        request_id: 2,
 +        prompt_tokens: prompt,
 +        cache_key_tokens: None,
@@ -79,13 +93,55 @@ index 5e543a5..386d1c8 100644
 +        permit_time: Instant::now(),
 +        submit_time: Instant::now(),
 +    };
-+    let apc_hit =
-+        req.multimodal.is_none() && req.uncached_prompt_tokens(&tree) < req.prompt_tokens.len();
-+    assert!(apc_hit);
-+    assert!(history.should_wait(&req, &tree, 16_384, 16_384));
++    let burst_tree =
++        adaptive_idle_burst_tree(Some(&tree), true, gap, true, &history, Some(&warm_req));
++    assert!(burst_tree.is_some());
++    let short_burst = burst_tree.is_some_and(|t| history.should_wait(&warm_req, t, 16_384, 16_384));
++    assert!(short_burst);
++    let wait_rem = idle_burst_coalesce_remaining(IdleBurstCoalesceState {
++        short_burst,
++        single_dp_gap: gap,
++        first_gap: gap,
++        attention_dp_width: 1,
++        max_prefill_coalesce_wait_ms: 4,
++        max_seqs: 64,
++        max_waiting: 64,
++        queued_prefill_tokens: 527,
++        max_step_tokens: 16_384,
++        active_empty: true,
++        waiting_len: 1,
++        front_elapsed: Some(Duration::ZERO),
++        last_elapsed: Some(Duration::ZERO),
++    });
++    assert!(wait_rem.is_some());
++
++    // Cold long prompt after isolated prewarm must NOT enter adaptive idle wait.
++    let cold_req = PendingRequest {
++        request_id: 3,
++        prompt_tokens: vec![42i32; block * 4],
++        cache_key_tokens: None,
++        multimodal: None,
++        target_output_len: 512,
++        sampling: SamplingParams::default(),
++        constraint: None,
++        permit_time: Instant::now(),
++        submit_time: Instant::now(),
++    };
++    assert!(
++        adaptive_idle_burst_tree(Some(&tree), true, gap, true, &history, Some(&cold_req)).is_none()
++    );
++    // Disabled adaptive flag or non-empty active batch also skips burst coalescing.
++    assert!(
++        adaptive_idle_burst_tree(Some(&tree), false, gap, true, &history, Some(&warm_req))
++            .is_none()
++    );
++    assert!(
++        adaptive_idle_burst_tree(Some(&tree), true, gap, false, &history, Some(&warm_req))
++            .is_none()
++    );
 +}
 diff --git a/crates/xe-tokenizer/src/lib.rs b/crates/xe-tokenizer/src/lib.rs
-index 5815d20..5d299f2 100644
+index 5815d20..438f8e6 100644
 --- a/crates/xe-tokenizer/src/lib.rs
 +++ b/crates/xe-tokenizer/src/lib.rs
 @@ -205,11 +205,11 @@ fn collect_eos_from_json_value(dst: &mut Vec<u32>, value: &serde_json::Value) {
@@ -146,28 +202,26 @@ index 5815d20..5d299f2 100644
          let mut cut = pos + step;
          while cut < bytes.len() && !is_safe_qwen4_plain_split_boundary(bytes, cut) {
              cut += 1;
-@@ -2311,6 +2322,33 @@ mod tests {
+@@ -2311,6 +2322,53 @@ mod tests {
          );
          assert!(Arc::ptr_eq(&before, &cached()));
  
 +        // Regression test: crossing the 256 KiB (60K-token) boundary when appending a
 +        // slightly longer user question must preserve every prefix cut strictly before the tail.
++        let prewarm_suffix = "Question 0: Briefly acknowledge receipt.";
++        let query_suffix = "Question 1: Provide a concise structured analysis of item 1.";
 +        let unit = "Balancing memory bandwidth, KV cache capacity, and compute throughput.\n";
 +        let mut boundary_prefix = unit.repeat((256 * 1024) / unit.len());
-+        while boundary_prefix.len() + "Question 0: Briefly acknowledge receipt.".len() > 256 * 1024
-+        {
++        while boundary_prefix.len() + 1 + prewarm_suffix.len() > 256 * 1024 {
 +            boundary_prefix.truncate(boundary_prefix.len() - unit.len());
 +        }
-+        boundary_prefix.push_str(&"a".repeat(
-+            256 * 1024 - boundary_prefix.len() - "Question 0: Briefly acknowledge receipt.".len(),
-+        ));
++        boundary_prefix
++            .push_str(&"a".repeat(256 * 1024 - boundary_prefix.len() - 1 - prewarm_suffix.len()));
 +        boundary_prefix.push('\n');
-+        let prewarm_text = format!("{boundary_prefix}Question 0: Briefly acknowledge receipt.");
-+        let query_text = format!(
-+            "{boundary_prefix}Question 1: Provide a concise structured analysis of item 1."
-+        );
-+        assert!(prewarm_text.len() <= 256 * 1024 + 1);
-+        assert!(query_text.len() > 256 * 1024 + 1);
++        let prewarm_text = format!("{boundary_prefix}{prewarm_suffix}");
++        let query_text = format!("{boundary_prefix}{query_suffix}");
++        assert_eq!(prewarm_text.len(), 256 * 1024);
++        assert!(query_text.len() > 256 * 1024);
 +        let pw_cuts = ranges(&prewarm_text);
 +        let q_cuts = ranges(&query_text);
 +        assert!(pw_cuts.len() >= 16);
@@ -176,15 +230,37 @@ index 5815d20..5d299f2 100644
 +            &q_cuts[..pw_cuts.len() - 1],
 +            "all prefix chunks must remain identical across the 256 KiB boundary"
 +        );
++        tok.encode_plain(&prewarm_text)
++            .expect("prime 256 KiB prewarm");
++        let mid_cut = pw_cuts[pw_cuts.len() / 2];
++        let mid_slice = &prewarm_text[mid_cut.0..mid_cut.1];
++        let cached_mid = tok
++            .plain_segment_cache
++            .read()
++            .expect("cache")
++            .get(mid_slice)
++            .expect("cached mid chunk");
++        let query_ids = tok.encode_plain(&query_text).expect("encode 256 KiB query");
++        let expected_query = plain_ref
++            .encode(query_text.as_str(), false)
++            .expect("sequential 256 KiB query");
++        assert_eq!(query_ids, expected_query.get_ids());
++        let cached_mid_after = tok
++            .plain_segment_cache
++            .read()
++            .expect("cache")
++            .get(mid_slice)
++            .expect("cached mid chunk after query");
++        assert!(Arc::ptr_eq(&cached_mid, &cached_mid_after));
 +
          let _ = std::fs::remove_dir_all(&base);
      }
  }
 diff --git a/worker/tests/test_qwen4_sail_mtp.py b/worker/tests/test_qwen4_sail_mtp.py
-index de1cbc1..373e5bb 100644
+index de1cbc1..d32d407 100644
 --- a/worker/tests/test_qwen4_sail_mtp.py
 +++ b/worker/tests/test_qwen4_sail_mtp.py
-@@ -416,6 +416,21 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
+@@ -416,6 +416,179 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
      assert "are_qwen4_save_slots_chunk_aligned(" in sail_src
      assert "apc_restored_seq_indices=step.restored_seq_indices" in sail_src
      assert "apc_restored_seq_indices:" in mtp_src
@@ -203,6 +279,164 @@ index de1cbc1..373e5bb 100644
 +    assert "reuse_bt_prefix" in mtp_src
 +    assert "n_sp_tail = 10" in sail_src
 +    assert "min_triton_rows = (65536 // self.cfg.num_experts_per_tok) + 1" in sail_src
++
++
++def test_qwen4_warmup_prefill_kernels_guards_all_apc_buffers() -> None:
++    """Ratchet: every _apc_* dereference in _warmup_prefill_kernels must stay behind non-None guards."""
++    tree = ast.parse(QWEN4_SAIL_PATH.read_text(encoding="utf-8"))
++    warmup_fn: ast.FunctionDef | None = None
++    for node in ast.walk(tree):
++        if isinstance(node, ast.FunctionDef) and node.name == "_warmup_prefill_kernels":
++            warmup_fn = node
++            break
++    assert warmup_fn is not None, "_warmup_prefill_kernels not found in qwen4_exp_sail.py"
++
++    def _non_none_apc_attrs(expr: ast.AST, alias_map: dict[str, set[str]]) -> set[str]:
++        guarded: set[str] = set()
++        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
++            for val in expr.values:
++                guarded |= _non_none_apc_attrs(val, alias_map)
++        elif (
++            isinstance(expr, ast.Compare)
++            and len(expr.ops) == 1
++            and isinstance(expr.ops[0], ast.IsNot)
++            and isinstance(expr.comparators[0], ast.Constant)
++            and expr.comparators[0].value is None
++            and isinstance(expr.left, ast.Attribute)
++            and isinstance(expr.left.value, ast.Name)
++            and expr.left.value.id == "self"
++            and expr.left.attr.startswith("_apc_")
++        ):
++            guarded.add(expr.left.attr)
++        elif isinstance(expr, ast.Name) and expr.id in alias_map:
++            guarded |= alias_map[expr.id]
++        return guarded
++
++    def _has_checkpoint_count_guard(expr: ast.AST) -> bool:
++        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
++            return any(_has_checkpoint_count_guard(v) for v in expr.values)
++        return (
++            isinstance(expr, ast.Compare)
++            and len(expr.ops) == 1
++            and isinstance(expr.ops[0], ast.Gt)
++            and isinstance(expr.left, ast.Attribute)
++            and isinstance(expr.left.value, ast.Name)
++            and expr.left.value.id == "self"
++            and expr.left.attr == "num_recurrent_checkpoints"
++            and isinstance(expr.comparators[0], ast.Constant)
++            and expr.comparators[0].value == 0
++        )
++
++    violations: list[str] = []
++    restore_under_ckpt_guard = False
++    moe_triton_under_ckpt_guard = False
++
++    def _walk_stmt(
++        stmt: ast.stmt,
++        guarded_attrs: set[str],
++        under_ckpt_guard: bool,
++        alias_map: dict[str, set[str]],
++    ) -> None:
++        nonlocal restore_under_ckpt_guard, moe_triton_under_ckpt_guard
++        if isinstance(stmt, ast.Assign):
++            if (
++                len(stmt.targets) == 1
++                and isinstance(stmt.targets[0], ast.Name)
++                and stmt.targets[0].id == "min_triton_rows"
++            ):
++                moe_triton_under_ckpt_guard = under_ckpt_guard
++            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
++                derived = _non_none_apc_attrs(stmt.value, alias_map)
++                if derived:
++                    alias_map = {**alias_map, stmt.targets[0].id: derived}
++        if isinstance(stmt, ast.If):
++            extra = _non_none_apc_attrs(stmt.test, alias_map)
++            ckpt_here = under_ckpt_guard or _has_checkpoint_count_guard(stmt.test)
++            local_aliases = dict(alias_map)
++            for child in stmt.body:
++                _walk_stmt(child, guarded_attrs | extra, ckpt_here, local_aliases)
++                if isinstance(child, ast.Assign) and len(child.targets) == 1 and isinstance(child.targets[0], ast.Name):
++                    derived = _non_none_apc_attrs(child.value, local_aliases)
++                    if derived:
++                        local_aliases[child.targets[0].id] = derived
++            for child in stmt.orelse:
++                _walk_stmt(child, guarded_attrs, under_ckpt_guard, dict(alias_map))
++            return
++        if isinstance(stmt, ast.For):
++            loop_aliases = dict(alias_map)
++            if (
++                isinstance(stmt.target, ast.Name)
++                and isinstance(stmt.iter, ast.IfExp)
++                and isinstance(stmt.iter.test, ast.Name)
++                and stmt.iter.test.id in alias_map
++            ):
++                loop_aliases[stmt.target.id] = alias_map[stmt.iter.test.id]
++            for child in stmt.body:
++                _walk_stmt(child, guarded_attrs, under_ckpt_guard, loop_aliases)
++            for child in stmt.orelse:
++                _walk_stmt(child, guarded_attrs, under_ckpt_guard, dict(alias_map))
++            return
++        if isinstance(stmt, ast.With):
++            for child in stmt.body:
++                _walk_stmt(child, guarded_attrs, under_ckpt_guard, dict(alias_map))
++            return
++
++        def _walk_expr(expr: ast.AST, expr_guarded: set[str]) -> None:
++            nonlocal restore_under_ckpt_guard
++            if isinstance(expr, ast.IfExp):
++                _walk_expr(expr.test, expr_guarded)
++                _walk_expr(expr.body, expr_guarded | _non_none_apc_attrs(expr.test, alias_map))
++                _walk_expr(expr.orelse, expr_guarded)
++                return
++            if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute):
++                if (
++                    isinstance(expr.value.value, ast.Name)
++                    and expr.value.value.id == "self"
++                    and expr.value.attr.startswith("_apc_")
++                ):
++                    if expr.value.attr == "_apc_restore_src_gpu":
++                        restore_under_ckpt_guard = under_ckpt_guard
++                    if expr.value.attr not in expr_guarded:
++                        violations.append(
++                            f"line {expr.lineno}: unguarded subscript self.{expr.value.attr}[...]"
++                        )
++            elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
++                recv = expr.func.value
++                if (
++                    isinstance(recv, ast.Attribute)
++                    and isinstance(recv.value, ast.Name)
++                    and recv.value.id == "self"
++                    and recv.attr.startswith("_apc_")
++                ):
++                    if recv.attr not in expr_guarded:
++                        violations.append(
++                            f"line {expr.lineno}: unguarded method call self.{recv.attr}.{expr.func.attr}()"
++                        )
++            for child in ast.iter_child_nodes(expr):
++                _walk_expr(child, expr_guarded)
++
++        _walk_expr(stmt, guarded_attrs)
++
++    top_aliases: dict[str, set[str]] = {}
++    for stmt in warmup_fn.body:
++        _walk_stmt(stmt, set(), False, top_aliases)
++
++    assert not violations, (
++        "[XEngine-Qwen4-APC-Warmup-01] `_warmup_prefill_kernels()` dereferences `_apc_*` buffers "
++        f"without a non-None guard: {violations} "
++        "| when XENGINE_NUM_RECURRENT_CHECKPOINTS=0 (default), `_apc_*` buffers are None and "
++        "startup crashes with TypeError/AttributeError "
++        "| Fix: keep all APC warmup/restore/cleanup inside `if self.num_recurrent_checkpoints > 0 "
++        "and self._apc_* is not None:`."
++    )
++    assert restore_under_ckpt_guard, (
++        "[XEngine-Qwen4-APC-Warmup-02] `_apc_restore_src_gpu` warmup must be inside the "
++        "`self.num_recurrent_checkpoints > 0` guard"
++    )
++    assert not moe_triton_under_ckpt_guard, (
++        "[XEngine-Qwen4-APC-Warmup-03] MoE Triton align fallback warmup (`min_triton_rows`) "
++        "must remain outside the APC guard so non-APC startup still pre-compiles BM=64 MoE kernels"
++    )
  
  
  def test_qwen4_apc_chunk_alignment_and_restored_bypass_reset() -> None:
@@ -886,7 +1120,7 @@ index bfa1460..7fbd94b 100644
  
  
 diff --git a/worker/xengine_worker/models/qwen4_exp_sail.py b/worker/xengine_worker/models/qwen4_exp_sail.py
-index e0cc358..26bb89d 100644
+index e0cc358..76b0505 100644
 --- a/worker/xengine_worker/models/qwen4_exp_sail.py
 +++ b/worker/xengine_worker/models/qwen4_exp_sail.py
 @@ -1263,6 +1263,10 @@ class Qwen4ExpSailStepRunner:
@@ -1103,7 +1337,7 @@ index e0cc358..26bb89d 100644
                  if self.ple is not None and self._apc_ple_conv_state is not None:
                      n_ple_w = min(16, warmup_sizes[0])
                      self.query_start_loc_gpu[0] = 0
-@@ -2811,20 +2914,48 @@ class Qwen4ExpSailStepRunner:
+@@ -2811,20 +2914,23 @@ class Qwen4ExpSailStepRunner:
                          save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w],
                          save_ple_tok_hist=self._apc_ple_tok_hist,
                      )
@@ -1138,6 +1372,13 @@ index e0cc358..26bb89d 100644
 +                            aux_save_conv_state=self._apc_ple_conv_state if aux_ple else None,
 +                            aux_save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w] if aux_ple else None,
 +                        )
+                 self._apc_restore_src_gpu[0] = 0
+                 self._apc_restore_dst_gpu[0] = self.dummy_slot
+                 qwen4_batch_rollback_states(
+@@ -2845,6 +2951,31 @@ class Qwen4ExpSailStepRunner:
+                 if self._apc_ple_tok_hist is not None:
+                     self._apc_ple_tok_hist.fill_(self.cfg.eos_token_id)
+                 self._apc_save_slot_ids_gpu.fill_(-1)
 +            # Pre-compile MoE Triton align fallback (num_pairs > 65536) for BM=64 & non-16-divisible counts
 +            if lin_layer is not None:
 +                min_triton_rows = (65536 // self.cfg.num_experts_per_tok) + 1
@@ -1163,9 +1404,9 @@ index e0cc358..26bb89d 100644
 +                            moe_ws=self.moe_ws,
 +                            x_zero_row_idx=z_idx,
 +                        )
-                 self._apc_restore_src_gpu[0] = 0
-                 self._apc_restore_dst_gpu[0] = self.dummy_slot
-                 qwen4_batch_rollback_states(
+             self.conv_states.zero_()
+             self.ssm_states.zero_()
+             self.ple_conv_state.zero_()
 @@ -3018,6 +3149,7 @@ class Qwen4ExpSailStepRunner:
                  )
  
@@ -1359,6 +1600,3 @@ index 08814ec..7ca7246 100644
          if n_active == 1:
              req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden, _ = active_items[0]
              sample_h, multi_h = self._stage_and_run_seq(
--- 
-2.56.0
-
