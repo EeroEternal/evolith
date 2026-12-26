@@ -24,6 +24,10 @@ from evolith.core.promotion_ledger import (
     append_candidate_adjudication_to_pack,
     export_trusted_baseline_bundle,
 )
+from evolith.core.upstream_knowledge import (
+    load_upstream_research_entries,
+    verify_upstream_research_packs,
+)
 
 
 def register_knowledge(app: typer.Typer, console: Console) -> None:
@@ -275,5 +279,41 @@ def register_knowledge(app: typer.Typer, console: Console) -> None:
         console.print_json(json.dumps(payload))
         if violations or (enforce_budget and over_budget):
             raise typer.Exit(code=1)
+
+    @knowledge_app.command("upstream-list")
+    def upstream_list_cmd(
+        source: str | None = typer.Option(
+            None, "--source", help="Filter upstream research packs by source (e.g. `vllm`)."
+        ),
+        version: str | None = typer.Option(
+            None, "--version", help="Filter upstream research packs by version (e.g. `0.36.0`)."
+        ),
+        project_root: Path = typer.Option(
+            Path("."),
+            "--project-root",
+            help="Repository root containing `knowledge_packs/upstream/`.",
+        ),
+    ) -> None:
+        """List and validate structured upstream research knowledge entries."""
+        import json
+
+        root = project_root.resolve()
+        violations = verify_upstream_research_packs(root)
+        if violations:
+            for msg in violations:
+                console.print(f"[red]{msg}[/red]")
+            raise typer.Exit(code=1)
+        entries = load_upstream_research_entries(root, source=source, version=version)
+        payload = [
+            {
+                "entry_id": e.entry_id,
+                "source": e.source,
+                "version": e.version,
+                "title": e.title,
+                "outcomes": len(e.project_outcomes),
+            }
+            for e in entries
+        ]
+        console.print_json(json.dumps(payload))
 
     app.add_typer(knowledge_app, name="knowledge")

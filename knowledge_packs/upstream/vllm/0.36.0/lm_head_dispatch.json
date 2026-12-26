@@ -1,0 +1,85 @@
+{
+  "schema_version": "evolith.upstream_research_entry.v1",
+  "entry_id": "lm_head_dispatch",
+  "source": "vllm",
+  "version": "0.36.0",
+  "title": "LM Head Performance Cliff Detection and cuBLASLt Zero-Bias Backend Selection",
+  "upstream_refs": [
+    {
+      "pr": 71869,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/71869",
+      "files": [
+        "vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"
+      ],
+      "note": "On SM120 BF16 TP=1 [248320, 2048], supplies a 1D zero bias to F.linear for 17 <= M < 128 to route through cuBLASLt and avoid a ~2.86x cuBLAS latency cliff at M=17..31."
+    }
+  ],
+  "optimization_principle": "Detect adjacent-M latency cliffs on wide vocabulary projections ([248320, 2048]) caused by math-library heuristic switches, and evaluate equivalent call rewrites (F.linear with pre-allocated 1D zero bias -> cuBLASLt), cuBLASLt algorithm selection, Triton GEMV, CuTeDSL, or shape padding while accounting for full preparation/copy/slice costs.",
+  "hardware_constraints": {
+    "architectures": [
+      "sm120"
+    ],
+    "precision": [
+      "bf16"
+    ],
+    "tp_notes": "Observed upstream at TP=1 N=248320, K=2048; behavior may revert at M >= 128 and varies by CUDA/cuBLAS version and GPU SKU (RTX 5090 vs RTX 6000D)."
+  },
+  "shape_constraints": {
+    "vocab_n": 248320,
+    "hidden_k": 2048,
+    "upstream_cliff_window": "17 <= M <= 31 (cuBLASLt rewrite applied for 17 <= M < 128)",
+    "note": "Always verify actual projected row counts in real traffic before optimizing; historical M=1 results cannot be explained by M=17..31 cliffs."
+  },
+  "failure_conditions": [
+    "Allocating the zero-bias tensor dynamically inside CUDA Graph capture/replay.",
+    "Ignoring output buffer copy, padding, or slicing overhead in latency comparisons.",
+    "Enabling CertifiedArgmaxHead on non-speculative steps that require exact global Top-2 / logprob semantics.",
+    "Assuming M=17..31 cliff exists on a new CUDA/cuBLAS stack without direct measurement."
+  ],
+  "candidate_generation_rules": {
+    "candidate_kinds": [
+      "math_library_selection",
+      "equivalent_call_rewrite",
+      "backend_selection",
+      "dispatch_policy"
+    ],
+    "candidates": [
+      "torch_matmul",
+      "f_linear",
+      "f_linear_zero_bias_cublaslt",
+      "triton_gemv",
+      "cutedsl_skinny_gemm",
+      "padded_m_bucket"
+    ],
+    "timing_contract": "Must include prep, copy, slice, and post-processing costs inside CUDA Graph replay."
+  },
+  "verification_recipes": [
+    "Run adjacent-M cliff detector across M in {1,2,3,4,6,8,12,15,16,17,18,24,30,31,32,33,48,64,96,128} with profiled CUDA kernel symbols.",
+    "Verify zero steady-state allocations and exact global Top-2 / logprob semantics on non-speculative decode.",
+    "Verify safe fallback to approved baseline for M >= 128 or unmatched shapes."
+  ],
+  "evokernels_boundary": "Custom GEMV/Skinny GEMM LM-head kernels live in EvoKernels; selective projection routing, zero-bias lifecycle, and Top-2/logprob sampling semantics live in XEngine.",
+  "project_outcomes": [
+    {
+      "experiment_id": "qwen4-sm120-gen4-lm-head-m1",
+      "hardware_name": "NVIDIA RTX 6000D",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "rejected_below_threshold",
+      "summary": "Single-row M=1 LM Head GEMV candidates (CG 1.0169x, MLP8 1.0171x, R1 1.0169x) passed numerical checks on frozen 248320x2048 weights but fell below the 3% admission bar.",
+      "evidence_relpath": "docs/qwen4-sm120-gen4-screen.md",
+      "retest_only_if": "Workload profile shows multi-row projection traffic (M >= 17) or a new math-library cliff."
+    },
+    {
+      "experiment_id": "issue216-rtx5090-lm-head-zero-bias-cuda132",
+      "hardware_name": "NVIDIA GeForce RTX 5090",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B-tp1-shapes",
+      "status": "rejected_regression",
+      "summary": "Complete cold-L2 RTX 5090 sweep across all mandatory M in {1,2,3,4,6,8,12,16,17,24,31,32,48,64,96,128} (CUDA 13.2, PyTorch 2.14.0+cu132) found ZERO M=17..31 cuBLAS cliff on [248320,2048] (649.63..664.70 us, 1543.0..1580.1 GB/s). Zero-bias F.linear regressed M=64 by -8.81% (750.40 vs 684.29 us).",
+      "evidence_relpath": "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json",
+      "retest_only_if": "CUDA/cuBLAS version changes or RTX 6000D separate measurement exhibits an actual M=17..31 cliff."
+    }
+  ]
+}

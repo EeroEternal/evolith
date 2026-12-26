@@ -229,3 +229,57 @@ def register_offline_analysis_commands(app: typer.Typer, console: Console) -> No
             microbatches=microbatches,
         )
         console.print_json(json.dumps([asdict(r) for r in ranked]))
+
+    @app.command("xengine-detect-cliffs")
+    def xengine_detect_cliffs_cmd(
+        sweep_json: Path = typer.Option(
+            ...,
+            "--sweep",
+            exists=True,
+            dir_okay=False,
+            help="JSON CliffSweepInput describing adjacent-M latency observations.",
+        ),
+        output: Path | None = typer.Option(
+            None,
+            "--out",
+            help="Optional fresh destination path to write the PerformanceCliffReport JSON.",
+        ),
+    ) -> None:
+        """Detect adjacent-shape performance cliffs, missing buckets, and re-measurement targets."""
+        from evolith.xengine.cliff_detector import detect_cliffs_from_file
+
+        report = detect_cliffs_from_file(sweep_json)
+        rendered = report.model_dump_json(indent=2)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open("x", encoding="utf-8") as stream:
+                stream.write(rendered + "\n")
+        console.print_json(rendered)
+
+    @app.command("xengine-shape-dispatch")
+    def xengine_shape_dispatch_cmd(
+        bundle_json: Path = typer.Option(
+            ...,
+            "--bundle",
+            exists=True,
+            dir_okay=False,
+            help="JSON ShapeDispatchBundleInput for reproducible offline replay and policy generation.",
+        ),
+        output: Path | None = typer.Option(
+            None,
+            "--out",
+            help="Optional fresh destination path to write the replay + policy + shadow JSON.",
+        ),
+    ) -> None:
+        """Reproducibly replay candidate rankings, synthesize shape dispatch policies, and score shadow decisions."""
+        import json
+
+        from evolith.xengine.shape_dispatch import run_shape_dispatch_bundle
+
+        result = run_shape_dispatch_bundle(bundle_json)
+        rendered = json.dumps(result, indent=2, sort_keys=True, allow_nan=False)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open("x", encoding="utf-8") as stream:
+                stream.write(rendered + "\n")
+        console.print_json(rendered)
