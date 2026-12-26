@@ -24353,7 +24353,7 @@
     128
   ],
   "offline_replay": {
-    "archive_sha256": "99ff4e508190aae3ae3a091c8ff2043cb76c213bf0e9bd689812926aa55b9890",
+    "archive_sha256": "ba9e2a1905dcb301a91b126a816f746523c92c4bc47dee91d52a46f15b394325",
     "environment": {
       "driver_version": "580.95.05",
       "engine_commit": "ffa029c",
@@ -24452,6 +24452,7 @@
         "rank": null,
         "rejection_reasons": [
           "archived_rejected:Cold-L2 lower bound below 3% admission bar across HC Split-K boundaries.",
+          "measured_speedup_below_bar:0.9951<1.0300",
           "below_admission_bar:0.9753<1.0300"
         ],
         "score": 0.0,
@@ -24471,6 +24472,7 @@
         "rank": null,
         "rejection_reasons": [
           "archived_rejected:No M=17..31 cuBLAS cliff on CUDA 13.2 + RTX 5090; zero-bias rewrite regressed M=64 and did not beat M=17..31 baseline.",
+          "measured_speedup_below_bar:1.0017<1.0300",
           "below_admission_bar:0.9927<1.0300"
         ],
         "score": 0.0,
@@ -24483,7 +24485,7 @@
       "rtx5090_hc_down260_sk4_m17_rejected_below_bar",
       "rtx5090_lm_head_zero_bias_m17_31_rejected"
     ],
-    "replay_digest_sha256": "32c259a7ba37fc4aa1754fa27275c67c1064f66744db540e3a6b9e1614447b09",
+    "replay_digest_sha256": "10e6c587f965fbd7cd75114da827a68711ef9646a04c3f097f85f304f8fa4373",
     "schema_version": "evolith.offline_candidate_replay.v1",
     "selected_candidate_ids": [
       "rtx5090_attn_out_proj_skinny_verified",
@@ -24671,7 +24673,7 @@
         "correctness_passed": false,
         "cuda_graph_verified": false,
         "experiment_cost_gpu_s": 1.0,
-        "extra_alloc_bytes": 0,
+        "extra_alloc_bytes": null,
         "failure_reason": "Pre-launch deterministic workspace overflow: 2*16*260=8320 BF16/row > 8192 BF16/row scratch; never executed on GPU.",
         "gpu_arch": "sm120",
         "hardware_name": "NVIDIA GeForce RTX 5090",
@@ -27039,14 +27041,14 @@
     "gpu_arch": "sm120",
     "hardware_name": "NVIDIA GeForce RTX 5090",
     "policy_id": "sm120-rtx5090-issue216-diagnostic-v3",
-    "policy_sha256": "451000e5774e2a33a1902bf55ed28e7aea498aece8cc6005edb9d80c6f98e89b",
+    "policy_sha256": "635c5baa3eeb9e2e299c90216cbd9a8145849fa9ad3e2210280f601c8fb61373",
     "precision": "bf16",
     "rejected_candidates": [
       "rtx5090_hc_down260_sk16_rejected_overflow",
       "rtx5090_hc_down260_sk4_m17_rejected_below_bar",
       "rtx5090_lm_head_zero_bias_m17_31_rejected"
     ],
-    "replay_digest_sha256": "32c259a7ba37fc4aa1754fa27275c67c1064f66744db540e3a6b9e1614447b09",
+    "replay_digest_sha256": "10e6c587f965fbd7cd75114da827a68711ef9646a04c3f097f85f304f8fa4373",
     "rules": [
       {
         "candidate_id": "rtx5090_attn_out_proj_skinny_verified",

@@ -198,9 +198,9 @@ class CandidateExperimentRecord(BaseModel):
     baseline_median_us: float | None = Field(default=None, gt=0.0)
     candidate_median_us: float | None = Field(default=None, gt=0.0)
     lower_bound_speedup: float | None = Field(default=None, gt=0.0)
-    correctness_passed: bool = True
-    cuda_graph_verified: bool = True
-    extra_alloc_bytes: int = Field(default=0, ge=0)
+    correctness_passed: bool | None = None
+    cuda_graph_verified: bool | None = None
+    extra_alloc_bytes: int | None = Field(default=None, ge=0)
     experiment_cost_gpu_s: float = Field(gt=0.0)
     hc_workspace_spec: HCSplitKWorkspaceSpec | None = None
     config_params: dict[str, int | float | str | bool] = Field(default_factory=dict)
@@ -235,12 +235,19 @@ class CandidateExperimentRecord(BaseModel):
                     "must NOT carry fabricated `candidate_median_us` or `lower_bound_speedup` | "
                     "Fix: set `candidate_median_us=None` and `lower_bound_speedup=None`."
                 )
-            if self.correctness_passed or self.cuda_graph_verified:
+            if self.correctness_passed is True or self.cuda_graph_verified is True:
                 raise ValueError(
                     f"[Evolith-Replay-04] Unmeasured candidate `{self.candidate_id}` (`measured=False`) "
                     "must set `correctness_passed=False` and `cuda_graph_verified=False` | "
                     "an unexecuted candidate cannot claim correctness or CUDA Graph verification | "
                     "Fix: set both flags to False."
+                )
+            if self.extra_alloc_bytes is not None:
+                raise ValueError(
+                    f"[Evolith-Replay-04] Unmeasured candidate `{self.candidate_id}` (`measured=False`) "
+                    "must set `extra_alloc_bytes=None` | "
+                    "an unexecuted candidate has no measured replay allocation evidence | "
+                    "Fix: set `extra_alloc_bytes=None`."
                 )
             if self.status not in ("rejected", "failed"):
                 raise ValueError(
@@ -368,11 +375,18 @@ def replay_candidate_ranking(
             )
         if not cand.measured:
             reasons.append("unmeasured_prelaunch_rejected")
-        if not cand.correctness_passed:
+        if cand.correctness_passed is None:
+            reasons.append("correctness_evidence_missing")
+        elif not cand.correctness_passed:
             reasons.append("correctness_failed")
-        if not cand.cuda_graph_verified:
+        if cand.cuda_graph_verified is None:
+            reasons.append("cuda_graph_evidence_missing")
+        elif not cand.cuda_graph_verified:
             reasons.append("cuda_graph_unverified")
-        if cand.extra_alloc_bytes > 0:
+        if cand.extra_alloc_bytes is None:
+            if cand.measured:
+                reasons.append("alloc_evidence_missing")
+        elif cand.extra_alloc_bytes > 0:
             reasons.append(f"steady_state_alloc:{cand.extra_alloc_bytes}B")
         reasons.extend(_verify_candidate_hc_workspace(cand))
 
@@ -388,6 +402,14 @@ def replay_candidate_ranking(
             speedup = cand.baseline_median_us / cand.candidate_median_us
             lb_val = cand.lower_bound_speedup
             lb_speedup = lb_val
+            if lb_val > speedup + 1e-4:
+                reasons.append(
+                    f"contradictory_speedup_bound:{lb_val:.4f}>{speedup:.4f}"
+                )
+            if speedup < min_lower_bound_speedup:
+                reasons.append(
+                    f"measured_speedup_below_bar:{speedup:.4f}<{min_lower_bound_speedup:.4f}"
+                )
             if lb_val < min_lower_bound_speedup:
                 reasons.append(
                     f"below_admission_bar:{lb_val:.4f}<{min_lower_bound_speedup:.4f}"

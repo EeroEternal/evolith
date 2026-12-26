@@ -318,6 +318,9 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             baseline_median_us=2010.0,
             candidate_median_us=710.0,
             lower_bound_speedup=2.75,
+            correctness_passed=True,
+            cuda_graph_verified=True,
+            extra_alloc_bytes=0,
             experiment_cost_gpu_s=120.0,
             config_params={"zero_bias_preallocated": True},
         ),
@@ -338,6 +341,9 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             baseline_median_us=82.0,
             candidate_median_us=45.0,
             lower_bound_speedup=1.78,
+            correctness_passed=True,
+            cuda_graph_verified=True,
+            extra_alloc_bytes=0,
             experiment_cost_gpu_s=60.0,
         ),
         # Must be rejected: measured on RTX 6000D, must NEVER mix into RTX 5090 policy!
@@ -358,6 +364,9 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             baseline_median_us=2000.0,
             candidate_median_us=650.0,
             lower_bound_speedup=3.0,
+            correctness_passed=True,
+            cuda_graph_verified=True,
+            extra_alloc_bytes=0,
             experiment_cost_gpu_s=60.0,
         ),
         # Must be rejected: HC Split-K workspace overflow (down_n=260, split_k=16 > 8192)
@@ -378,6 +387,9 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             baseline_median_us=42.0,
             candidate_median_us=34.0,
             lower_bound_speedup=1.20,
+            correctness_passed=True,
+            cuda_graph_verified=True,
+            extra_alloc_bytes=0,
             experiment_cost_gpu_s=40.0,
             hc_workspace_spec=HCSplitKWorkspaceSpec(
                 rows=17, down_n=260, split_k=16, scratch_bf16_per_row=8192
@@ -866,6 +878,9 @@ def test_issue216_cli_commands_end_to_end(tmp_path: Path) -> None:
                 baseline_median_us=2010.0,
                 candidate_median_us=710.0,
                 lower_bound_speedup=2.70,
+                correctness_passed=True,
+                cuda_graph_verified=True,
+                extra_alloc_bytes=0,
                 experiment_cost_gpu_s=100.0,
             ).model_dump(mode="json")
         ],
@@ -943,6 +958,7 @@ def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflate
     assert overflow_cand["lower_bound_speedup"] is None
     assert overflow_cand["correctness_passed"] is False
     assert overflow_cand["cuda_graph_verified"] is False
+    assert overflow_cand["extra_alloc_bytes"] is None
 
     # Exact offline replay reproducibility from archived `offline_replay_inputs`
     replay_in = data["offline_replay_inputs"]
@@ -1029,6 +1045,9 @@ def test_regression_hc_candidate_without_or_mismatched_workspace_spec_is_rejecte
         baseline_median_us=46.0,
         candidate_median_us=38.0,
         lower_bound_speedup=1.15,
+        correctness_passed=True,
+        cuda_graph_verified=True,
+        extra_alloc_bytes=0,
         experiment_cost_gpu_s=30.0,
         config_params={"split_k": 16, "down_n": 260},
         hc_workspace_spec=None,
@@ -1056,6 +1075,9 @@ def test_regression_hc_candidate_without_or_mismatched_workspace_spec_is_rejecte
         baseline_median_us=46.0,
         candidate_median_us=38.0,
         lower_bound_speedup=1.15,
+        correctness_passed=True,
+        cuda_graph_verified=True,
+        extra_alloc_bytes=0,
         experiment_cost_gpu_s=30.0,
         config_params={"split_k": 16, "down_n": 260},
         hc_workspace_spec=HCSplitKWorkspaceSpec(rows=17, down_n=256, split_k=8, scratch_bf16_per_row=8192),
@@ -1084,6 +1106,9 @@ def test_regression_hc_candidate_without_or_mismatched_workspace_spec_is_rejecte
         baseline_median_us=46.0,
         candidate_median_us=38.0,
         lower_bound_speedup=1.15,
+        correctness_passed=True,
+        cuda_graph_verified=True,
+        extra_alloc_bytes=0,
         experiment_cost_gpu_s=30.0,
         config_params={"split_k": 8},
         hc_workspace_spec=HCSplitKWorkspaceSpec(
@@ -1118,6 +1143,9 @@ def test_regression_duplicate_candidate_ids_rejected_fail_closed() -> None:
         baseline_median_us=2000.0,
         candidate_median_us=700.0,
         lower_bound_speedup=2.5,
+        correctness_passed=True,
+        cuda_graph_verified=True,
+        extra_alloc_bytes=0,
         experiment_cost_gpu_s=60.0,
         status="candidate",
     )
@@ -1179,6 +1207,9 @@ def test_regression_unmeasured_gap_inside_m_interval_falls_back_to_baseline() ->
         baseline_median_us=42.0,
         candidate_median_us=28.0,
         lower_bound_speedup=1.35,
+        correctness_passed=True,
+        cuda_graph_verified=True,
+        extra_alloc_bytes=0,
         experiment_cost_gpu_s=40.0,
     )
     policy, _ = generate_shape_dispatch_policy(
@@ -1349,6 +1380,9 @@ def test_regression_splitk_alias_cannot_bypass_hc_workspace_check() -> None:
         baseline_median_us=46.0,
         candidate_median_us=38.0,
         lower_bound_speedup=1.15,
+        correctness_passed=True,
+        cuda_graph_verified=True,
+        extra_alloc_bytes=0,
         experiment_cost_gpu_s=30.0,
         config_params={"splitk": 16, "down_n": 260},
         hc_workspace_spec=HCSplitKWorkspaceSpec(rows=17, down_n=260, split_k=8, scratch_bf16_per_row=8192),
@@ -1407,6 +1441,7 @@ def test_regression_unmeasured_candidate_forbids_fabricated_metrics_or_verificat
         {"lower_bound_speedup": 1.1},
         {"correctness_passed": True},
         {"cuda_graph_verified": True},
+        {"extra_alloc_bytes": 0},
         {"status": "candidate"},
     ):
         with pytest.raises(ValueError, match="Evolith-Replay-04"):
@@ -1464,3 +1499,133 @@ def test_regression_cliff_detector_suppresses_unprofiled_kernel_switch_while_kee
     # Zero unsupported `kernel_switch` triggers involving `unprofiled` or `unknown`
     for tr in rep.transitions:
         assert not any(t.startswith("kernel_switch:") for t in tr.triggers)
+
+
+def test_regression_missing_verification_evidence_fails_closed() -> None:
+    env = _sample_env()
+    # Deleting correctness_passed, cuda_graph_verified, and extra_alloc_bytes MUST NOT default to passing
+    incomplete = CandidateExperimentRecord.model_validate(
+        {
+            "candidate_id": "missing_evidence_cand",
+            "op_name": "attn_out_proj",
+            "candidate_kind": "backend_selection",
+            "source_origin": "sweep",
+            "backend": "evokernels_skinny_linear",
+            "hardware_name": "NVIDIA GeForce RTX 5090",
+            "gpu_arch": "sm120",
+            "precision": "bf16",
+            "tp_size": 1,
+            "weight_shape": [2048, 4096],
+            "m_min": 8,
+            "m_max": 8,
+            "verified_m_values": [8],
+            "baseline_median_us": 40.0,
+            "candidate_median_us": 24.0,
+            "lower_bound_speedup": 1.5,
+            "experiment_cost_gpu_s": 40.0,
+        }
+    )
+    policy, rep = generate_shape_dispatch_policy(
+        policy_id="missing-evidence-test",
+        environment=env,
+        candidates=[incomplete],
+        approved_baseline_by_op={"attn_out_proj": "torch_matmul"},
+    )
+    assert policy.rules == ()
+    assert rep.selected_candidate_ids == ()
+    reasons = rep.ranked_candidates[0].rejection_reasons
+    assert "correctness_evidence_missing" in reasons
+    assert "cuda_graph_evidence_missing" in reasons
+    assert "alloc_evidence_missing" in reasons
+
+
+def test_regression_contradictory_speedup_and_regression_rejected() -> None:
+    env = _sample_env()
+    # Measured regression (20 / 27 = 0.7407x) claiming lower_bound_speedup=1.4015 MUST fail closed
+    contradictory = CandidateExperimentRecord(
+        candidate_id="contradictory_regression",
+        op_name="attn_out_proj",
+        candidate_kind="backend_selection",
+        source_origin="tampered_sweep",
+        backend="evokernels_skinny_linear",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(2048, 4096),
+        m_min=8,
+        m_max=8,
+        verified_m_values=(8,),
+        baseline_median_us=20.0,
+        candidate_median_us=27.0,
+        lower_bound_speedup=1.4015,
+        correctness_passed=True,
+        cuda_graph_verified=True,
+        extra_alloc_bytes=0,
+        experiment_cost_gpu_s=40.0,
+    )
+    policy, rep = generate_shape_dispatch_policy(
+        policy_id="contradictory-test",
+        environment=env,
+        candidates=[contradictory],
+        approved_baseline_by_op={"attn_out_proj": "torch_matmul"},
+    )
+    assert policy.rules == ()
+    assert rep.selected_candidate_ids == ()
+    reasons = rep.ranked_candidates[0].rejection_reasons
+    assert any(r.startswith("contradictory_speedup_bound:") for r in reasons)
+    assert any(r.startswith("measured_speedup_below_bar:") for r in reasons)
+
+
+def test_archived_rtx5090_readme_and_knowledge_pack_match_evidence_json() -> None:
+    ev_path = REPO_ROOT / "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json"
+    readme_path = REPO_ROOT / "docs/benchmarks/sm120_5090_issue216_20261226/README.md"
+    lm_kp_path = REPO_ROOT / "knowledge_packs/upstream/vllm/0.36.0/lm_head_dispatch.json"
+    hc_kp_path = REPO_ROOT / "knowledge_packs/upstream/vllm/0.36.0/hc_splitk.json"
+
+    data = json.loads(ev_path.read_text(encoding="utf-8"))
+    readme = readme_path.read_text(encoding="utf-8")
+    lm_kp = json.loads(lm_kp_path.read_text(encoding="utf-8"))
+    hc_kp = json.loads(hc_kp_path.read_text(encoding="utf-8"))
+
+    # 1. Exact replay & policy digests match README
+    assert data["offline_replay"]["replay_digest_sha256"] in readme
+    assert data["synthesized_diagnostic_policy"]["policy_sha256"] in readme
+
+    # 2. Exact LM Head M=64 timings match README & lm_head_dispatch.json
+    lm64 = next(
+        r["backends"] for r in data["cold_l2_gemm_sweeps"]["lm_head"]["rows"] if r["m"] == 64
+    )
+    mm64 = f"{lm64['torch_matmul']['median_us']:.2f}"
+    nc64 = f"{lm64['f_linear_zero_bias_nocopy']['median_us']:.2f}"
+    assert mm64 in readme and nc64 in readme
+    lm_rtx5090_summary = next(
+        o["summary"]
+        for o in lm_kp["project_outcomes"]
+        if o["experiment_id"] == "issue216-rtx5090-lm-head-zero-bias-cuda132"
+    )
+    assert mm64 in lm_rtx5090_summary and nc64 in lm_rtx5090_summary
+
+    # 3. Exact initial & reconciled cliff transitions for attn_out_proj and gdn_qkvz_proj appear in README
+    for cl in data["cold_l2_cliff_reports"]["attn_out_proj"]["confirmed_cliffs"]:
+        assert f"M={cl['m_prev']}→{cl['m_next']}" in readme
+    for cl in data["reconciled_cliff_reports"]["gdn_qkvz_proj"]["confirmed_cliffs"]:
+        assert f"M={cl['m_prev']}→{cl['m_next']}" in readme
+
+    # 4. Exact HC max_abs_diff_vs_fp32 ceiling & count match README & hc_splitk.json (never claim <= 0.001)
+    hc_errs = [
+        cfg["max_abs_diff_vs_fp32"]
+        for vinfo in data["cold_l2_hc_splitk_sweeps"].values()
+        for r in vinfo["rows"]
+        for cfg in r["configs"].values()
+    ]
+    hc_max_str = f"{max(hc_errs):.6f}"
+    assert hc_max_str in readme
+    assert f"{sum(1 for e in hc_errs if e > 0.001)}/{len(hc_errs)}" in readme
+    assert "max_abs_diff_vs_fp32 <= 0.001" not in readme
+    hc_rtx5090_summary = next(
+        o["summary"]
+        for o in hc_kp["project_outcomes"]
+        if o["experiment_id"] == "issue216-rtx5090-hc-splitk-boundaries"
+    )
+    assert hc_max_str in hc_rtx5090_summary

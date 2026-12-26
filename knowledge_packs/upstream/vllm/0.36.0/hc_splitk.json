@@ -52,9 +52,23 @@
       "memory_planning"
     ],
     "search_space": {
-      "split_k": [2, 4, 8, 16],
-      "block_m": [8, 16, 32, 64],
-      "block_n": [16, 32, 64],
+      "split_k": [
+        2,
+        4,
+        8,
+        16
+      ],
+      "block_m": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "block_n": [
+        16,
+        32,
+        64
+      ],
       "reduction": [
         "staged",
         "fused"
@@ -90,7 +104,7 @@
       "gpu_arch": "sm120",
       "model_id": "Qwen4-35B-A3B-tp1-shapes",
       "status": "rejected_below_threshold",
-      "summary": "Cold-L2 RTX 5090 sweep across 4->5, 16->17, 32->33 verified pre-launch rejection of down_n=260/split_k=16 overflow (8320>8192 BF16/row), non-contiguous fallback, and odd-offset FP32 rejection. Legal Triton Split-K/BM/BN variants achieved at most +2.5% vs split_k=8 baseline (<3% admission bar).",
+      "summary": "Cold-L2 RTX 5090 sweep across 4->5, 16->17, 32->33 verified pre-launch rejection of down_n=260/split_k=16 overflow (8320>8192 BF16/row), non-contiguous fallback, odd-offset FP32 rejection, 0-byte steady replay allocs, and BF16 max_abs_diff_vs_fp32 <= 0.001169 across all 187 legal configs (matching baseline_sk8). Legal Triton Split-K/BM/BN retunes failed the 3% admission bar.",
       "evidence_relpath": "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json",
       "retest_only_if": "Fused single-kernel reduction or CuTeDSL/CUDA HC backend replaces the 2-kernel Triton Split-K path."
     }
