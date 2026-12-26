@@ -1,0 +1,98 @@
+{
+  "schema_version": "evolith.upstream_research_entry.v1",
+  "entry_id": "hc_splitk",
+  "source": "vllm",
+  "version": "0.36.0",
+  "title": "HyperConnection Adaptive Split-K and Workspace Capacity Proof",
+  "upstream_refs": [
+    {
+      "pr": 72560,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/72560",
+      "files": [
+        "vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py"
+      ],
+      "note": "SM120/121 row-adaptive HC Down+SiLU Split-K plans: M=5..16 uses (2,5,8), M=17..48 uses (2,4,16) in upstream CuTeDSL."
+    }
+  ],
+  "optimization_principle": "Adapt Split-K, block tiling (BM, BN), reduction strategy, and prefetch distance across row boundaries (4->5, 16->17, 32->33) for HyperConnection Down+SiLU rather than fixing split_k=8 across all M.",
+  "hardware_constraints": {
+    "architectures": [
+      "sm120",
+      "sm121"
+    ],
+    "precision": [
+      "bf16_io_fp32_partial_sum"
+    ],
+    "layout": "contiguous_4byte_aligned_bf16_scratch",
+    "note": "Upstream CuTeDSL tuple fields cannot be mapped 1:1 onto EvoKernels Triton parameters."
+  },
+  "shape_constraints": {
+    "hidden": 2048,
+    "hc_lowrank": 256,
+    "down_n_with_inject": 260,
+    "down_n_without_inject": 256,
+    "boundary_transitions": [
+      "4->5",
+      "16->17",
+      "32->33"
+    ],
+    "workspace_formula_bf16": "required_bf16 = align_offset_bf16 + 2 * split_k * rows * down_n"
+  },
+  "failure_conditions": [
+    "Workspace overflow: down_n=260 with split_k=16 requires 8320 BF16 elements/row > 8192-BF16 up_buf scratch capacity (MUST be rejected deterministically before launch).",
+    "Odd BF16 storage_offset breaks 4-byte FP32 partial-sum alignment and fails float32 view reinterpretation.",
+    "Non-contiguous h_norm, w_down_inj, up_buf, low_buf, or inj_out tensors.",
+    "Buffer aliasing between up_buf scratch and output/residual tensors."
+  ],
+  "candidate_generation_rules": {
+    "candidate_kinds": [
+      "parameter_search",
+      "backend_selection",
+      "memory_planning"
+    ],
+    "search_space": {
+      "split_k": [2, 4, 8, 16],
+      "block_m": [8, 16, 32, 64],
+      "block_n": [16, 32, 64],
+      "reduction": [
+        "staged",
+        "fused"
+      ],
+      "backends": [
+        "triton",
+        "cuda",
+        "cutedsl"
+      ]
+    },
+    "pre_launch_gate": "Every candidate MUST pass `check_hc_splitk_workspace` before GPU screening."
+  },
+  "verification_recipes": [
+    "Run `check_hc_splitk_workspace` rejecting down_n=260, split_k=16 on 8192-BF16 scratch, non-contiguous tensors, and odd storage offsets.",
+    "Verify FP32 reduction numerical accuracy vs FP32 reference across M in {1..64} including 4->5, 16->17, 32->33.",
+    "Verify adjacent-bucket fallback and repeated CUDA Graph replay determinism with zero steady-state allocations."
+  ],
+  "evokernels_boundary": "HC Down Split-K and Reduce+SiLU kernels live in EvoKernels (`src/evokernels/sm120/qwen4_ops.py`); scratch buffer allocation, aliasing guarantees, and fallback live in XEngine.",
+  "project_outcomes": [
+    {
+      "experiment_id": "qwen4-sm120-gen4-hc-scheduling",
+      "hardware_name": "NVIDIA RTX 6000D",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "rejected_below_threshold",
+      "summary": "Single-request HC scheduling variants (early weight loads, L2 prefetch) achieved at most 1.0028x on RTX 6000D, below the 1.03x admission bar.",
+      "evidence_relpath": "docs/qwen4-sm120-gen4-screen.md",
+      "retest_only_if": "Workload involves batched M >= 5 decode/verify where Split-K occupancy dominates."
+    },
+    {
+      "experiment_id": "issue216-rtx5090-hc-splitk-boundaries",
+      "hardware_name": "NVIDIA GeForce RTX 5090",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B-tp1-shapes",
+      "status": "rejected_below_threshold",
+      "summary": "Cold-L2 RTX 5090 sweep across 4->5, 16->17, 32->33 verified pre-launch rejection of down_n=260/split_k=16 overflow (8320>8192 BF16/row), non-contiguous fallback, and odd-offset FP32 rejection. Legal Triton Split-K/BM/BN variants achieved at most +2.5% vs split_k=8 baseline (<3% admission bar).",
+      "evidence_relpath": "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json",
+      "retest_only_if": "Fused single-kernel reduction or CuTeDSL/CUDA HC backend replaces the 2-kernel Triton Split-K path."
+    }
+  ]
+}

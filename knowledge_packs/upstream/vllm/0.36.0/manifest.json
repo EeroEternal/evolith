@@ -1,0 +1,19 @@
+{
+  "schema_version": "evolith.upstream_research_manifest.v1",
+  "source": "vllm",
+  "version": "0.36.0",
+  "release_commit": "770a0d5eab",
+  "release_date": "2026-12-25",
+  "baseline_version": "0.35.0",
+  "baseline_commit": "4cc0dd4cb9",
+  "evidence_scope_note": "Upstream vLLM 0.36.0 speedups correspond to their respective models, backends, and baselines; they are NOT additive and do NOT predict or approve XEngine gains. Every entry serves as a structured candidate prior subject to Evolith independent verification and full-model admission.",
+  "entries": [
+    "exact_sampling",
+    "grouped_moe",
+    "hc_splitk",
+    "lm_head_dispatch",
+    "mixed_kv",
+    "persistent_decode",
+    "skinny_gemm"
+  ]
+}

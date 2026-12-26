@@ -1,0 +1,90 @@
+{
+  "schema_version": "evolith.upstream_research_entry.v1",
+  "entry_id": "persistent_decode",
+  "source": "vllm",
+  "version": "0.36.0",
+  "title": "Cross-Stage Specialized / Persistent Decode Path Evolution",
+  "upstream_refs": [
+    {
+      "pr": 70003,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/70003",
+      "files": [],
+      "note": "GLM-5.3 Flash specialized Decode path on Hopper."
+    },
+    {
+      "pr": 71973,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/71973",
+      "files": [],
+      "note": "Qwen4 ROCm Persistent Monokernel (structural reference only for SM120; ROCm FlyDSL numbers do not transfer)."
+    },
+    {
+      "pr": 69998,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/69998",
+      "files": [],
+      "note": "Kimi K3 TP8 + DCP low-latency Decode co-scheduling compute and communication."
+    }
+  ],
+  "optimization_principle": "When single-operator micro-tuning repeatedly fails the full-model admission bar, pivot using measured trace evidence toward cross-stage fusion, persistent CTA residency, reduced launch/HBM round-trips, and compute-communication overlap along RMSNorm -> Input Proj -> Attention/GDN -> Output Proj -> HyperConnection -> MoE -> Residual.",
+  "hardware_constraints": {
+    "architectures": [
+      "sm90",
+      "sm120"
+    ],
+    "precision": [
+      "bf16",
+      "fp8",
+      "nvfp4"
+    ],
+    "notes": "ROCm FlyDSL Monokernel is a structural reference only; SM120 cooperative persistent grids must stay within full-chip SM limits and avoid Green Context partitioning."
+  },
+  "shape_constraints": {
+    "workloads": [
+      "single_request_decode",
+      "small_batch_decode",
+      "mtp_verify",
+      "mixed_prefill_decode"
+    ],
+    "note": "Actual fusion boundaries are strictly constrained by model data dependencies and verifier expressiveness."
+  },
+  "failure_conditions": [
+    "Dropping required engine synchronization or lifetime checks when fusing across stages.",
+    "Exceeding verifier expressiveness without first recording a capability gap and upgrading MegaVerify.",
+    "Fusing independent branches in a way that destroys beneficial concurrent stream overlap (e.g. QSA index prep)."
+  ],
+  "candidate_generation_rules": {
+    "candidate_kinds": [
+      "operator_fusion",
+      "schedule_search",
+      "source_evolution",
+      "memory_planning"
+    ],
+    "structural_levers": [
+      "fusion_boundary_expansion",
+      "persistent_cta_residency",
+      "grid_barrier_reduction",
+      "buffer_lifetime_reuse",
+      "comm_compute_overlap"
+    ]
+  },
+  "verification_recipes": [
+    "MegaVerify compositional safety checks + independent FP64/FP32 numerical reference.",
+    "Buffer aliasing and CUDA Graph replay determinism checks.",
+    "Multi-scenario paired full-model evaluation (single decode, small batch, continuous batching, MTP verify, long context, mixed)."
+  ],
+  "evokernels_boundary": "Self-contained fused L1 sub-kernels belong in EvoKernels; multi-stage engine orchestration, KV lifecycle, CUDA Graph capture, and TP/DCP scheduling belong in XEngine.",
+  "project_outcomes": [
+    {
+      "experiment_id": "qwen4-sm120-gen4-joint-moe-gdn-vs-gen3",
+      "hardware_name": "NVIDIA RTX 6000D",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "rejected_below_threshold",
+      "summary": "Gen4 joint MoE+GDN reached 185.49 vs Gen3 182.66 tok/s (+1.61%, 99% LB +1.47% < 3% admission bar). Gen3 remains the approved incumbent, motivating cross-stage search.",
+      "evidence_relpath": "docs/qwen4-sm120-gen4-screen.md",
+      "retest_only_if": "Cross-stage fusion boundary expands beyond single-op scheduling and MegaVerify covers the new dependency graph."
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+{
+  "schema_version": "evolith.upstream_research_entry.v1",
+  "entry_id": "grouped_moe",
+  "source": "vllm",
+  "version": "0.36.0",
+  "title": "Grouped CuTeDSL MoE Scheduling and Local-Expert Skipping",
+  "upstream_refs": [
+    {
+      "pr": 73101,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/73101",
+      "files": [],
+      "note": "Grouped CuTeDSL MoE reported +4.2% end-to-end throughput on upstream baseline."
+    },
+    {
+      "pr": 73933,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/73933",
+      "files": [],
+      "note": "Skip non-local experts in EP routing to eliminate wasted MoE kernel work."
+    }
+  ],
+  "optimization_principle": "Improve MoE grouped scheduling, tile decomposition, and EP local-expert filtering based on empirical real-text expert routing skew rather than uniform synthetic token assumptions.",
+  "hardware_constraints": {
+    "architectures": [
+      "sm90",
+      "sm100",
+      "sm120"
+    ],
+    "precision": [
+      "bf16",
+      "fp8",
+      "nvfp4"
+    ],
+    "ep_notes": "Routing skew and straggler imbalance must be calibrated with real-text routing distributions."
+  },
+  "shape_constraints": {
+    "routing_regime": "Decode, MTP verify, and mixed prefill-decode batches with real-text expert skew",
+    "note": "Uniform synthetic tokens over-activate experts by 13%..38% and misrank MoE candidates."
+  },
+  "failure_conditions": [
+    "Benchmarking on uniform random routing instead of real-text routing skew.",
+    "Uncoalesced FP32 atomics or persistent while-loop pipelining regressions on narrow tiles.",
+    "Static EP without load-skew awareness causing rank stragglers."
+  ],
+  "candidate_generation_rules": {
+    "candidate_kinds": [
+      "schedule_search",
+      "source_evolution",
+      "backend_selection"
+    ],
+    "tunable_dimensions": [
+      "group_scheduling",
+      "local_expert_skip_mask",
+      "block_m_n_k",
+      "l2_prefetch_point"
+    ]
+  },
+  "verification_recipes": [
+    "Calibrate against real-text routing fixtures (`evolith xengine-verify-routing-fixture`).",
+    "Verify multi-regime non-regression across c=1 single-request decode and c>=16 batched decode.",
+    "Confirm cross-rank execution evidence and exact token parity."
+  ],
+  "evokernels_boundary": "Self-contained grouped MoE GEMM kernels belong in EvoKernels; EP expert routing, local-expert filtering, and collective overlap belong in XEngine.",
+  "project_outcomes": [
+    {
+      "experiment_id": "qwen4-sm120-gen4-moe-l2-prefetch",
+      "hardware_name": "NVIDIA RTX 6000D",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "rejected_below_threshold",
+      "summary": "Shared-expert L2 prefetch after down scale reads won synthetic MoE (+4.7% lower bound) and lifted joint MoE+GDN full-model decode to 185.49 vs 182.66 tok/s (+1.61%, 99% LB +1.47%), below the 3% admission bar.",
+      "evidence_relpath": "docs/qwen4-sm120-gen4-screen.md",
+      "retest_only_if": "Combined with cross-stage decode fusion or batched/MTP verify workloads where MoE share increases."
+    }
+  ]
+}

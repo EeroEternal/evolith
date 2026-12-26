@@ -1,0 +1,85 @@
+{
+  "schema_version": "evolith.upstream_research_entry.v1",
+  "entry_id": "mixed_kv",
+  "source": "vllm",
+  "version": "0.36.0",
+  "title": "Mixed-Precision Layer-Typed KV Cache (NVFP4 Full Attn / FP8 Sliding Window) and Ownership Safety",
+  "upstream_refs": [
+    {
+      "pr": 69031,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/69031",
+      "files": [],
+      "note": "Allows NVFP4 KV cache for full-attention layers and FP8 KV cache for sliding-window layers."
+    },
+    {
+      "pr": 63139,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/63139",
+      "files": [],
+      "note": "Hopper FA4 native FP8 KV cache reducing bandwidth and memory pressure."
+    }
+  ],
+  "optimization_principle": "Declare per-layer-type KV cache precision capabilities (Full Attention: BF16/FP8/NVFP4; Sliding Window: BF16/FP8; QSA: FP8/NVFP4 dedicated path; GDN recurrent state: dedicated precision policy) to trade calibrated quantization for higher serviceable concurrency and lower memory bandwidth on long contexts.",
+  "hardware_constraints": {
+    "architectures": [
+      "sm90",
+      "sm100",
+      "sm120"
+    ],
+    "precision_tracks": [
+      "lossless",
+      "calibrated_lossy"
+    ],
+    "theoretical_storage_ratios_excluding_metadata": {
+      "bf16": 1.0,
+      "fp8": 0.5,
+      "nvfp4": 0.25
+    },
+    "note": "Actual footprint depends on block layout, alignment, quantization scales/metadata, and workspace."
+  },
+  "shape_constraints": {
+    "target_regimes": [
+      "long_context_32k_128k",
+      "high_concurrency_continuous_batching"
+    ],
+    "note": "Lossy KV precision MUST stay on an explicit calibrated_lossy track and never replace the lossless incumbent without quality admission."
+  },
+  "failure_conditions": [
+    "Sharing warmup blocks across distinct cache groups (full/sliding/GDN/QSA).",
+    "Reading QSA/GDN recurrent state from Null Blocks populated during warmup.",
+    "Writing into shared read-only prefix cache blocks without copy-on-write.",
+    "Degrading long-context accuracy or speculative acceptance rate without passing independent quality gates."
+  ],
+  "candidate_generation_rules": {
+    "candidate_kinds": [
+      "memory_planning",
+      "dispatch_policy",
+      "source_evolution"
+    ],
+    "layer_type_matrix": {
+      "full_attention": ["bf16", "fp8", "nvfp4"],
+      "sliding_window": ["bf16", "fp8"],
+      "qsa": ["bf16", "fp8", "nvfp4"],
+      "gdn_recurrent": ["fp32_or_bf16_separate_policy"]
+    }
+  },
+  "verification_recipes": [
+    "Run `check_warmup_isolation` and `check_kv_cache_ownership` deterministically.",
+    "Track TTFT, TPOT, serviceable concurrency, KV utilization, prefix-cache hit rate, and MTP acceptance rate.",
+    "Enforce independent long-context quality gate for any non-lossless KV precision track."
+  ],
+  "evokernels_boundary": "Independent KV quantize/dequantize/attention L1 kernels belong in EvoKernels; KV block allocator, ownership, cache-group isolation, and warmup lifecycle belong in XEngine.",
+  "project_outcomes": [
+    {
+      "experiment_id": "issue216-mixed-kv-baseline-audit",
+      "hardware_name": "NVIDIA GeForce RTX 5090",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "capability_gap",
+      "summary": "Deterministic warmup isolation and KV ownership verifiers added in Evolith P0 (`decode_safety_verifier.py`); per-layer NVFP4/FP8 mixed KV engine support remains P2 pending long-context quality gates.",
+      "evidence_relpath": "src/evolith/xengine/decode_safety_verifier.py",
+      "retest_only_if": "Long-context KV bandwidth/capacity becomes the measured workload bottleneck and independent quality gate is configured."
+    }
+  ]
+}

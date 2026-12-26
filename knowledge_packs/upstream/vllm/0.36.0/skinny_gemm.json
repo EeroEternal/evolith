@@ -1,0 +1,102 @@
+{
+  "schema_version": "evolith.upstream_research_entry.v1",
+  "entry_id": "skinny_gemm",
+  "source": "vllm",
+  "version": "0.36.0",
+  "title": "Qwen4 SM120 Shape-Aware Skinny GEMM Dispatch",
+  "upstream_refs": [
+    {
+      "pr": 71869,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/71869",
+      "files": [
+        "vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"
+      ],
+      "note": "Per-architecture, per-(N, K), per-M CuTeDSL Skinny GEMM plan tables covering SM80..SM121."
+    }
+  ],
+  "optimization_principle": "Select dedicated memory-bound Skinny GEMM plans by GPU architecture, weight shape (N, K), and active row count M (covering decode, MTP verify, and CUDA Graph buckets) rather than routing small M through suboptimal cuBLAS wmma tiles.",
+  "hardware_constraints": {
+    "architectures": [
+      "sm80",
+      "sm90",
+      "sm100",
+      "sm120",
+      "sm121"
+    ],
+    "precision": [
+      "bf16"
+    ],
+    "layout": "row_major_contiguous",
+    "tp_notes": "Separate plan tables per TP shard width; RTX 5090 and RTX 6000D must be measured and gated separately despite both being SM120."
+  },
+  "shape_constraints": {
+    "prior_qwen4_tp1_shapes": [
+      [64, 2048],
+      [256, 2048],
+      [1024, 2048],
+      [2048, 4096],
+      [9856, 2048],
+      [12288, 2048]
+    ],
+    "prior_m_buckets": [1, 2, 3, 4, 6, 8, 12, 16],
+    "note": "Listed shapes are upstream priors only, not permanent optimization objectives. Uncovered shapes must fall back safely to the approved baseline."
+  },
+  "failure_conditions": [
+    "M=1 greedy numerical parity drift exceeding 2-ULP / exact-token-match gates (current EvoKernels 0.2.x keeps M=1 on cuBLAS for parity safety).",
+    "K not divisible by tile/vector alignment (e.g. K % 256 != 0 for Triton skinny_linear).",
+    "Conflating RTX 5090 and RTX 6000D plans without per-device measurement.",
+    "Non-contiguous inputs or unexpected steady-state allocations during CUDA Graph replay."
+  ],
+  "candidate_generation_rules": {
+    "candidate_kinds": [
+      "parameter_search",
+      "backend_selection",
+      "dispatch_policy"
+    ],
+    "backends": [
+      "cublas_matmul",
+      "cublaslt",
+      "evokernels_triton_skinny",
+      "cutedsl_skinny"
+    ],
+    "tunable_dimensions": [
+      "cta_shape",
+      "num_warps",
+      "k_unroll",
+      "vector_width",
+      "static_k",
+      "m_bucket_boundaries"
+    ],
+    "fallback_requirement": "Any uncovered (N, K, M) or hardware/precision mismatch MUST fall back to approved baseline."
+  },
+  "verification_recipes": [
+    "Independent FP32 reference check across every targeted (N, K, M) plus M=1 greedy parity check.",
+    "Paired interleaved CUDA Graph replay timing with zero steady-state allocation delta.",
+    "Execution-evidence audit confirming actual serving-stage kernel dispatch on all ranks.",
+    "Full-model multi-workload paired evaluation against current approved incumbent."
+  ],
+  "evokernels_boundary": "Self-contained L1 Triton/CuTeDSL skinny GEMM kernels belong in EvoKernels (`src/evokernels/sm120/`); shape dispatch policy loading, fallback, and CUDA Graph capture belong in XEngine.",
+  "project_outcomes": [
+    {
+      "experiment_id": "qwen4-sm120-gen4-joint-qsa-9856x2048",
+      "hardware_name": "NVIDIA RTX 6000D",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "rejected_regression",
+      "summary": "Joint 9856x2048 MLP8 GEMV won synthetic component (+5.6% lower bound) but regressed full-model decode to 180.46 vs 182.63 tok/s (0.9879x) due to lost stream overlap with index prep.",
+      "evidence_relpath": "docs/qwen4-sm120-gen4-screen.md",
+      "retest_only_if": "Index preparation and QKV preparation overlap are co-scheduled or measured jointly."
+    },
+    {
+      "experiment_id": "issue216-rtx5090-skinny-gemm-cliff-map",
+      "hardware_name": "NVIDIA GeForce RTX 5090",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B-tp1-shapes",
+      "status": "diagnostic_only",
+      "summary": "Cold-L2 RTX 5090 sweep (CUDA 13.2, EvoKernels 0.2.9) confirmed M=1->2 cliff on attn_out_proj [2048,4096] (30.75->50.53 us, 1.64x) where skinny_linear beat torch.matmul at M=8..12 (1.35x..1.55x), while showing no cold-L2 gain on [9856,2048] or [12288,2048]. Pending full-model paired validation.",
+      "evidence_relpath": "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json",
+      "retest_only_if": "Full-model Qwen4 traffic on RTX 5090 exhibits M=8..12 decode/verify buckets or EvoKernels adds per-shape CuTeDSL plans."
+    }
+  ]
+}

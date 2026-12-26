@@ -1,0 +1,907 @@
+"""Unit & independent synthetic fixture tests for Issue #216 P0/P1 deliverables.
+
+Covers:
+1. Performance Cliff Detection (`evolith.xengine.cliff_detector`) using synthetic fixtures
+   explicitly tagged `dataset_kind="synthetic_fixture"` (strictly isolated from real GPU data):
+   - Smooth scaling (zero false positives)
+   - Real cliff jump + recovery drop (e.g. M=16->17 jump, M=31->32 drop) with trigger
+     attributions (kernel/library switch, CUDA Graph bucket, Tensor Core/DRAM/workspace)
+   - Noisy measurements and under-sampled anomalies (inconclusive + targeted neighbor re-measurement)
+   - Missing comparable buckets (explicit gap records, zero fabricated gains)
+   - Targeted re-measurement reconciliation
+2. Reproducible Offline Replay, Hardware/Shape-Aware Dispatch Policy Generation, Safe Fallback,
+   Execution Evidence Counters, and Shadow Decision Engine (`evolith.xengine.shape_dispatch`).
+3. Deterministic Safety & Invariant Verifiers (`evolith.xengine.decode_safety_verifier`):
+   - HC Split-K FP32 partial-sum buffer formula `align_offset + 2 * split_k * rows * down_n`
+     explicitly rejecting `down_n=260, split_k=16` on 8192-BF16 scratch, non-contiguous tensors,
+     and odd BF16 storage offsets
+   - Warmup isolation (real request digest preservation + cross-cache-group warmup block ban)
+   - KV cache ownership (shared prefix write ban + QSA Null Block recurrent read ban + disjoint ownership)
+   - Buffer aliasing detection (read-read allowed, unapproved write overlap rejected)
+   - CUDA Graph replay consistency (digest drift, input mutation, steady-state alloc, zero counter)
+4. Reusable Upstream Research Knowledge Pack (`knowledge_packs/upstream/vllm/0.36.0/`).
+5. CLI wiring (`xengine-detect-cliffs`, `xengine-shape-dispatch`, `xengine-verify-decode-safety`,
+   `knowledge upstream-list`).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from evolith.cli import app
+from evolith.core.upstream_knowledge import (
+    load_upstream_research_entries,
+    verify_upstream_research_packs,
+)
+from evolith.xengine.cliff_detector import (
+    CliffContext,
+    CliffDetectionConfig,
+    CliffSweepInput,
+    ShapeObservation,
+    detect_performance_cliffs,
+    reconcile_cliff_remeasurements,
+)
+from evolith.xengine.decode_safety_verifier import (
+    BufferAliasingSpec,
+    BufferRegion,
+    CUDAGraphReplaySample,
+    CUDAGraphReplaySpec,
+    DecodeSafetySuiteInput,
+    HCSplitKWorkspaceSpec,
+    KVBlockAccess,
+    KVCacheOwnershipSpec,
+    TensorLayoutSpec,
+    WarmupIsolationSpec,
+    check_buffer_aliasing,
+    check_cuda_graph_replay_consistency,
+    check_hc_splitk_workspace,
+    check_kv_cache_ownership,
+    check_warmup_isolation,
+    run_decode_safety_suite,
+)
+from evolith.xengine.execution_evidence import ExpectedRegimeHit
+from evolith.xengine.shape_dispatch import (
+    CandidateExperimentRecord,
+    OfflineReplayEnvironment,
+    ShadowDecisionConfig,
+    ShadowWindowObservation,
+    evaluate_shadow_dispatch_decisions,
+    generate_shape_dispatch_policy,
+    replay_candidate_ranking,
+    resolve_shape_dispatch,
+    verify_shape_dispatch_execution_evidence,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _synthetic_ctx(op_name: str = "lm_head", weight_shape: tuple[int, int] = (248320, 2048)) -> CliffContext:
+    return CliffContext(
+        hardware_name="SYNTHETIC_SM120_FIXTURE",
+        gpu_arch="sm120",
+        model_id="SyntheticQwen4",
+        op_name=op_name,
+        weight_shape=weight_shape,
+        precision="bf16",
+        layout="row_major",
+        tp_size=1,
+        engine_commit="9573c34",
+        wheel_sha256="a" * 64,
+        library_versions={"cuda": "13.2", "pytorch": "2.14.0", "triton": "3.8.0"},
+        dataset_kind="synthetic_fixture",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Performance Cliff Detection (Independent Synthetic Fixtures)
+# ---------------------------------------------------------------------------
+
+
+def test_cliff_detector_smooth_scaling_has_zero_cliffs() -> None:
+    obs = tuple(
+        ShapeObservation(
+            m=m,
+            durations_us=(700.0 + m * 3.0, 701.0 + m * 3.0, 702.0 + m * 3.0, 699.5 + m * 3.0, 700.5 + m * 3.0),
+            origin="observed_real",
+            backend="cublas_matmul",
+            library="cublas",
+            kernel_symbol="nvjet_sm120_bf16_gemm_a",
+            cuda_graph_bucket=16,
+            tensor_core_util=0.62,
+            dram_throughput_gbps=1420.0,
+            workspace_bytes=0,
+            frequency_weight=0.1,
+        )
+        for m in (14, 15, 16, 17, 18)
+    )
+    report = detect_performance_cliffs(CliffSweepInput(context=_synthetic_ctx(), observations=obs))
+    assert report.diagnostic_only is True
+    assert report.context.dataset_kind == "synthetic_fixture"
+    assert report.cliffs_found is False
+    assert report.confirmed_cliffs == ()
+    assert report.inconclusive_transitions == ()
+    assert report.missing_bucket_gaps == ()
+    assert report.remeasurement_plan == ()
+    assert report.observed_m_range == (14, 18)
+    assert all(tr.status == "smooth" for tr in report.transitions)
+
+
+def test_cliff_detector_detects_real_jump_drop_triggers_and_remeasure_plan() -> None:
+    obs = (
+        ShapeObservation(
+            m=15,
+            durations_us=(708.0, 710.0, 711.0, 709.0, 710.0),
+            origin="observed_real",
+            backend="cublas_matmul",
+            library="cublas",
+            kernel_symbol="nvjet_fast_m16",
+            cuda_graph_bucket=16,
+            tensor_core_util=0.72,
+            dram_throughput_gbps=1450.0,
+            workspace_bytes=0,
+            frequency_weight=0.05,
+        ),
+        ShapeObservation(
+            m=16,
+            durations_us=(718.0, 720.0, 721.0, 719.0, 720.0),
+            origin="observed_real",
+            backend="cublas_matmul",
+            library="cublas",
+            kernel_symbol="nvjet_fast_m16",
+            cuda_graph_bucket=16,
+            tensor_core_util=0.71,
+            dram_throughput_gbps=1430.0,
+            workspace_bytes=0,
+            frequency_weight=0.10,
+        ),
+        ShapeObservation(
+            m=17,
+            durations_us=(2005.0, 2010.0, 2015.0, 2008.0, 2012.0),
+            origin="observed_real",
+            backend="cublas_matmul",
+            library="cublas_fallback",
+            kernel_symbol="ampere_bf16_slow_gemm",
+            cuda_graph_bucket=32,
+            tensor_core_util=0.35,
+            dram_throughput_gbps=520.0,
+            workspace_bytes=4_194_304,
+            frequency_weight=0.40,
+        ),
+        ShapeObservation(
+            m=18,
+            durations_us=(2045.0, 2050.0, 2055.0, 2048.0, 2052.0),
+            origin="diagnostic_probe",
+            backend="cublas_matmul",
+            library="cublas_fallback",
+            kernel_symbol="ampere_bf16_slow_gemm",
+            cuda_graph_bucket=32,
+            tensor_core_util=0.36,
+            dram_throughput_gbps=530.0,
+            workspace_bytes=4_194_304,
+            frequency_weight=0.20,
+        ),
+        ShapeObservation(
+            m=19,
+            durations_us=(745.0, 750.0, 752.0, 748.0, 751.0),
+            origin="diagnostic_probe",
+            backend="cublaslt_zero_bias",
+            library="cublaslt",
+            kernel_symbol="nvjet_cublaslt_fast",
+            cuda_graph_bucket=32,
+            tensor_core_util=0.74,
+            dram_throughput_gbps=1410.0,
+            workspace_bytes=33_554_432,
+            frequency_weight=0.15,
+        ),
+    )
+    report = detect_performance_cliffs(CliffSweepInput(context=_synthetic_ctx(), observations=obs))
+    assert report.cliffs_found is True
+    assert report.observed_real_m_values == (15, 16, 17)
+    assert report.diagnostic_probe_m_values == (18, 19)
+    assert len(report.confirmed_cliffs) == 2
+
+    jump = report.confirmed_cliffs[0]
+    assert jump.m_prev == 16 and jump.m_next == 17
+    assert jump.status == "confirmed_cliff_jump"
+    assert jump.latency_ratio == pytest.approx(2010.0 / 720.0, rel=1e-3)
+    assert any(t.startswith("library_switch:") for t in jump.triggers)
+    assert any(t.startswith("kernel_switch:") for t in jump.triggers)
+    assert any(t.startswith("cuda_graph_bucket_boundary:") for t in jump.triggers)
+    assert any(t.startswith("tensor_core_drop:") for t in jump.triggers)
+    assert any(t.startswith("dram_throughput_drop:") for t in jump.triggers)
+    assert any(t.startswith("workspace_change:") for t in jump.triggers)
+    assert jump.recoverable_us_estimate > 1200.0
+
+    drop = report.confirmed_cliffs[1]
+    assert drop.m_prev == 18 and drop.m_next == 19
+    assert drop.status == "confirmed_cliff_drop"
+
+    # Re-measurement plan covers anomaly point 17 and neighbors (16, 17, 18)
+    assert any(t.anchor_m == 17 and set((16, 17, 18)).issubset(t.probe_m_values) for t in report.remeasurement_plan)
+
+
+def test_cliff_detector_flags_noisy_and_undersampled_and_reconciles() -> None:
+    noisy_sweep = CliffSweepInput(
+        context=_synthetic_ctx(),
+        observations=(
+            ShapeObservation(m=16, durations_us=(500.0, 720.0, 950.0, 1200.0, 1400.0)),
+            ShapeObservation(m=17, durations_us=(600.0, 1100.0, 1500.0, 1900.0, 2100.0)),
+            ShapeObservation(m=18, durations_us=(2000.0, 2010.0, 2005.0)),  # under-sampled (<5)
+        ),
+        config=CliffDetectionConfig(min_samples=5),
+    )
+    report = detect_performance_cliffs(noisy_sweep)
+    assert report.cliffs_found is False
+    assert len(report.inconclusive_transitions) == 2
+    assert report.transitions[0].status == "noisy_inconclusive"
+    assert report.transitions[1].status == "insufficient_samples"
+    assert len(report.remeasurement_plan) >= 1
+
+    # Re-measure with clean low-noise samples -> confirms jump at 16->17
+    reconciled = reconcile_cliff_remeasurements(
+        noisy_sweep,
+        (
+            ShapeObservation(m=16, durations_us=(720.0, 721.0, 719.0, 720.5, 719.5, 720.2)),
+            ShapeObservation(m=17, durations_us=(2010.0, 2012.0, 2008.0, 2011.0, 2009.0, 2010.5)),
+            ShapeObservation(m=18, durations_us=(2050.0, 2051.0, 2049.0, 2050.5, 2049.5, 2050.2)),
+        ),
+    )
+    assert reconciled.cliffs_found is True
+    assert len(reconciled.confirmed_cliffs) == 1
+    assert reconciled.confirmed_cliffs[0].m_prev == 16
+    assert reconciled.confirmed_cliffs[0].m_next == 17
+
+
+def test_cliff_detector_missing_buckets_never_fabricate_gains() -> None:
+    sweep = CliffSweepInput(
+        context=_synthetic_ctx(),
+        observations=(
+            ShapeObservation(m=16, durations_us=(720.0, 721.0, 719.0, 720.0, 720.5)),
+            ShapeObservation(m=32, durations_us=(2100.0, 2105.0, 2098.0, 2102.0, 2101.0)),
+        ),
+        config=CliffDetectionConfig(
+            require_contiguous_buckets=True,
+            expected_buckets=(16, 17, 24, 31, 32),
+        ),
+    )
+    report = detect_performance_cliffs(sweep)
+    assert report.cliffs_found is False
+    assert len(report.missing_bucket_gaps) == 1
+    assert report.missing_bucket_gaps[0].missing_m_values == (17, 24, 31)
+    assert report.missing_bucket_gaps[0].fabricated_gain is False
+    assert report.transitions[0].status == "missing_comparable_data"
+    assert report.transitions[0].recoverable_us_estimate == 0.0
+    assert report.transitions[0].priority_score == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 2. Offline Replay, Shape Dispatch Policy, Safe Fallback & Shadow Decisions
+# ---------------------------------------------------------------------------
+
+
+def _sample_env(hardware_name: str = "NVIDIA GeForce RTX 5090") -> OfflineReplayEnvironment:
+    return OfflineReplayEnvironment(
+        hardware_name=hardware_name,
+        gpu_arch="sm120",
+        tp_size=1,
+        model_id="Qwen4-35B-A3B",
+        precision="bf16",
+        engine_commit="ffa029c",
+        evokernels_wheel_sha256="b" * 64,
+        driver_version="580.95.05",
+        library_versions={"cuda": "13.2", "pytorch": "2.14.0+cu132", "triton": "3.8.0"},
+        workload_distribution={"m=1": 0.20, "m=8": 0.25, "m=17": 0.35, "m=24": 0.20},
+    )
+
+
+def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() -> None:
+    env_5090 = _sample_env("NVIDIA GeForce RTX 5090")
+    candidates = [
+        CandidateExperimentRecord(
+            candidate_id="lm_head_zero_bias_m17_31",
+            op_name="lm_head",
+            candidate_kind="equivalent_call_rewrite",
+            source_origin="upstream/vllm/0.36.0/lm_head_dispatch",
+            backend="f_linear_zero_bias_cublaslt",
+            hardware_name="NVIDIA GeForce RTX 5090",
+            gpu_arch="sm120",
+            precision="bf16",
+            tp_size=1,
+            weight_shape=(248320, 2048),
+            m_min=17,
+            m_max=31,
+            baseline_median_us=2010.0,
+            candidate_median_us=710.0,
+            lower_bound_speedup=2.75,
+            experiment_cost_gpu_s=120.0,
+            config_params={"zero_bias_preallocated": True},
+        ),
+        CandidateExperimentRecord(
+            candidate_id="skinny_triton_m2_16",
+            op_name="gdn_qkvz_proj",
+            candidate_kind="backend_selection",
+            source_origin="evokernels/0.2.9/skinny_linear",
+            backend="evokernels_skinny_linear",
+            hardware_name="NVIDIA GeForce RTX 5090",
+            gpu_arch="sm120",
+            precision="bf16",
+            tp_size=1,
+            weight_shape=(12288, 2048),
+            m_min=2,
+            m_max=16,
+            baseline_median_us=82.0,
+            candidate_median_us=45.0,
+            lower_bound_speedup=1.78,
+            experiment_cost_gpu_s=60.0,
+        ),
+        # Must be rejected: measured on RTX 6000D, must NEVER mix into RTX 5090 policy!
+        CandidateExperimentRecord(
+            candidate_id="rtx6000d_wrong_sku",
+            op_name="lm_head",
+            candidate_kind="math_library_selection",
+            source_origin="rtx6000d_sweep",
+            backend="cublaslt_custom",
+            hardware_name="NVIDIA RTX 6000D",
+            gpu_arch="sm120",
+            precision="bf16",
+            tp_size=1,
+            weight_shape=(248320, 2048),
+            m_min=17,
+            m_max=31,
+            baseline_median_us=2000.0,
+            candidate_median_us=650.0,
+            lower_bound_speedup=3.0,
+            experiment_cost_gpu_s=60.0,
+        ),
+        # Must be rejected: HC Split-K workspace overflow (down_n=260, split_k=16 > 8192)
+        CandidateExperimentRecord(
+            candidate_id="hc_splitk16_overflow",
+            op_name="hc_down_silu",
+            candidate_kind="parameter_search",
+            source_origin="hc_splitk_search",
+            backend="triton_hc_splitk",
+            hardware_name="NVIDIA GeForce RTX 5090",
+            gpu_arch="sm120",
+            precision="bf16",
+            tp_size=1,
+            weight_shape=(260, 8192),
+            m_min=17,
+            m_max=32,
+            baseline_median_us=42.0,
+            candidate_median_us=34.0,
+            lower_bound_speedup=1.20,
+            experiment_cost_gpu_s=40.0,
+            hc_workspace_spec=HCSplitKWorkspaceSpec(
+                rows=17, down_n=260, split_k=16, scratch_bf16_per_row=8192
+            ),
+        ),
+    ]
+
+    rep1 = replay_candidate_ranking(env_5090, candidates)
+    rep2 = replay_candidate_ranking(env_5090, list(reversed(candidates)))
+    assert rep1.replay_digest_sha256 == rep2.replay_digest_sha256
+    assert rep1.selected_candidate_ids == ("lm_head_zero_bias_m17_31", "skinny_triton_m2_16")
+    assert set(rep1.rejected_candidate_ids) == {"rtx6000d_wrong_sku", "hc_splitk16_overflow"}
+
+    # Generate policy and verify safe fallback on uncovered shapes & cross-SKU hardware
+    policy, _ = generate_shape_dispatch_policy(
+        policy_id="sm120-5090-issue216-v1",
+        environment=env_5090,
+        candidates=candidates,
+        approved_baseline_by_op={
+            "lm_head": "torch_matmul",
+            "gdn_qkvz_proj": "torch_matmul",
+            "hc_down_silu": "evokernels_hc_splitk8",
+        },
+    )
+    hit = resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="lm_head",
+        weight_shape=(248320, 2048),
+        m=24,
+    )
+    assert hit.rule_matched is True
+    assert hit.fallback is False
+    assert hit.selected_backend == "f_linear_zero_bias_cublaslt"
+
+    # Uncovered M=128 MUST fall back safely to approved baseline
+    fb_m = resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="lm_head",
+        weight_shape=(248320, 2048),
+        m=128,
+    )
+    assert fb_m.rule_matched is False
+    assert fb_m.fallback is True
+    assert fb_m.selected_backend == "torch_matmul"
+    assert "uncovered_shape" in fb_m.fallback_reason
+
+    # RTX 6000D MUST fall back safely even on M=24!
+    fb_sku = resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA RTX 6000D",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="lm_head",
+        weight_shape=(248320, 2048),
+        m=24,
+    )
+    assert fb_sku.fallback is True
+    assert fb_sku.selected_backend == "torch_matmul"
+    assert "hardware_mismatch" in fb_sku.fallback_reason
+
+    # Execution evidence counter verification (positive + negative control)
+    good_audit = {
+        "schema_version": "xengine.exec_audit.merged.v2",
+        "world_size": 1,
+        "ranks_merged": [0],
+        "rank_coverage_complete": True,
+        "policy_audit": {"policy_id": "sm120-5090-issue216-v1", "applied": True},
+        "policy_audit_consistent": True,
+        "policy_resolutions": [
+            {
+                "op_name": "lm_head",
+                "stage": "serving",
+                "regime": "decode_m24",
+                "calls": 120,
+                "calls_by_rank": {"0": 120},
+                "resolved_backend": "f_linear_zero_bias_cublaslt",
+                "default_backend": "torch_matmul",
+                "executed_backend": "f_linear_zero_bias_cublaslt",
+                "rule_matched": True,
+                "ranks": [0],
+            },
+            {
+                "op_name": "gdn_qkvz_proj",
+                "stage": "serving",
+                "regime": "decode_m8",
+                "calls": 480,
+                "calls_by_rank": {"0": 480},
+                "resolved_backend": "evokernels_skinny_linear",
+                "default_backend": "torch_matmul",
+                "executed_backend": "evokernels_skinny_linear",
+                "rule_matched": True,
+                "ranks": [0],
+            },
+        ],
+    }
+    verdict = verify_shape_dispatch_execution_evidence(
+        policy,
+        good_audit,
+        expected_world_size=1,
+        expected_regime_hits=(
+            ExpectedRegimeHit(
+                op_name="lm_head",
+                regime="decode_m24",
+                expected_backend="f_linear_zero_bias_cublaslt",
+            ),
+        ),
+    )
+    assert verdict.verdict == "verified"
+    assert verdict.promotable is True
+
+    # Negative control: policy resolved cublaslt but actually executed torch_matmul
+    bad_audit = json.loads(json.dumps(good_audit))
+    bad_audit["policy_resolutions"][0]["executed_backend"] = "torch_matmul"
+    bad_verdict = verify_shape_dispatch_execution_evidence(policy, bad_audit, expected_world_size=1)
+    assert bad_verdict.verdict == "unverified"
+    assert bad_verdict.promotable is False
+
+
+def test_shadow_decision_engine_covers_all_issue215_regimes() -> None:
+    env = _sample_env()
+    windows = (
+        # 1. Stable workload -> observe
+        ShadowWindowObservation(window_id="w1", regime_id="short_chat", dominant_op="lm_head", drift_score=0.05),
+        # 2. Short transient spike (only 1 window) -> unconfirmed observe
+        ShadowWindowObservation(window_id="w2", regime_id="burst", dominant_op="lm_head", drift_score=0.40),
+        # 3. Return to stable -> hysteresis reset
+        ShadowWindowObservation(window_id="w3", regime_id="short_chat", dominant_op="lm_head", drift_score=0.04),
+        # 4. Insufficient evidence -> observe
+        ShadowWindowObservation(
+            window_id="w4",
+            regime_id="agent_code",
+            dominant_op="lm_head",
+            drift_score=0.50,
+            evidence_complete=False,
+            missing_signals=("p95_ttft",),
+        ),
+        # 5-6. Sustained drift + approved policy -> fast path replay
+        ShadowWindowObservation(window_id="w5", regime_id="agent_code", dominant_op="lm_head", drift_score=0.35),
+        ShadowWindowObservation(
+            window_id="w6",
+            regime_id="agent_code",
+            dominant_op="lm_head",
+            drift_score=0.42,
+            approved_policy_id="sm120-5090-issue216-v1",
+            success_probability=0.95,
+            savings_gpu_s_per_s=0.12,
+            remaining_applicable_s=3600.0,
+            switch_cost_gpu_s=15.0,
+        ),
+        # 7. Cooldown window -> observe
+        ShadowWindowObservation(window_id="w7", regime_id="agent_code", dominant_op="lm_head", drift_score=0.45),
+        # 8-9. Sustained drift + unsupported bottleneck -> capability gap
+        ShadowWindowObservation(window_id="w8", regime_id="longctx", dominant_op="mixed_kv", drift_score=0.55),
+        ShadowWindowObservation(
+            window_id="w9",
+            regime_id="longctx",
+            dominant_op="mixed_kv",
+            drift_score=0.60,
+            bottleneck_supported=False,
+        ),
+        # 10-11. Sustained drift + missing cost -> fail-closed observe (never assume zero cost)
+        ShadowWindowObservation(window_id="w10", regime_id="mtp_verify", dominant_op="hc_down_silu", drift_score=0.45),
+        ShadowWindowObservation(
+            window_id="w11",
+            regime_id="mtp_verify",
+            dominant_op="hc_down_silu",
+            drift_score=0.48,
+            success_probability=0.6,
+            savings_gpu_s_per_s=0.15,
+            remaining_applicable_s=7200.0,
+            search_cost_gpu_s=None,
+            verify_cost_gpu_s=120.0,
+            switch_cost_gpu_s=10.0,
+        ),
+        # 12. Valid positive net savings slow-path proposal -> spends 200 gpu_s
+        ShadowWindowObservation(
+            window_id="w12",
+            regime_id="mtp_verify",
+            dominant_op="hc_down_silu",
+            drift_score=0.50,
+            success_probability=0.6,
+            savings_gpu_s_per_s=0.20,
+            remaining_applicable_s=7200.0,
+            search_cost_gpu_s=120.0,
+            verify_cost_gpu_s=70.0,
+            switch_cost_gpu_s=10.0,
+        ),
+        # 13. Cooldown
+        ShadowWindowObservation(window_id="w13", regime_id="mtp_verify", dominant_op="hc_down_silu", drift_score=0.50),
+        # 14-15. Budget exhausted (only 50 gpu_s left, cost 200) -> defer_budget_exhausted
+        ShadowWindowObservation(window_id="w14", regime_id="new_regime", dominant_op="grouped_moe", drift_score=0.50),
+        ShadowWindowObservation(
+            window_id="w15",
+            regime_id="new_regime",
+            dominant_op="grouped_moe",
+            drift_score=0.52,
+            success_probability=0.7,
+            savings_gpu_s_per_s=0.25,
+            remaining_applicable_s=7200.0,
+            search_cost_gpu_s=150.0,
+            verify_cost_gpu_s=40.0,
+            switch_cost_gpu_s=10.0,
+        ),
+    )
+    cfg = ShadowDecisionConfig(
+        consecutive_windows_required=2,
+        cooldown_windows=1,
+        available_gpu_budget_s=250.0,
+    )
+    r1 = evaluate_shadow_dispatch_decisions(env, windows, cfg)
+    r2 = evaluate_shadow_dispatch_decisions(env, windows, cfg)
+    assert r1.replay_digest_sha256 == r2.replay_digest_sha256
+    assert r1.shadow_only is True
+    actions = {d.window_id: d.action for d in r1.decisions}
+    assert actions["w1"] == "continue_observe"
+    assert actions["w2"] == "continue_observe"
+    assert actions["w4"] == "continue_observe"
+    assert actions["w6"] == "fast_path_replay_approved"
+    assert actions["w7"] == "continue_observe"
+    assert actions["w9"] == "record_capability_gap"
+    assert actions["w11"] == "continue_observe"
+    assert actions["w12"] == "slow_path_propose_experiment"
+    assert actions["w15"] == "defer_budget_exhausted"
+    assert r1.remaining_budget_gpu_s == pytest.approx(50.0)
+
+
+# ---------------------------------------------------------------------------
+# 3. Deterministic Safety & Invariant Checks
+# ---------------------------------------------------------------------------
+
+
+def test_hc_splitk_workspace_rejects_overflow_noncontig_and_odd_offset() -> None:
+    # Legal: down_n=260, split_k=8 -> 2 * 8 * 260 = 4160 <= 8192
+    ok = check_hc_splitk_workspace(
+        HCSplitKWorkspaceSpec(
+            rows=16,
+            down_n=260,
+            split_k=8,
+            scratch_bf16_per_row=8192,
+            tensors=(
+                TensorLayoutSpec(name="h_norm", shape=(16, 8192), strides=(8192, 1), storage_offset_elements=0),
+                TensorLayoutSpec(name="up_buf", shape=(16, 8192), strides=(8192, 1), storage_offset_elements=0),
+            ),
+        )
+    )
+    assert ok.passed is True
+    assert ok.metrics["required_per_row_bf16"] == 4160
+
+    # Illegal overflow explicitly cited in Issue #216: down_n=260, split_k=16 -> 8320 > 8192
+    overflow = check_hc_splitk_workspace(
+        HCSplitKWorkspaceSpec(rows=16, down_n=260, split_k=16, scratch_bf16_per_row=8192)
+    )
+    assert overflow.passed is False
+    assert any("[Evolith-DecodeSafety-01]" in v and "8320" in v for v in overflow.violations)
+
+    # Legal boundary: down_n=256, split_k=16, align_offset=0 -> 8192 == 8192
+    exact_fit = check_hc_splitk_workspace(
+        HCSplitKWorkspaceSpec(rows=16, down_n=256, split_k=16, scratch_bf16_per_row=8192, align_offset_bf16=0)
+    )
+    assert exact_fit.passed is True
+
+    # Illegal with alignment offset pushing over capacity: align_offset=2 -> 2 + 16*8192 > 16*8192
+    align_overflow = check_hc_splitk_workspace(
+        HCSplitKWorkspaceSpec(rows=16, down_n=256, split_k=16, scratch_bf16_per_row=8192, align_offset_bf16=2)
+    )
+    assert align_overflow.passed is False
+    assert any("[Evolith-DecodeSafety-01]" in v for v in align_overflow.violations)
+
+    # Illegal non-contiguous tensor & odd storage offset
+    bad_layout = check_hc_splitk_workspace(
+        HCSplitKWorkspaceSpec(
+            rows=8,
+            down_n=260,
+            split_k=4,
+            scratch_bf16_per_row=8192,
+            tensors=(
+                TensorLayoutSpec(name="h_norm", shape=(8, 8192), strides=(16384, 1)),
+                TensorLayoutSpec(name="up_buf", shape=(8, 8192), strides=(8192, 1), storage_offset_elements=1),
+            ),
+        )
+    )
+    assert bad_layout.passed is False
+    assert any("non-contiguous" in v for v in bad_layout.violations)
+    assert any("odd BF16 storage_offset" in v for v in bad_layout.violations)
+
+
+def test_warmup_kv_aliasing_and_cuda_graph_replay_verifiers() -> None:
+    # Warmup isolation: fail when live request digest mutates or cache groups share warmup blocks
+    bad_warmup = check_warmup_isolation(
+        WarmupIsolationSpec(
+            pre_warmup_request_digests={"req-1": "aaa"},
+            post_warmup_request_digests={"req-1": "bbb"},
+            live_request_blocks=(10, 11),
+            warmup_written_blocks=(0, 11),
+            designated_null_blocks=(0,),
+            warmup_blocks_by_cache_group={"full_attn": (0,), "gdn_state": (0,)},
+        )
+    )
+    assert bad_warmup.passed is False
+    assert len(bad_warmup.violations) >= 3
+
+    # KV ownership: catch shared-prefix write AND QSA Null Block recurrent read
+    bad_kv = check_kv_cache_ownership(
+        KVCacheOwnershipSpec(
+            null_blocks=(0,),
+            accesses=(
+                KVBlockAccess(
+                    request_id="req-1",
+                    cache_group="qsa",
+                    owned_writable_blocks=(10,),
+                    shared_readonly_blocks=(5,),
+                    written_blocks=(5, 10),
+                    recurrent_read_blocks=(0,),
+                ),
+            ),
+        )
+    )
+    assert bad_kv.passed is False
+    assert any("shared read-only prefix" in v for v in bad_kv.violations)
+    assert any("Null Block" in v for v in bad_kv.violations)
+
+    # Buffer aliasing: read+read overlap OK, unapproved write overlap REJECTED
+    ok_alias = check_buffer_aliasing(
+        BufferAliasingSpec(
+            regions=(
+                BufferRegion(name="w_a", data_ptr=4096, nbytes=1024, access_mode="read"),
+                BufferRegion(name="w_b", data_ptr=4096, nbytes=1024, access_mode="read"),
+                BufferRegion(name="out", data_ptr=8192, nbytes=1024, access_mode="write"),
+            )
+        )
+    )
+    assert ok_alias.passed is True
+
+    bad_alias = check_buffer_aliasing(
+        BufferAliasingSpec(
+            regions=(
+                BufferRegion(name="up_buf", data_ptr=4096, nbytes=4096, access_mode="read_write"),
+                BufferRegion(name="mixed_out", data_ptr=6144, nbytes=2048, access_mode="write"),
+            )
+        )
+    )
+    assert bad_alias.passed is False
+    assert any("[Evolith-DecodeSafety-05]" in v for v in bad_alias.violations)
+
+    # CUDA Graph replay consistency: positive + negative controls
+    ok_replay = check_cuda_graph_replay_consistency(
+        CUDAGraphReplaySpec(
+            replays=(
+                CUDAGraphReplaySample(replay_index=0, output_digest="deadbeef", execution_counter_delta=1),
+                CUDAGraphReplaySample(replay_index=1, output_digest="deadbeef", execution_counter_delta=1),
+            )
+        )
+    )
+    assert ok_replay.passed is True
+
+    bad_replay = check_cuda_graph_replay_consistency(
+        CUDAGraphReplaySpec(
+            replays=(
+                CUDAGraphReplaySample(replay_index=0, output_digest="deadbeef", execution_counter_delta=1),
+                CUDAGraphReplaySample(
+                    replay_index=1,
+                    output_digest="cafebabe",
+                    max_abs_diff_vs_first=0.05,
+                    inputs_unchanged=False,
+                    alloc_delta_bytes=65536,
+                    execution_counter_delta=0,
+                ),
+            )
+        )
+    )
+    assert bad_replay.passed is False
+    assert len(bad_replay.violations) == 5
+
+    # Empty suite fails closed
+    empty_rep = run_decode_safety_suite(DecodeSafetySuiteInput())
+    assert empty_rep.passed is False
+
+
+# ---------------------------------------------------------------------------
+# 4. Upstream Research Knowledge Pack (`knowledge_packs/upstream/vllm/0.36.0/`)
+# ---------------------------------------------------------------------------
+
+
+def test_upstream_vllm_036_knowledge_pack_valid_and_complete() -> None:
+    violations = verify_upstream_research_packs(REPO_ROOT)
+    assert violations == [], f"Upstream knowledge pack violations: {violations}"
+
+    entries = load_upstream_research_entries(REPO_ROOT, source="vllm", version="0.36.0")
+    entry_ids = {e.entry_id for e in entries}
+    expected = {
+        "skinny_gemm",
+        "hc_splitk",
+        "lm_head_dispatch",
+        "grouped_moe",
+        "persistent_decode",
+        "mixed_kv",
+        "exact_sampling",
+    }
+    assert entry_ids == expected
+    for entry in entries:
+        assert entry.upstream_refs
+        assert entry.failure_conditions
+        assert entry.verification_recipes
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI Integration Tests
+# ---------------------------------------------------------------------------
+
+
+def test_issue216_cli_commands_end_to_end(tmp_path: Path) -> None:
+    runner = CliRunner()
+
+    # 1. knowledge upstream-list
+    res_up = runner.invoke(app, ["knowledge", "upstream-list", "--project-root", str(REPO_ROOT)])
+    assert res_up.exit_code == 0, res_up.output
+    assert "skinny_gemm" in res_up.output
+    assert "hc_splitk" in res_up.output
+
+    # 2. xengine-detect-cliffs
+    sweep_path = tmp_path / "sweep.json"
+    sweep_out = tmp_path / "cliff_report.json"
+    sweep_path.write_text(
+        CliffSweepInput(
+            context=_synthetic_ctx(),
+            observations=(
+                ShapeObservation(m=16, durations_us=(720.0, 721.0, 719.0, 720.0, 720.5)),
+                ShapeObservation(m=17, durations_us=(2010.0, 2012.0, 2008.0, 2011.0, 2009.0)),
+            ),
+        ).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    res_cliff = runner.invoke(
+        app, ["xengine-detect-cliffs", "--sweep", str(sweep_path), "--out", str(sweep_out)]
+    )
+    assert res_cliff.exit_code == 0, res_cliff.output
+    assert sweep_out.is_file()
+    assert json.loads(sweep_out.read_text(encoding="utf-8"))["cliffs_found"] is True
+
+    # 3. xengine-verify-decode-safety (fail-closed exit code 1 on overflow)
+    suite_path = tmp_path / "suite.json"
+    suite_path.write_text(
+        DecodeSafetySuiteInput(
+            hc_splitk_checks=(
+                HCSplitKWorkspaceSpec(rows=16, down_n=260, split_k=16, scratch_bf16_per_row=8192),
+            )
+        ).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    res_safe = runner.invoke(app, ["xengine-verify-decode-safety", "--suite", str(suite_path)])
+    assert res_safe.exit_code == 1
+    assert "Evolith-DecodeSafety-01" in res_safe.output
+
+    # 4. xengine-shape-dispatch
+    bundle_path = tmp_path / "bundle.json"
+    bundle_out = tmp_path / "dispatch_out.json"
+    bundle_payload = {
+        "policy_id": "cli-test-v1",
+        "environment": _sample_env().model_dump(mode="json"),
+        "approved_baseline_by_op": {"lm_head": "torch_matmul"},
+        "candidates": [
+            CandidateExperimentRecord(
+                candidate_id="lm_zb",
+                op_name="lm_head",
+                candidate_kind="equivalent_call_rewrite",
+                source_origin="synthetic_cli_test",
+                backend="f_linear_zero_bias_cublaslt",
+                hardware_name="NVIDIA GeForce RTX 5090",
+                gpu_arch="sm120",
+                precision="bf16",
+                tp_size=1,
+                weight_shape=(248320, 2048),
+                m_min=17,
+                m_max=31,
+                baseline_median_us=2010.0,
+                candidate_median_us=710.0,
+                lower_bound_speedup=2.70,
+                experiment_cost_gpu_s=100.0,
+            ).model_dump(mode="json")
+        ],
+    }
+    bundle_path.write_text(json.dumps(bundle_payload, indent=2), encoding="utf-8")
+    res_disp = runner.invoke(
+        app, ["xengine-shape-dispatch", "--bundle", str(bundle_path), "--out", str(bundle_out)]
+    )
+    assert res_disp.exit_code == 0, res_disp.output
+    assert bundle_out.is_file()
+    parsed = json.loads(bundle_out.read_text(encoding="utf-8"))
+    assert len(parsed["policy"]["rules"]) == 1
+
+
+def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflated() -> None:
+    from evolith.core.knowledge import scan_privacy_leaks
+    from evolith.xengine.shape_dispatch import ShapeDispatchPolicy
+
+    ev_path = REPO_ROOT / "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json"
+    assert ev_path.is_file()
+    raw_text = ev_path.read_text(encoding="utf-8")
+    assert scan_privacy_leaks(raw_text, ev_path.as_posix()) == []
+
+    data = json.loads(raw_text)
+    assert data["diagnostic_only"] is True
+    assert data["deployment_approved"] is False
+    assert data["hardware"]["device_name"] == "NVIDIA GeForce RTX 5090"
+    assert data["deterministic_safety_suite_positive"]["passed"] is True
+    assert data["deterministic_safety_negative_overflow"]["passed"] is False
+
+    policy = ShapeDispatchPolicy.model_validate(data["synthesized_diagnostic_policy"])
+    # Cross-SKU separation: RTX 5090 policy must fall back on RTX 6000D
+    rtx6000d_fb = resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA RTX 6000D",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="attn_out_proj",
+        weight_shape=(2048, 4096),
+        m=12,
+    )
+    assert rtx6000d_fb.fallback is True
+    assert rtx6000d_fb.selected_backend == "torch_matmul"
+    assert "hardware_mismatch" in rtx6000d_fb.fallback_reason

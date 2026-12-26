@@ -808,3 +808,21 @@ def register_verification_commands(app: typer.Typer, console: Console) -> None:
                 }
             )
         )
+
+    @app.command("xengine-verify-decode-safety")
+    def xengine_verify_decode_safety_cmd(
+        suite_json: Path = typer.Option(
+            ...,
+            "--suite",
+            exists=True,
+            dir_okay=False,
+            help="JSON DecodeSafetySuiteInput (HC Split-K workspace, warmup, KV ownership, aliasing, graph replay).",
+        ),
+    ) -> None:
+        """Run deterministic fail-closed decode safety checks (Issue #216 P0)."""
+        from evolith.xengine.decode_safety_verifier import verify_decode_safety_file
+
+        report = verify_decode_safety_file(suite_json)
+        console.print_json(report.model_dump_json(indent=2))
+        if not report.passed:
+            raise typer.Exit(code=1)

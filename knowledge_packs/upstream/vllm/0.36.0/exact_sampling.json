@@ -1,0 +1,65 @@
+{
+  "schema_version": "evolith.upstream_research_entry.v1",
+  "entry_id": "exact_sampling",
+  "source": "vllm",
+  "version": "0.36.0",
+  "title": "Exact Triton Top-K / Top-P Sampling for Large Vocabularies",
+  "upstream_refs": [
+    {
+      "pr": 66792,
+      "commit": "770a0d5eab",
+      "url": "https://github.com/vllm-project/vllm/pull/66792",
+      "files": [],
+      "note": "Exact Triton Top-K/Top-P sampling kernel reported ~3x operator speedup on upstream benchmarks."
+    }
+  ],
+  "optimization_principle": "Avoid unconditional full-vocabulary sorting on large vocabularies (e.g. 248,320 tokens) during stochastic decoding (temperature > 0, top_p < 1, top_k = 0) by using exact Triton filtering/radix selection while preserving deterministic tie-breaking and TP cross-rank semantics.",
+  "hardware_constraints": {
+    "architectures": [
+      "sm80",
+      "sm90",
+      "sm100",
+      "sm120"
+    ],
+    "precision": [
+      "fp32_logits"
+    ],
+    "tp_notes": "Must preserve distributed TP merge semantics, deterministic tie-breaking, and seeded reproducibility."
+  },
+  "shape_constraints": {
+    "vocab_size_prior": 248320,
+    "target_traffic": "temperature > 0, top_p < 1, top_k = 0",
+    "note": "Historical greedy decode spent only 0.10% of measured kernel time in ArgmaxOps; prioritize strictly when real stochastic traffic shows sampling as a measured bottleneck."
+  },
+  "failure_conditions": [
+    "Optimizing stochastic sampling on greedy-only workloads where argmax is 0.10% of step time.",
+    "Probability threshold boundary drift, tie-breaking mismatch, or cross-rank TP merge inconsistency.",
+    "Seed non-reproducibility or CUDA Graph capture breaks."
+  ],
+  "candidate_generation_rules": {
+    "candidate_kinds": [
+      "source_evolution",
+      "backend_selection",
+      "dispatch_policy"
+    ],
+    "trigger_condition": "Only trigger when observed traffic has significant temperature > 0 & top_p < 1 share and sampler time exceeds bottleneck floor."
+  },
+  "verification_recipes": [
+    "Test probability threshold boundaries (top_p near 0.0, 0.5, 0.9, 0.999, 1.0), tied logits, and large vocab 248,320.",
+    "Verify cross-rank TP merge consistency, fixed-seed determinism, and output token distribution tests.",
+    "Verify zero CUDA Graph fallback regressions on decode."
+  ],
+  "evokernels_boundary": "Self-contained single-GPU exact Triton Top-K/Top-P kernels belong in EvoKernels; distributed TP merge, seed management, and request sampling policies belong in XEngine (`worker/xengine_worker/sampler.py`).",
+  "project_outcomes": [
+    {
+      "experiment_id": "qwen4-sm120-gen4-greedy-argmax-share",
+      "hardware_name": "NVIDIA RTX 6000D",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "diagnostic_only",
+      "summary": "Split classifier in Gen4 measured greedy ArgMaxOps at 6.09 us/step (0.10% of measured kernel time), providing no basis to prioritize stochastic sampling without stochastic traffic evidence.",
+      "evidence_relpath": "docs/qwen4-sm120-gen4-screen.md",
+      "retest_only_if": "Real workload profile shows high share of temperature > 0, top_p < 1, top_k = 0 requests where sampling exceeds bottleneck threshold."
+    }
+  ]
+}

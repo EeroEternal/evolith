@@ -73,6 +73,7 @@ from evolith.core.promotion_ledger import (
     verify_pack_against_trusted_baseline,
     verify_promotion_ledger,
 )
+from evolith.core.upstream_knowledge import verify_upstream_research_packs
 
 KNOWLEDGE_PACKS_DIRNAME = "knowledge_packs"
 FACTS_JSONL_FILENAME = "facts.jsonl"
@@ -1823,6 +1824,7 @@ def verify_repository_knowledge_packs(
                     f"[Evolith-KDG-08] {rel_facts}: lines must be deduplicated and strictly sorted by `fact_id`"
                 )
 
+    violations.extend(verify_upstream_research_packs(project_root))
     return violations
 
 
