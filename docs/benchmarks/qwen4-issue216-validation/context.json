@@ -1,0 +1,27 @@
+{
+  "issue": 216,
+  "date": "2026-12-26",
+  "scope": "offline_runner_diagnostic",
+  "production_frequency": null,
+  "deployment_approved": false,
+  "model": "Qwen4-35B-A3B",
+  "tp": 1,
+  "dtype": "bf16",
+  "xengine_commit": "9573c349f909894abb05ae9a319c6e8935cf3264",
+  "runner_sha256": "14c3f403dc6ad77f9fc0980bc2f04105e7f75c0597e7f6c79cdbb8ddc3aa8cf7",
+  "wheel": "evokernels-0.2.10-py3-none-any.whl",
+  "wheel_sha256": "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96",
+  "evokernels_parity_commit": "eb9b33c11ff7586b8272b8de5c3d0dccd3fda7f4",
+  "baseline": "evokernels.sm120.qwen4_ops.qwen4_projection",
+  "candidate": "evokernels.sm120.qwen35_ops.skinny_linear",
+  "rtx6000d": {
+    "driver": "595.99.02",
+    "runtime": "sglang:v0.5.23",
+    "disposition": "rejected_safety"
+  },
+  "rtx5090": {
+    "driver": "595.112.07",
+    "runtime": "xengine:v1.7.7-agentic-sm120",
+    "disposition": "capability_gap"
+  }
+}

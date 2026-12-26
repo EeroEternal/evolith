@@ -97,6 +97,26 @@
       "summary": "Complete cold-L2 RTX 5090 sweep (CUDA 13.2, evokernels-0.2.9-py3-none-any.whl) + 15-round neighbor re-measurement with verified 0-byte steady replay allocs confirmed attn_out_proj [2048,4096] skinny_linear wins on verified M in {2,8,9,11,12,13} (1.40x..1.68x paired LB), while unmeasured gap M=10 falls back to baseline. Pending full-model paired validation.",
       "evidence_relpath": "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json",
       "retest_only_if": "Full-model Qwen4 traffic on RTX 5090 exhibits M=8..12 decode/verify buckets or EvoKernels adds per-shape CuTeDSL plans."
+    },
+    {
+      "experiment_id": "issue216-rtx6000d-xengine-tp1",
+      "hardware_name": "NVIDIA RTX 6000D",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "rejected_safety",
+      "summary": "XEngine 9573c34 and pinned EvoKernels 0.2.10. Replacing the 40 attention output projections with skinny_linear changed greedy tokens in all 15 full-model TP1 pairs at M=2,8,12. Every 99% speedup lower bound was below 1.03. M=10 fallback preserved Top-2.",
+      "evidence_relpath": "docs/benchmarks/qwen4-issue216-validation/README.md",
+      "retest_only_if": "The implementation or numerical behavior changes and the first divergent token cases can be replayed."
+    },
+    {
+      "experiment_id": "issue216-rtx5090-xengine-tp1",
+      "hardware_name": "NVIDIA GeForce RTX 5090",
+      "gpu_arch": "sm120",
+      "model_id": "Qwen4-35B-A3B",
+      "status": "capability_gap",
+      "summary": "The full BF16 TP1 worker offloaded 32 expert layers and disabled model CUDA Graph capture. Individual projection graph timings cannot establish graph-mode full-model speedup on this configuration.",
+      "evidence_relpath": "docs/benchmarks/qwen4-issue216-validation/README.md",
+      "retest_only_if": "A supported TP1 model configuration can capture full decode graphs. Recollect the exact shapes, runtime identity and baseline before screening."
     }
   ]
 }
