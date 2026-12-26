@@ -314,6 +314,7 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             weight_shape=(248320, 2048),
             m_min=17,
             m_max=31,
+            verified_m_values=(17, 24, 31),
             baseline_median_us=2010.0,
             candidate_median_us=710.0,
             lower_bound_speedup=2.75,
@@ -333,6 +334,7 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             weight_shape=(12288, 2048),
             m_min=2,
             m_max=16,
+            verified_m_values=(2, 4, 8, 12, 16),
             baseline_median_us=82.0,
             candidate_median_us=45.0,
             lower_bound_speedup=1.78,
@@ -352,6 +354,7 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             weight_shape=(248320, 2048),
             m_min=17,
             m_max=31,
+            verified_m_values=(17, 24, 31),
             baseline_median_us=2000.0,
             candidate_median_us=650.0,
             lower_bound_speedup=3.0,
@@ -371,6 +374,7 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             weight_shape=(260, 8192),
             m_min=17,
             m_max=32,
+            verified_m_values=(17, 24, 32),
             baseline_median_us=42.0,
             candidate_median_us=34.0,
             lower_bound_speedup=1.20,
@@ -606,7 +610,8 @@ def test_shadow_decision_engine_covers_all_issue215_regimes() -> None:
     assert actions["w11"] == "continue_observe"
     assert actions["w12"] == "slow_path_propose_experiment"
     assert actions["w15"] == "defer_budget_exhausted"
-    assert r1.remaining_budget_gpu_s == pytest.approx(50.0)
+    # Budget started at 250.0, fast-path replay at w6 spent 15.0, slow-path at w12 spent 200.0 -> 35.0 left
+    assert r1.remaining_budget_gpu_s == pytest.approx(35.0)
 
 
 # ---------------------------------------------------------------------------
@@ -857,6 +862,7 @@ def test_issue216_cli_commands_end_to_end(tmp_path: Path) -> None:
                 weight_shape=(248320, 2048),
                 m_min=17,
                 m_max=31,
+                verified_m_values=(17, 24, 31),
                 baseline_median_us=2010.0,
                 candidate_median_us=710.0,
                 lower_bound_speedup=2.70,
@@ -887,11 +893,69 @@ def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflate
     assert data["diagnostic_only"] is True
     assert data["deployment_approved"] is False
     assert data["hardware"]["device_name"] == "NVIDIA GeForce RTX 5090"
+    assert data["evokernels_wheel_filename"] == "evokernels-0.2.9-py3-none-any.whl"
+    assert len(data["evokernels_wheel_sha256"]) == 64
+    assert data["evokernels_wheel_sha256"] != data["evokernels_dist_record_sha256"]
     assert data["deterministic_safety_suite_positive"]["passed"] is True
     assert data["deterministic_safety_negative_overflow"]["passed"] is False
 
+    # Mandatory Section 7A M grid must be present across EVERY GEMM sweep (incl. M=3, 6, 12)
+    mandatory_m = {1, 2, 3, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 128}
+    sweeps = data["cold_l2_gemm_sweeps"]
+    assert len(sweeps) == 7
+    for op_name, op_data in sweeps.items():
+        observed_ms = {row["m"] for row in op_data["rows"]}
+        assert mandatory_m.issubset(observed_ms), f"{op_name} missing {sorted(mandatory_m - observed_ms)}"
+
+    # Targeted neighbor re-measurements must be archived with full paired durations
+    remeas = data["targeted_neighbor_remeasurements"]
+    assert "attn_out_proj" in remeas and "gdn_qkvz_proj" in remeas
+    assert all(len(row["backends"]["torch_matmul"]["durations_us"]) >= 11 for row in remeas["attn_out_proj"]["rows"])
+
+    # Exact offline replay reproducibility from archived `offline_replay_inputs`
+    replay_in = data["offline_replay_inputs"]
+    env = OfflineReplayEnvironment.model_validate(replay_in["environment"])
+    assert env.evokernels_wheel_sha256 == data["evokernels_wheel_sha256"]
+    cands = [CandidateExperimentRecord.model_validate(c) for c in replay_in["candidates"]]
+    regen_policy, regen_replay = generate_shape_dispatch_policy(
+        policy_id=replay_in["policy_id"],
+        environment=env,
+        candidates=cands,
+        approved_baseline_by_op=replay_in["approved_baseline_by_op"],
+        min_lower_bound_speedup=replay_in["min_lower_bound_speedup"],
+    )
+    assert regen_replay.replay_digest_sha256 == data["offline_replay"]["replay_digest_sha256"]
+    assert regen_policy.policy_sha256 == data["synthesized_diagnostic_policy"]["policy_sha256"]
+
     policy = ShapeDispatchPolicy.model_validate(data["synthesized_diagnostic_policy"])
-    # Cross-SKU separation: RTX 5090 policy must fall back on RTX 6000D
+    # Verified M=8 hits skinny_linear; unmeasured gap M=10 inside [2, 13] MUST fall back to baseline
+    hit_m8 = resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="attn_out_proj",
+        weight_shape=(2048, 4096),
+        m=8,
+    )
+    assert hit_m8.rule_matched is True and hit_m8.selected_backend == "evokernels_skinny_linear"
+
+    gap_m10 = resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="attn_out_proj",
+        weight_shape=(2048, 4096),
+        m=10,
+    )
+    assert gap_m10.fallback is True
+    assert gap_m10.selected_backend == "torch_matmul"
+    assert "uncovered_shape" in gap_m10.fallback_reason
+
+    # Cross-SKU separation: RTX 5090 policy must fall back on RTX 6000D even on verified M=8
     rtx6000d_fb = resolve_shape_dispatch(
         policy,
         hardware_name="NVIDIA RTX 6000D",
@@ -900,8 +964,334 @@ def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflate
         tp_size=1,
         op_name="attn_out_proj",
         weight_shape=(2048, 4096),
-        m=12,
+        m=8,
     )
     assert rtx6000d_fb.fallback is True
     assert rtx6000d_fb.selected_backend == "torch_matmul"
     assert "hardware_mismatch" in rtx6000d_fb.fallback_reason
+
+
+# ---------------------------------------------------------------------------
+# 6. Revision-Round Regression Tests (PR Reviewer Findings)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_hc_candidate_without_or_mismatched_workspace_spec_is_rejected() -> None:
+    env = _sample_env()
+
+    # 1. Omitting hc_workspace_spec on an HC Split-K candidate (down_n=260, split_k=16) MUST fail closed
+    missing_ws = CandidateExperimentRecord(
+        candidate_id="hc_no_ws_spec",
+        op_name="hc_down_silu",
+        candidate_kind="parameter_search",
+        source_origin="hc_search",
+        backend="triton_hc_splitk",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(260, 8192),
+        m_min=17,
+        m_max=17,
+        verified_m_values=(17,),
+        baseline_median_us=46.0,
+        candidate_median_us=38.0,
+        lower_bound_speedup=1.15,
+        experiment_cost_gpu_s=30.0,
+        config_params={"split_k": 16, "down_n": 260},
+        hc_workspace_spec=None,
+    )
+    rep1 = replay_candidate_ranking(env, [missing_ws])
+    assert rep1.selected_candidate_ids == ()
+    assert "hc_no_ws_spec" in rep1.rejected_candidate_ids
+    assert any("hc_workspace_spec_missing" in r for r in rep1.ranked_candidates[0].rejection_reasons)
+
+    # 2. Mismatched split_k or down_n between candidate params and hc_workspace_spec MUST fail closed
+    mismatched_ws = CandidateExperimentRecord(
+        candidate_id="hc_mismatched_ws",
+        op_name="hc_down_silu",
+        candidate_kind="parameter_search",
+        source_origin="hc_search",
+        backend="triton_hc_splitk",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(260, 8192),
+        m_min=17,
+        m_max=17,
+        verified_m_values=(17,),
+        baseline_median_us=46.0,
+        candidate_median_us=38.0,
+        lower_bound_speedup=1.15,
+        experiment_cost_gpu_s=30.0,
+        config_params={"split_k": 16, "down_n": 260},
+        hc_workspace_spec=HCSplitKWorkspaceSpec(rows=17, down_n=256, split_k=8, scratch_bf16_per_row=8192),
+    )
+    rep2 = replay_candidate_ranking(env, [mismatched_ws])
+    assert rep2.selected_candidate_ids == ()
+    reasons2 = rep2.ranked_candidates[0].rejection_reasons
+    assert any("hc_workspace_down_n_mismatch" in r for r in reasons2)
+    assert any("hc_workspace_split_k_mismatch" in r for r in reasons2)
+
+    # 3. Fixed total workspace passing at rows=8 but overflowing at covered m=17 MUST fail closed
+    fixed_buf_overflow = CandidateExperimentRecord(
+        candidate_id="hc_fixed_buf_overflow_m17",
+        op_name="hc_down_silu",
+        candidate_kind="parameter_search",
+        source_origin="hc_search",
+        backend="triton_hc_splitk",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(260, 8192),
+        m_min=8,
+        m_max=17,
+        verified_m_values=(8, 17),
+        baseline_median_us=46.0,
+        candidate_median_us=38.0,
+        lower_bound_speedup=1.15,
+        experiment_cost_gpu_s=30.0,
+        config_params={"split_k": 8},
+        hc_workspace_spec=HCSplitKWorkspaceSpec(
+            rows=8,
+            down_n=260,
+            split_k=8,
+            scratch_bf16_per_row=8192,
+            scratch_total_bf16_elements=8 * 8192,
+        ),
+    )
+    rep3 = replay_candidate_ranking(env, [fixed_buf_overflow])
+    assert rep3.selected_candidate_ids == ()
+    assert any("hc_workspace_unsafe(rows=17)" in r for r in rep3.ranked_candidates[0].rejection_reasons)
+
+
+def test_regression_duplicate_candidate_ids_rejected_fail_closed() -> None:
+    env = _sample_env()
+    good = CandidateExperimentRecord(
+        candidate_id="dup_id",
+        op_name="lm_head",
+        candidate_kind="equivalent_call_rewrite",
+        source_origin="good_run",
+        backend="good_backend",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(248320, 2048),
+        m_min=17,
+        m_max=17,
+        verified_m_values=(17,),
+        baseline_median_us=2000.0,
+        candidate_median_us=700.0,
+        lower_bound_speedup=2.5,
+        experiment_cost_gpu_s=60.0,
+        status="candidate",
+    )
+    failed = good.model_copy(
+        update={
+            "backend": "failed_backend",
+            "status": "failed",
+            "failure_reason": "illegal_memory_access",
+        }
+    )
+    with pytest.raises(ValueError, match="Evolith-Replay-02"):
+        replay_candidate_ranking(env, [good, failed])
+    with pytest.raises(ValueError, match="Evolith-Replay-02"):
+        generate_shape_dispatch_policy(
+            policy_id="dup-test",
+            environment=env,
+            candidates=[good, failed],
+            approved_baseline_by_op={"lm_head": "torch_matmul"},
+        )
+
+
+def test_regression_unmeasured_gap_inside_m_interval_falls_back_to_baseline() -> None:
+    env = _sample_env()
+    # Multi-M interval without explicit verified_m_values MUST be rejected at construction
+    with pytest.raises(ValueError, match="Evolith-Replay-03"):
+        CandidateExperimentRecord(
+            candidate_id="implicit_range",
+            op_name="attn_out_proj",
+            candidate_kind="backend_selection",
+            source_origin="sweep",
+            backend="evokernels_skinny_linear",
+            hardware_name="NVIDIA GeForce RTX 5090",
+            gpu_arch="sm120",
+            precision="bf16",
+            tp_size=1,
+            weight_shape=(2048, 4096),
+            m_min=8,
+            m_max=12,
+            baseline_median_us=42.0,
+            candidate_median_us=28.0,
+            lower_bound_speedup=1.35,
+            experiment_cost_gpu_s=40.0,
+        )
+
+    cand = CandidateExperimentRecord(
+        candidate_id="attn_m8_12_exact",
+        op_name="attn_out_proj",
+        candidate_kind="backend_selection",
+        source_origin="sweep",
+        backend="evokernels_skinny_linear",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(2048, 4096),
+        m_min=8,
+        m_max=12,
+        verified_m_values=(8, 12),
+        baseline_median_us=42.0,
+        candidate_median_us=28.0,
+        lower_bound_speedup=1.35,
+        experiment_cost_gpu_s=40.0,
+    )
+    policy, _ = generate_shape_dispatch_policy(
+        policy_id="exact-m-test",
+        environment=env,
+        candidates=[cand],
+        approved_baseline_by_op={"attn_out_proj": "torch_matmul"},
+    )
+    # Verified M=8 and M=12 match
+    assert resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="attn_out_proj",
+        weight_shape=(2048, 4096),
+        m=8,
+    ).selected_backend == "evokernels_skinny_linear"
+    # Unmeasured gap M=10 inside [8, 12] MUST fall back safely to baseline
+    gap_res = resolve_shape_dispatch(
+        policy,
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        op_name="attn_out_proj",
+        weight_shape=(2048, 4096),
+        m=10,
+    )
+    assert gap_res.rule_matched is False
+    assert gap_res.fallback is True
+    assert gap_res.selected_backend == "torch_matmul"
+    assert "uncovered_shape" in gap_res.fallback_reason
+
+
+def test_regression_cross_request_kv_shared_readonly_write_is_rejected() -> None:
+    # Request A holds block 7 in shared_readonly_blocks; Request B claims & writes block 7 -> REJECT
+    res = check_kv_cache_ownership(
+        KVCacheOwnershipSpec(
+            null_blocks=(0,),
+            accesses=(
+                KVBlockAccess(
+                    request_id="req-A",
+                    cache_group="full_attn",
+                    owned_writable_blocks=(10,),
+                    shared_readonly_blocks=(7,),
+                    written_blocks=(10,),
+                ),
+                KVBlockAccess(
+                    request_id="req-B",
+                    cache_group="full_attn",
+                    owned_writable_blocks=(7,),
+                    shared_readonly_blocks=(),
+                    written_blocks=(7,),
+                ),
+            ),
+        )
+    )
+    assert res.passed is False
+    assert any("block 7" in v and "req-A" in v for v in res.violations)
+
+    # Request A reads block 9 as recurrent state; Request B writes block 9 -> REJECT
+    res_rec = check_kv_cache_ownership(
+        KVCacheOwnershipSpec(
+            null_blocks=(0,),
+            accesses=(
+                KVBlockAccess(
+                    request_id="req-A",
+                    cache_group="qsa",
+                    owned_writable_blocks=(11,),
+                    recurrent_read_blocks=(9,),
+                ),
+                KVBlockAccess(
+                    request_id="req-B",
+                    cache_group="qsa",
+                    owned_writable_blocks=(9,),
+                    written_blocks=(9,),
+                ),
+            ),
+        )
+    )
+    assert res_rec.passed is False
+    assert any("concurrently read as recurrent state" in v for v in res_rec.violations)
+
+
+def test_regression_shadow_decisions_isolate_regimes_and_enforce_fast_path_budget() -> None:
+    env = _sample_env()
+
+    # 1. Unrelated regimes MUST NOT combine drift confirmations
+    cross_regime_windows = (
+        ShadowWindowObservation(
+            window_id="w1",
+            regime_id="regime_A",
+            dominant_op="lm_head",
+            drift_score=0.50,
+            approved_policy_id="pol-A",
+            success_probability=0.9,
+            savings_gpu_s_per_s=0.2,
+            remaining_applicable_s=3600.0,
+            switch_cost_gpu_s=50.0,
+        ),
+        ShadowWindowObservation(
+            window_id="w2",
+            regime_id="regime_B",
+            dominant_op="lm_head",
+            drift_score=0.50,
+            approved_policy_id="pol-B",
+            success_probability=0.9,
+            savings_gpu_s_per_s=0.2,
+            remaining_applicable_s=3600.0,
+            switch_cost_gpu_s=50.0,
+        ),
+    )
+    rep_cross = evaluate_shadow_dispatch_decisions(
+        env,
+        cross_regime_windows,
+        ShadowDecisionConfig(consecutive_windows_required=2, available_gpu_budget_s=1000.0),
+    )
+    assert all(d.action == "continue_observe" for d in rep_cross.decisions)
+
+    # 2. Fast-path approved replay costing 50 GPU-s with 0 available budget MUST defer_budget_exhausted
+    same_regime_zero_budget = (
+        ShadowWindowObservation(
+            window_id="w1",
+            regime_id="regime_A",
+            dominant_op="lm_head",
+            drift_score=0.50,
+        ),
+        ShadowWindowObservation(
+            window_id="w2",
+            regime_id="regime_A",
+            dominant_op="lm_head",
+            drift_score=0.50,
+            approved_policy_id="pol-A",
+            success_probability=0.95,
+            savings_gpu_s_per_s=0.2,
+            remaining_applicable_s=3600.0,
+            switch_cost_gpu_s=50.0,
+        ),
+    )
+    rep_zero = evaluate_shadow_dispatch_decisions(
+        env,
+        same_regime_zero_budget,
+        ShadowDecisionConfig(consecutive_windows_required=2, available_gpu_budget_s=0.0),
+    )
+    assert rep_zero.decisions[1].action == "defer_budget_exhausted"
+    assert rep_zero.remaining_budget_gpu_s == 0.0

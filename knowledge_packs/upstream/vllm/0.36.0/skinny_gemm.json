@@ -94,7 +94,7 @@
       "gpu_arch": "sm120",
       "model_id": "Qwen4-35B-A3B-tp1-shapes",
       "status": "diagnostic_only",
-      "summary": "Cold-L2 RTX 5090 sweep (CUDA 13.2, EvoKernels 0.2.9) confirmed M=1->2 cliff on attn_out_proj [2048,4096] (30.75->50.53 us, 1.64x) where skinny_linear beat torch.matmul at M=8..12 (1.35x..1.55x), while showing no cold-L2 gain on [9856,2048] or [12288,2048]. Pending full-model paired validation.",
+      "summary": "Complete cold-L2 RTX 5090 sweep (CUDA 13.2, evokernels-0.2.9-py3-none-any.whl) + 15-round neighbor re-measurement confirmed M=1->2 cliff on attn_out_proj [2048,4096] where skinny_linear beat torch.matmul on verified M in {2,3,7,8,9,13} (1.11x..1.60x paired LB), while unmeasured gap M=10 and non-winning M=11,12 fall back to baseline. Pending full-model paired validation.",
       "evidence_relpath": "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json",
       "retest_only_if": "Full-model Qwen4 traffic on RTX 5090 exhibits M=8..12 decode/verify buckets or EvoKernels adds per-shape CuTeDSL plans."
     }

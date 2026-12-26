@@ -5,16 +5,18 @@ Design invariants:
 - Never activates or mutates live serving policies (`shadow_only=True`).
 - Strictly pins full environment provenance: workload distribution digest, exact GPU
   device name (RTX 5090 vs RTX 6000D are never conflated even though both are SM120),
-  engine commit SHA, EvoKernels wheel SHA-256, driver/CUDA/PyTorch/Triton/library
+  engine commit SHA, pinned EvoKernels wheel SHA-256, driver/CUDA/PyTorch/Triton/library
   versions.
-- Distinguishes candidate types (parameter_search, source_evolution, backend_selection,
-  math_library_selection, equivalent_call_rewrite, operator_fusion, schedule_search,
-  dispatch_policy, memory_planning) and preserves all failed/rejected trials.
-- Guarantees safe fallback to the approved baseline on any uncovered shape or
-  environment mismatch, and integrates with `evaluate_policy_execution_evidence` to
-  verify serving-stage execution counters.
-- Gates HC adaptive Split-K candidates with `check_hc_splitk_workspace` so illegal
-  workspace combinations can never enter a generated dispatch policy.
+- Rejects duplicate `candidate_id` values fail-closed before ranking or rule synthesis.
+- Requires explicit `verified_m_values` on every candidate and generated rule so
+  unmeasured gaps inside `[m_min, m_max]` NEVER match a rule and always fall back safely
+  to the approved baseline.
+- Mandatory HC Split-K workspace verification: any candidate targeting HC/Split-K MUST
+  provide an `HCSplitKWorkspaceSpec` matching its `weight_shape` (`down_n`), `split_k`,
+  and every covered `m` in `verified_m_values`, verified via `check_hc_splitk_workspace`.
+- Shadow decision engine isolates drift confirmation per `regime_id` (unrelated regimes
+  never combine) and enforces GPU-second budgets on BOTH fast-path approved replays and
+  slow-path experiment proposals.
 """
 
 from __future__ import annotations
@@ -60,6 +62,71 @@ def _canonical_sha256(obj: object) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _is_hc_splitk_candidate(cand: CandidateExperimentRecord) -> bool:
+    """Return True whenever a candidate targets HyperConnection Split-K or carries split_k params."""
+    op_low = cand.op_name.strip().lower()
+    be_low = cand.backend.strip().lower()
+    if cand.hc_workspace_spec is not None:
+        return True
+    if "split_k" in cand.config_params or "splitk" in cand.config_params:
+        return True
+    return any(tok in op_low or tok in be_low for tok in ("hc_", "hc_down", "splitk", "split_k"))
+
+
+def _validate_unique_candidate_ids(candidates: Sequence[CandidateExperimentRecord]) -> None:
+    seen: set[str] = set()
+    dups: list[str] = []
+    for cand in candidates:
+        if cand.candidate_id in seen:
+            dups.append(cand.candidate_id)
+        seen.add(cand.candidate_id)
+    if dups:
+        raise ValueError(
+            f"[Evolith-Replay-02] Duplicate candidate_id(s) {sorted(set(dups))} in candidate archive | "
+            "duplicate IDs allow a failed/rejected record to collide with an eligible record during policy synthesis | "
+            "Fix: assign a unique `candidate_id` to every experiment record before ranking."
+        )
+
+
+def _verify_candidate_hc_workspace(cand: CandidateExperimentRecord) -> list[str]:
+    """Fail-closed HC Split-K workspace verification matching actual candidate params & covered M."""
+    if not _is_hc_splitk_candidate(cand):
+        return []
+    if cand.hc_workspace_spec is None:
+        return [
+            "hc_workspace_spec_missing:HC/Split-K candidate requires an explicit HCSplitKWorkspaceSpec"
+        ]
+    ws = cand.hc_workspace_spec
+    errs: list[str] = []
+    expected_down_n = cand.weight_shape[0]
+    if ws.down_n != expected_down_n:
+        errs.append(
+            f"hc_workspace_down_n_mismatch:spec={ws.down_n}!=weight_shape[0]={expected_down_n}"
+        )
+    if "split_k" in cand.config_params:
+        cfg_sk = cand.config_params["split_k"]
+        if isinstance(cfg_sk, bool) or not isinstance(cfg_sk, int) or ws.split_k != cfg_sk:
+            errs.append(
+                f"hc_workspace_split_k_mismatch:spec={ws.split_k}!=config_params.split_k={cfg_sk!r}"
+            )
+    if "down_n" in cand.config_params:
+        cfg_dn = cand.config_params["down_n"]
+        if isinstance(cfg_dn, bool) or not isinstance(cfg_dn, int) or ws.down_n != cfg_dn:
+            errs.append(
+                f"hc_workspace_down_n_param_mismatch:spec={ws.down_n}!=config_params.down_n={cfg_dn!r}"
+            )
+
+    # Check the workspace spec itself AND every covered M value (especially min and max M).
+    m_to_check = sorted({ws.rows, *cand.effective_verified_m_values})
+    for m_val in m_to_check:
+        row_spec = ws.model_copy(update={"rows": m_val})
+        res = check_hc_splitk_workspace(row_spec)
+        if not res.passed:
+            errs.append(f"hc_workspace_unsafe(rows={m_val}):" + "; ".join(res.violations))
+            break
+    return errs
+
+
 class OfflineReplayEnvironment(BaseModel):
     """Exact environment & workload fingerprint required for reproducible offline replay."""
 
@@ -98,7 +165,7 @@ class OfflineReplayEnvironment(BaseModel):
 
 
 class CandidateExperimentRecord(BaseModel):
-    """Archived or proposed candidate record preserving type, provenance, and failure reasons."""
+    """Archived or proposed candidate record preserving type, provenance, and exact covered M."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
@@ -114,6 +181,7 @@ class CandidateExperimentRecord(BaseModel):
     weight_shape: tuple[int, int]
     m_min: int = Field(ge=1)
     m_max: int = Field(ge=1)
+    verified_m_values: tuple[int, ...] = ()
     baseline_median_us: float = Field(gt=0.0)
     candidate_median_us: float = Field(gt=0.0)
     lower_bound_speedup: float = Field(gt=0.0)
@@ -127,7 +195,7 @@ class CandidateExperimentRecord(BaseModel):
     failure_reason: str = ""
 
     @model_validator(mode="after")
-    def _validate_range(self) -> CandidateExperimentRecord:
+    def _validate_range_and_coverage(self) -> CandidateExperimentRecord:
         if self.m_max < self.m_min:
             raise ValueError(
                 f"[Evolith-Replay-01] Candidate `{self.candidate_id}` has m_max={self.m_max} < m_min={self.m_min}"
@@ -136,7 +204,29 @@ class CandidateExperimentRecord(BaseModel):
             raise ValueError(
                 f"[Evolith-Replay-01] Candidate `{self.candidate_id}` has non-positive weight_shape"
             )
+        if self.verified_m_values:
+            if any(m < self.m_min or m > self.m_max for m in self.verified_m_values):
+                raise ValueError(
+                    f"[Evolith-Replay-01] Candidate `{self.candidate_id}` has verified_m_values "
+                    f"outside [m_min={self.m_min}, m_max={self.m_max}]"
+                )
+            if list(self.verified_m_values) != sorted(set(self.verified_m_values)):
+                raise ValueError(
+                    f"[Evolith-Replay-01] Candidate `{self.candidate_id}` verified_m_values "
+                    "must be strictly ascending and deduplicated"
+                )
+        elif self.m_max > self.m_min:
+            raise ValueError(
+                f"[Evolith-Replay-03] Candidate `{self.candidate_id}` spans multi-M interval "
+                f"[{self.m_min}, {self.m_max}] without explicit `verified_m_values` | "
+                "implicit interval coverage allows unmeasured gaps inside [m_min, m_max] to bypass baseline fallback | "
+                "Fix: populate `verified_m_values` with the exact measured M values."
+            )
         return self
+
+    @property
+    def effective_verified_m_values(self) -> tuple[int, ...]:
+        return self.verified_m_values if self.verified_m_values else (self.m_min,)
 
 
 class RankedCandidateEntry(BaseModel):
@@ -178,14 +268,14 @@ class OfflineCandidateReplayReport(BaseModel):
     replay_digest_sha256: str
 
 
-def _matched_weight_for_range(
+def _matched_weight_for_verified_m(
     workload_distribution: Mapping[str, float],
-    m_min: int,
-    m_max: int,
+    verified_m_values: tuple[int, ...],
 ) -> float:
     total = sum(workload_distribution.values())
     if total <= 0.0:
         return 0.0
+    covered = set(verified_m_values)
     matched = 0.0
     for key, weight in workload_distribution.items():
         clean = key.strip().lower()
@@ -195,7 +285,7 @@ def _matched_weight_for_range(
             m_val = int(clean)
         except ValueError:
             continue
-        if m_min <= m_val <= m_max:
+        if m_val in covered:
             matched += weight
     return matched / total
 
@@ -208,6 +298,7 @@ def replay_candidate_ranking(
     allow_zero_workload_weight: bool = False,
 ) -> OfflineCandidateReplayReport:
     """Reproducibly rank candidates against a pinned environment and workload distribution."""
+    _validate_unique_candidate_ids(candidates)
     ordered_input = sorted(candidates, key=lambda c: c.candidate_id)
     archive_sha = _canonical_sha256([c.model_dump(mode="json") for c in ordered_input])
     env_sha = environment.environment_digest()
@@ -237,10 +328,7 @@ def replay_candidate_ranking(
             reasons.append("cuda_graph_unverified")
         if cand.extra_alloc_bytes > 0:
             reasons.append(f"steady_state_alloc:{cand.extra_alloc_bytes}B")
-        if cand.hc_workspace_spec is not None:
-            ws_check = check_hc_splitk_workspace(cand.hc_workspace_spec)
-            if not ws_check.passed:
-                reasons.append("hc_workspace_unsafe:" + "; ".join(ws_check.violations))
+        reasons.extend(_verify_candidate_hc_workspace(cand))
 
         speedup = cand.baseline_median_us / cand.candidate_median_us
         if cand.lower_bound_speedup < min_lower_bound_speedup:
@@ -248,8 +336,8 @@ def replay_candidate_ranking(
                 f"below_admission_bar:{cand.lower_bound_speedup:.4f}<{min_lower_bound_speedup:.4f}"
             )
 
-        matched_w = _matched_weight_for_range(
-            environment.workload_distribution, cand.m_min, cand.m_max
+        matched_w = _matched_weight_for_verified_m(
+            environment.workload_distribution, cand.effective_verified_m_values
         )
         if matched_w <= 0.0 and not allow_zero_workload_weight:
             reasons.append("uncovered_by_workload_distribution")
@@ -322,7 +410,7 @@ def replay_candidate_ranking(
 
 
 class ShapeDispatchRule(BaseModel):
-    """One shape-scoped execution strategy rule in a generated dispatch policy."""
+    """One shape-scoped execution strategy rule matching ONLY explicitly verified M values."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
@@ -331,11 +419,24 @@ class ShapeDispatchRule(BaseModel):
     weight_shape: tuple[int, int]
     m_min: int = Field(ge=1)
     m_max: int = Field(ge=1)
+    verified_m_values: tuple[int, ...] = Field(min_length=1)
     selected_backend: str = Field(min_length=1)
     candidate_id: str = Field(min_length=1)
     candidate_kind: CandidateKind
     lower_bound_speedup: float = Field(gt=0.0)
     config_params: dict[str, int | float | str | bool] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_verified_m(self) -> ShapeDispatchRule:
+        if list(self.verified_m_values) != sorted(set(self.verified_m_values)):
+            raise ValueError(
+                f"[Evolith-Replay-03] Rule `{self.rule_id}` verified_m_values must be sorted and unique"
+            )
+        if any(m < self.m_min or m > self.m_max for m in self.verified_m_values):
+            raise ValueError(
+                f"[Evolith-Replay-03] Rule `{self.rule_id}` verified_m_values outside [m_min, m_max]"
+            )
+        return self
 
 
 class ShapeDispatchPolicy(BaseModel):
@@ -385,6 +486,7 @@ def generate_shape_dispatch_policy(
     min_lower_bound_speedup: float = 1.03,
 ) -> tuple[ShapeDispatchPolicy, OfflineCandidateReplayReport]:
     """Generate a non-overlapping, hardware-pinned shape dispatch policy with safe fallback."""
+    _validate_unique_candidate_ids(candidates)
     replay = replay_candidate_ranking(
         environment,
         candidates,
@@ -393,7 +495,7 @@ def generate_shape_dispatch_policy(
     )
     by_id = {c.candidate_id: c for c in candidates}
     selected_rules: list[ShapeDispatchRule] = []
-    occupied: dict[tuple[str, tuple[int, int]], list[tuple[int, int]]] = {}
+    occupied_m: dict[tuple[str, tuple[int, int]], set[int]] = {}
 
     for entry in replay.ranked_candidates:
         if not entry.eligible:
@@ -402,20 +504,20 @@ def generate_shape_dispatch_policy(
         if cand.op_name not in approved_baseline_by_op:
             continue
         key = (cand.op_name, cand.weight_shape)
-        existing_ranges = occupied.setdefault(key, [])
-        overlaps = any(
-            not (cand.m_max < lo or cand.m_min > hi) for lo, hi in existing_ranges
-        )
-        if overlaps:
+        covered_set = set(cand.effective_verified_m_values)
+        existing_set = occupied_m.setdefault(key, set())
+        if existing_set & covered_set:
             continue
-        existing_ranges.append((cand.m_min, cand.m_max))
+        existing_set.update(covered_set)
+        verified_sorted = cand.effective_verified_m_values
         selected_rules.append(
             ShapeDispatchRule(
-                rule_id=f"{cand.op_name}:{cand.weight_shape[0]}x{cand.weight_shape[1]}:m{cand.m_min}_{cand.m_max}",
+                rule_id=f"{cand.op_name}:{cand.weight_shape[0]}x{cand.weight_shape[1]}:m{verified_sorted[0]}_{verified_sorted[-1]}",
                 op_name=cand.op_name,
                 weight_shape=cand.weight_shape,
-                m_min=cand.m_min,
-                m_max=cand.m_max,
+                m_min=verified_sorted[0],
+                m_max=verified_sorted[-1],
+                verified_m_values=verified_sorted,
                 selected_backend=cand.backend,
                 candidate_id=cand.candidate_id,
                 candidate_kind=cand.candidate_kind,
@@ -471,7 +573,7 @@ def resolve_shape_dispatch(
     weight_shape: tuple[int, int],
     m: int,
 ) -> DispatchResolution:
-    """Resolve runtime dispatch with guaranteed safe fallback to the approved baseline."""
+    """Resolve runtime dispatch with guaranteed safe fallback on any unverified M or mismatch."""
     baseline = policy.approved_baseline_by_op.get(op_name, "approved_baseline")
     if hardware_name != policy.hardware_name:
         return DispatchResolution(
@@ -512,7 +614,7 @@ def resolve_shape_dispatch(
         if (
             rule.op_name == op_name
             and rule.weight_shape == weight_shape
-            and rule.m_min <= m <= rule.m_max
+            and m in rule.verified_m_values
         ):
             return DispatchResolution(
                 op_name=op_name,
@@ -637,20 +739,24 @@ def evaluate_shadow_dispatch_decisions(
 ) -> ShadowDecisionReport:
     """Replay shadow policy / experiment trigger decisions deterministically (#215 / #216).
 
-    Implements consecutive-window confirmation, hysteresis, cooldown, missing-cost
-    fail-closed behavior (missing cost never defaults to zero), capability-gap logging,
-    and GPU-second net-savings accounting.
+    Implements per-regime consecutive-window confirmation (unrelated regimes never combine),
+    hysteresis, cooldown, missing-cost fail-closed behavior (missing cost never defaults to
+    zero), capability-gap logging, and GPU-second budget enforcement on both fast-path
+    approved replays and slow-path experiment proposals.
     """
     cfg = config if config is not None else ShadowDecisionConfig()
     env_sha = environment.environment_digest()
     decisions: list[ShadowWindowDecision] = []
     remaining_budget = float(cfg.available_gpu_budget_s)
     consecutive_drift = 0
+    consecutive_drift_regime: str | None = None
     cooldown_left = 0
 
     for win in windows:
         if cooldown_left > 0:
             cooldown_left -= 1
+            consecutive_drift = 0
+            consecutive_drift_regime = None
             decisions.append(
                 ShadowWindowDecision(
                     window_id=win.window_id,
@@ -664,6 +770,7 @@ def evaluate_shadow_dispatch_decisions(
 
         if not win.evidence_complete or win.missing_signals:
             consecutive_drift = 0
+            consecutive_drift_regime = None
             decisions.append(
                 ShadowWindowDecision(
                     window_id=win.window_id,
@@ -678,10 +785,16 @@ def evaluate_shadow_dispatch_decisions(
             )
             continue
 
+        if consecutive_drift_regime is not None and win.regime_id != consecutive_drift_regime:
+            consecutive_drift = 0
+            consecutive_drift_regime = None
+
         if win.drift_score >= cfg.drift_trigger_threshold:
             consecutive_drift += 1
+            consecutive_drift_regime = win.regime_id
         elif win.drift_score <= cfg.drift_release_threshold:
             consecutive_drift = 0
+            consecutive_drift_regime = None
 
         if consecutive_drift < cfg.consecutive_windows_required:
             reason = (
@@ -702,6 +815,7 @@ def evaluate_shadow_dispatch_decisions(
 
         if not win.bottleneck_supported:
             consecutive_drift = 0
+            consecutive_drift_regime = None
             decisions.append(
                 ShadowWindowDecision(
                     window_id=win.window_id,
@@ -746,9 +860,27 @@ def evaluate_shadow_dispatch_decisions(
                 * win.remaining_applicable_s
                 - win.switch_cost_gpu_s
             )
+            if win.switch_cost_gpu_s > remaining_budget:
+                decisions.append(
+                    ShadowWindowDecision(
+                        window_id=win.window_id,
+                        regime_id=win.regime_id,
+                        action="defer_budget_exhausted",
+                        reason=(
+                            f"switch_cost_{win.switch_cost_gpu_s:.1f}_exceeds_"
+                            f"budget_{remaining_budget:.1f}"
+                        ),
+                        expected_net_savings_gpu_s=round(net, 4),
+                        expected_cost_gpu_s=round(win.switch_cost_gpu_s, 4),
+                        remaining_budget_gpu_s=round(remaining_budget, 4),
+                    )
+                )
+                continue
             if net > cfg.min_positive_net_savings_gpu_s:
+                remaining_budget -= win.switch_cost_gpu_s
                 cooldown_left = cfg.cooldown_windows
                 consecutive_drift = 0
+                consecutive_drift_regime = None
                 decisions.append(
                     ShadowWindowDecision(
                         window_id=win.window_id,
@@ -831,6 +963,7 @@ def evaluate_shadow_dispatch_decisions(
         remaining_budget -= total_cost
         cooldown_left = cfg.cooldown_windows
         consecutive_drift = 0
+        consecutive_drift_regime = None
         decisions.append(
             ShadowWindowDecision(
                 window_id=win.window_id,
@@ -869,6 +1002,11 @@ class ShapeDispatchBundleInput(BaseModel):
     min_lower_bound_speedup: float = Field(default=1.03, gt=0.0)
     shadow_windows: tuple[ShadowWindowObservation, ...] = ()
     shadow_config: ShadowDecisionConfig = Field(default_factory=ShadowDecisionConfig)
+
+    @model_validator(mode="after")
+    def _validate_unique_candidates(self) -> ShapeDispatchBundleInput:
+        _validate_unique_candidate_ids(self.candidates)
+        return self
 
 
 def run_shape_dispatch_bundle(path: Path) -> dict[str, Any]:

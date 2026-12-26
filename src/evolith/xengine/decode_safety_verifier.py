@@ -284,11 +284,19 @@ class KVCacheOwnershipSpec(BaseModel):
 
 
 def check_kv_cache_ownership(spec: KVCacheOwnershipSpec) -> SafetyCheckResult:
-    """Verify KV block ownership, read-only prefix safety, null-block read ban, and group isolation."""
+    """Verify KV block ownership, cross-request read-only prefix safety, null-block read ban, and group isolation."""
     violations: list[str] = []
     null_set = set(spec.null_blocks)
     owner_by_group_block: dict[tuple[str, int], str] = {}
     groups_by_block: dict[int, set[str]] = {}
+    shared_ro_holders: dict[tuple[str, int], set[str]] = {}
+    recurrent_readers: dict[tuple[str, int], set[str]] = {}
+
+    for acc in spec.accesses:
+        for blk in acc.shared_readonly_blocks:
+            shared_ro_holders.setdefault((acc.cache_group, blk), set()).add(acc.request_id)
+        for blk in acc.recurrent_read_blocks:
+            recurrent_readers.setdefault((acc.cache_group, blk), set()).add(acc.request_id)
 
     for acc in spec.accesses:
         owned = set(acc.owned_writable_blocks)
@@ -307,6 +315,27 @@ def check_kv_cache_ownership(spec: KVCacheOwnershipSpec) -> SafetyCheckResult:
                 "mutating shared prefix blocks silently corrupts other requests | "
                 "Fix: copy-on-write into private owned blocks before writing."
             )
+
+        for blk in sorted(owned | written):
+            holders = shared_ro_holders.get((acc.cache_group, blk), set()) - {acc.request_id}
+            if holders:
+                action = "wrote to" if blk in written else "claimed writable ownership of"
+                violations.append(
+                    f"[Evolith-DecodeSafety-04] Request `{acc.request_id}` (`{acc.cache_group}`) {action} "
+                    f"block {blk} which is held in shared_readonly_blocks by request(s) {sorted(holders)} | "
+                    "cross-request writes or exclusive ownership claims on shared prefix blocks corrupt peer KV state | "
+                    "Fix: allocate a fresh copy-on-write block instead of writing or owning any shared prefix block."
+                )
+
+        for blk in sorted(written):
+            peer_readers = recurrent_readers.get((acc.cache_group, blk), set()) - {acc.request_id}
+            if peer_readers and blk not in null_set:
+                violations.append(
+                    f"[Evolith-DecodeSafety-04] Request `{acc.request_id}` (`{acc.cache_group}`) wrote "
+                    f"to block {blk} concurrently read as recurrent state by request(s) {sorted(peer_readers)} | "
+                    "concurrent write/read across distinct requests causes KV/recurrent state corruption | "
+                    "Fix: enforce disjoint physical block ownership across active requests."
+                )
 
         unowned_writes = sorted(written - owned - null_set)
         if unowned_writes:

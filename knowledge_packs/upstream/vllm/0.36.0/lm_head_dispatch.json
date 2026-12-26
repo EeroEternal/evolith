@@ -77,7 +77,7 @@
       "gpu_arch": "sm120",
       "model_id": "Qwen4-35B-A3B-tp1-shapes",
       "status": "rejected_regression",
-      "summary": "Cold-L2 RTX 5090 sweep (CUDA 13.2, PyTorch 2.14.0+cu132) found ZERO M=17..31 cuBLAS cliff on [248320,2048] (645.63..654.50 us, 1574..1589 GB/s). Zero-bias F.linear regressed M=64 by -8.96% (760.99 vs 692.80 us) and increased max FP32 diff (0.01214 vs 0.00780).",
+      "summary": "Complete cold-L2 RTX 5090 sweep across all mandatory M in {1,2,3,4,6,8,12,16,17,24,31,32,48,64,96,128} (CUDA 13.2, PyTorch 2.14.0+cu132) found ZERO M=17..31 cuBLAS cliff on [248320,2048] (650.34..657.09 us, 1561..1583 GB/s). Zero-bias F.linear regressed M=64 by -8.77% (760.96 vs 694.21 us).",
       "evidence_relpath": "docs/benchmarks/sm120_5090_issue216_20261226/sm120_5090_cliff_and_hc_evidence.json",
       "retest_only_if": "CUDA/cuBLAS version changes or RTX 6000D separate measurement exhibits an actual M=17..31 cliff."
     }

@@ -1,82 +1,80 @@
 # Evolith Issue #216 — SM120 RTX 5090 Performance Cliff Map, Shape Dispatch & HC Split-K Validation
 
-**Evidence scope**: Diagnostic microbenchmarks and deterministic safety checks executed strictly on **1× NVIDIA GeForce RTX 5090** (`sm120`, 170 SMs, 32 GiB GDDR7) inside the offline `xengine:v1.7.7-agentic-sm120` container (`XEngine@ffa029c`, `PyTorch 2.14.0+cu132`, `CUDA 13.2`, `Triton 3.8.0`, `EvoKernels 0.2.9`, `FlashInfer 0.7.6.post1`, `nvidia-cutlass-dsl 4.8.0`).
+**Evidence scope**: Clock-stabilized, 256 MiB cold-L2 diagnostic microbenchmarks, targeted 15-round neighbor re-measurements, and deterministic safety checks executed strictly on **1× NVIDIA GeForce RTX 5090** (`sm120`, 170 SMs, 32 GiB GDDR7) inside the offline `xengine:v1.7.7-agentic-sm120` container (`XEngine@ffa029c`, `PyTorch 2.14.0+cu132`, `CUDA 13.2`, `Triton 3.8.0`, `EvoKernels 0.2.9`, `FlashInfer 0.7.6.post1`, `nvidia-cutlass-dsl 4.8.0`).
 
+- **Pinned wheel provenance**:
+  - `evokernels-0.2.9-py3-none-any.whl` SHA-256: `a5b3ebee3f74958200ad6834ea251d4680afc13b79a9edadbb525d37470eaa1c`
+  - Installed `evokernels-0.2.9.dist-info/RECORD` SHA-256: `676b8f6fceb76bd83dfbce41dbc64c0b4837241e0e397181f7ea3764dd32e3b8`
+- **Complete Section 7A probe grid**: Every one of the 7 Qwen4 TP=1 GEMM shapes covers all mandatory `M ∈ {1, 2, 3, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 128}` plus transition neighbors (`15, 18, 30, 33`) and targeted 15-round neighbor re-measurements around confirmed cliffs.
 - **No deployment approval**: Microbenchmark wins are candidate screening signals only (`deployment_approved=false`). No live serving container was modified.
-- **No cross-SKU conflation**: **RTX 6000D** (`p2`) was actively occupied by other workloads during this run and was not probed. All numbers and generated diagnostic policies below apply **exclusively** to `NVIDIA GeForce RTX 5090` and fall back automatically on RTX 6000D.
-- **Origin separation**: All row counts `M ∈ {1..128}` swept here are tagged `origin="diagnostic_probe"` (separate from `observed_real` production traffic shapes).
-- **Machine-readable evidence**: [sm120_5090_cliff_and_hc_evidence.json](sm120_5090_cliff_and_hc_evidence.json).
+- **No cross-SKU conflation**: **RTX 6000D** (`p2`) was actively occupied by other workloads during this run and was not probed. All measurements and generated policies apply **exclusively** to `NVIDIA GeForce RTX 5090` and fall back automatically on RTX 6000D.
+- **Origin separation**: All swept row counts are tagged `origin="diagnostic_probe"` (strictly separated from `observed_real` production traffic shapes).
+- **Machine-readable, replayable evidence**: [sm120_5090_cliff_and_hc_evidence.json](sm120_5090_cliff_and_hc_evidence.json) (includes full `offline_replay_inputs` so `replay_digest_sha256` and `policy_sha256` regenerate identically offline).
 
 ## 1. Key Findings on RTX 5090 (`CUDA 13.2` + `PyTorch 2.14.0+cu132`)
 
-### 1.1 LM Head `[248320, 2048]` BF16 — No `M=17..31` Cliff; Zero-Bias Rewrite Rejected
+### 1.1 LM Head `[248320, 2048]` BF16 — Zero `M=17..31` Cliff; Zero-Bias Rewrite Rejected
 
-Upstream vLLM 0.36.0 (`PR #71869`) introduced a 1D zero-bias `F.linear` rewrite for `17 <= M < 128` to avoid a ~2.86× cuBLAS latency cliff at `M=17..31`. Direct measurement on **RTX 5090 + CUDA 13.2 + PyTorch 2.14.0** (both warm-L2 and 256 MiB cold-L2 clock-stabilized sweeps) found **zero confirmed cliffs** on `torch.matmul`:
+Upstream vLLM 0.36.0 (`PR #71869`) introduced a 1D zero-bias `F.linear` rewrite for `17 <= M < 128` to avoid a ~2.86× cuBLAS latency cliff at `M=17..31`. Complete 256 MiB cold-L2 sweeps across all mandatory `M` values on **RTX 5090 + CUDA 13.2 + PyTorch 2.14.0** found **zero confirmed cliffs** on `torch.matmul`:
 
-| M (probe) | `torch.matmul` Cold-L2 µs (GB/s) | `F.linear(x,w,0)` nocopy µs (GB/s) | `F.linear(x,w,0)` + copy µs | Dispatched `torch.matmul` Kernel |
-| ---: | ---: | ---: | ---: | --- |
-| 1 | 658.78 (1545) | 661.31 (1539) | 664.10 | `internal::gemvx::kernel` |
-| 16 | 651.01 (1575) | 652.22 (1572) | 660.90 | `cutlass_80_wmma_bf16_16x16_128x1` |
-| 17 | 645.63 (1589) | 654.82 (1566) | 658.72 | `cutlass_80_wmma_bf16_32x32_128x2` |
-| 24 | 653.95 (1574) | 655.62 (1570) | 665.57 | `cutlass_80_wmma_bf16_32x32_128x2` |
-| 31 | 653.79 (1579) | 658.43 (1568) | 668.03 | `cutlass_80_wmma_bf16_32x32_128x2` |
-| 32 | 654.50 (1579) | 657.09 (1572) | 671.74 | `cutlass_80_wmma_bf16_32x32_128x2` |
-| 33 | 681.44 (1517) | 676.96 (1527) | 689.47 | `cutlass_80_tensorop_bf16_128x64_64x3` |
-| 64 | 692.80 (1514) | **760.99 (1379)** | **781.25** | `cutlass_80_tensorop_bf16_128x64_64x3` |
-| 128 | 703.81 (1536) | 716.19 (1510) | 762.88 | `cutlass_80_tensorop_bf16_128x64_64x3` |
+| M (probe) | `torch.matmul` Cold-L2 µs (GB/s) | `F.linear(x,w,0)` nocopy µs | `F.linear(x,w,0)` + copy µs |
+| ---: | ---: | ---: | ---: |
+| 1 | 660.64 (1540.3) | 660.13 | 663.84 |
+| 2 | 651.97 (1561.6) | 650.66 | 654.82 |
+| 3 | 648.90 (1569.8) | 648.10 | 653.70 |
+| 4 | 648.83 (1570.7) | 649.31 | 652.54 |
+| 6 | 651.01 (1567.0) | 650.43 | 652.99 |
+| 8 | 647.97 (1575.9) | 649.76 | 655.90 |
+| 12 | 648.54 (1577.6) | 648.19 | 653.22 |
+| 16 | 656.10 (1562.5) | 655.39 | 660.86 |
+| 17 | 656.67 (1561.9) | 665.70 | 672.58 |
+| 24 | 650.34 (1582.5) | 658.18 | 665.18 |
+| 31 | 657.09 (1571.5) | 659.20 | 668.54 |
+| 32 | 652.83 (1582.5) | 655.94 | 671.17 |
+| 33 | 672.32 (1537.4) | 668.45 | 681.76 |
+| 48 | 685.06 (1519.8) | 728.86 | 739.97 |
+| 64 | 694.21 (1511.3) | **760.96** | **780.48** |
+| 96 | 693.09 (1536.9) | 711.78 | 742.62 |
+| 128 | 705.25 (1533.1) | 720.90 | 763.42 |
 
-**Decision**: `rtx5090_lm_head_zero_bias_m17_31_rejected` is archived as **REJECTED**. Blindly porting the upstream zero-bias workaround onto CUDA 13.2 + RTX 5090 regresses `M=64` by **-8.96%** (and increases max FP32 diff from `0.00780` to `0.01214`) because cuBLASLt selects `64x64_32x6` instead of `128x64_64x3`.
+**Decision**: `rtx5090_lm_head_zero_bias_m17_31_rejected` is archived as **REJECTED**. Blindly porting the upstream zero-bias workaround onto CUDA 13.2 + RTX 5090 regresses `M=64` by **-8.77%** (`760.96 vs 694.21 µs`) and does not beat `torch.matmul` on `M=17..31`.
 
-### 1.2 Real Confirmed SM120 RTX 5090 Cliffs Detected by `cliff_detector.py`
+### 1.2 Confirmed Cliffs & Targeted 15-Round Neighbor Re-Measurements
 
-Running `evolith.xengine.cliff_detector` on the 256 MiB cold-L2 sweeps confirmed genuine library/kernel cliffs on two Qwen4 TP=1 projections:
+Running `evolith.xengine.cliff_detector` followed by `reconcile_cliff_remeasurements` on targeted 15-round neighbor probes confirmed:
 
 1. **`attn_out_proj [2048, 4096]`**:
-   - **Confirmed jump at `M=1→2`**: `30.75 → 50.53 µs` (**1.64×**, DRAM `546 → 333 GB/s`), attributed to `internal::gemvx::kernel` → `cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x2`.
-   - **Confirmed drop at `M=48→64`**: `50.11 → 35.07 µs` (**0.70×**).
-   - At `M=8` and `M=12`, EvoKernels `skinny_linear` beats `torch.matmul` cleanly in cold-L2 (`31.20 vs 42.08 µs`, **1.35×**; `25.73 vs 40.00 µs`, **1.55×**).
-   - By contrast, on `qsa_qkv_indexer_proj [9856, 2048]` and `gdn_qkvz_proj [12288, 2048]`, `evokernels_skinny_linear` showed no cold-L2 gain over `torch.matmul`, confirming that per-`(N, K, M)` shape-aware dispatch beats coarse global `M <= 16` rules.
+   - Initial sweep confirmed cliffs at `M=1→2` (`32.67 → 49.60 µs`, `1.52×`), `M=16→17`, `M=17→18`, and `M=30→31`; targeted 15-round neighbor re-measurement (`M ∈ {1, 2, 3, 7, 8, 9, 11, 12, 13, 47, 48, 49, 63, 64, 65}`) also exposed `M=63→64` (`26.78 → 37.66 µs`, `1.41×`).
+   - Paired 15-round cold-L2 comparison confirmed `evokernels_skinny_linear` beats `torch.matmul` above the 1.03× lower-bound bar strictly on **`verified_m_values = (2, 3, 7, 8, 9, 13)`** (e.g. `M=2: 24.13 vs 39.65 µs` `1.598×` LB; `M=3: 24.03 vs 39.42 µs` `1.581×` LB; `M=8: 24.13 vs 39.49 µs` `1.570×` LB; `M=13: 24.06 vs 40.13 µs` `1.568×` LB), while `M=11, 12` did not clear the 1.03× lower bound and unmeasured gap `M=10` deterministically falls back to `torch_matmul`.
 2. **`gdn_qkvz_proj [12288, 2048]`**:
-   - **Confirmed drop at `M=1→2`**: `65.86 → 45.73 µs` (**0.69×**).
-   - **Confirmed jump at `M=64→96`**: `47.26 → 66.08 µs` (**1.40×** cold-L2; **1.91×** warm-L2 `26.98 → 51.56 µs`, DRAM `1104 → 803 GB/s`).
-   - At `M=96`, `F.linear(x, w, zero_bias)` (nocopy) improves cold-L2 to `61.02 µs` (**1.083×**; warm-L2 `38.01 µs`, **1.356×**), while regressing `M=31..64` (`53.95–54.56 vs 46.30–47.26 µs`).
+   - Targeted neighbor probing pinpointed the exact cliff transition at **`M=64 → 65`** (`45.79 → 72.13 µs`, **1.58× jump**).
+   - Paired 15-round comparison confirmed `f_linear_zero_bias_nocopy` beats `torch.matmul` strictly on **`verified_m_values = (95, 96)`** (`M=95: 61.22 vs 65.28 µs` `1.053×` LB; `M=96: 60.90 vs 65.66 µs` `1.065×` LB), while regressing `M=63..64` (`53.89–54.66 vs 45.76–45.79 µs`).
 
 ## 2. HyperConnection Split-K Boundary Sweep & Live Safety Verification
 
 ### 2.1 Live GPU Negative Controls (All Passed)
 
-1. **Workspace overflow (`down_n=260, split_k=16` on `8192`-BF16/row scratch)**: Rejected deterministically before kernel launch (`required_bf16=133,120 > available_bf16=131,072` for 16 rows, i.e., `8,320 > 8,192` BF16/row), matching `[Evolith-DecodeSafety-01]`.
+1. **Workspace overflow (`down_n=260, split_k=16` on `8192`-BF16/row scratch)**: Rejected deterministically before launch (`133,120 > 131,072` BF16 for 16 rows, i.e., `8,320 > 8,192` BF16/row), matching `[Evolith-DecodeSafety-01]`.
 2. **Non-contiguous `h_norm` (`[::2]`)**: Verified safe fallback in `evokernels.sm120.qwen4_ops.hc_mix_from_normed` without crash.
-3. **Odd BF16 `storage_offset=1`**: Confirmed PyTorch `RuntimeError` when reinterpreting BF16 scratch as FP32 (`self.storage_offset() must be divisible by 2`), caught statically by `[Evolith-DecodeSafety-02]`.
+3. **Odd BF16 `storage_offset=1`**: Confirmed PyTorch `RuntimeError` on FP32 view (`self.storage_offset() must be divisible by 2`), caught statically by `[Evolith-DecodeSafety-02]`.
 4. **CUDA Graph replay determinism**: All tested legal configurations achieved `replay_max_abs_diff == 0.0`, `steady_alloc_delta_bytes == 0`, and `max_abs_diff_vs_fp32 <= 0.001`.
 
 ### 2.2 Cold-L2 Boundary Sweep (`4→5`, `16→17`, `32→33`) — Honest No-Gain Record
 
-| Variant | M | `baseline_sk8` µs | `sk2_bm16_bn16` µs | `sk4_bm16_bn16` µs | `sk4_bm32_bn16` µs | `sk8_bm32_bn32` µs | `sk16_bm16_bn16` µs |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `down260_inject` | 4 | 29.50 | 30.72 | 29.09 | 29.63 | 29.76 | *rejected (overflow)* |
-| `down260_inject` | 5 | 25.92 | 27.78 | 26.62 | 27.04 | 26.14 | *rejected (overflow)* |
-| `down260_inject` | 16 | 47.39 | 47.14 | 47.23 | 46.53 | 47.14 | *rejected (overflow)* |
-| `down260_inject` | 17 | 46.94 | 46.59 | 45.79 | 47.14 | 46.11 | *rejected (overflow)* |
-| `down260_inject` | 32 | 46.98 | 47.04 | 46.82 | 46.56 | 48.16 | *rejected (overflow)* |
-| `down260_inject` | 33 | 46.88 | 48.42 | 48.54 | 47.23 | 50.02 | *rejected (overflow)* |
-| `down256_no_inject` | 16 | 46.78 | 50.62 | 51.14 | 51.26 | 50.56 | 50.98 |
-| `down256_no_inject` | 17 | 43.65 | 44.16 | 43.33 | 43.90 | 46.43 | 46.43 |
-| `down256_no_inject` | 32 | 43.30 | 42.85 | 43.17 | 42.85 | 43.14 | 42.88 |
-| `down256_no_inject` | 33 | 43.20 | 46.34 | 44.10 | 43.07 | 42.50 | 42.82 |
+Pure Split-K / `(BM, BN)` retuning of the existing 2-kernel Triton `_hc_down_splitk_kernel` + `_hc_down_splitk_reduce_silu_kernel` across `M ∈ {1, 2, 3, 4, 5, 6, 8, 12, 15, 16, 17, 24, 31, 32, 33, 48, 64}` did **not** clear the 3% admission bar on RTX 5090 (archived as `rejected_below_threshold`).
 
-**Decision**: Pure Split-K / `(BM, BN)` retuning of the existing 2-kernel Triton `_hc_down_splitk_kernel` + `_hc_down_splitk_reduce_silu_kernel` did **not** beat the 3% admission bar on RTX 5090 (archived as `rejected_below_threshold`). Both `M=15→16` (`24.90 → 47.39 µs`) and `M=31→32` (`29.92 → 46.98 µs`) show a structural step across all Split-K choices, pointing toward fused reduction or CuTeDSL/CUDA specialization if HC dominates real batched traces.
+## 3. Reproducible Offline Replay & Explicit-Coverage Fallback Verification
 
-## 3. Reproducible Offline Replay & Safe Fallback Verification
-
-- **Replay digest**: `cd86f4233fc58ff1f0597ec3333fd88acbec63a83891d7a7e179447d437f9911`
-- **Generated diagnostic policy** (`sm120-rtx5090-issue216-diagnostic-v1`):
-  - `attn_out_proj:2048x4096:m8_12` → `evokernels_skinny_linear`
-  - `gdn_qkvz_proj:12288x2048:m96_96` → `f_linear_zero_bias_nocopy`
-- **Verified safe fallbacks**:
-  - `attn_out_proj` at `M=1` on RTX 5090 → falls back to `torch_matmul` (`uncovered_shape`).
-  - `attn_out_proj` at `M=12` on **RTX 6000D** → falls back to `torch_matmul` (`hardware_mismatch`).
-  - `lm_head` at `M=24` on RTX 5090 → remains on `torch_matmul` (rejected candidate excluded).
+- **Replay digest**: `082cde26a4e6bd310f4905dfab356b593315710b1fd696aff83cde9b25349701` (reproducible directly from `offline_replay_inputs` in [sm120_5090_cliff_and_hc_evidence.json](sm120_5090_cliff_and_hc_evidence.json))
+- **Policy SHA-256**: `a4413670bda7bace5a64f5e8c5f4db020db05c52d6c47cef4c650edc4a1d1d0e`
+- **Generated diagnostic policy** (`sm120-rtx5090-issue216-diagnostic-v2`):
+  - `attn_out_proj:2048x4096:m2_13` (`verified_m_values=(2, 3, 7, 8, 9, 13)`) → `evokernels_skinny_linear`
+  - `gdn_qkvz_proj:12288x2048:m95_96` (`verified_m_values=(95, 96)`) → `f_linear_zero_bias_nocopy`
+- **Verified exact-coverage & cross-SKU fallbacks**:
+  - `attn_out_proj` at `M=8` on RTX 5090 → matches `evokernels_skinny_linear`.
+  - `attn_out_proj` at unmeasured gap **`M=10`** inside `[2, 13]` on RTX 5090 → falls back to `torch_matmul` (`uncovered_shape`).
+  - `attn_out_proj` at `M=8` on **RTX 6000D** → falls back to `torch_matmul` (`hardware_mismatch`).
+  - `lm_head` at `M=24` on RTX 5090 → stays on `torch_matmul` (rejected candidate excluded).
 
 ## 4. EvoKernels & XEngine Boundary Notes
 
