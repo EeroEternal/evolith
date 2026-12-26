@@ -62,13 +62,17 @@ def _canonical_sha256(obj: object) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _normalized_param_key(key: str) -> str:
+    return key.strip().lower().replace("_", "").replace("-", "")
+
+
 def _is_hc_splitk_candidate(cand: CandidateExperimentRecord) -> bool:
     """Return True whenever a candidate targets HyperConnection Split-K or carries split_k params."""
     op_low = cand.op_name.strip().lower()
     be_low = cand.backend.strip().lower()
     if cand.hc_workspace_spec is not None:
         return True
-    if "split_k" in cand.config_params or "splitk" in cand.config_params:
+    if any(_normalized_param_key(k) == "splitk" for k in cand.config_params):
         return True
     return any(tok in op_low or tok in be_low for tok in ("hc_", "hc_down", "splitk", "split_k"))
 
@@ -103,18 +107,26 @@ def _verify_candidate_hc_workspace(cand: CandidateExperimentRecord) -> list[str]
         errs.append(
             f"hc_workspace_down_n_mismatch:spec={ws.down_n}!=weight_shape[0]={expected_down_n}"
         )
-    if "split_k" in cand.config_params:
-        cfg_sk = cand.config_params["split_k"]
-        if isinstance(cfg_sk, bool) or not isinstance(cfg_sk, int) or ws.split_k != cfg_sk:
-            errs.append(
-                f"hc_workspace_split_k_mismatch:spec={ws.split_k}!=config_params.split_k={cfg_sk!r}"
-            )
-    if "down_n" in cand.config_params:
-        cfg_dn = cand.config_params["down_n"]
-        if isinstance(cfg_dn, bool) or not isinstance(cfg_dn, int) or ws.down_n != cfg_dn:
-            errs.append(
-                f"hc_workspace_down_n_param_mismatch:spec={ws.down_n}!=config_params.down_n={cfg_dn!r}"
-            )
+    for raw_key, raw_val in sorted(cand.config_params.items()):
+        norm = _normalized_param_key(raw_key)
+        if norm == "splitk":
+            if raw_key != "split_k":
+                errs.append(
+                    f"hc_workspace_noncanonical_split_k_alias:{raw_key!r} (use canonical 'split_k')"
+                )
+            if isinstance(raw_val, bool) or not isinstance(raw_val, int) or ws.split_k != raw_val:
+                errs.append(
+                    f"hc_workspace_split_k_mismatch:spec={ws.split_k}!=config_params[{raw_key!r}]={raw_val!r}"
+                )
+        elif norm == "downn":
+            if raw_key != "down_n":
+                errs.append(
+                    f"hc_workspace_noncanonical_down_n_alias:{raw_key!r} (use canonical 'down_n')"
+                )
+            if isinstance(raw_val, bool) or not isinstance(raw_val, int) or ws.down_n != raw_val:
+                errs.append(
+                    f"hc_workspace_down_n_param_mismatch:spec={ws.down_n}!=config_params[{raw_key!r}]={raw_val!r}"
+                )
 
     # Check the workspace spec itself AND every covered M value (especially min and max M).
     m_to_check = sorted({ws.rows, *cand.effective_verified_m_values})
@@ -182,9 +194,10 @@ class CandidateExperimentRecord(BaseModel):
     m_min: int = Field(ge=1)
     m_max: int = Field(ge=1)
     verified_m_values: tuple[int, ...] = ()
-    baseline_median_us: float = Field(gt=0.0)
-    candidate_median_us: float = Field(gt=0.0)
-    lower_bound_speedup: float = Field(gt=0.0)
+    measured: bool = True
+    baseline_median_us: float | None = Field(default=None, gt=0.0)
+    candidate_median_us: float | None = Field(default=None, gt=0.0)
+    lower_bound_speedup: float | None = Field(default=None, gt=0.0)
     correctness_passed: bool = True
     cuda_graph_verified: bool = True
     extra_alloc_bytes: int = Field(default=0, ge=0)
@@ -204,6 +217,36 @@ class CandidateExperimentRecord(BaseModel):
             raise ValueError(
                 f"[Evolith-Replay-01] Candidate `{self.candidate_id}` has non-positive weight_shape"
             )
+        if self.measured:
+            if (
+                self.baseline_median_us is None
+                or self.candidate_median_us is None
+                or self.lower_bound_speedup is None
+            ):
+                raise ValueError(
+                    f"[Evolith-Replay-04] Measured candidate `{self.candidate_id}` must provide "
+                    "positive `baseline_median_us`, `candidate_median_us`, and `lower_bound_speedup` | "
+                    "Fix: populate measured timing fields or set `measured=False` for unexecuted candidates."
+                )
+        else:
+            if self.candidate_median_us is not None or self.lower_bound_speedup is not None:
+                raise ValueError(
+                    f"[Evolith-Replay-04] Unmeasured candidate `{self.candidate_id}` (`measured=False`) "
+                    "must NOT carry fabricated `candidate_median_us` or `lower_bound_speedup` | "
+                    "Fix: set `candidate_median_us=None` and `lower_bound_speedup=None`."
+                )
+            if self.correctness_passed or self.cuda_graph_verified:
+                raise ValueError(
+                    f"[Evolith-Replay-04] Unmeasured candidate `{self.candidate_id}` (`measured=False`) "
+                    "must set `correctness_passed=False` and `cuda_graph_verified=False` | "
+                    "an unexecuted candidate cannot claim correctness or CUDA Graph verification | "
+                    "Fix: set both flags to False."
+                )
+            if self.status not in ("rejected", "failed"):
+                raise ValueError(
+                    f"[Evolith-Replay-04] Unmeasured candidate `{self.candidate_id}` cannot have "
+                    f"status={self.status!r} | Fix: set `status='rejected'` or `status='failed'`."
+                )
         if self.verified_m_values:
             if any(m < self.m_min or m > self.m_max for m in self.verified_m_values):
                 raise ValueError(
@@ -242,8 +285,9 @@ class RankedCandidateEntry(BaseModel):
     backend: str
     eligible: bool
     rejection_reasons: tuple[str, ...] = ()
-    measured_speedup: float
-    lower_bound_speedup: float
+    measured: bool = True
+    measured_speedup: float | None = None
+    lower_bound_speedup: float | None = None
     matched_workload_weight: float
     weighted_saved_us: float
     score: float
@@ -322,6 +366,8 @@ def replay_candidate_ranking(
             reasons.append(
                 f"archived_{cand.status}:{cand.failure_reason or 'prior_rejection'}"
             )
+        if not cand.measured:
+            reasons.append("unmeasured_prelaunch_rejected")
         if not cand.correctness_passed:
             reasons.append("correctness_failed")
         if not cand.cuda_graph_verified:
@@ -330,11 +376,23 @@ def replay_candidate_ranking(
             reasons.append(f"steady_state_alloc:{cand.extra_alloc_bytes}B")
         reasons.extend(_verify_candidate_hc_workspace(cand))
 
-        speedup = cand.baseline_median_us / cand.candidate_median_us
-        if cand.lower_bound_speedup < min_lower_bound_speedup:
-            reasons.append(
-                f"below_admission_bar:{cand.lower_bound_speedup:.4f}<{min_lower_bound_speedup:.4f}"
-            )
+        speedup: float | None = None
+        lb_speedup: float | None = None
+        saved_us = 0.0
+        if (
+            cand.measured
+            and cand.baseline_median_us is not None
+            and cand.candidate_median_us is not None
+            and cand.lower_bound_speedup is not None
+        ):
+            speedup = cand.baseline_median_us / cand.candidate_median_us
+            lb_val = cand.lower_bound_speedup
+            lb_speedup = lb_val
+            if lb_val < min_lower_bound_speedup:
+                reasons.append(
+                    f"below_admission_bar:{lb_val:.4f}<{min_lower_bound_speedup:.4f}"
+                )
+            saved_us = max(0.0, cand.baseline_median_us - cand.candidate_median_us)
 
         matched_w = _matched_weight_for_verified_m(
             environment.workload_distribution, cand.effective_verified_m_values
@@ -342,7 +400,6 @@ def replay_candidate_ranking(
         if matched_w <= 0.0 and not allow_zero_workload_weight:
             reasons.append("uncovered_by_workload_distribution")
 
-        saved_us = max(0.0, cand.baseline_median_us - cand.candidate_median_us)
         weighted_saved = matched_w * saved_us
         score = weighted_saved / cand.experiment_cost_gpu_s if not reasons else 0.0
 
@@ -357,14 +414,16 @@ def replay_candidate_ranking(
                     backend=cand.backend,
                     eligible=False,
                     rejection_reasons=tuple(reasons),
-                    measured_speedup=round(speedup, 4),
-                    lower_bound_speedup=round(cand.lower_bound_speedup, 4),
+                    measured=cand.measured,
+                    measured_speedup=round(speedup, 4) if speedup is not None else None,
+                    lower_bound_speedup=round(lb_speedup, 4) if lb_speedup is not None else None,
                     matched_workload_weight=round(matched_w, 6),
                     weighted_saved_us=round(weighted_saved, 4),
                     score=0.0,
                 )
             )
         else:
+            assert speedup is not None and lb_speedup is not None
             entry = RankedCandidateEntry(
                 rank=0,
                 candidate_id=cand.candidate_id,
@@ -374,8 +433,9 @@ def replay_candidate_ranking(
                 backend=cand.backend,
                 eligible=True,
                 rejection_reasons=(),
+                measured=True,
                 measured_speedup=round(speedup, 4),
-                lower_bound_speedup=round(cand.lower_bound_speedup, 4),
+                lower_bound_speedup=round(lb_speedup, 4),
                 matched_workload_weight=round(matched_w, 6),
                 weighted_saved_us=round(weighted_saved, 4),
                 score=round(score, 6),
@@ -510,6 +570,7 @@ def generate_shape_dispatch_policy(
             continue
         existing_set.update(covered_set)
         verified_sorted = cand.effective_verified_m_values
+        assert cand.lower_bound_speedup is not None
         selected_rules.append(
             ShapeDispatchRule(
                 rule_id=f"{cand.op_name}:{cand.weight_shape[0]}x{cand.weight_shape[1]}:m{verified_sorted[0]}_{verified_sorted[-1]}",

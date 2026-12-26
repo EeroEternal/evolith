@@ -45,10 +45,10 @@ Running `evolith.xengine.cliff_detector` followed by `reconcile_cliff_remeasurem
 
 1. **`attn_out_proj [2048, 4096]`**:
    - Initial sweep confirmed cliffs at `M=1→2` (`32.67 → 49.60 µs`, `1.52×`), `M=16→17`, `M=17→18`, and `M=30→31`; targeted 15-round neighbor re-measurement (`M ∈ {1, 2, 3, 7, 8, 9, 11, 12, 13, 47, 48, 49, 63, 64, 65}`) also exposed `M=63→64` (`26.78 → 37.66 µs`, `1.41×`).
-   - Paired 15-round cold-L2 comparison confirmed `evokernels_skinny_linear` beats `torch.matmul` above the 1.03× lower-bound bar strictly on **`verified_m_values = (2, 3, 7, 8, 9, 13)`** (e.g. `M=2: 24.13 vs 39.65 µs` `1.598×` LB; `M=3: 24.03 vs 39.42 µs` `1.581×` LB; `M=8: 24.13 vs 39.49 µs` `1.570×` LB; `M=13: 24.06 vs 40.13 µs` `1.568×` LB), while `M=11, 12` did not clear the 1.03× lower bound and unmeasured gap `M=10` deterministically falls back to `torch_matmul`.
+   - Paired 15-round cold-L2 comparison confirmed `evokernels_skinny_linear` beats `torch.matmul` above the 1.03× lower-bound bar with verified zero steady-state replay allocations strictly on **`verified_m_values = (2, 8, 9, 11, 12, 13)`** (e.g. `M=2: 22.43 vs 38.34 µs` `1.638×` LB; `M=8: 27.46 vs 40.74 µs` `1.402×` LB; `M=9: 22.27 vs 38.40 µs` `1.682×` LB; `M=12: 22.85 vs 39.10 µs` `1.624×` LB; `M=13: 22.50 vs 38.72 µs` `1.636×` LB), while unmeasured gap `M=10` and non-winning `M=3, 7` deterministically fall back to `torch_matmul`.
 2. **`gdn_qkvz_proj [12288, 2048]`**:
-   - Targeted neighbor probing pinpointed the exact cliff transition at **`M=64 → 65`** (`45.79 → 72.13 µs`, **1.58× jump**).
-   - Paired 15-round comparison confirmed `f_linear_zero_bias_nocopy` beats `torch.matmul` strictly on **`verified_m_values = (95, 96)`** (`M=95: 61.22 vs 65.28 µs` `1.053×` LB; `M=96: 60.90 vs 65.66 µs` `1.065×` LB), while regressing `M=63..64` (`53.89–54.66 vs 45.76–45.79 µs`).
+   - Targeted neighbor probing pinpointed the exact cliff transition at **`M=64 → 65`**.
+   - Paired 15-round comparison confirmed `f_linear_zero_bias_nocopy` beats `torch.matmul` with zero steady-state replay allocations strictly on **`verified_m_values = (95, 96, 97)`** (`M=95: 59.78 vs 64.54 µs` `1.065×` LB; `M=96: 60.70 vs 65.22 µs` `1.046×` LB; `M=97: 59.81 vs 64.67 µs` `1.048×` LB).
 
 ## 2. HyperConnection Split-K Boundary Sweep & Live Safety Verification
 
@@ -65,11 +65,12 @@ Pure Split-K / `(BM, BN)` retuning of the existing 2-kernel Triton `_hc_down_spl
 
 ## 3. Reproducible Offline Replay & Explicit-Coverage Fallback Verification
 
-- **Replay digest**: `082cde26a4e6bd310f4905dfab356b593315710b1fd696aff83cde9b25349701` (reproducible directly from `offline_replay_inputs` in [sm120_5090_cliff_and_hc_evidence.json](sm120_5090_cliff_and_hc_evidence.json))
-- **Policy SHA-256**: `a4413670bda7bace5a64f5e8c5f4db020db05c52d6c47cef4c650edc4a1d1d0e`
-- **Generated diagnostic policy** (`sm120-rtx5090-issue216-diagnostic-v2`):
-  - `attn_out_proj:2048x4096:m2_13` (`verified_m_values=(2, 3, 7, 8, 9, 13)`) → `evokernels_skinny_linear`
-  - `gdn_qkvz_proj:12288x2048:m95_96` (`verified_m_values=(95, 96)`) → `f_linear_zero_bias_nocopy`
+- **Replay digest**: `32c259a7ba37fc4aa1754fa27275c67c1064f66744db540e3a6b9e1614447b09` (reproducible directly from `offline_replay_inputs` in [sm120_5090_cliff_and_hc_evidence.json](sm120_5090_cliff_and_hc_evidence.json))
+- **Policy SHA-256**: `451000e5774e2a33a1902bf55ed28e7aea498aece8cc6005edb9d80c6f98e89b`
+- **Generated diagnostic policy** (`sm120-rtx5090-issue216-diagnostic-v3`):
+  - `attn_out_proj:2048x4096:m2_13` (`verified_m_values=(2, 8, 9, 11, 12, 13)`) → `evokernels_skinny_linear`
+  - `gdn_qkvz_proj:12288x2048:m95_97` (`verified_m_values=(95, 96, 97)`) → `f_linear_zero_bias_nocopy`
+- **Pre-launch rejected unmeasured record**: `rtx5090_hc_down260_sk16_rejected_overflow` is archived with `measured=false`, `candidate_median_us=null`, `lower_bound_speedup=null`, `correctness_passed=false`, and `cuda_graph_verified=false` (zero fabricated metrics).
 - **Verified exact-coverage & cross-SKU fallbacks**:
   - `attn_out_proj` at `M=8` on RTX 5090 → matches `evokernels_skinny_linear`.
   - `attn_out_proj` at unmeasured gap **`M=10`** inside `[2, 13]` on RTX 5090 → falls back to `torch_matmul` (`uncovered_shape`).

@@ -275,17 +275,38 @@ def _summarize_observation(obs: ShapeObservation) -> ShapeLatencySummary:
     )
 
 
+_MISSING_ATTRIBUTION_SENTINELS: frozenset[str] = frozenset(
+    {"", "unknown", "unprofiled", "none", "n/a", "na"}
+)
+
+
+def _is_known_attribution(value: str | None) -> bool:
+    return value is not None and value.strip().lower() not in _MISSING_ATTRIBUTION_SENTINELS
+
+
 def _detect_triggers(
     prev_s: ShapeLatencySummary,
     next_s: ShapeLatencySummary,
     cfg: CliffDetectionConfig,
 ) -> tuple[str, ...]:
     triggers: list[str] = []
-    if prev_s.library != next_s.library:
+    if (
+        _is_known_attribution(prev_s.library)
+        and _is_known_attribution(next_s.library)
+        and prev_s.library != next_s.library
+    ):
         triggers.append(f"library_switch:{prev_s.library}->{next_s.library}")
-    if prev_s.backend != next_s.backend:
+    if (
+        _is_known_attribution(prev_s.backend)
+        and _is_known_attribution(next_s.backend)
+        and prev_s.backend != next_s.backend
+    ):
         triggers.append(f"backend_switch:{prev_s.backend}->{next_s.backend}")
-    if prev_s.kernel_symbol != next_s.kernel_symbol:
+    if (
+        _is_known_attribution(prev_s.kernel_symbol)
+        and _is_known_attribution(next_s.kernel_symbol)
+        and prev_s.kernel_symbol != next_s.kernel_symbol
+    ):
         triggers.append(f"kernel_switch:{prev_s.kernel_symbol}->{next_s.kernel_symbol}")
     if (
         prev_s.cuda_graph_bucket is not None
@@ -319,8 +340,8 @@ def _detect_triggers(
     ):
         triggers.append(f"workspace_change:{prev_s.workspace_bytes}->{next_s.workspace_bytes}B")
     if (
-        prev_s.tp_shard_layout is not None
-        and next_s.tp_shard_layout is not None
+        _is_known_attribution(prev_s.tp_shard_layout)
+        and _is_known_attribution(next_s.tp_shard_layout)
         and prev_s.tp_shard_layout != next_s.tp_shard_layout
     ):
         triggers.append(f"tp_shard_change:{prev_s.tp_shard_layout}->{next_s.tp_shard_layout}")

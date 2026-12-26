@@ -907,10 +907,42 @@ def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflate
         observed_ms = {row["m"] for row in op_data["rows"]}
         assert mandatory_m.issubset(observed_ms), f"{op_name} missing {sorted(mandatory_m - observed_ms)}"
 
-    # Targeted neighbor re-measurements must be archived with full paired durations
+    # Targeted neighbor re-measurements must be archived with full paired durations & zero steady allocs
     remeas = data["targeted_neighbor_remeasurements"]
     assert "attn_out_proj" in remeas and "gdn_qkvz_proj" in remeas
     assert all(len(row["backends"]["torch_matmul"]["durations_us"]) >= 11 for row in remeas["attn_out_proj"]["rows"])
+    for op_data in sweeps.values():
+        for row in op_data["rows"]:
+            for bdata in row["backends"].values():
+                assert bdata["steady_alloc_delta_bytes"] == 0
+    for op_data in remeas.values():
+        for row in op_data["rows"]:
+            for bdata in row["backends"].values():
+                assert bdata["steady_alloc_delta_bytes"] == 0
+    for hc_variant in data["cold_l2_hc_splitk_sweeps"].values():
+        for row in hc_variant["rows"]:
+            for cfg in row["configs"].values():
+                assert cfg["steady_alloc_delta_bytes"] == 0
+                assert cfg["replay_max_abs_diff"] == 0.0
+
+    # Zero `unprofiled` / `unknown` bogus kernel_switch triggers across all archived cliff reports
+    for rep_group in (data["cold_l2_cliff_reports"], data["reconciled_cliff_reports"]):
+        for rep in rep_group.values():
+            for tr in rep["transitions"]:
+                for trig in tr["triggers"]:
+                    assert "unprofiled" not in trig.lower(), f"Unsupported attribution leaked: {trig}"
+                    assert "unknown" not in trig.lower(), f"Unsupported attribution leaked: {trig}"
+
+    # Pre-launch rejected overflow candidate MUST NOT fabricate performance or verification claims
+    replay_in = data["offline_replay_inputs"]
+    overflow_cand = next(
+        c for c in replay_in["candidates"] if c["candidate_id"] == "rtx5090_hc_down260_sk16_rejected_overflow"
+    )
+    assert overflow_cand["measured"] is False
+    assert overflow_cand["candidate_median_us"] is None
+    assert overflow_cand["lower_bound_speedup"] is None
+    assert overflow_cand["correctness_passed"] is False
+    assert overflow_cand["cuda_graph_verified"] is False
 
     # Exact offline replay reproducibility from archived `offline_replay_inputs`
     replay_in = data["offline_replay_inputs"]
@@ -1295,3 +1327,140 @@ def test_regression_shadow_decisions_isolate_regimes_and_enforce_fast_path_budge
     )
     assert rep_zero.decisions[1].action == "defer_budget_exhausted"
     assert rep_zero.remaining_budget_gpu_s == 0.0
+
+
+def test_regression_splitk_alias_cannot_bypass_hc_workspace_check() -> None:
+    env = _sample_env()
+    # Non-canonical alias `splitk=16` with workspace spec declaring `split_k=8` MUST be rejected
+    alias_bypass = CandidateExperimentRecord(
+        candidate_id="hc_splitk_alias_bypass",
+        op_name="hc_down_silu",
+        candidate_kind="parameter_search",
+        source_origin="hc_search",
+        backend="triton_hc_splitk",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(260, 8192),
+        m_min=17,
+        m_max=17,
+        verified_m_values=(17,),
+        baseline_median_us=46.0,
+        candidate_median_us=38.0,
+        lower_bound_speedup=1.15,
+        experiment_cost_gpu_s=30.0,
+        config_params={"splitk": 16, "down_n": 260},
+        hc_workspace_spec=HCSplitKWorkspaceSpec(rows=17, down_n=260, split_k=8, scratch_bf16_per_row=8192),
+    )
+    rep1 = replay_candidate_ranking(env, [alias_bypass])
+    assert rep1.selected_candidate_ids == ()
+    reasons1 = rep1.ranked_candidates[0].rejection_reasons
+    assert any("hc_workspace_noncanonical_split_k_alias" in r for r in reasons1)
+    assert any("hc_workspace_split_k_mismatch" in r for r in reasons1)
+
+    # Conflicting canonical + alias keys (`split_k=8`, `splitk=16`) MUST also be rejected
+    conflicting = alias_bypass.model_copy(
+        update={
+            "candidate_id": "hc_splitk_conflict",
+            "config_params": {"split_k": 8, "splitk": 16, "downN": 260},
+        }
+    )
+    rep2 = replay_candidate_ranking(env, [conflicting])
+    assert rep2.selected_candidate_ids == ()
+    reasons2 = rep2.ranked_candidates[0].rejection_reasons
+    assert any("hc_workspace_noncanonical_split_k_alias" in r for r in reasons2)
+    assert any("hc_workspace_noncanonical_down_n_alias" in r for r in reasons2)
+
+
+def test_regression_unmeasured_candidate_forbids_fabricated_metrics_or_verification() -> None:
+    env = _sample_env()
+    base_kwargs = dict(
+        candidate_id="hc_unmeasured_overflow",
+        op_name="hc_down_silu",
+        candidate_kind="parameter_search",
+        source_origin="hc_search",
+        backend="triton_hc_splitk16",
+        hardware_name="NVIDIA GeForce RTX 5090",
+        gpu_arch="sm120",
+        precision="bf16",
+        tp_size=1,
+        weight_shape=(260, 8192),
+        m_min=17,
+        m_max=17,
+        verified_m_values=(17,),
+        experiment_cost_gpu_s=1.0,
+        config_params={"split_k": 16, "down_n": 260},
+        hc_workspace_spec=HCSplitKWorkspaceSpec(rows=17, down_n=260, split_k=16, scratch_bf16_per_row=8192),
+        measured=False,
+        baseline_median_us=None,
+        candidate_median_us=None,
+        lower_bound_speedup=None,
+        correctness_passed=False,
+        cuda_graph_verified=False,
+        status="rejected",
+        failure_reason="Pre-launch workspace overflow",
+    )
+    # Fabricated candidate_median_us / speedup / correctness / graph flags must raise [Evolith-Replay-04]
+    for bad_override in (
+        {"candidate_median_us": 40.0},
+        {"lower_bound_speedup": 1.1},
+        {"correctness_passed": True},
+        {"cuda_graph_verified": True},
+        {"status": "candidate"},
+    ):
+        with pytest.raises(ValueError, match="Evolith-Replay-04"):
+            CandidateExperimentRecord(**{**base_kwargs, **bad_override})
+
+    # Honest unmeasured record is accepted by schema and cleanly ranked as rejected without fabricated speedup
+    valid_unmeasured = CandidateExperimentRecord(**base_kwargs)
+    rep = replay_candidate_ranking(env, [valid_unmeasured])
+    assert rep.selected_candidate_ids == ()
+    assert rep.rejected_candidate_ids == ("hc_unmeasured_overflow",)
+    entry = rep.ranked_candidates[0]
+    assert entry.measured is False
+    assert entry.measured_speedup is None
+    assert entry.lower_bound_speedup is None
+    assert "unmeasured_prelaunch_rejected" in entry.rejection_reasons
+
+
+def test_regression_cliff_detector_suppresses_unprofiled_kernel_switch_while_keeping_cliff() -> None:
+    sweep = CliffSweepInput(
+        context=_synthetic_ctx(),
+        observations=(
+            ShapeObservation(
+                m=16,
+                durations_us=(718.0, 720.0, 721.0, 719.0, 720.0),
+                backend="torch_matmul",
+                library="cublas",
+                kernel_symbol="cutlass_80_wmma_bf16_16x16",
+                dram_throughput_gbps=1450.0,
+            ),
+            ShapeObservation(
+                m=17,
+                durations_us=(2005.0, 2010.0, 2015.0, 2008.0, 2012.0),
+                backend="torch_matmul",
+                library="cublas",
+                kernel_symbol="unprofiled",
+                dram_throughput_gbps=520.0,
+            ),
+            ShapeObservation(
+                m=18,
+                durations_us=(2045.0, 2050.0, 2055.0, 2048.0, 2052.0),
+                backend="torch_matmul",
+                library="cublas",
+                kernel_symbol="unknown",
+                dram_throughput_gbps=515.0,
+            ),
+        ),
+    )
+    rep = detect_performance_cliffs(sweep)
+    # Independently measured latency cliff at 16->17 is STILL detected
+    assert rep.cliffs_found is True
+    assert len(rep.confirmed_cliffs) == 1
+    cl = rep.confirmed_cliffs[0]
+    assert cl.m_prev == 16 and cl.m_next == 17
+    assert any(t.startswith("dram_throughput_drop:") for t in cl.triggers)
+    # Zero unsupported `kernel_switch` triggers involving `unprofiled` or `unknown`
+    for tr in rep.transitions:
+        assert not any(t.startswith("kernel_switch:") for t in tr.triggers)
