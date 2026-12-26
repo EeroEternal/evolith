@@ -91,6 +91,36 @@ tier calibration (`xengine-calibrate-shadow`), offline topology ranking
 (`agent_replay.py`) complement — and never replace — live cold-container GPU
 verification.
 
+## Self-hosted proposal traffic
+
+With lineage memory enabled (the default), XEngine RSI uses completed builder
+and surgical repair calls to guide the next proposal. Each candidate's
+`self-host-traffic.json` records the decision without request text, endpoint
+or replica identifiers. Only verified self-hosted sessions contribute. Changes
+in recorded serving identity or task scope restart the window. Legacy rows
+without a scope stay in the archive and cannot seed a recommendation.
+
+The last eight calls need positive input and output token counts and elapsed
+time. A failed proposal still consumes time. Group calls by the next power of
+two for each length and rank groups by total request time. If the leading
+group occurs at least twice, the prompt suggests profiling a recorded length
+pair from it. With sixteen samples, it also reports how much time the previous
+window's leading group accounts for now. Operator selection still needs phase
+evidence. Verification tiers, admission, and rollout stay independent.
+
+Replay a sanitized audit in chronological order, resetting at each engine epoch.
+Use a fresh output path for each run.
+
+```bash
+evolith xengine-replay-self-host-traffic \
+  --audit docs/benchmarks/sm120_6000d_qwen4_dual_epoch_rsi_20261225/proposer-sessions-audit.json \
+  --out traffic-replay.json
+```
+
+`next_request_coverage` scores each recommendation against the subsequent
+measured request. Its wall share measures workload coverage. Measuring speedup
+requires an independent comparison with the approved incumbent.
+
 ## Intranet Linux CI & CPU tests
 
 All CI runs on intranet Linux via `./scripts/ci_linux.sh` (GitHub Actions is

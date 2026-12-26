@@ -7,11 +7,14 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from evolith.core.envelope import EnvelopeFailureLog, EnvelopeGap
 from evolith.core.stepping_stones import SteppingStonesArchive
 from evolith.models import EvolutionPlane, LineageNode
 from evolith.xengine.research import failure_lesson
 from evolith.xengine.self_host_rollout import SelfHostRolloutReceipt
+from evolith.xengine.self_host_traffic import WINDOW, RequestCost
 from evolith.xengine.shadow_calibration import ProposerSessionAttestation
 from evolith.xengine.task import CandidateStatus
 
@@ -379,6 +382,12 @@ class XEngineArchive:
             )
             """
         )
+        if "traffic_scope" not in {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(proposer_sessions)")
+        }:
+            self._conn.execute(
+                "ALTER TABLE proposer_sessions ADD COLUMN traffic_scope TEXT NOT NULL DEFAULT ''"
+            )
         self._conn.commit()
 
     def _log_event(
@@ -1688,6 +1697,7 @@ class XEngineArchive:
         role: str = "builder",
         outcome: str = "succeeded",
         error: str = "",
+        traffic_scope: str = "",
     ) -> int:
         """Append one actual proposer invocation (scout/advisor/builder/worker/fixer/failed)."""
         cid = candidate_id or attestation.candidate_id
@@ -1701,8 +1711,8 @@ class XEngineArchive:
                 serving_engine, engine_commit_sha, engine_image_digest, engine_instance_id,
                 endpoint_verified, attestation_conflict, attestation_error,
                 completion_tokens, prompt_tokens, propose_wall_s,
-                decode_tok_s, ttft_ms, error
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                decode_tok_s, ttft_ms, error, traffic_scope
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -1724,10 +1734,54 @@ class XEngineArchive:
                 attestation.decode_tok_s,
                 attestation.ttft_ms,
                 error[:400],
+                traffic_scope,
             ),
         )
         self._conn.commit()
         return int(cur.lastrowid or 0)
+
+    def traffic_history(self, scope: str, generation: int) -> list[RequestCost]:
+        """Only the contiguous tail from one attested serving instance is comparable."""
+        if not scope:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT generation, traffic_scope, endpoint_verified, attestation_conflict,
+                   attestation_error, serving_engine, engine_commit_sha, engine_image_digest,
+                   engine_instance_id, prompt_tokens, completion_tokens, propose_wall_s,
+                   ttft_ms, outcome
+            FROM proposer_sessions
+            WHERE role IN ('builder','surgical_repair') AND generation < ?
+            ORDER BY session_id DESC LIMIT ?
+            """,
+            (generation, 2 * WINDOW),
+        )
+        samples: list[RequestCost] = []
+        identity = None
+        for row in rows:
+            key = (
+                row["serving_engine"],
+                row["engine_commit_sha"],
+                row["engine_image_digest"],
+                row["engine_instance_id"],
+            )
+            if (
+                row["traffic_scope"] != scope
+                or row["endpoint_verified"] != 1
+                or row["attestation_conflict"]
+                or row["attestation_error"]
+                or (identity is not None and identity != key)
+                or (samples and row["generation"] >= samples[-1].generation)
+            ):
+                break
+            identity = key
+            try:
+                samples.append(
+                    RequestCost.model_validate({k: row[k] for k in RequestCost.model_fields})
+                )
+            except ValidationError:
+                break
+        return samples[::-1]
 
     def list_proposer_sessions(self) -> list[dict[str, Any]]:
         """Return raw append-only proposer session rows in chronological order."""
