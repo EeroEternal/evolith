@@ -92,6 +92,7 @@ from evolith.xengine.policy_pipeline import (
     audit_xengine_execution_path,
     rank_multi_regime_workload,
 )
+from evolith.xengine.production_telemetry import configured_report
 from evolith.xengine.profiling import (
     StepPhaseMap,
     build_hardware_reflection_card,
@@ -784,6 +785,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         *,
         candidate_id: str = "",
         generation: int | None = None,
+        upstream_sha: str = "",
         role: str | None = None,
     ) -> tuple[str, PatchStats]:
         task_override = active_task or self.task
@@ -807,12 +809,26 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         propose_called = False
         propose_succeeded = False
         try:
-            if (
+            use_history = (
                 generation is not None
                 and task_override.enable_lineage_memory
+                and eff_role in ("builder", "surgical_repair")
+            )
+            production = (
+                configured_report(task_override.model_id, upstream_sha) if use_history else None
+            )
+            if production is not None:
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                with (evidence_dir / "production-telemetry.json").open(
+                    "x", encoding="utf-8"
+                ) as out:
+                    out.write(production.model_dump_json(indent=2) + "\n")
+                prompt = production.guidance() + prompt
+            if (
+                use_history
+                and generation is not None
                 and task_override.proposer_backend.strip().lower()
                 in ("xengine", "nebula", "openai")
-                and eff_role in ("builder", "surgical_repair")
             ):
                 key = traffic_scope_key(
                     task_override,
@@ -823,7 +839,8 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 with (evidence_dir / "self-host-traffic.json").open("x", encoding="utf-8") as out:
                     out.write(decision.model_dump_json(indent=2) + "\n")
-                prompt = decision.guidance() + prompt
+                if production is None or production.status != "profile":
+                    prompt = decision.guidance() + prompt
             if (
                 hasattr(self.workspace, "isolated_proposer_sandbox")
                 and hasattr(self.workspace, "capture_patch_stats")
@@ -2025,6 +2042,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 seed_patch=rt.patch_bytes,
                 candidate_id=candidate_id,
                 generation=generation,
+                upstream_sha=upstream_sha,
                 role="surgical_repair",
             )
             proposal_meta = parse_proposal_metadata(
@@ -2143,6 +2161,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                 active_task=active_task,
                 candidate_id=candidate_id,
                 generation=generation,
+                upstream_sha=upstream_sha,
                 role="builder",
             )
             proposal_meta = parse_proposal_metadata(
