@@ -5,7 +5,7 @@
 - **Pinned wheel provenance**:
   - `evokernels-0.2.9-py3-none-any.whl` SHA-256: `a5b3ebee3f74958200ad6834ea251d4680afc13b79a9edadbb525d37470eaa1c`
   - Installed `evokernels-0.2.9.dist-info/RECORD` SHA-256: `676b8f6fceb76bd83dfbce41dbc64c0b4837241e0e397181f7ea3764dd32e3b8`
-- **Complete Section 7A probe grid**: Every one of the 7 Qwen4 TP=1 GEMM shapes covers all mandatory `M ∈ {1, 2, 3, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 128}` plus transition neighbors (`15, 18, 30, 33`) and targeted 15-round neighbor re-measurements around confirmed cliffs. Every swept `M` is profiled (zero `unprofiled` / `unknown` attribution triggers).
+- **Complete Section 7A probe grid**: Every one of the 7 Qwen4 TP=1 GEMM shapes covers all mandatory `M ∈ {1, 2, 3, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 128}` plus transition neighbors (`15, 18, 30, 33`) and targeted 15-round neighbor re-measurements for two operators (attention output and GDN QKVZ). Every swept `M` is profiled (zero `unprofiled` / `unknown` attribution triggers).
 - **No deployment approval**: Microbenchmark wins are candidate screening signals only (`deployment_approved=false`). No live serving container was modified.
 - **No cross-SKU conflation**: **RTX 6000D** (`p2`) was actively occupied by other workloads during this run and was not probed. All measurements and generated policies apply **exclusively** to `NVIDIA GeForce RTX 5090` and fall back automatically on RTX 6000D.
 - **Origin separation**: All swept row counts are tagged `origin="diagnostic_probe"` (strictly separated from `observed_real` production traffic shapes).
@@ -65,8 +65,12 @@ Pure Split-K / `(BM, BN)` retuning of the existing 2-kernel Triton `_hc_down_spl
 
 ## 3. Reproducible Offline Replay & Explicit-Coverage Fallback Verification
 
-- **Replay digest**: `10e6c587f965fbd7cd75114da827a68711ef9646a04c3f097f85f304f8fa4373` (reproducible directly from `offline_replay_inputs` in [sm120_5090_cliff_and_hc_evidence.json](sm120_5090_cliff_and_hc_evidence.json))
-- **Policy SHA-256**: `635c5baa3eeb9e2e299c90216cbd9a8145849fa9ad3e2210280f601c8fb61373`
+The diagnostic replay uses the archived paired durations for each covered M. It checks both the reported lower bound and the minimum observed paired speedup against the strict 1.03 screening threshold. The minimum is a conservative diagnostic filter, not a confidence interval. The original measurements and reported bounds above remain unchanged. For attention output, the distribution-weighted saving is 0.18 × (40.736 − 27.456) + 0.15 × (39.104 − 22.848) = **4.8288 µs**.
+
+The measurement digest binds the candidate record to the execution environment and incumbent backend. Workload weights can change for offline re-ranking. Digests detect inconsistent replay inputs and do not authenticate their producer. These results remain diagnostic and require fresh validation against the current approved incumbent before promotion.
+
+- **Replay digest**: `da0367096190cbe5421d82828a0cd85716b62fa81ce4312eb3e226c283e2e2dd` (reproducible directly from `offline_replay_inputs` in [sm120_5090_cliff_and_hc_evidence.json](sm120_5090_cliff_and_hc_evidence.json))
+- **Policy SHA-256**: `86e0df06c380f37e379dba1c1ae8d906c49c2e7e1d081cefa815605cf3f97500`
 - **Generated diagnostic policy** (`sm120-rtx5090-issue216-diagnostic-v3`):
   - `attn_out_proj:2048x4096:m2_13` (`verified_m_values=(2, 8, 9, 11, 12, 13)`) → `evokernels_skinny_linear`
   - `gdn_qkvz_proj:12288x2048:m95_97` (`verified_m_values=(95, 96, 97)`) → `f_linear_zero_bias_nocopy`

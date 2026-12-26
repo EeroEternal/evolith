@@ -69,6 +69,8 @@ from evolith.xengine.shape_dispatch import (
     OfflineReplayEnvironment,
     ShadowDecisionConfig,
     ShadowWindowObservation,
+    ShapeDispatchBundleInput,
+    ShapeTiming,
     evaluate_shadow_dispatch_decisions,
     generate_shape_dispatch_policy,
     replay_candidate_ranking,
@@ -298,6 +300,18 @@ def _sample_env(hardware_name: str = "NVIDIA GeForce RTX 5090") -> OfflineReplay
     )
 
 
+def _with_fixture_timings(cand: CandidateExperimentRecord) -> CandidateExperimentRecord:
+    assert cand.baseline_median_us and cand.candidate_median_us
+    timings = tuple(
+        ShapeTiming(m=m, baseline_us=(cand.baseline_median_us,) * 2,
+                    candidate_us=(cand.candidate_median_us,) * 2)
+        for m in cand.verified_m_values
+    )
+    record = cand.model_copy(update={"timings": timings})
+    digest = record.measurement_digest(_sample_env(), "torch_matmul")
+    return record.model_copy(update={"measurement_sha256": digest})
+
+
 def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() -> None:
     env_5090 = _sample_env("NVIDIA GeForce RTX 5090")
     candidates = [
@@ -397,8 +411,11 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
         ),
     ]
 
-    rep1 = replay_candidate_ranking(env_5090, candidates)
-    rep2 = replay_candidate_ranking(env_5090, list(reversed(candidates)))
+    candidates[:2] = [_with_fixture_timings(c) for c in candidates[:2]]
+    baselines = {"lm_head": "torch_matmul", "gdn_qkvz_proj": "torch_matmul",
+                 "hc_down_silu": "evokernels_hc_splitk8"}
+    rep1 = replay_candidate_ranking(env_5090, candidates, approved_baseline_by_op=baselines)
+    rep2 = replay_candidate_ranking(env_5090, list(reversed(candidates)), approved_baseline_by_op=baselines)
     assert rep1.replay_digest_sha256 == rep2.replay_digest_sha256
     assert rep1.selected_candidate_ids == ("lm_head_zero_bias_m17_31", "skinny_triton_m2_16")
     assert set(rep1.rejected_candidate_ids) == {"rtx6000d_wrong_sku", "hc_splitk16_overflow"}
@@ -414,12 +431,11 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
             "hc_down_silu": "evokernels_hc_splitk8",
         },
     )
+    env = env_5090
     hit = resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA GeForce RTX 5090",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env,
+        incumbent="torch_matmul",
         op_name="lm_head",
         weight_shape=(248320, 2048),
         m=24,
@@ -431,10 +447,8 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
     # Uncovered M=128 MUST fall back safely to approved baseline
     fb_m = resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA GeForce RTX 5090",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env,
+        incumbent="torch_matmul",
         op_name="lm_head",
         weight_shape=(248320, 2048),
         m=128,
@@ -447,10 +461,8 @@ def test_offline_replay_is_reproducible_and_rejects_cross_sku_and_unsafe_hc() ->
     # RTX 6000D MUST fall back safely even on M=24!
     fb_sku = resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA RTX 6000D",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env.model_copy(update={"hardware_name": "NVIDIA RTX 6000D"}),
+        incumbent="torch_matmul",
         op_name="lm_head",
         weight_shape=(248320, 2048),
         m=24,
@@ -748,8 +760,10 @@ def test_warmup_kv_aliasing_and_cuda_graph_replay_verifiers() -> None:
     ok_replay = check_cuda_graph_replay_consistency(
         CUDAGraphReplaySpec(
             replays=(
-                CUDAGraphReplaySample(replay_index=0, output_digest="deadbeef", execution_counter_delta=1),
-                CUDAGraphReplaySample(replay_index=1, output_digest="deadbeef", execution_counter_delta=1),
+                CUDAGraphReplaySample(replay_index=0, output_digest="deadbeef", execution_counter_delta=1,
+                    max_abs_diff_vs_first=0.0, inputs_unchanged=True, alloc_delta_bytes=0),
+                CUDAGraphReplaySample(replay_index=1, output_digest="deadbeef", execution_counter_delta=1,
+                    max_abs_diff_vs_first=0.0, inputs_unchanged=True, alloc_delta_bytes=0),
             )
         )
     )
@@ -758,7 +772,8 @@ def test_warmup_kv_aliasing_and_cuda_graph_replay_verifiers() -> None:
     bad_replay = check_cuda_graph_replay_consistency(
         CUDAGraphReplaySpec(
             replays=(
-                CUDAGraphReplaySample(replay_index=0, output_digest="deadbeef", execution_counter_delta=1),
+                CUDAGraphReplaySample(replay_index=0, output_digest="deadbeef", execution_counter_delta=1,
+                    max_abs_diff_vs_first=0.0, inputs_unchanged=True, alloc_delta_bytes=0),
                 CUDAGraphReplaySample(
                     replay_index=1,
                     output_digest="cafebabe",
@@ -861,7 +876,7 @@ def test_issue216_cli_commands_end_to_end(tmp_path: Path) -> None:
         "environment": _sample_env().model_dump(mode="json"),
         "approved_baseline_by_op": {"lm_head": "torch_matmul"},
         "candidates": [
-            CandidateExperimentRecord(
+            _with_fixture_timings(CandidateExperimentRecord(
                 candidate_id="lm_zb",
                 op_name="lm_head",
                 candidate_kind="equivalent_call_rewrite",
@@ -882,7 +897,7 @@ def test_issue216_cli_commands_end_to_end(tmp_path: Path) -> None:
                 cuda_graph_verified=True,
                 extra_alloc_bytes=0,
                 experiment_cost_gpu_s=100.0,
-            ).model_dump(mode="json")
+            )).model_dump(mode="json")
         ],
     }
     bundle_path.write_text(json.dumps(bundle_payload, indent=2), encoding="utf-8")
@@ -979,10 +994,8 @@ def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflate
     # Verified M=8 hits skinny_linear; unmeasured gap M=10 inside [2, 13] MUST fall back to baseline
     hit_m8 = resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA GeForce RTX 5090",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env,
+        incumbent="torch_matmul",
         op_name="attn_out_proj",
         weight_shape=(2048, 4096),
         m=8,
@@ -991,10 +1004,8 @@ def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflate
 
     gap_m10 = resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA GeForce RTX 5090",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env,
+        incumbent="torch_matmul",
         op_name="attn_out_proj",
         weight_shape=(2048, 4096),
         m=10,
@@ -1006,10 +1017,8 @@ def test_archived_sm120_rtx5090_evidence_is_valid_privacy_clean_and_non_conflate
     # Cross-SKU separation: RTX 5090 policy must fall back on RTX 6000D even on verified M=8
     rtx6000d_fb = resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA RTX 6000D",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env.model_copy(update={"hardware_name": "NVIDIA RTX 6000D"}),
+        incumbent="torch_matmul",
         op_name="attn_out_proj",
         weight_shape=(2048, 4096),
         m=8,
@@ -1052,7 +1061,7 @@ def test_regression_hc_candidate_without_or_mismatched_workspace_spec_is_rejecte
         config_params={"split_k": 16, "down_n": 260},
         hc_workspace_spec=None,
     )
-    rep1 = replay_candidate_ranking(env, [missing_ws])
+    rep1 = replay_candidate_ranking(env, [missing_ws], approved_baseline_by_op={"hc_down_silu": "evokernels_hc_splitk8"})
     assert rep1.selected_candidate_ids == ()
     assert "hc_no_ws_spec" in rep1.rejected_candidate_ids
     assert any("hc_workspace_spec_missing" in r for r in rep1.ranked_candidates[0].rejection_reasons)
@@ -1082,7 +1091,7 @@ def test_regression_hc_candidate_without_or_mismatched_workspace_spec_is_rejecte
         config_params={"split_k": 16, "down_n": 260},
         hc_workspace_spec=HCSplitKWorkspaceSpec(rows=17, down_n=256, split_k=8, scratch_bf16_per_row=8192),
     )
-    rep2 = replay_candidate_ranking(env, [mismatched_ws])
+    rep2 = replay_candidate_ranking(env, [mismatched_ws], approved_baseline_by_op={"hc_down_silu": "evokernels_hc_splitk8"})
     assert rep2.selected_candidate_ids == ()
     reasons2 = rep2.ranked_candidates[0].rejection_reasons
     assert any("hc_workspace_down_n_mismatch" in r for r in reasons2)
@@ -1119,7 +1128,7 @@ def test_regression_hc_candidate_without_or_mismatched_workspace_spec_is_rejecte
             scratch_total_bf16_elements=8 * 8192,
         ),
     )
-    rep3 = replay_candidate_ranking(env, [fixed_buf_overflow])
+    rep3 = replay_candidate_ranking(env, [fixed_buf_overflow], approved_baseline_by_op={"hc_down_silu": "evokernels_hc_splitk8"})
     assert rep3.selected_candidate_ids == ()
     assert any("hc_workspace_unsafe(rows=17)" in r for r in rep3.ranked_candidates[0].rejection_reasons)
 
@@ -1157,7 +1166,7 @@ def test_regression_duplicate_candidate_ids_rejected_fail_closed() -> None:
         }
     )
     with pytest.raises(ValueError, match="Evolith-Replay-02"):
-        replay_candidate_ranking(env, [good, failed])
+        replay_candidate_ranking(env, [good, failed], approved_baseline_by_op={"hc_down_silu": "evokernels_hc_splitk8"})
     with pytest.raises(ValueError, match="Evolith-Replay-02"):
         generate_shape_dispatch_policy(
             policy_id="dup-test",
@@ -1215,16 +1224,14 @@ def test_regression_unmeasured_gap_inside_m_interval_falls_back_to_baseline() ->
     policy, _ = generate_shape_dispatch_policy(
         policy_id="exact-m-test",
         environment=env,
-        candidates=[cand],
+        candidates=[_with_fixture_timings(cand)],
         approved_baseline_by_op={"attn_out_proj": "torch_matmul"},
     )
     # Verified M=8 and M=12 match
     assert resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA GeForce RTX 5090",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env,
+        incumbent="torch_matmul",
         op_name="attn_out_proj",
         weight_shape=(2048, 4096),
         m=8,
@@ -1232,10 +1239,8 @@ def test_regression_unmeasured_gap_inside_m_interval_falls_back_to_baseline() ->
     # Unmeasured gap M=10 inside [8, 12] MUST fall back safely to baseline
     gap_res = resolve_shape_dispatch(
         policy,
-        hardware_name="NVIDIA GeForce RTX 5090",
-        gpu_arch="sm120",
-        precision="bf16",
-        tp_size=1,
+        environment=env,
+        incumbent="torch_matmul",
         op_name="attn_out_proj",
         weight_shape=(2048, 4096),
         m=10,
@@ -1387,7 +1392,7 @@ def test_regression_splitk_alias_cannot_bypass_hc_workspace_check() -> None:
         config_params={"splitk": 16, "down_n": 260},
         hc_workspace_spec=HCSplitKWorkspaceSpec(rows=17, down_n=260, split_k=8, scratch_bf16_per_row=8192),
     )
-    rep1 = replay_candidate_ranking(env, [alias_bypass])
+    rep1 = replay_candidate_ranking(env, [alias_bypass], approved_baseline_by_op={"hc_down_silu": "evokernels_hc_splitk8"})
     assert rep1.selected_candidate_ids == ()
     reasons1 = rep1.ranked_candidates[0].rejection_reasons
     assert any("hc_workspace_noncanonical_split_k_alias" in r for r in reasons1)
@@ -1400,7 +1405,7 @@ def test_regression_splitk_alias_cannot_bypass_hc_workspace_check() -> None:
             "config_params": {"split_k": 8, "splitk": 16, "downN": 260},
         }
     )
-    rep2 = replay_candidate_ranking(env, [conflicting])
+    rep2 = replay_candidate_ranking(env, [conflicting], approved_baseline_by_op={"hc_down_silu": "evokernels_hc_splitk8"})
     assert rep2.selected_candidate_ids == ()
     reasons2 = rep2.ranked_candidates[0].rejection_reasons
     assert any("hc_workspace_noncanonical_split_k_alias" in r for r in reasons2)
@@ -1449,7 +1454,7 @@ def test_regression_unmeasured_candidate_forbids_fabricated_metrics_or_verificat
 
     # Honest unmeasured record is accepted by schema and cleanly ranked as rejected without fabricated speedup
     valid_unmeasured = CandidateExperimentRecord(**base_kwargs)
-    rep = replay_candidate_ranking(env, [valid_unmeasured])
+    rep = replay_candidate_ranking(env, [valid_unmeasured], approved_baseline_by_op={"hc_down_silu": "evokernels_hc_splitk8"})
     assert rep.selected_candidate_ids == ()
     assert rep.rejected_candidate_ids == ("hc_unmeasured_overflow",)
     entry = rep.ranked_candidates[0]
@@ -1629,3 +1634,99 @@ def test_archived_rtx5090_readme_and_knowledge_pack_match_evidence_json() -> Non
         if o["experiment_id"] == "issue216-rtx5090-hc-splitk-boundaries"
     )
     assert hc_max_str in hc_rtx5090_summary
+
+
+def test_replay_requires_independent_explicit_evidence() -> None:
+    sample = CUDAGraphReplaySample(
+        replay_index=0, output_digest="digest", max_abs_diff_vs_first=0.0,
+        inputs_unchanged=True, alloc_delta_bytes=0, execution_counter_delta=1,
+    )
+    for field in ("max_abs_diff_vs_first", "inputs_unchanged", "alloc_delta_bytes",
+                  "execution_counter_delta"):
+        with pytest.raises(ValueError, match=field):
+            CUDAGraphReplaySample.model_validate(sample.model_dump(exclude={field}))
+    duplicate = CUDAGraphReplaySpec(replays=(sample, sample))
+    assert not check_cuda_graph_replay_consistency(duplicate).passed
+
+
+def _archive_bundle() -> ShapeDispatchBundleInput:
+    path = next((REPO_ROOT / "docs/benchmarks").glob("sm120_5090_issue216_*/*.json"))
+    data = json.loads(path.read_text())
+    bundle = ShapeDispatchBundleInput.model_validate(data["offline_replay_inputs"])
+    for cand in bundle.candidates:
+        if cand.status != "candidate":
+            continue
+        rows = data["targeted_neighbor_remeasurements"][cand.op_name]["rows"]
+        measured = {row["m"]: row["backends"] for row in rows}
+        incumbent = bundle.approved_baseline_by_op[cand.op_name]
+        for timing in cand.timings:
+            assert list(timing.baseline_us) == measured[timing.m][incumbent]["durations_us"]
+            assert list(timing.candidate_us) == measured[timing.m][cand.backend]["durations_us"]
+    return bundle
+
+
+def test_per_shape_ranking_and_missing_measurements() -> None:
+    bundle = _archive_bundle()
+    env = bundle.environment
+    cand = bundle.candidates[0]
+    baselines = bundle.approved_baseline_by_op
+    replay = replay_candidate_ranking(env, [cand], approved_baseline_by_op=baselines)
+    assert replay.ranked_candidates[0].weighted_saved_us == pytest.approx(4.8288)
+    for change in (
+        {"verified_m_values": (2, 8, 9, 10, 11, 12, 13)},
+        {"timings": ()},
+        {"timings": (cand.timings[0],) + cand.timings[:-1]},
+        {"lower_bound_speedup": 1.03},
+        {"timings": cand.timings[:-1] + (ShapeTiming(
+            m=13, baseline_us=(103, 103), candidate_us=(100, 100)
+        ),)},
+    ):
+        altered = cand.model_copy(update=change)
+        digest = altered.measurement_digest(env, baselines[cand.op_name])
+        altered = altered.model_copy(update={"measurement_sha256": digest})
+        policy, report = generate_shape_dispatch_policy(
+            policy_id="negative", environment=env, candidates=[altered],
+            approved_baseline_by_op=baselines,
+        )
+        assert not policy.rules and not report.selected_candidate_ids
+    for threshold in (0.8, 1.0, 1.029, float("nan")):
+        with pytest.raises(ValueError):
+            replay_candidate_ranking(env, [cand], approved_baseline_by_op=baselines,
+                                     min_lower_bound_speedup=threshold)
+        with pytest.raises(ValueError):
+            ShapeDispatchBundleInput.model_validate(
+                {**bundle.model_dump(), "min_lower_bound_speedup": threshold}
+            )
+
+
+def test_replay_and_resolution_pin_execution_environment_and_incumbent() -> None:
+    bundle = _archive_bundle()
+    env = bundle.environment
+    cand = bundle.candidates[0]
+    baselines = bundle.approved_baseline_by_op
+    policy, _ = generate_shape_dispatch_policy(
+        policy_id="pin", environment=env, candidates=[cand], approved_baseline_by_op=baselines
+    )
+    assert len(policy.rules) == 1
+    for change in (
+        {"engine_commit": "abcdef0"},
+        {"evokernels_wheel_sha256": "a" * 64},
+        {"driver_version": "new"},
+        {"library_versions": {"cuda": "other"}},
+        {"model_id": "changed"},
+        {},
+    ):
+        runtime = env.model_copy(update=change)
+        incumbent = baselines[cand.op_name] if change else "new_baseline"
+        result = replay_candidate_ranking(
+            runtime, [cand], approved_baseline_by_op={cand.op_name: incumbent}
+        )
+        assert "measurement_provenance_mismatch" in result.ranked_candidates[0].rejection_reasons
+        resolution = resolve_shape_dispatch(
+            policy, environment=runtime, incumbent=incumbent,
+            op_name=cand.op_name, weight_shape=cand.weight_shape, m=8,
+        )
+        assert resolution.fallback and resolution.selected_backend == incumbent
+    changed = cand.model_copy(update={"backend": "other"})
+    result = replay_candidate_ranking(env, [changed], approved_baseline_by_op=baselines)
+    assert not result.selected_candidate_ids

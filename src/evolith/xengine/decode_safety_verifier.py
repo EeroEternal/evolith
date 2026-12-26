@@ -467,10 +467,10 @@ class CUDAGraphReplaySample(BaseModel):
 
     replay_index: int = Field(ge=0)
     output_digest: str = Field(min_length=1)
-    max_abs_diff_vs_first: float = Field(default=0.0, ge=0.0)
-    inputs_unchanged: bool = True
-    alloc_delta_bytes: int = Field(default=0, ge=0)
-    execution_counter_delta: int = Field(default=1, ge=0)
+    max_abs_diff_vs_first: float = Field(ge=0.0)
+    inputs_unchanged: bool
+    alloc_delta_bytes: int = Field(ge=0)
+    execution_counter_delta: int = Field(ge=0)
 
 
 class CUDAGraphReplaySpec(BaseModel):
@@ -481,8 +481,8 @@ class CUDAGraphReplaySpec(BaseModel):
     replays: tuple[CUDAGraphReplaySample, ...] = Field(min_length=2)
     max_allowed_replay_diff: float = Field(default=0.0, ge=0.0)
     require_exact_digest_match: bool = True
-    require_zero_steady_alloc: bool = True
-    require_positive_execution_counter: bool = True
+    require_zero_steady_alloc: Literal[True] = True
+    require_positive_execution_counter: Literal[True] = True
 
 
 def check_cuda_graph_replay_consistency(spec: CUDAGraphReplaySpec) -> SafetyCheckResult:
@@ -491,6 +491,12 @@ def check_cuda_graph_replay_consistency(spec: CUDAGraphReplaySpec) -> SafetyChec
     first = spec.replays[0]
     max_diff = 0.0
     total_alloc_delta = 0
+
+    if len({s.replay_index for s in spec.replays}) != len(spec.replays):
+        violations.append(
+            "[Evolith-DecodeSafety-06] Duplicate replay index | repeated samples cannot "
+            "prove independent execution | Fix: supply one distinct index per replay."
+        )
 
     for sample in spec.replays:
         max_diff = max(max_diff, sample.max_abs_diff_vs_first)

@@ -24353,7 +24353,7 @@
     128
   ],
   "offline_replay": {
-    "archive_sha256": "ba9e2a1905dcb301a91b126a816f746523c92c4bc47dee91d52a46f15b394325",
+    "archive_sha256": "0af878164259d56d071d084a098a859961f8c9c06b45f9f4997837cb892711af",
     "environment": {
       "driver_version": "580.95.05",
       "engine_commit": "ffa029c",
@@ -24390,23 +24390,23 @@
         "candidate_id": "rtx5090_attn_out_proj_skinny_verified",
         "candidate_kind": "backend_selection",
         "eligible": true,
-        "lower_bound_speedup": 1.4015,
+        "lower_bound_speedup": 1.3788,
         "matched_workload_weight": 0.33,
         "measured": true,
         "measured_speedup": 1.4837,
         "op_name": "attn_out_proj",
         "rank": 1,
         "rejection_reasons": [],
-        "score": 0.07968,
+        "score": 0.087796,
         "source_origin": "evokernels/0.2.9/skinny_linear",
-        "weighted_saved_us": 4.3824
+        "weighted_saved_us": 4.8288
       },
       {
         "backend": "f_linear_zero_bias_nocopy",
         "candidate_id": "rtx5090_gdn_qkvz_zero_bias_verified",
         "candidate_kind": "equivalent_call_rewrite",
         "eligible": true,
-        "lower_bound_speedup": 1.0455,
+        "lower_bound_speedup": 1.0444,
         "matched_workload_weight": 0.12,
         "measured": true,
         "measured_speedup": 1.0743,
@@ -24452,8 +24452,8 @@
         "rank": null,
         "rejection_reasons": [
           "archived_rejected:Cold-L2 lower bound below 3% admission bar across HC Split-K boundaries.",
-          "measured_speedup_below_bar:0.9951<1.0300",
-          "below_admission_bar:0.9753<1.0300"
+          "measured_speedup_below_bar:0.9951<=1.0300",
+          "below_admission_bar:0.9753<=1.0300"
         ],
         "score": 0.0,
         "source_origin": "upstream/vllm/0.36.0/hc_splitk",
@@ -24472,12 +24472,12 @@
         "rank": null,
         "rejection_reasons": [
           "archived_rejected:No M=17..31 cuBLAS cliff on CUDA 13.2 + RTX 5090; zero-bias rewrite regressed M=64 and did not beat M=17..31 baseline.",
-          "measured_speedup_below_bar:1.0017<1.0300",
-          "below_admission_bar:0.9927<1.0300"
+          "measured_speedup_below_bar:1.0017<=1.0300",
+          "below_admission_bar:0.9927<=1.0300"
         ],
         "score": 0.0,
         "source_origin": "upstream/vllm/0.36.0/lm_head_dispatch",
-        "weighted_saved_us": 0.28
+        "weighted_saved_us": 0.0
       }
     ],
     "rejected_candidate_ids": [
@@ -24485,7 +24485,7 @@
       "rtx5090_hc_down260_sk4_m17_rejected_below_bar",
       "rtx5090_lm_head_zero_bias_m17_31_rejected"
     ],
-    "replay_digest_sha256": "10e6c587f965fbd7cd75114da827a68711ef9646a04c3f097f85f304f8fa4373",
+    "replay_digest_sha256": "da0367096190cbe5421d82828a0cd85716b62fa81ce4312eb3e226c283e2e2dd",
     "schema_version": "evolith.offline_candidate_replay.v1",
     "selected_candidate_ids": [
       "rtx5090_attn_out_proj_skinny_verified",
@@ -24524,10 +24524,235 @@
         "m_max": 13,
         "m_min": 2,
         "measured": true,
+        "measurement_sha256": "d1a9a2caad4bbf646c9cfd8bd684a03ea7e60a8bc3b70e31f5fbce1f06dc42ae",
         "op_name": "attn_out_proj",
         "precision": "bf16",
         "source_origin": "evokernels/0.2.9/skinny_linear",
         "status": "candidate",
+        "timings": [
+          {
+            "baseline_us": [
+              55.936,
+              39.584,
+              38.336,
+              38.432,
+              37.568,
+              37.76,
+              37.632,
+              38.08,
+              37.824,
+              39.04,
+              37.984,
+              38.304,
+              39.296,
+              39.68,
+              39.424
+            ],
+            "candidate_us": [
+              24.288,
+              22.784,
+              22.272,
+              23.2,
+              22.432,
+              22.304,
+              22.976,
+              21.824,
+              22.944,
+              22.24,
+              27.104,
+              22.496,
+              22.4,
+              22.112,
+              21.952
+            ],
+            "m": 2
+          },
+          {
+            "baseline_us": [
+              61.824,
+              42.048,
+              40.32,
+              41.504,
+              41.664,
+              41.44,
+              41.056,
+              40.96,
+              40.736,
+              40.608,
+              39.456,
+              40.0,
+              40.704,
+              40.384,
+              40.128
+            ],
+            "candidate_us": [
+              31.072,
+              30.496,
+              27.52,
+              28.736,
+              29.152,
+              29.568,
+              26.24,
+              26.24,
+              27.456,
+              26.784,
+              26.464,
+              27.456,
+              25.312,
+              25.952,
+              25.824
+            ],
+            "m": 8
+          },
+          {
+            "baseline_us": [
+              57.44,
+              38.08,
+              38.72,
+              38.4,
+              38.336,
+              39.232,
+              38.912,
+              39.584,
+              38.112,
+              37.888,
+              38.368,
+              38.688,
+              38.08,
+              37.696,
+              39.552
+            ],
+            "candidate_us": [
+              23.936,
+              23.648,
+              22.624,
+              21.984,
+              22.528,
+              22.208,
+              21.856,
+              22.592,
+              22.112,
+              22.272,
+              22.176,
+              22.624,
+              21.856,
+              21.952,
+              23.52
+            ],
+            "m": 9
+          },
+          {
+            "baseline_us": [
+              54.976,
+              39.36,
+              38.72,
+              39.488,
+              39.488,
+              38.912,
+              39.072,
+              39.36,
+              38.08,
+              38.816,
+              39.584,
+              39.328,
+              37.792,
+              38.848,
+              37.504
+            ],
+            "candidate_us": [
+              24.288,
+              24.544,
+              22.944,
+              22.624,
+              23.84,
+              23.072,
+              23.392,
+              22.304,
+              23.776,
+              22.016,
+              23.04,
+              23.168,
+              22.976,
+              22.688,
+              22.656
+            ],
+            "m": 11
+          },
+          {
+            "baseline_us": [
+              56.512,
+              38.912,
+              39.808,
+              38.208,
+              39.072,
+              39.136,
+              38.496,
+              38.72,
+              39.104,
+              39.2,
+              39.232,
+              39.552,
+              39.136,
+              37.888,
+              38.656
+            ],
+            "candidate_us": [
+              24.192,
+              22.848,
+              21.632,
+              22.464,
+              22.144,
+              22.624,
+              23.04,
+              23.616,
+              24.672,
+              23.456,
+              22.752,
+              22.368,
+              21.504,
+              23.328,
+              23.232
+            ],
+            "m": 12
+          },
+          {
+            "baseline_us": [
+              56.928,
+              38.496,
+              38.976,
+              38.72,
+              38.368,
+              37.856,
+              39.488,
+              38.688,
+              39.296,
+              39.264,
+              38.688,
+              39.2,
+              39.648,
+              38.624,
+              38.656
+            ],
+            "candidate_us": [
+              24.16,
+              23.936,
+              22.496,
+              22.432,
+              22.944,
+              22.496,
+              22.432,
+              22.016,
+              23.68,
+              22.688,
+              22.016,
+              22.976,
+              21.984,
+              23.616,
+              21.504
+            ],
+            "m": 13
+          }
+        ],
         "tp_size": 1,
         "verified_m_values": [
           2,
@@ -24564,10 +24789,124 @@
         "m_max": 97,
         "m_min": 95,
         "measured": true,
+        "measurement_sha256": "c00ba6ef7a955c94595d56dc14db71e2b1d27e1e38d2772d668769dae84f0705",
         "op_name": "gdn_qkvz_proj",
         "precision": "bf16",
         "source_origin": "upstream/vllm/0.36.0/lm_head_dispatch_generalized",
         "status": "candidate",
+        "timings": [
+          {
+            "baseline_us": [
+              83.648,
+              78.528,
+              65.536,
+              64.832,
+              65.6,
+              63.968,
+              64.288,
+              63.712,
+              65.216,
+              64.544,
+              64.032,
+              64.416,
+              64.32,
+              65.312,
+              64.288
+            ],
+            "candidate_us": [
+              66.048,
+              60.928,
+              60.224,
+              59.776,
+              61.152,
+              58.688,
+              60.416,
+              59.68,
+              61.248,
+              59.328,
+              59.104,
+              59.232,
+              58.496,
+              60.224,
+              59.04
+            ],
+            "m": 95
+          },
+          {
+            "baseline_us": [
+              82.112,
+              65.856,
+              65.696,
+              67.808,
+              66.464,
+              63.648,
+              73.44,
+              63.456,
+              65.216,
+              64.896,
+              65.376,
+              64.064,
+              63.936,
+              63.968,
+              64.384
+            ],
+            "candidate_us": [
+              63.904,
+              61.312,
+              58.88,
+              60.704,
+              59.168,
+              60.032,
+              61.024,
+              60.64,
+              61.184,
+              57.952,
+              58.08,
+              60.224,
+              61.216,
+              61.184,
+              61.536
+            ],
+            "m": 96
+          },
+          {
+            "baseline_us": [
+              82.464,
+              64.032,
+              64.512,
+              67.008,
+              66.112,
+              64.672,
+              65.024,
+              64.992,
+              63.872,
+              63.552,
+              65.92,
+              64.0,
+              63.264,
+              64.96,
+              64.096
+            ],
+            "candidate_us": [
+              64.352,
+              61.12,
+              59.712,
+              60.096,
+              59.68,
+              59.936,
+              58.56,
+              59.808,
+              60.832,
+              59.04,
+              56.96,
+              58.912,
+              60.384,
+              59.328,
+              60.704
+            ],
+            "m": 97
+          }
+        ],
         "tp_size": 1,
         "verified_m_values": [
           95,
@@ -27038,17 +27377,18 @@
     },
     "engine_commit": "ffa029c",
     "evokernels_wheel_sha256": "a5b3ebee3f74958200ad6834ea251d4680afc13b79a9edadbb525d37470eaa1c",
+    "execution_sha256": "9b9f85a6d441723d0ccf16e8ffed2a2f7c49a17b3689644fe36e94cd14983351",
     "gpu_arch": "sm120",
     "hardware_name": "NVIDIA GeForce RTX 5090",
     "policy_id": "sm120-rtx5090-issue216-diagnostic-v3",
-    "policy_sha256": "635c5baa3eeb9e2e299c90216cbd9a8145849fa9ad3e2210280f601c8fb61373",
+    "policy_sha256": "86e0df06c380f37e379dba1c1ae8d906c49c2e7e1d081cefa815605cf3f97500",
     "precision": "bf16",
     "rejected_candidates": [
       "rtx5090_hc_down260_sk16_rejected_overflow",
       "rtx5090_hc_down260_sk4_m17_rejected_below_bar",
       "rtx5090_lm_head_zero_bias_m17_31_rejected"
     ],
-    "replay_digest_sha256": "10e6c587f965fbd7cd75114da827a68711ef9646a04c3f097f85f304f8fa4373",
+    "replay_digest_sha256": "da0367096190cbe5421d82828a0cd85716b62fa81ce4312eb3e226c283e2e2dd",
     "rules": [
       {
         "candidate_id": "rtx5090_attn_out_proj_skinny_verified",
@@ -27058,7 +27398,7 @@
           "block_n": 16,
           "num_warps": 4
         },
-        "lower_bound_speedup": 1.4015,
+        "lower_bound_speedup": 1.378803777544596,
         "m_max": 13,
         "m_min": 2,
         "op_name": "attn_out_proj",
@@ -27084,7 +27424,7 @@
           "copy_avoided": true,
           "zero_bias_preallocated": true
         },
-        "lower_bound_speedup": 1.0455,
+        "lower_bound_speedup": 1.0444328280188186,
         "m_max": 97,
         "m_min": 95,
         "op_name": "gdn_qkvz_proj",

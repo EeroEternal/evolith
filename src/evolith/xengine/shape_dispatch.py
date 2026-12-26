@@ -26,6 +26,7 @@ import json
 from collections.abc import Mapping, Sequence
 from math import isfinite
 from pathlib import Path
+from statistics import median
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -43,6 +44,8 @@ from evolith.xengine.execution_evidence import (
 OFFLINE_REPLAY_SCHEMA_VERSION = "evolith.offline_candidate_replay.v1"
 SHAPE_DISPATCH_POLICY_SCHEMA_VERSION = "evolith.shape_dispatch_policy.v1"
 SHADOW_DECISION_SCHEMA_VERSION = "evolith.shadow_dispatch_decisions.v1"
+
+MIN_SCREEN_SPEEDUP = 1.03
 
 CandidateKind = Literal[
     "parameter_search",
@@ -175,6 +178,31 @@ class OfflineReplayEnvironment(BaseModel):
     def environment_digest(self) -> str:
         return _canonical_sha256(self.model_dump(mode="json"))
 
+    def execution_digest(self) -> str:
+        return _canonical_sha256(self.model_dump(mode="json", exclude={"workload_distribution"}))
+
+
+class ShapeTiming(BaseModel):
+    """Paired diagnostic measurements for one exact row count."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    m: int = Field(gt=0)
+    baseline_us: tuple[float, ...] = Field(min_length=2)
+    candidate_us: tuple[float, ...] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def _validate_pairs(self) -> ShapeTiming:
+        if len(self.baseline_us) != len(self.candidate_us) or min(
+            *self.baseline_us, *self.candidate_us
+        ) <= 0:
+            raise ValueError("Expected positive, paired baseline and candidate durations")
+        return self
+
+    @property
+    def paired_floor(self) -> float:
+        return min(a / b for a, b in zip(self.baseline_us, self.candidate_us, strict=True))
+
 
 class CandidateExperimentRecord(BaseModel):
     """Archived or proposed candidate record preserving type, provenance, and exact covered M."""
@@ -194,6 +222,8 @@ class CandidateExperimentRecord(BaseModel):
     m_min: int = Field(ge=1)
     m_max: int = Field(ge=1)
     verified_m_values: tuple[int, ...] = ()
+    timings: tuple[ShapeTiming, ...] = ()
+    measurement_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     measured: bool = True
     baseline_median_us: float | None = Field(default=None, gt=0.0)
     candidate_median_us: float | None = Field(default=None, gt=0.0)
@@ -217,6 +247,8 @@ class CandidateExperimentRecord(BaseModel):
             raise ValueError(
                 f"[Evolith-Replay-01] Candidate `{self.candidate_id}` has non-positive weight_shape"
             )
+        if self.timings and not self.measured:
+            raise ValueError("Unmeasured records cannot carry paired timings")
         if self.measured:
             if (
                 self.baseline_median_us is None
@@ -273,6 +305,13 @@ class CandidateExperimentRecord(BaseModel):
                 "Fix: populate `verified_m_values` with the exact measured M values."
             )
         return self
+
+    def measurement_digest(self, environment: OfflineReplayEnvironment, incumbent: str) -> str:
+        return _canonical_sha256({
+            "execution": environment.execution_digest(),
+            "incumbent": incumbent,
+            "record": self.model_dump(mode="json", exclude={"measurement_sha256"}),
+        })
 
     @property
     def effective_verified_m_values(self) -> tuple[int, ...]:
@@ -345,10 +384,13 @@ def replay_candidate_ranking(
     environment: OfflineReplayEnvironment,
     candidates: Sequence[CandidateExperimentRecord],
     *,
-    min_lower_bound_speedup: float = 1.03,
+    min_lower_bound_speedup: float = MIN_SCREEN_SPEEDUP,
+    approved_baseline_by_op: Mapping[str, str],
     allow_zero_workload_weight: bool = False,
 ) -> OfflineCandidateReplayReport:
     """Reproducibly rank candidates against a pinned environment and workload distribution."""
+    if not isfinite(min_lower_bound_speedup) or min_lower_bound_speedup < MIN_SCREEN_SPEEDUP:
+        raise ValueError("Screening threshold must be finite and at least 1.03")
     _validate_unique_candidate_ids(candidates)
     ordered_input = sorted(candidates, key=lambda c: c.candidate_id)
     archive_sha = _canonical_sha256([c.model_dump(mode="json") for c in ordered_input])
@@ -373,6 +415,14 @@ def replay_candidate_ranking(
             reasons.append(
                 f"archived_{cand.status}:{cand.failure_reason or 'prior_rejection'}"
             )
+        if cand.status in ("candidate", "approved"):
+            incumbent = approved_baseline_by_op.get(cand.op_name)
+            if not incumbent or not incumbent.strip():
+                reasons.append("missing_incumbent")
+            elif cand.measurement_sha256 != cand.measurement_digest(environment, incumbent):
+                reasons.append("measurement_provenance_mismatch")
+            if tuple(t.m for t in cand.timings) != cand.effective_verified_m_values:
+                reasons.append("missing_or_mismatched_shape_evidence")
         if not cand.measured:
             reasons.append("unmeasured_prelaunch_rejected")
         if cand.correctness_passed is None:
@@ -392,7 +442,7 @@ def replay_candidate_ranking(
 
         speedup: float | None = None
         lb_speedup: float | None = None
-        saved_us = 0.0
+        weighted_saved = 0.0
         if (
             cand.measured
             and cand.baseline_median_us is not None
@@ -406,15 +456,28 @@ def replay_candidate_ranking(
                 reasons.append(
                     f"contradictory_speedup_bound:{lb_val:.4f}>{speedup:.4f}"
                 )
-            if speedup < min_lower_bound_speedup:
+            if speedup <= min_lower_bound_speedup:
                 reasons.append(
-                    f"measured_speedup_below_bar:{speedup:.4f}<{min_lower_bound_speedup:.4f}"
+                    f"measured_speedup_below_bar:{speedup:.4f}<={min_lower_bound_speedup:.4f}"
                 )
-            if lb_val < min_lower_bound_speedup:
+            if lb_val <= min_lower_bound_speedup:
                 reasons.append(
-                    f"below_admission_bar:{lb_val:.4f}<{min_lower_bound_speedup:.4f}"
+                    f"below_admission_bar:{lb_val:.4f}<={min_lower_bound_speedup:.4f}"
                 )
-            saved_us = max(0.0, cand.baseline_median_us - cand.candidate_median_us)
+            if cand.timings:
+                floor = lb_val
+                for timing in cand.timings:
+                    baseline = median(timing.baseline_us)
+                    candidate = median(timing.candidate_us)
+                    floor = min(floor, timing.paired_floor, baseline / candidate)
+                    if floor <= min_lower_bound_speedup:
+                        reasons.append(f"shape_below_screen:m={timing.m}")
+                        break
+                    weight = _matched_weight_for_verified_m(
+                        environment.workload_distribution, (timing.m,)
+                    )
+                    weighted_saved += weight * (baseline - candidate)
+                lb_speedup = floor
 
         matched_w = _matched_weight_for_verified_m(
             environment.workload_distribution, cand.effective_verified_m_values
@@ -422,7 +485,8 @@ def replay_candidate_ranking(
         if matched_w <= 0.0 and not allow_zero_workload_weight:
             reasons.append("uncovered_by_workload_distribution")
 
-        weighted_saved = matched_w * saved_us
+        if reasons:
+            weighted_saved = 0.0
         score = weighted_saved / cand.experiment_cost_gpu_s if not reasons else 0.0
 
         if reasons:
@@ -476,6 +540,7 @@ def replay_candidate_ranking(
     digest_payload = {
         "environment_sha256": env_sha,
         "archive_sha256": archive_sha,
+        "incumbents": dict(approved_baseline_by_op),
         "min_lower_bound_speedup": min_lower_bound_speedup,
         "ranked_candidates": [r.model_dump(mode="json") for r in all_ranked],
     }
@@ -505,7 +570,7 @@ class ShapeDispatchRule(BaseModel):
     selected_backend: str = Field(min_length=1)
     candidate_id: str = Field(min_length=1)
     candidate_kind: CandidateKind
-    lower_bound_speedup: float = Field(gt=0.0)
+    lower_bound_speedup: float = Field(gt=MIN_SCREEN_SPEEDUP)
     config_params: dict[str, int | float | str | bool] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -536,11 +601,18 @@ class ShapeDispatchPolicy(BaseModel):
     tp_size: int = Field(ge=1)
     engine_commit: str = Field(min_length=7)
     evokernels_wheel_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    execution_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     approved_baseline_by_op: dict[str, str] = Field(min_length=1)
     rules: tuple[ShapeDispatchRule, ...] = ()
     rejected_candidates: tuple[str, ...] = ()
     replay_digest_sha256: str
     policy_sha256: str
+
+    def digest_matches(self) -> bool:
+        body = self.model_dump(
+            mode="json", exclude={"schema_version", "rejected_candidates", "policy_sha256"}
+        )
+        return self.policy_sha256 == _canonical_sha256(body)
 
 
 class DispatchResolution(BaseModel):
@@ -565,7 +637,7 @@ def generate_shape_dispatch_policy(
     environment: OfflineReplayEnvironment,
     candidates: Sequence[CandidateExperimentRecord],
     approved_baseline_by_op: Mapping[str, str],
-    min_lower_bound_speedup: float = 1.03,
+    min_lower_bound_speedup: float = MIN_SCREEN_SPEEDUP,
 ) -> tuple[ShapeDispatchPolicy, OfflineCandidateReplayReport]:
     """Generate a non-overlapping, hardware-pinned shape dispatch policy with safe fallback."""
     _validate_unique_candidate_ids(candidates)
@@ -573,6 +645,7 @@ def generate_shape_dispatch_policy(
         environment,
         candidates,
         min_lower_bound_speedup=min_lower_bound_speedup,
+        approved_baseline_by_op=approved_baseline_by_op,
         allow_zero_workload_weight=False,
     )
     by_id = {c.candidate_id: c for c in candidates}
@@ -586,12 +659,12 @@ def generate_shape_dispatch_policy(
         if cand.op_name not in approved_baseline_by_op:
             continue
         key = (cand.op_name, cand.weight_shape)
-        covered_set = set(cand.effective_verified_m_values)
+        verified_sorted = tuple(t.m for t in cand.timings)
+        covered_set = set(verified_sorted)
         existing_set = occupied_m.setdefault(key, set())
         if existing_set & covered_set:
             continue
         existing_set.update(covered_set)
-        verified_sorted = cand.effective_verified_m_values
         assert cand.lower_bound_speedup is not None
         selected_rules.append(
             ShapeDispatchRule(
@@ -604,7 +677,9 @@ def generate_shape_dispatch_policy(
                 selected_backend=cand.backend,
                 candidate_id=cand.candidate_id,
                 candidate_kind=cand.candidate_kind,
-                lower_bound_speedup=cand.lower_bound_speedup,
+                lower_bound_speedup=min(
+                    cand.lower_bound_speedup, *(t.paired_floor for t in cand.timings)
+                ),
                 config_params=dict(cand.config_params),
             )
         )
@@ -624,6 +699,7 @@ def generate_shape_dispatch_policy(
         "tp_size": environment.tp_size,
         "engine_commit": environment.engine_commit,
         "evokernels_wheel_sha256": environment.evokernels_wheel_sha256,
+        "execution_sha256": environment.execution_digest(),
         "approved_baseline_by_op": baselines,
         "rules": [r.model_dump(mode="json") for r in ordered_rules],
         "replay_digest_sha256": replay.replay_digest_sha256,
@@ -636,6 +712,7 @@ def generate_shape_dispatch_policy(
         tp_size=environment.tp_size,
         engine_commit=environment.engine_commit,
         evokernels_wheel_sha256=environment.evokernels_wheel_sha256,
+        execution_sha256=environment.execution_digest(),
         approved_baseline_by_op=baselines,
         rules=ordered_rules,
         rejected_candidates=replay.rejected_candidate_ids,
@@ -648,17 +725,24 @@ def generate_shape_dispatch_policy(
 def resolve_shape_dispatch(
     policy: ShapeDispatchPolicy,
     *,
-    hardware_name: str,
-    gpu_arch: str,
-    precision: str,
-    tp_size: int,
+    environment: OfflineReplayEnvironment,
+    incumbent: str,
     op_name: str,
     weight_shape: tuple[int, int],
     m: int,
 ) -> DispatchResolution:
     """Resolve runtime dispatch with guaranteed safe fallback on any unverified M or mismatch."""
-    baseline = policy.approved_baseline_by_op.get(op_name, "approved_baseline")
-    if hardware_name != policy.hardware_name:
+    baseline = incumbent
+    reason = ""
+    if not policy.digest_matches():
+        reason = "policy_digest_mismatch"
+    elif environment.hardware_name != policy.hardware_name:
+        reason = "hardware_mismatch"
+    elif environment.execution_digest() != policy.execution_sha256:
+        reason = "execution_environment_mismatch"
+    elif policy.approved_baseline_by_op.get(op_name) != incumbent:
+        reason = "incumbent_mismatch"
+    if reason:
         return DispatchResolution(
             op_name=op_name,
             weight_shape=weight_shape,
@@ -666,31 +750,7 @@ def resolve_shape_dispatch(
             selected_backend=baseline,
             rule_matched=False,
             fallback=True,
-            fallback_reason=(
-                f"hardware_mismatch:{hardware_name}!={policy.hardware_name}"
-            ),
-        )
-    if gpu_arch.lower() != policy.gpu_arch.lower():
-        return DispatchResolution(
-            op_name=op_name,
-            weight_shape=weight_shape,
-            m=m,
-            selected_backend=baseline,
-            rule_matched=False,
-            fallback=True,
-            fallback_reason=f"arch_mismatch:{gpu_arch}!={policy.gpu_arch}",
-        )
-    if precision.lower() != policy.precision.lower() or tp_size != policy.tp_size:
-        return DispatchResolution(
-            op_name=op_name,
-            weight_shape=weight_shape,
-            m=m,
-            selected_backend=baseline,
-            rule_matched=False,
-            fallback=True,
-            fallback_reason=(
-                f"runtime_mismatch:precision={precision}/tp={tp_size}"
-            ),
+            fallback_reason=reason,
         )
 
     for rule in policy.rules:
@@ -1082,7 +1142,7 @@ class ShapeDispatchBundleInput(BaseModel):
     environment: OfflineReplayEnvironment
     candidates: tuple[CandidateExperimentRecord, ...] = ()
     approved_baseline_by_op: dict[str, str] = Field(min_length=1)
-    min_lower_bound_speedup: float = Field(default=1.03, gt=0.0)
+    min_lower_bound_speedup: float = Field(default=MIN_SCREEN_SPEEDUP, ge=MIN_SCREEN_SPEEDUP)
     shadow_windows: tuple[ShadowWindowObservation, ...] = ()
     shadow_config: ShadowDecisionConfig = Field(default_factory=ShadowDecisionConfig)
 
@@ -1134,6 +1194,7 @@ __all__ = [
     "ShapeDispatchBundleInput",
     "ShapeDispatchPolicy",
     "ShapeDispatchRule",
+    "ShapeTiming",
     "evaluate_shadow_dispatch_decisions",
     "generate_shape_dispatch_policy",
     "replay_candidate_ranking",
