@@ -9,6 +9,24 @@ from rich.console import Console
 
 
 def register_offline_analysis_commands(app: typer.Typer, console: Console) -> None:
+    @app.command("xengine-replay-self-host-traffic")
+    def replay_self_host_traffic(
+        audit: Path = typer.Option(..., exists=True, dir_okay=False),
+        out: Path = typer.Option(..., dir_okay=False),
+    ) -> None:
+        """Replay a sanitized primary-session audit without contacting the serving engine."""
+        import json
+
+        from evolith.xengine.self_host_traffic import replay_audit
+
+        try:
+            report = replay_audit(audit)
+            with out.open("x", encoding="utf-8") as stream:
+                json.dump(report, stream, indent=2, allow_nan=False)
+                stream.write("\n")
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise typer.BadParameter("Invalid session audit or unavailable output path") from exc
+
     @app.command("xengine-synthesize-policy")
     def xengine_synthesize_policy_cmd(
         spec_json: Path = typer.Option(

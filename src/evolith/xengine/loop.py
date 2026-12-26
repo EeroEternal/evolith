@@ -126,6 +126,7 @@ from evolith.xengine.self_host_rollout import (
     SelfHostRolloutHaltedError,
     execute_controlled_self_host_rollout,
 )
+from evolith.xengine.self_host_traffic import decide_traffic, traffic_scope_key
 from evolith.xengine.shadow_calibration import (
     ProposerSessionAttestation,
     evaluate_self_hosting_flywheel,
@@ -326,6 +327,15 @@ class XEngineRSILoop:
                 role=role,
                 outcome=outcome,
                 error=error,
+                traffic_scope=(
+                    traffic_scope_key(
+                        task_ref,
+                        getattr(proposer_obj, "model", task_ref.proposer_model),
+                        att.api_base,
+                    )
+                    if role in ("builder", "surgical_repair") and att.is_verified_self_hosted
+                    else ""
+                ),
             )
         return att
 
@@ -797,6 +807,23 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
         propose_called = False
         propose_succeeded = False
         try:
+            if (
+                generation is not None
+                and task_override.enable_lineage_memory
+                and task_override.proposer_backend.strip().lower()
+                in ("xengine", "nebula", "openai")
+                and eff_role in ("builder", "surgical_repair")
+            ):
+                key = traffic_scope_key(
+                    task_override,
+                    getattr(self.proposer, "model", task_override.proposer_model),
+                    getattr(self.proposer, "api_base", None) or task_override.proposer_api_base,
+                )
+                decision = decide_traffic(self.archive.traffic_history(key, generation), generation)
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                with (evidence_dir / "self-host-traffic.json").open("x", encoding="utf-8") as out:
+                    out.write(decision.model_dump_json(indent=2) + "\n")
+                prompt = decision.guidance() + prompt
             if (
                 hasattr(self.workspace, "isolated_proposer_sandbox")
                 and hasattr(self.workspace, "capture_patch_stats")
