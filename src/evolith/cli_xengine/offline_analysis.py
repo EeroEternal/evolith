@@ -9,6 +9,39 @@ from rich.console import Console
 
 
 def register_offline_analysis_commands(app: typer.Typer, console: Console) -> None:
+    @app.command("xengine-read-telemetry")
+    def read_telemetry(
+        root: Path = typer.Option(..., exists=True, file_okay=False),
+        model_uid: str = typer.Option(...),
+        commit: str = typer.Option(...),
+        replica: int = typer.Option(0, min=0),
+        minutes: int = typer.Option(60, min=1, max=1440),
+        as_of_ms: int | None = typer.Option(None, min=1),
+        shadow_out: Path | None = typer.Option(None, dir_okay=False),
+    ) -> None:
+        """Inspect one replica and optionally export distinct shadow request shapes."""
+        import json
+        import time
+        from dataclasses import asdict
+
+        from evolith.xengine.production_telemetry import read_window
+
+        try:
+            report, rows = read_window(
+                root, model_uid, replica, commit, as_of_ms or time.time_ns() // 1000000, minutes
+            )
+            if shadow_out is not None:
+                if not rows:
+                    raise ValueError("No usable request samples")
+                with shadow_out.open("x", encoding="utf-8") as stream:
+                    for row in rows:
+                        stream.write(json.dumps(asdict(row.shadow())) + "\n")
+        except (OSError, ValueError) as exc:
+            raise typer.BadParameter(
+                "Invalid telemetry selection, snapshot or output file"
+            ) from exc
+        typer.echo(report.model_dump_json(indent=2))
+
     @app.command("xengine-replay-self-host-traffic")
     def replay_self_host_traffic(
         audit: Path = typer.Option(..., exists=True, dir_okay=False),

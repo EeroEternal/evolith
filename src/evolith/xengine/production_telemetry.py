@@ -1,0 +1,194 @@
+"""Read-only Nebula minute snapshots for workload advice. No admission authority."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import time
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from evolith.xengine.shadow_calibration import ShadowRequestSample, is_valid_commit_sha
+
+Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Count = Annotated[int, Field(ge=0, le=2**64 - 1)]
+Positive = Annotated[int, Field(gt=0, le=2**63 - 1)]
+Ratio = Annotated[float, Field(ge=0, le=1)]
+MINUTE = 60000
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
+
+
+class Sample(Record):
+    sequence: Count
+    ts_ms: Positive
+    cached_len: Count
+    uncached_len: Positive
+    output_len: Positive
+    concurrency: Positive
+    ttft_us: Count
+    decode_us: Count
+
+    def shadow(self) -> ShadowRequestSample:
+        return ShadowRequestSample(
+            self.cached_len, self.uncached_len, self.output_len, self.concurrency
+        )
+
+
+class Trace(Record):
+    epoch: Digest
+    commit: str = Field(pattern=r"^[0-9a-fA-F]{7,40}$")
+    every: Positive
+    samples: list[Sample] = Field(max_length=256)
+
+
+class Snapshot(Record):
+    schema_id: Literal["nebula.telemetry.v1"] = Field(alias="schema")
+    ts_ms: Positive
+    source: Digest
+    model: Digest
+    running: Count | None
+    waiting: Count | None
+    kv_usage: Ratio | None
+    prefix_hit: Ratio | None
+    preemptions: Count | None
+    trace: Trace | None
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class Report(Record):
+    advisory_only: Literal[True] = True
+    status: Literal["unavailable", "metrics_only", "observe", "profile"]
+    source: Digest | None = None
+    engine_commit: str | None = None
+    epoch: Digest | None = None
+    ts_ms: int | None = None
+    running: int | None = None
+    waiting: int | None = None
+    kv_usage: float | None = None
+    prefix_hit: float | None = None
+    preemptions: int | None = None
+    samples: int = 0
+    every: int | None = None
+    ttft_p95_ms: float | None = None
+    tpot_p95_ms: float | None = None
+    representative: Sample | None = None
+
+    def guidance(self) -> str:
+        r = self.representative
+        if self.status != "profile" or r is None:
+            return ""
+        return (
+            f"Nebula production sample ({self.samples} distinct completions). "
+            f"Profile a measured request near p95 elapsed time: {r.cached_len} cached, "
+            f"{r.uncached_len} uncached, {r.output_len} generated tokens, "
+            f"{r.concurrency} active sequences at retirement. "
+            "Verify phase costs independently before selecting an optimization. Preserve all gates.\n"
+        )
+
+
+def read_window(
+    root: Path, model_uid: str, replica: int, commit: str, now_ms: int, minutes: int = 60
+) -> tuple[Report, list[Sample]]:
+    if not 1 <= minutes <= 1440 or not is_valid_commit_sha(commit) or replica < 0 or not model_uid:
+        raise ValueError("Invalid telemetry selection")
+    source = _digest(f"{model_uid}:{replica}")
+    model = _digest(model_uid)
+    latest: Snapshot | None = None
+    unique: dict[int, Sample] = {}
+    start = now_ms - minutes * MINUTE
+    for offset in range(minutes):
+        minute = now_ms // MINUTE - offset
+        path = root / source / f"{minute % 1440:04}.json"
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(131073)
+        except FileNotFoundError:
+            continue
+        if len(raw) > 131072:
+            raise ValueError("Oversized telemetry snapshot")
+        snap = Snapshot.model_validate_json(raw)
+        if snap.ts_ms // MINUTE != minute:
+            continue
+        if snap.ts_ms > now_ms or snap.source != source or snap.model != model:
+            raise ValueError("Invalid snapshot clock or source")
+        if latest is None:
+            if now_ms - snap.ts_ms > 2 * MINUTE:
+                break
+            latest = snap
+        trace = snap.trace
+        if not trace or not latest.trace:
+            break
+        if (trace.epoch, trace.commit, trace.every) != (
+            latest.trace.epoch,
+            latest.trace.commit,
+            latest.trace.every,
+        ):
+            break
+        sha = trace.commit.lower()
+        if not is_valid_commit_sha(sha) or not (
+            sha.startswith(commit.lower()) or commit.lower().startswith(sha)
+        ):
+            raise ValueError("XEngine revision mismatch")
+        for row in trace.samples:
+            if row.ts_ms > snap.ts_ms + 5000:
+                raise ValueError("Sample postdates collection")
+            if start < row.ts_ms <= now_ms:
+                if unique.setdefault(row.sequence, row) != row:
+                    raise ValueError("Conflicting sample sequence")
+    if latest is None:
+        return Report(status="unavailable"), []
+    rows = sorted(unique.values(), key=lambda r: r.sequence)
+    chosen = None
+    ttft = tpot = None
+    if len(rows) >= 8:
+        idx = math.ceil(len(rows) * 0.95) - 1
+        chosen = sorted(rows, key=lambda r: r.ttft_us + r.decode_us)[idx]
+        ttft = sorted(r.ttft_us for r in rows)[idx] / 1000
+        times = sorted(r.decode_us / (r.output_len - 1) for r in rows if r.output_len > 1)
+        if times:
+            tpot = times[math.ceil(len(times) * 0.95) - 1] / 1000
+    return Report(
+        status="profile" if chosen else ("observe" if latest.trace else "metrics_only"),
+        ts_ms=latest.ts_ms,
+        source=latest.source,
+        engine_commit=latest.trace.commit if latest.trace else None,
+        epoch=latest.trace.epoch if latest.trace else None,
+        running=latest.running,
+        waiting=latest.waiting,
+        kv_usage=latest.kv_usage,
+        prefix_hit=latest.prefix_hit,
+        preemptions=latest.preemptions,
+        samples=len(rows),
+        every=latest.trace.every if latest.trace else None,
+        ttft_p95_ms=ttft,
+        tpot_p95_ms=tpot,
+        representative=chosen,
+    ), rows
+
+
+def configured_report(model_id: str, upstream_sha: str) -> Report | None:
+    root = os.getenv("EVOLITH_TELEMETRY_DIR")
+    if not root:
+        return None
+    try:
+        mapping = TypeAdapter(dict[str, str]).validate_json(
+            os.getenv("EVOLITH_TELEMETRY_MODEL_MAP", "{}"), strict=True
+        )
+        return read_window(
+            Path(root),
+            mapping.get(model_id, model_id),
+            int(os.getenv("EVOLITH_TELEMETRY_REPLICA", "0")),
+            upstream_sha,
+            time.time_ns() // 1000000,
+        )[0]
+    except (OSError, ValueError):
+        return Report(status="unavailable")

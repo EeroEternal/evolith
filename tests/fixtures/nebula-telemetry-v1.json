@@ -1,0 +1,98 @@
+{
+  "schema": "nebula.telemetry.v1",
+  "ts_ms": 60000,
+  "source": "a4d6f013fb3fe8026b0bbff08a43938e3c54b2d018b1400a02d0cc3b4085ea92",
+  "model": "0c3eb289f894a5219a6870236004b24e9ff890322461958cf20b91183b1811bf",
+  "running": 2,
+  "waiting": 3,
+  "kv_usage": 0.5,
+  "prefix_hit": null,
+  "preemptions": null,
+  "trace": {
+    "epoch": "a5b0b59fcaac0530f94c6009ea5d4e74000998aa1ca1a64a116ac1185df5a29b",
+    "commit": "abcdef12",
+    "every": 1,
+    "samples": [
+      {
+        "sequence": 1,
+        "ts_ms": 59001,
+        "cached_len": 10,
+        "uncached_len": 32769,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 1000,
+        "decode_us": 100
+      },
+      {
+        "sequence": 2,
+        "ts_ms": 59002,
+        "cached_len": 10,
+        "uncached_len": 32770,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 2000,
+        "decode_us": 100
+      },
+      {
+        "sequence": 3,
+        "ts_ms": 59003,
+        "cached_len": 10,
+        "uncached_len": 32771,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 3000,
+        "decode_us": 100
+      },
+      {
+        "sequence": 4,
+        "ts_ms": 59004,
+        "cached_len": 10,
+        "uncached_len": 32772,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 4000,
+        "decode_us": 100
+      },
+      {
+        "sequence": 5,
+        "ts_ms": 59005,
+        "cached_len": 10,
+        "uncached_len": 32773,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 5000,
+        "decode_us": 100
+      },
+      {
+        "sequence": 6,
+        "ts_ms": 59006,
+        "cached_len": 10,
+        "uncached_len": 32774,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 6000,
+        "decode_us": 100
+      },
+      {
+        "sequence": 7,
+        "ts_ms": 59007,
+        "cached_len": 10,
+        "uncached_len": 32775,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 7000,
+        "decode_us": 100
+      },
+      {
+        "sequence": 8,
+        "ts_ms": 59008,
+        "cached_len": 10,
+        "uncached_len": 32776,
+        "output_len": 2,
+        "concurrency": 2,
+        "ttft_us": 8000,
+        "decode_us": 100
+      }
+    ]
+  }
+}

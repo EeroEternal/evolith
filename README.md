@@ -388,3 +388,49 @@ Actual first-machine results and reproduction commands:
 [zstep SM120 lessons](docs/zstep-session-lessons.md), and the
 [vLLM bench matrix serving standard](docs/benchmarks/vllm-bench-matrix-standard.md)
 ([`scripts/vllm_bench_matrix.sh`](scripts/vllm_bench_matrix.sh)).
+
+## Read production telemetry independently
+
+Evolith can start after inference is already running. Configure the serving
+process with `XENGINE_TRACE_EVERY=100` and the Nebula Node process with
+`NEBULA_TELEMETRY_DIR` pointing to an absolute private directory. Use one
+writer per node and a separate directory per cluster/node. Mount that directory
+read-only on the optimizer under the same file owner. No credentials, prompt
+text or token IDs are needed by the optimizer. Use a trusted volume and keep
+the clocks synchronized. The hashed IDs are pseudonyms, not authentication.
+
+Inspect one replica on demand or run the same command from a scheduler.
+Set the variables below to the read-only mount, Nebula model UID and deployed
+XEngine Git revision. Use a fresh output path on each run.
+
+```bash
+evolith xengine-read-telemetry --root "$READ_ONLY_MOUNT" \
+  --model-uid "$MODEL_UID" --replica 0 --commit "$ENGINE_SHA" \
+  --minutes 60 --shadow-out shapes.jsonl
+evolith xengine-calibrate-shadow --shadow-jsonl shapes.jsonl
+```
+
+Omit `--shadow-out` for a metrics-only inspection. For offline analysis, copy
+the minute files and set `--as-of-ms` to the collection end time in Unix
+milliseconds. Up to 1,440 minute slots are available per source. The reader
+rejects incompatible revisions, conflicting samples and unknown fields. It
+deduplicates overlapping rings within the latest contiguous engine epoch.
+A snapshot older than two minutes at the chosen end time is unavailable.
+
+For continuous use, export `EVOLITH_TELEMETRY_DIR="$READ_ONLY_MOUNT"` and
+`EVOLITH_TELEMETRY_REPLICA=0` before starting the usual `xengine-evolve` run.
+By default the task model ID is the Nebula model UID. To bind a different
+name, set `EVOLITH_TELEMETRY_MODEL_MAP='{"local-model":"deployment-uid"}'`.
+Select the deployment matching the task hardware and topology. These fields
+are not attested by the trace.
+
+With lineage memory enabled, each builder or repair reads the last hour.
+At least eight distinct measured completions are needed for a profiling
+suggestion. The configured proposer receives numeric request lengths and
+retirement concurrency for one sample near p95 elapsed time. Check that this
+is appropriate for the configured provider. The evidence directory records
+`production-telemetry.json`. When usable, this suggestion takes precedence
+over self-host traffic. Missing or incompatible telemetry leaves self-host
+feedback intact. Neither source changes verification tiers or admission.
+The p95 TPOT is calculated across per-request decode averages, excluding
+single-token outputs. Sampled latency alone cannot identify an operator.
