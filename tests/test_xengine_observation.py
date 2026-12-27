@@ -426,3 +426,314 @@ def test_continuous_window_busy_idle_draining_and_fail_closed_signals(
             Snapshot.model_validate({**raw, "workload": bad_wl})
         with pytest.raises(ValidationError):
             observation_from_nebula_snapshot({**raw, "workload": bad_wl})
+
+
+def _make_minute_snapshot(
+    *,
+    model_uid: str = "secret-model",
+    replica: int = 0,
+    ts_ms: int,
+    epoch: str,
+    commit: str = "abcdef12",
+    workload: dict[str, object] | None,
+    samples: list[dict[str, object]],
+    running: int = 4,
+    waiting: int = 1,
+) -> dict[str, object]:
+    import hashlib
+
+    source = hashlib.sha256(f"{model_uid}:{replica}".encode()).hexdigest()
+    model = hashlib.sha256(model_uid.encode()).hexdigest()
+    return {
+        "schema": "nebula.telemetry.v1",
+        "ts_ms": ts_ms,
+        "source": source,
+        "model": model,
+        "running": running,
+        "waiting": waiting,
+        "kv_usage": 0.5,
+        "prefix_hit": 0.4,
+        "preemptions": 0,
+        "workload": workload,
+        "trace": {
+            "epoch": epoch,
+            "commit": commit,
+            "every": 1,
+            "samples": samples,
+        },
+    }
+
+
+def _sample(
+    seq: int,
+    ts_ms: int,
+    *,
+    uncached_len: int = 100,
+    ttft_us: int = 10_000,
+    decode_us: int = 9_000,
+) -> dict[str, object]:
+    return {
+        "sequence": seq,
+        "ts_ms": ts_ms,
+        "cached_len": 0,
+        "uncached_len": uncached_len,
+        "output_len": 10,
+        "concurrency": 2,
+        "ttft_us": ttft_us,
+        "decode_us": decode_us,
+    }
+
+
+def _write_snapshots(tmp_path: Path, snapshots: list[dict[str, object]]) -> None:
+    for snap in snapshots:
+        source_dir = tmp_path / str(snap["source"])
+        source_dir.mkdir(exist_ok=True)
+        ts_ms = snap["ts_ms"]
+        assert isinstance(ts_ms, int)
+        minute_idx = (ts_ms // 60_000) % 1440
+        (source_dir / f"{minute_idx:04}.json").write_text(json.dumps(snap), encoding="utf-8")
+
+
+def test_r21_multi_minute_window_aligns_traces_and_aggregates_counters(tmp_path: Path) -> None:
+    epoch = "e" * 64
+    snap1 = _make_minute_snapshot(
+        ts_ms=60_000,
+        epoch=epoch,
+        workload={
+            "window_duration_ms": 60_000.0,
+            "busy_ms": 2_000.0,
+            "idle_ms": 58_000.0,
+            "draining_ms": 0.0,
+        },
+        samples=[_sample(1, 50_000, uncached_len=100, ttft_us=100_000)],
+    )
+    snap2 = _make_minute_snapshot(
+        ts_ms=120_000,
+        epoch=epoch,
+        workload={
+            "window_duration_ms": 60_000.0,
+            "busy_ms": 60_000.0,
+            "idle_ms": 0.0,
+            "draining_ms": 0.0,
+        },
+        samples=[_sample(2, 110_000, uncached_len=200, ttft_us=1_000)],
+    )
+    _write_snapshots(tmp_path, [snap1, snap2])
+
+    obs = read_observation_window(tmp_path, "secret-model", 0, "abcdef12", 120_000, minutes=2)
+    assert obs is not None
+    assert obs.workload.prefill_uncached_tokens == 300
+    assert obs.service.p99_ttft_ms == pytest.approx(100.0)
+    assert obs.window.duration_ms == pytest.approx(120_000.0)
+    assert obs.window.busy_ms == pytest.approx(62_000.0)
+    assert obs.window.idle_ms == pytest.approx(58_000.0)
+    assert obs.window.draining_ms == pytest.approx(0.0)
+    assert obs.window.busy_ratio == pytest.approx(62_000.0 / 120_000.0)
+    assert obs.window.alignment_issue is None
+    assessment = assess_observation_signal(obs)
+    assert assessment.actionable is True
+    assert assessment.busy_ratio == pytest.approx(62_000.0 / 120_000.0)
+
+
+def test_r21_epoch_change_truncates_window_cleanly(tmp_path: Path) -> None:
+    epoch_a = "a" * 64
+    epoch_b = "b" * 64
+    snap1 = _make_minute_snapshot(
+        ts_ms=60_000,
+        epoch=epoch_a,
+        workload={"window_duration_ms": 60_000.0, "busy_ms": 60_000.0, "idle_ms": 0.0},
+        samples=[_sample(1, 50_000, uncached_len=999, ttft_us=500_000)],
+    )
+    snap2 = _make_minute_snapshot(
+        ts_ms=120_000,
+        epoch=epoch_b,
+        workload={"window_duration_ms": 60_000.0, "busy_ms": 20_000.0, "idle_ms": 40_000.0},
+        samples=[_sample(1, 110_000, uncached_len=150, ttft_us=20_000)],
+    )
+    snap3 = _make_minute_snapshot(
+        ts_ms=180_000,
+        epoch=epoch_b,
+        workload={"window_duration_ms": 60_000.0, "busy_ms": 40_000.0, "idle_ms": 20_000.0},
+        samples=[_sample(2, 170_000, uncached_len=250, ttft_us=10_000)],
+    )
+    _write_snapshots(tmp_path, [snap1, snap2, snap3])
+
+    obs = read_observation_window(tmp_path, "secret-model", 0, "abcdef12", 180_000, minutes=3)
+    assert obs is not None
+    assert obs.workload.prefill_uncached_tokens == 400
+    assert obs.service.p99_ttft_ms == pytest.approx(20.0)
+    assert obs.window.duration_ms == pytest.approx(120_000.0)
+    assert obs.window.busy_ms == pytest.approx(60_000.0)
+    assert obs.window.idle_ms == pytest.approx(60_000.0)
+    assert obs.window.busy_ratio == pytest.approx(0.5)
+    assert obs.window.alignment_issue is None
+    assert assess_observation_signal(obs).actionable is True
+
+
+def test_r21_missing_gap_overlap_reset_and_trace_span_fail_closed(tmp_path: Path) -> None:
+    epoch = "c" * 64
+
+    # 1. Missing middle minute gap (minute 1 and minute 3 present, minute 2 absent).
+    gap_dir = tmp_path / "gap"
+    gap_dir.mkdir()
+    _write_snapshots(
+        gap_dir,
+        [
+            _make_minute_snapshot(
+                ts_ms=60_000,
+                epoch=epoch,
+                workload={"window_duration_ms": 60_000.0, "busy_ms": 30_000.0, "idle_ms": 30_000.0},
+                samples=[_sample(1, 50_000, uncached_len=100)],
+            ),
+            _make_minute_snapshot(
+                ts_ms=180_000,
+                epoch=epoch,
+                workload={"window_duration_ms": 60_000.0, "busy_ms": 50_000.0, "idle_ms": 10_000.0},
+                samples=[_sample(2, 170_000, uncached_len=200)],
+            ),
+        ],
+    )
+    gap_obs = read_observation_window(gap_dir, "secret-model", 0, "abcdef12", 180_000, minutes=3)
+    assert gap_obs is not None
+    assert gap_obs.window.busy_ms is None
+    assert gap_obs.window.idle_ms is None
+    assert gap_obs.window.draining_ms is None
+    assert gap_obs.window.busy_ratio is None
+    assert gap_obs.window.alignment_issue is not None
+    assert gap_obs.window.alignment_issue.startswith("missing_snapshot_gap:")
+    gap_res = assess_observation_signal(gap_obs)
+    assert gap_res.actionable is False
+    assert gap_res.reason == "missing_busy_ratio"
+    # Even with require_busy_ratio=False, unaligned windows still fail closed.
+    gap_res_relaxed = assess_observation_signal(
+        gap_obs, IdleFilterConfig(require_busy_ratio=False)
+    )
+    assert gap_res_relaxed.actionable is False
+    assert gap_res_relaxed.reason == "unaligned_window"
+
+    # 2. Overlapping window durations (snap2 covers 75s ending at 120s -> overlaps snap1 ending at 60s).
+    overlap_dir = tmp_path / "overlap"
+    overlap_dir.mkdir()
+    _write_snapshots(
+        overlap_dir,
+        [
+            _make_minute_snapshot(
+                ts_ms=60_000,
+                epoch=epoch,
+                workload={"window_duration_ms": 60_000.0, "busy_ms": 30_000.0, "idle_ms": 30_000.0},
+                samples=[_sample(1, 50_000)],
+            ),
+            _make_minute_snapshot(
+                ts_ms=120_000,
+                epoch=epoch,
+                workload={"window_duration_ms": 75_000.0, "busy_ms": 60_000.0, "idle_ms": 15_000.0},
+                samples=[_sample(2, 110_000)],
+            ),
+        ],
+    )
+    ov_obs = read_observation_window(overlap_dir, "secret-model", 0, "abcdef12", 120_000, minutes=2)
+    assert ov_obs is not None
+    assert ov_obs.window.busy_ms is None
+    assert ov_obs.window.idle_ms is None
+    assert ov_obs.window.alignment_issue is not None
+    assert ov_obs.window.alignment_issue.startswith("overlapping_snapshot_windows:")
+    assert assess_observation_signal(ov_obs).reason == "missing_busy_ratio"
+
+    # 3. Counter reset (`None` deltas on one snapshot) -> never mix 1-minute counter with 2-minute traces.
+    reset_dir = tmp_path / "reset"
+    reset_dir.mkdir()
+    _write_snapshots(
+        reset_dir,
+        [
+            _make_minute_snapshot(
+                ts_ms=60_000,
+                epoch=epoch,
+                workload={
+                    "window_duration_ms": None,
+                    "busy_ms": None,
+                    "idle_ms": None,
+                    "draining_ms": None,
+                },
+                samples=[_sample(1, 50_000, uncached_len=100)],
+            ),
+            _make_minute_snapshot(
+                ts_ms=120_000,
+                epoch=epoch,
+                workload={"window_duration_ms": 60_000.0, "busy_ms": 55_000.0, "idle_ms": 5_000.0},
+                samples=[_sample(2, 110_000, uncached_len=200)],
+            ),
+        ],
+    )
+    reset_obs = read_observation_window(
+        reset_dir, "secret-model", 0, "abcdef12", 120_000, minutes=2
+    )
+    assert reset_obs is not None
+    assert reset_obs.window.busy_ms is None
+    assert reset_obs.window.idle_ms is None
+    assert reset_obs.window.alignment_issue is not None
+    assert reset_obs.window.alignment_issue.startswith("missing_window_counters:")
+    assert assess_observation_signal(reset_obs).reason == "missing_busy_ratio"
+
+    # 4. Trace sample predates covered counter span (e.g. ring buffer sample from minute 1 in minute 2 snapshot).
+    span_dir = tmp_path / "span"
+    span_dir.mkdir()
+    _write_snapshots(
+        span_dir,
+        [
+            _make_minute_snapshot(
+                ts_ms=120_000,
+                epoch=epoch,
+                workload={"window_duration_ms": 60_000.0, "busy_ms": 55_000.0, "idle_ms": 5_000.0},
+                samples=[_sample(1, 50_000, uncached_len=100), _sample(2, 110_000, uncached_len=200)],
+            ),
+        ],
+    )
+    span_obs = read_observation_window(span_dir, "secret-model", 0, "abcdef12", 120_000, minutes=2)
+    assert span_obs is not None
+    assert span_obs.window.busy_ms is None
+    assert span_obs.window.idle_ms is None
+    assert span_obs.window.alignment_issue is not None
+    assert span_obs.window.alignment_issue.startswith("trace_outside_counter_span:")
+    assert assess_observation_signal(span_obs).reason == "missing_busy_ratio"
+
+
+def test_r21_multi_minute_draining_accumulation_rejects_draining_window(tmp_path: Path) -> None:
+    epoch = "d" * 64
+    # Minute 2 alone has draining_ratio = 20/60 = 0.33 (<= 0.5),
+    # but across the 2-minute window draining_ratio = 70/120 = 0.583 (> 0.5).
+    _write_snapshots(
+        tmp_path,
+        [
+            _make_minute_snapshot(
+                ts_ms=60_000,
+                epoch=epoch,
+                workload={
+                    "window_duration_ms": 60_000.0,
+                    "busy_ms": 10_000.0,
+                    "idle_ms": 0.0,
+                    "draining_ms": 50_000.0,
+                },
+                samples=[_sample(1, 50_000)],
+            ),
+            _make_minute_snapshot(
+                ts_ms=120_000,
+                epoch=epoch,
+                workload={
+                    "window_duration_ms": 60_000.0,
+                    "busy_ms": 40_000.0,
+                    "idle_ms": 0.0,
+                    "draining_ms": 20_000.0,
+                },
+                samples=[_sample(2, 110_000)],
+            ),
+        ],
+    )
+    obs = read_observation_window(tmp_path, "secret-model", 0, "abcdef12", 120_000, minutes=2)
+    assert obs is not None
+    assert obs.window.duration_ms == pytest.approx(120_000.0)
+    assert obs.window.busy_ms == pytest.approx(50_000.0)
+    assert obs.window.draining_ms == pytest.approx(70_000.0)
+    assert obs.window.draining_ratio == pytest.approx(70_000.0 / 120_000.0)
+    assessment = assess_observation_signal(obs)
+    assert assessment.actionable is False
+    assert assessment.reason == "draining_window"

@@ -419,3 +419,175 @@ def test_adapt_xengine_warmup_manifest_enforces_schema_required_fields_and_trust
         k.shape_bucket != "verify_q8_unbounded"
         for k in report.already_warmed_keys + report.uncovered_keys
     )
+
+
+def test_r18_declaration_only_runner_none_never_counts_declared_specs_as_warmed() -> None:
+    contract = _qwen4_trusted_contract()
+    decode_spec = _xengine_manifest_fixture()["warmed_specs"][0]
+    observed_decode = _xengine_manifest_fixture()["observed_dispatches"][0]
+
+    # Case 1: runner_present=False, declaration_only, zero observations, legacy warmed_specs populated.
+    decl_only_payload: dict[str, Any] = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": False,
+        "evidence_status": "declaration_only",
+        "declared_specs": [decode_spec],
+        "executed_specs": [],
+        "verified_specs": [],
+        "failed_specs": [],
+        "warmed_specs": [decode_spec],
+        "observed_dispatches": [],
+    }
+    manifest, traces = adapt_xengine_warmup_manifest(decl_only_payload, contract=contract)
+    assert manifest.warmed_keys == []
+    assert len(manifest.declared_keys) == 1
+    assert manifest.runner_present is False
+    assert manifest.evidence_status == "declaration_only"
+    assert manifest.has_failed_warmups is False
+
+    report = discover_warmup_gaps(manifest, traces)
+    assert report.evidence_status == "declaration_only"
+    assert report.runner_present is False
+    assert report.zero_observations is True
+    assert report.full_verified_coverage is False
+
+    # Case 2: declaration_only WITH observed dispatch -> dispatch MUST be flagged uncovered!
+    decl_only_with_obs = {**decl_only_payload, "observed_dispatches": [observed_decode]}
+    manifest2, traces2 = adapt_xengine_warmup_manifest(decl_only_with_obs, contract=contract)
+    report2 = discover_warmup_gaps(manifest2, traces2)
+    assert report2.already_warmed_keys == []
+    assert len(report2.uncovered_keys) == 1
+    assert report2.uncovered_keys[0].kernel == "qwen4_gdn_decode"
+    assert report2.evidence_status == "declaration_only"
+    assert report2.full_verified_coverage is False
+
+    # Case 3: legacy payload without verified_specs key, but runner_present=False -> still NOT warmed!
+    legacy_unexec = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": False,
+        "evidence_status": "unexecuted",
+        "warmed_specs": [decode_spec],
+        "observed_dispatches": [observed_decode],
+    }
+    manifest3, traces3 = adapt_xengine_warmup_manifest(legacy_unexec, contract=contract)
+    assert manifest3.warmed_keys == []
+    report3 = discover_warmup_gaps(manifest3, traces3)
+    assert len(report3.uncovered_keys) == 1
+    assert report3.full_verified_coverage is False
+
+    # Case 4: forged runner_present=False claiming non-empty verified_specs is rejected.
+    forged = {**decl_only_payload, "verified_specs": [decode_spec]}
+    with pytest.raises(ValueError, match="declaration-only"):
+        adapt_xengine_warmup_manifest(forged, contract=contract)
+
+
+def test_r18_partial_failure_manifest_never_reports_full_verified_coverage() -> None:
+    contract = _qwen4_trusted_contract()
+    fixture = _xengine_manifest_fixture()
+    spec_ok = fixture["warmed_specs"][0]
+    spec_fail = fixture["warmed_specs"][1]
+    obs_ok = fixture["observed_dispatches"][0]
+
+    partial_payload: dict[str, Any] = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": True,
+        "evidence_status": "partial_failure",
+        "declared_specs": [spec_ok, spec_fail],
+        "executed_specs": [spec_ok, spec_fail],
+        "verified_specs": [spec_ok],
+        "failed_specs": [{"spec": spec_fail, "error": "CUDA_ERROR_OUT_OF_MEMORY"}],
+        "warmed_specs": [spec_ok, spec_fail],
+        "observed_dispatches": [obs_ok],
+        "runtime_jit_compilations": {},
+    }
+    manifest, traces = adapt_xengine_warmup_manifest(partial_payload, contract=contract)
+    assert len(manifest.warmed_keys) == 1
+    assert manifest.warmed_keys[0].kernel == "qwen4_gdn_decode"
+    assert len(manifest.failed_keys) == 1
+    assert manifest.failed_keys[0].kernel == "qwen4_gdn_grouped_prefill"
+    assert manifest.has_failed_warmups is True
+    assert manifest.evidence_status == "partial_failure"
+
+    report = discover_warmup_gaps(manifest, traces)
+    assert report.uncovered_keys == []
+    assert report.has_failed_warmups is True
+    assert len(report.failed_warmup_keys) == 1
+    assert report.evidence_status == "partial_failure"
+    assert report.full_verified_coverage is False
+
+    # Contradictory spec in both verified_specs and failed_specs fails closed.
+    contradictory = {**partial_payload, "verified_specs": [spec_ok, spec_fail]}
+    with pytest.raises(ValueError, match="both verified_specs and failed_specs"):
+        adapt_xengine_warmup_manifest(contradictory, contract=contract)
+
+
+def test_r18_zero_observation_and_real_verified_manifests_with_and_without_gaps() -> None:
+    contract = _qwen4_trusted_contract()
+    fixture = _xengine_manifest_fixture()
+    spec_decode = fixture["warmed_specs"][0]
+    spec_prefill = fixture["warmed_specs"][1]
+    obs_decode = fixture["observed_dispatches"][0]
+    obs_verify = fixture["observed_dispatches"][1]
+
+    # 1. Zero-observation verified payload CANNOT claim full_verified_coverage.
+    zero_obs_payload: dict[str, Any] = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": True,
+        "evidence_status": "verified",
+        "declared_specs": [spec_decode, spec_prefill],
+        "executed_specs": [spec_decode, spec_prefill],
+        "verified_specs": [spec_decode, spec_prefill],
+        "failed_specs": [],
+        "observed_dispatches": [],
+        "runtime_jit_compilations": {},
+    }
+    z_manifest, z_traces = adapt_xengine_warmup_manifest(zero_obs_payload, contract=contract)
+    z_report = discover_warmup_gaps(z_manifest, z_traces)
+    assert len(z_manifest.warmed_keys) == 2
+    assert z_report.observed_unique_keys == 0
+    assert z_report.zero_observations is True
+    assert z_report.has_failed_warmups is False
+    assert z_report.evidence_status == "zero_observations"
+    assert z_report.full_verified_coverage is False
+
+    # 2. Real verified payload WITHOUT gaps -> full_verified_coverage is True.
+    full_ok_payload: dict[str, Any] = {
+        **zero_obs_payload,
+        "observed_dispatches": [obs_decode],
+    }
+    ok_manifest, ok_traces = adapt_xengine_warmup_manifest(full_ok_payload, contract=contract)
+    ok_report = discover_warmup_gaps(ok_manifest, ok_traces)
+    assert ok_report.observed_unique_keys == 1
+    assert ok_report.already_warmed_keys == [ok_manifest.warmed_keys[0]]
+    assert ok_report.uncovered_keys == []
+    assert ok_report.zero_observations is False
+    assert ok_report.has_failed_warmups is False
+    assert ok_report.evidence_status == "verified"
+    assert ok_report.full_verified_coverage is True
+
+    # 3. Real verified payload WITH gap -> verified_with_gaps, full_verified_coverage is False.
+    with_gap_payload: dict[str, Any] = {
+        **zero_obs_payload,
+        "observed_dispatches": [obs_decode, obs_verify],
+        "runtime_jit_compilations": {"qwen4_gdn_spec_verify": 2},
+    }
+    gap_manifest, gap_traces = adapt_xengine_warmup_manifest(with_gap_payload, contract=contract)
+    gap_report = discover_warmup_gaps(gap_manifest, gap_traces)
+    assert gap_report.observed_unique_keys == 2
+    assert len(gap_report.already_warmed_keys) == 1
+    assert len(gap_report.uncovered_keys) == 1
+    assert gap_report.uncovered_keys[0].kernel == "qwen4_gdn_spec_verify"
+    assert gap_report.observed_runtime_recompilations == 2
+    assert gap_report.predicted_in_contract_recompilations == 0
+    assert gap_report.zero_observations is False
+    assert gap_report.has_failed_warmups is False
+    assert gap_report.evidence_status == "verified_with_gaps"
+    assert gap_report.full_verified_coverage is False

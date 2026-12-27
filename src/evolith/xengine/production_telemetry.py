@@ -133,14 +133,18 @@ class Report(Record):
         )
 
 
-def read_window(
+WINDOW_ALIGNMENT_TOL_MS = 1.0
+
+
+def _read_window_with_snapshots(
     root: Path, model_uid: str, replica: int, commit: str, now_ms: int, minutes: int = 60
-) -> tuple[Report, list[Sample]]:
+) -> tuple[Report, list[Sample], list[Snapshot]]:
     if not 1 <= minutes <= 1440 or not is_valid_commit_sha(commit) or replica < 0 or not model_uid:
         raise ValueError("Invalid telemetry selection")
     source = _digest(f"{model_uid}:{replica}")
     model = _digest(model_uid)
     latest: Snapshot | None = None
+    matched_desc: list[Snapshot] = []
     unique: dict[int, Sample] = {}
     start = now_ms - minutes * MINUTE
     for offset in range(minutes):
@@ -164,6 +168,8 @@ def read_window(
             latest = snap
         trace = snap.trace
         if not trace or not latest.trace:
+            if snap is latest:
+                matched_desc.append(snap)
             break
         if (trace.epoch, trace.commit, trace.every) != (
             latest.trace.epoch,
@@ -182,8 +188,10 @@ def read_window(
             if start < row.ts_ms <= now_ms:
                 if unique.setdefault(row.sequence, row) != row:
                     raise ValueError("Conflicting sample sequence")
+        matched_desc.append(snap)
     if latest is None:
-        return Report(status="unavailable"), []
+        return Report(status="unavailable"), [], []
+    matched_snapshots = list(reversed(matched_desc))
     rows = sorted(unique.values(), key=lambda r: r.sequence)
     chosen = None
     ttft = tpot = None
@@ -194,24 +202,168 @@ def read_window(
         times = sorted(r.decode_us / (r.output_len - 1) for r in rows if r.output_len > 1)
         if times:
             tpot = times[math.ceil(len(times) * 0.95) - 1] / 1000
-    return Report(
-        status="profile" if chosen else ("observe" if latest.trace else "metrics_only"),
-        ts_ms=latest.ts_ms,
-        source=latest.source,
-        engine_commit=latest.trace.commit if latest.trace else None,
-        epoch=latest.trace.epoch if latest.trace else None,
-        running=latest.running,
-        waiting=latest.waiting,
-        kv_usage=latest.kv_usage,
-        prefix_hit=latest.prefix_hit,
-        preemptions=latest.preemptions,
-        workload=latest.workload,
-        samples=len(rows),
-        every=latest.trace.every if latest.trace else None,
-        ttft_p95_ms=ttft,
-        tpot_p95_ms=tpot,
-        representative=chosen,
-    ), rows
+    return (
+        Report(
+            status="profile" if chosen else ("observe" if latest.trace else "metrics_only"),
+            ts_ms=latest.ts_ms,
+            source=latest.source,
+            engine_commit=latest.trace.commit if latest.trace else None,
+            epoch=latest.trace.epoch if latest.trace else None,
+            running=latest.running,
+            waiting=latest.waiting,
+            kv_usage=latest.kv_usage,
+            prefix_hit=latest.prefix_hit,
+            preemptions=latest.preemptions,
+            workload=latest.workload,
+            samples=len(rows),
+            every=latest.trace.every if latest.trace else None,
+            ttft_p95_ms=ttft,
+            tpot_p95_ms=tpot,
+            representative=chosen,
+        ),
+        rows,
+        matched_snapshots,
+    )
+
+
+def _sum_consistent_counter(
+    values: list[float | None],
+    field_name: str,
+) -> tuple[float | None, str | None]:
+    present = [v for v in values if v is not None]
+    if not present:
+        return None, None
+    if len(present) != len(values):
+        return None, f"inconsistent_window_counters:{field_name}_missing_in_subset"
+    return sum(present), None
+
+
+def _aggregate_aligned_window_counters(
+    snapshots: list[Snapshot],
+    samples: list[Sample],
+    *,
+    fallback_duration_ms: float,
+    tol_ms: float = WINDOW_ALIGNMENT_TOL_MS,
+) -> tuple[float, float | None, float | None, float | None, str | None]:
+    """Sum continuous non-overlapping window counters across matched snapshots.
+
+    Fails closed (returning `busy_ms=None, idle_ms=None, draining_ms=None` plus an
+    explicit `alignment_issue` diagnostic) whenever any matched snapshot lacks
+    counters, snapshots have gaps or overlaps, or trace samples fall outside the
+    covered counter span.
+    """
+    if not snapshots:
+        return fallback_duration_ms, None, None, None, None
+
+    has_any_counter = any(
+        s.workload is not None
+        and (
+            s.workload.window_duration_ms is not None
+            or s.workload.busy_ms is not None
+            or s.workload.idle_ms is not None
+            or s.workload.draining_ms is not None
+        )
+        for s in snapshots
+    )
+    if not has_any_counter:
+        return fallback_duration_ms, None, None, None, None
+
+    durations: list[float] = []
+    for snap in snapshots:
+        wl = snap.workload
+        if wl is None or wl.window_duration_ms is None:
+            return (
+                fallback_duration_ms,
+                None,
+                None,
+                None,
+                f"missing_window_counters:ts_ms={snap.ts_ms}",
+            )
+        durations.append(wl.window_duration_ms)
+
+    for prev_snap, curr_snap, curr_dur in zip(
+        snapshots[:-1], snapshots[1:], durations[1:], strict=True
+    ):
+        prev_end = float(prev_snap.ts_ms)
+        curr_start = float(curr_snap.ts_ms) - curr_dur
+        if prev_end > curr_start + tol_ms:
+            return (
+                fallback_duration_ms,
+                None,
+                None,
+                None,
+                (
+                    f"overlapping_snapshot_windows:"
+                    f"prev_ts_ms={prev_snap.ts_ms},curr_start_ms={curr_start:.1f}"
+                ),
+            )
+        if curr_start > prev_end + tol_ms:
+            return (
+                fallback_duration_ms,
+                None,
+                None,
+                None,
+                (
+                    f"missing_snapshot_gap:"
+                    f"prev_ts_ms={prev_snap.ts_ms},curr_start_ms={curr_start:.1f}"
+                ),
+            )
+
+    span_start = float(snapshots[0].ts_ms) - durations[0]
+    span_end = float(snapshots[-1].ts_ms)
+    for row in samples:
+        row_ts = float(row.ts_ms)
+        if row_ts < span_start - tol_ms or row_ts > span_end + tol_ms:
+            return (
+                fallback_duration_ms,
+                None,
+                None,
+                None,
+                (
+                    f"trace_outside_counter_span:"
+                    f"sample_ts_ms={row.ts_ms},span=[{span_start:.1f},{span_end:.1f}]"
+                ),
+            )
+
+    total_busy, busy_err = _sum_consistent_counter(
+        [s.workload.busy_ms if s.workload is not None else None for s in snapshots],
+        "busy_ms",
+    )
+    if busy_err is not None:
+        return fallback_duration_ms, None, None, None, busy_err
+
+    total_idle, idle_err = _sum_consistent_counter(
+        [s.workload.idle_ms if s.workload is not None else None for s in snapshots],
+        "idle_ms",
+    )
+    if idle_err is not None:
+        return fallback_duration_ms, None, None, None, idle_err
+
+    total_draining, draining_err = _sum_consistent_counter(
+        [s.workload.draining_ms if s.workload is not None else None for s in snapshots],
+        "draining_ms",
+    )
+    if draining_err is not None:
+        return fallback_duration_ms, None, None, None, draining_err
+
+    if total_busy is None and total_idle is None:
+        return (
+            fallback_duration_ms,
+            None,
+            None,
+            None,
+            "missing_window_counters:busy_ms_and_idle_ms_absent",
+        )
+
+    total_duration = sum(durations)
+    return total_duration, total_busy, total_idle, total_draining, None
+
+
+def read_window(
+    root: Path, model_uid: str, replica: int, commit: str, now_ms: int, minutes: int = 60
+) -> tuple[Report, list[Sample]]:
+    report, rows, _ = _read_window_with_snapshots(root, model_uid, replica, commit, now_ms, minutes)
+    return report, rows
 
 
 def snapshot_to_observation(
@@ -260,33 +412,34 @@ def read_observation_window(
     draining_ms: float | None = None,
 ) -> InferenceObservationV1 | None:
     """Read a Nebula telemetry window and return an advisory `InferenceObservationV1`."""
-    report, rows = read_window(root, model_uid, replica, commit, now_ms, minutes)
+    report, rows, matched_snapshots = _read_window_with_snapshots(
+        root, model_uid, replica, commit, now_ms, minutes
+    )
     if report.status == "unavailable":
         return None
     wl = report.workload
     caller_supplied_window_metrics = (
         busy_ms is not None or idle_ms is not None or draining_ms is not None
     )
-    resolved_duration_ms = (
-        float(minutes * MINUTE)
-        if caller_supplied_window_metrics or wl is None or wl.window_duration_ms is None
-        else wl.window_duration_ms
-    )
-    resolved_busy_ms = (
-        busy_ms
-        if busy_ms is not None
-        else (None if caller_supplied_window_metrics or wl is None else wl.busy_ms)
-    )
-    resolved_idle_ms = (
-        idle_ms
-        if idle_ms is not None
-        else (None if caller_supplied_window_metrics or wl is None else wl.idle_ms)
-    )
-    resolved_draining_ms = (
-        draining_ms
-        if draining_ms is not None
-        else (None if caller_supplied_window_metrics or wl is None else wl.draining_ms)
-    )
+    fallback_duration_ms = float(minutes * MINUTE)
+    if caller_supplied_window_metrics:
+        resolved_duration_ms = fallback_duration_ms
+        resolved_busy_ms = busy_ms
+        resolved_idle_ms = idle_ms
+        resolved_draining_ms = draining_ms
+        alignment_issue: str | None = None
+    else:
+        (
+            resolved_duration_ms,
+            resolved_busy_ms,
+            resolved_idle_ms,
+            resolved_draining_ms,
+            alignment_issue,
+        ) = _aggregate_aligned_window_counters(
+            matched_snapshots,
+            rows,
+            fallback_duration_ms=fallback_duration_ms,
+        )
     resolved_render_fp = (
         (wl.render_fingerprint if wl is not None else None)
         if render_fingerprint is None
@@ -311,6 +464,7 @@ def read_observation_window(
         busy_ms=resolved_busy_ms,
         idle_ms=resolved_idle_ms,
         draining_ms=resolved_draining_ms,
+        alignment_issue=alignment_issue,
     )
 
 

@@ -14,13 +14,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol, TypeVar
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION = "evolith.adaptive_draft_policy.v1"
 
+KvBucketUnit = Literal["per_request_mean_tokens", "batch_total_tokens"]
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 PositiveInt = Annotated[int, Field(gt=0)]
 NonNegInt = Annotated[int, Field(ge=0)]
@@ -68,21 +69,95 @@ class DraftWidthPolicyEntry(_StrictModel):
     evaluations: list[DraftWidthEvaluation]
 
 
+class _BucketEntry(Protocol):
+    @property
+    def batch_size(self) -> int: ...
+
+    @property
+    def kv_bucket(self) -> int: ...
+
+
+_EntryT = TypeVar("_EntryT", bound=_BucketEntry)
+
+
+def _lookup_ceiling_entry(
+    entries: Sequence[_EntryT],
+    batch_size: int,
+    kv_tokens: int,
+) -> _EntryT:
+    """Exact ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`.
+
+    1. Choose the smallest declared `batch_size >= query_batch_size`, or fall
+       back to the largest declared `batch_size` when out of range.
+    2. Within that `target_batch` (ordered by ascending `kv_bucket`), choose
+       the smallest declared `kv_bucket >= kv_tokens`, or fall back to the
+       largest declared `kv_bucket` when out of range.
+    """
+    if isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    if isinstance(kv_tokens, bool) or kv_tokens < 0:
+        raise ValueError(f"kv_tokens must be a non-negative integer, got {kv_tokens!r}")
+    if not entries:
+        raise KeyError("Adaptive draft policy table has no entries")
+    ge_batches = [e.batch_size for e in entries if e.batch_size >= batch_size]
+    target_batch = min(ge_batches) if ge_batches else max(e.batch_size for e in entries)
+    batch_entries = sorted(
+        (e for e in entries if e.batch_size == target_batch),
+        key=lambda e: e.kv_bucket,
+    )
+    for entry in batch_entries:
+        if entry.kv_bucket >= kv_tokens:
+            return entry
+    return batch_entries[-1]
+
+
+def _batch_total_to_kv_lookup_key(
+    batch_size: int,
+    decode_kv_tokens: int,
+    kv_bucket_unit: KvBucketUnit,
+) -> int:
+    if isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    if isinstance(decode_kv_tokens, bool) or decode_kv_tokens < 0:
+        raise ValueError(
+            f"decode_kv_tokens must be a non-negative integer, got {decode_kv_tokens!r}"
+        )
+    if kv_bucket_unit == "per_request_mean_tokens":
+        return (decode_kv_tokens + batch_size - 1) // batch_size
+    return decode_kv_tokens
+
+
 class AdaptiveDraftPolicyTable(_StrictModel):
     schema_version: Literal["evolith.adaptive_draft_policy.v1"] = (
         "evolith.adaptive_draft_policy.v1"
     )
     advisory_only: Literal[True] = True
+    kv_bucket_unit: KvBucketUnit = "per_request_mean_tokens"
     cudagraph_limit: NonNegInt
     kv_ms_per_token: NonNegFloat
     acceptance_by_position: list[Ratio]
     entries: list[DraftWidthPolicyEntry]
 
-    def lookup(self, batch_size: int, kv_bucket: int) -> DraftWidthPolicyEntry:
-        for entry in self.entries:
-            if entry.batch_size == batch_size and entry.kv_bucket == kv_bucket:
-                return entry
-        raise KeyError(f"No draft policy entry for batch_size={batch_size}, kv_bucket={kv_bucket}")
+    def lookup(self, batch_size: int, kv_tokens: int) -> DraftWidthPolicyEntry:
+        """Ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`.
+
+        `kv_tokens` is interpreted in `self.kv_bucket_unit` units (default:
+        `per_request_mean_tokens`). Use `lookup_batch_total` when querying with
+        aggregate `decode_kv_tokens` across all requests in the batch.
+        """
+        return _lookup_ceiling_entry(self.entries, batch_size, kv_tokens)
+
+    def lookup_batch_total(self, batch_size: int, decode_kv_tokens: int) -> DraftWidthPolicyEntry:
+        """Look up policy cell from aggregate batch-total `decode_kv_tokens`.
+
+        For `kv_bucket_unit == "per_request_mean_tokens"`, converts via exact
+        integer ceiling division `ceil(decode_kv_tokens / batch_size)` before
+        performing ceiling-bucket lookup.
+        """
+        kv_key = _batch_total_to_kv_lookup_key(
+            batch_size, decode_kv_tokens, self.kv_bucket_unit
+        )
+        return self.lookup(batch_size, kv_key)
 
 
 def fit_verify_cost_model(
@@ -197,11 +272,15 @@ def synthesize_adaptive_draft_policy(
     cudagraph_limit: int = 0,
     candidate_draft_widths: Sequence[int] | None = None,
     draft_cost_scales_with_width: bool = True,
+    kv_bucket_unit: KvBucketUnit = "per_request_mean_tokens",
 ) -> AdaptiveDraftPolicyTable:
     """Synthesize an offline `(batch_size, kv_bucket) -> optimal_draft_width` policy table.
 
-    Each `kv_bucket` specifies the KV cache length per request (so total batch KV read is
-    `batch_size * kv_bucket`). Objective maximized for each cell:
+    When `kv_bucket_unit == "per_request_mean_tokens"` (default), each `kv_bucket`
+    specifies per-request mean KV cache length (so total batch KV read is
+    `batch_size * kv_bucket`). When `kv_bucket_unit == "batch_total_tokens"`,
+    each `kv_bucket` specifies total batch KV tokens directly. Objective maximized
+    for each cell:
 
         effective_tps = 1000.0 * (N + N * sum_{j=1..w} survival_j) / (T_draft + T_verify)
     """
@@ -209,6 +288,8 @@ def synthesize_adaptive_draft_policy(
         raise ValueError("batch_sizes must be non-empty positive integers")
     if not kv_buckets or any(k < 0 for k in kv_buckets):
         raise ValueError("kv_buckets must be non-empty non-negative integers")
+    if kv_bucket_unit not in ("per_request_mean_tokens", "batch_total_tokens"):
+        raise ValueError(f"Unsupported kv_bucket_unit {kv_bucket_unit!r}")
 
     max_supported_width = len(acceptance_by_position)
     widths = (
@@ -240,7 +321,11 @@ def synthesize_adaptive_draft_policy(
     for batch_size in sorted(set(batch_sizes)):
         base_draft_ms = float(draft_table[batch_size])
         for kv_bucket in sorted(set(kv_buckets)):
-            total_kv_tokens = batch_size * kv_bucket
+            total_kv_tokens = (
+                batch_size * kv_bucket
+                if kv_bucket_unit == "per_request_mean_tokens"
+                else kv_bucket
+            )
             kv_read_ms = kv_ms * total_kv_tokens
             evals: list[DraftWidthEvaluation] = []
             for width in widths:
@@ -284,6 +369,7 @@ def synthesize_adaptive_draft_policy(
             )
 
     return AdaptiveDraftPolicyTable(
+        kv_bucket_unit=kv_bucket_unit,
         cudagraph_limit=cudagraph_limit,
         kv_ms_per_token=kv_ms,
         acceptance_by_position=[float(p) for p in acceptance_by_position],
@@ -332,11 +418,16 @@ class AdaptiveDraftPolicyExport(_StrictModel):
         default="evolith.adaptive_draft_policy.v1",
         alias="schema",
     )
-    advisory_only: Literal[True] = True
+    advisory_only: bool = True
     model: NonEmptyStr
     backend: NonEmptyStr
     hardware: NonEmptyStr
+    tp_size: PositiveInt = 1
+    engine_revision: str | None = None
+    wheel_sha256: str | None = None
+    approval_id: str | None = None
     enabled: bool = True
+    kv_bucket_unit: KvBucketUnit = "per_request_mean_tokens"
     max_draft_tokens: int = Field(ge=1, le=7)
     graph_buckets: list[PositiveInt]
     cudagraph_limit: NonNegInt
@@ -366,6 +457,36 @@ class AdaptiveDraftPolicyExport(_StrictModel):
             raise ValueError("graph_buckets must not contain duplicate bucket sizes")
         return sorted(value)
 
+    @model_validator(mode="after")
+    def _validate_governance_and_table(self) -> AdaptiveDraftPolicyExport:
+        for field_name in ("engine_revision", "wheel_sha256", "approval_id"):
+            val = getattr(self, field_name)
+            if val is not None and not val.strip():
+                raise ValueError(f"{field_name} must be non-empty when provided")
+        if not self.advisory_only and self.enabled:
+            if self.approval_id is None or not self.approval_id.strip():
+                raise ValueError(
+                    "advisory_only=False with enabled=True requires a non-empty approval_id"
+                )
+        for cell in self.table:
+            if cell.optimal_draft_width > self.max_draft_tokens:
+                raise ValueError(
+                    f"table entry optimal_draft_width ({cell.optimal_draft_width}) "
+                    f"exceeds max_draft_tokens ({self.max_draft_tokens})"
+                )
+        return self
+
+    def lookup(self, batch_size: int, kv_tokens: int) -> AdaptiveDraftPolicyCell:
+        """Ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`."""
+        return _lookup_ceiling_entry(self.table, batch_size, kv_tokens)
+
+    def lookup_batch_total(self, batch_size: int, decode_kv_tokens: int) -> AdaptiveDraftPolicyCell:
+        """Ceiling-bucket lookup from aggregate batch-total `decode_kv_tokens`."""
+        kv_key = _batch_total_to_kv_lookup_key(
+            batch_size, decode_kv_tokens, self.kv_bucket_unit
+        )
+        return self.lookup(batch_size, kv_key)
+
 
 def export_adaptive_draft_policy_json(
     policy: AdaptiveDraftPolicyTable,
@@ -382,12 +503,19 @@ def export_adaptive_draft_policy_json(
     max_decode_kv_tokens: int = 0,
     ema_alpha: float = 0.1,
     enabled: bool = True,
+    advisory_only: bool = True,
+    kv_bucket_unit: KvBucketUnit | None = None,
+    tp_size: int = 1,
+    engine_revision: str | None = None,
+    wheel_sha256: str | None = None,
+    approval_id: str | None = None,
 ) -> dict[str, Any]:
     """Export an `AdaptiveDraftPolicyTable` to XEngine's `--spec-adaptive-policy` JSON schema."""
     if not isinstance(policy, AdaptiveDraftPolicyTable):
         raise TypeError("policy must be an AdaptiveDraftPolicyTable instance")
     resolved_kv_ms = policy.kv_ms_per_token if kv_ms_per_token is None else kv_ms_per_token
     resolved_cg_limit = policy.cudagraph_limit if cudagraph_limit is None else cudagraph_limit
+    resolved_kv_unit = policy.kv_bucket_unit if kv_bucket_unit is None else kv_bucket_unit
     normalized_dense = _normalize_curve_points(list(dense_curve), field_name="dense_curve")
     normalized_draft = _normalize_curve_points(list(draft_curve), field_name="draft_curve")
     if graph_buckets is None:
@@ -406,11 +534,16 @@ def export_adaptive_draft_policy_json(
     artifact = AdaptiveDraftPolicyExport.model_validate(
         {
             "schema": ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION,
-            "advisory_only": True,
+            "advisory_only": advisory_only,
             "model": model,
             "backend": backend,
             "hardware": hardware,
+            "tp_size": tp_size,
+            "engine_revision": engine_revision,
+            "wheel_sha256": wheel_sha256,
+            "approval_id": approval_id,
             "enabled": enabled,
+            "kv_bucket_unit": resolved_kv_unit,
             "max_draft_tokens": len(policy.acceptance_by_position),
             "graph_buckets": resolved_buckets,
             "cudagraph_limit": resolved_cg_limit,

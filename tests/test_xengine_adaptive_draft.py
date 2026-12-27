@@ -11,6 +11,9 @@ from pydantic import ValidationError
 from evolith.xengine.adaptive_draft import (
     ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION,
     AdaptiveDraftPolicyExport,
+    AdaptiveDraftPolicyTable,
+    DraftWidthEvaluation,
+    DraftWidthPolicyEntry,
     StepTimingSample,
     build_cost_tables_from_curves,
     export_adaptive_draft_policy_json,
@@ -224,7 +227,12 @@ def test_export_adaptive_draft_policy_json_schema_and_round_trip() -> None:
     assert exported["model"] == "Qwen4-35B-A3B"
     assert exported["backend"] == "sm120"
     assert exported["hardware"] == "rtx-5090"
+    assert exported["tp_size"] == 1
+    assert exported["engine_revision"] is None
+    assert exported["wheel_sha256"] is None
+    assert exported["approval_id"] is None
     assert exported["enabled"] is True
+    assert exported["kv_bucket_unit"] == "per_request_mean_tokens"
     assert exported["max_draft_tokens"] == len(acceptance)
     assert exported["graph_buckets"] == [16, 32, 48, 64]
     assert exported["cudagraph_limit"] == 64
@@ -279,3 +287,216 @@ def test_export_adaptive_draft_policy_json_schema_and_round_trip() -> None:
             cudagraph_limit=64,
             graph_buckets=[16, 32],
         )
+
+
+def _r20_table(
+    *, kv_bucket_unit: str = "per_request_mean_tokens"
+) -> AdaptiveDraftPolicyTable:
+    ev3 = DraftWidthEvaluation(
+        draft_width=3,
+        verify_tokens=32,
+        expected_tokens_per_step=24.0,
+        expected_acceptance_length=3.0,
+        draft_ms=1.0,
+        verify_ms=5.0,
+        step_ms=6.0,
+        effective_tps=4000.0,
+    )
+    ev0 = DraftWidthEvaluation(
+        draft_width=0,
+        verify_tokens=8,
+        expected_tokens_per_step=8.0,
+        expected_acceptance_length=1.0,
+        draft_ms=0.0,
+        verify_ms=10.0,
+        step_ms=10.0,
+        effective_tps=800.0,
+    )
+    return AdaptiveDraftPolicyTable.model_validate(
+        {
+            "kv_bucket_unit": kv_bucket_unit,
+            "cudagraph_limit": 64,
+            "kv_ms_per_token": 0.0005,
+            "acceptance_by_position": [0.9, 0.8, 0.7],
+            "entries": [
+                DraftWidthPolicyEntry(
+                    batch_size=8,
+                    kv_bucket=1024,
+                    optimal_draft_width=3,
+                    expected_tokens_per_step=24.0,
+                    expected_acceptance_length=3.0,
+                    draft_ms=1.0,
+                    verify_ms=5.0,
+                    effective_tps=4000.0,
+                    evaluations=[ev3],
+                ),
+                DraftWidthPolicyEntry(
+                    batch_size=8,
+                    kv_bucket=8192,
+                    optimal_draft_width=0,
+                    expected_tokens_per_step=8.0,
+                    expected_acceptance_length=1.0,
+                    draft_ms=0.0,
+                    verify_ms=10.0,
+                    effective_tps=800.0,
+                    evaluations=[ev0],
+                ),
+            ],
+        }
+    )
+
+
+def test_r19_governance_fields_and_approval_gate() -> None:
+    policy = _r20_table()
+    dense_curve = [(8, 4.0), (32, 5.0), (64, 6.0)]
+    draft_curve = [(8, 1.0)]
+
+    # 1. Default advisory_only=True requires no approval_id.
+    advisory = export_adaptive_draft_policy_json(
+        policy,
+        model="Qwen4-35B-A3B",
+        backend="sm120",
+        hardware="rtx-5090",
+        dense_curve=dense_curve,
+        draft_curve=draft_curve,
+    )
+    assert advisory["advisory_only"] is True
+    assert advisory["enabled"] is True
+    assert advisory["approval_id"] is None
+    assert advisory["tp_size"] == 1
+    assert advisory["kv_bucket_unit"] == "per_request_mean_tokens"
+
+    # 2. enabled=False allows advisory_only=True or False without approval_id.
+    disabled = export_adaptive_draft_policy_json(
+        policy,
+        model="Qwen4-35B-A3B",
+        backend="sm120",
+        hardware="rtx-5090",
+        dense_curve=dense_curve,
+        draft_curve=draft_curve,
+        enabled=False,
+        advisory_only=False,
+    )
+    assert disabled["enabled"] is False
+    assert disabled["advisory_only"] is False
+    assert disabled["approval_id"] is None
+
+    # 3. advisory_only=False + enabled=True + non-empty approval_id + full identity passes.
+    approved = export_adaptive_draft_policy_json(
+        policy,
+        model="Qwen4-35B-A3B",
+        backend="sm120",
+        hardware="rtx-5090",
+        dense_curve=dense_curve,
+        draft_curve=draft_curve,
+        enabled=True,
+        advisory_only=False,
+        tp_size=8,
+        engine_revision="f60e986",
+        wheel_sha256="a" * 64,
+        approval_id="EVOLITH-APPROVAL-2026-042",
+    )
+    assert approved["advisory_only"] is False
+    assert approved["enabled"] is True
+    assert approved["tp_size"] == 8
+    assert approved["engine_revision"] == "f60e986"
+    assert approved["wheel_sha256"] == "a" * 64
+    assert approved["approval_id"] == "EVOLITH-APPROVAL-2026-042"
+    parsed = AdaptiveDraftPolicyExport.model_validate_json(json.dumps(approved))
+    assert parsed.model_dump(mode="json", by_alias=True) == approved
+
+    # 4. advisory_only=False + enabled=True WITHOUT approval_id (or whitespace) MUST fail.
+    for bad_approval in (None, "", "   "):
+        with pytest.raises(ValidationError, match="approval_id"):
+            export_adaptive_draft_policy_json(
+                policy,
+                model="Qwen4-35B-A3B",
+                backend="sm120",
+                hardware="rtx-5090",
+                dense_curve=dense_curve,
+                draft_curve=draft_curve,
+                enabled=True,
+                advisory_only=False,
+                approval_id=bad_approval,
+            )
+
+    # 5. Invalid tp_size or invalid kv_bucket_unit rejected.
+    with pytest.raises(ValidationError):
+        export_adaptive_draft_policy_json(
+            policy,
+            model="Qwen4-35B-A3B",
+            backend="sm120",
+            hardware="rtx-5090",
+            dense_curve=dense_curve,
+            draft_curve=draft_curve,
+            tp_size=0,
+        )
+    with pytest.raises(ValidationError):
+        AdaptiveDraftPolicyExport.model_validate({**advisory, "kv_bucket_unit": "tokens"})
+
+
+def test_r20_ceiling_lookup_and_kv_bucket_unit_parity_with_rust() -> None:
+    dense_curve = [(8, 4.0), (32, 5.0), (64, 6.0)]
+    draft_curve = [(8, 1.0)]
+
+    # R20 exact table: [(8, 1024 -> 3), (8, 8192 -> 0)] in per_request_mean_tokens.
+    table = _r20_table(kv_bucket_unit="per_request_mean_tokens")
+    exported = AdaptiveDraftPolicyExport.model_validate(
+        export_adaptive_draft_policy_json(
+            table,
+            model="Qwen4-35B-A3B",
+            backend="sm120",
+            hardware="rtx-5090",
+            dense_curve=dense_curve,
+            draft_curve=draft_curve,
+        )
+    )
+    assert exported.kv_bucket_unit == "per_request_mean_tokens"
+
+    for obj in (table, exported):
+        # Direct per-request mean boundaries: 1024, 1025, 8192, 8193 (out-of-range fallback).
+        assert obj.lookup(8, 0).optimal_draft_width == 3
+        assert obj.lookup(8, 960).optimal_draft_width == 3
+        assert obj.lookup(8, 1024).optimal_draft_width == 3
+        assert obj.lookup(8, 1025).optimal_draft_width == 0
+        assert obj.lookup(8, 8192).optimal_draft_width == 0
+        assert obj.lookup(8, 8193).optimal_draft_width == 0
+
+        # Batch-total decode_kv_tokens via ceil(decode_kv_tokens / batch_size):
+        # 8 * 1024 = 8192 -> mean 1024 -> 3; 8193 -> ceil(8193/8) = 1025 -> 0.
+        assert obj.lookup_batch_total(8, 8192).optimal_draft_width == 3
+        assert obj.lookup_batch_total(8, 8193).optimal_draft_width == 0
+        assert obj.lookup_batch_total(8, 65536).optimal_draft_width == 0
+        assert obj.lookup_batch_total(8, 65537).optimal_draft_width == 0
+
+        # Heterogeneous batch: 7 * 512 + 4096 = 7680 -> ceil(7680 / 8) = 960 -> bucket 1024 -> 3.
+        hetero_total = 7 * 512 + 4096
+        assert hetero_total == 7680
+        assert obj.lookup_batch_total(8, hetero_total).optimal_draft_width == 3
+        assert obj.lookup_batch_total(8, hetero_total).kv_bucket == 1024
+
+        # Out-of-range batch sizes match Rust's smallest >= B or largest declared B fallback.
+        assert obj.lookup(4, 1024).batch_size == 8
+        assert obj.lookup(4, 1024).optimal_draft_width == 3
+        assert obj.lookup(32, 1024).batch_size == 8
+        assert obj.lookup(32, 1024).optimal_draft_width == 3
+
+    # Contrast with explicit batch_total_tokens unit: 7680 compared directly against [1024, 8192] -> 0.
+    total_table = _r20_table(kv_bucket_unit="batch_total_tokens")
+    total_exported = AdaptiveDraftPolicyExport.model_validate(
+        export_adaptive_draft_policy_json(
+            total_table,
+            model="Qwen4-35B-A3B",
+            backend="sm120",
+            hardware="rtx-5090",
+            dense_curve=dense_curve,
+            draft_curve=draft_curve,
+        )
+    )
+    assert total_exported.kv_bucket_unit == "batch_total_tokens"
+    for obj in (total_table, total_exported):
+        assert obj.lookup_batch_total(8, 1024).optimal_draft_width == 3
+        assert obj.lookup_batch_total(8, 1025).optimal_draft_width == 0
+        assert obj.lookup_batch_total(8, 7680).optimal_draft_width == 0
+        assert obj.lookup_batch_total(8, 8192).optimal_draft_width == 0
+        assert obj.lookup_batch_total(8, 8193).optimal_draft_width == 0

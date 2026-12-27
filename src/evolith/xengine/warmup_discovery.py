@@ -95,6 +95,25 @@ class WarmupContract(_StrictModel):
         return None
 
 
+_UNEXECUTED_EVIDENCE_STATUSES: frozenset[str] = frozenset(
+    {
+        "declaration_only",
+        "declared_only",
+        "unexecuted",
+        "not_executed",
+        "no_runner",
+        "unverified_declaration_only",
+    }
+)
+_FAILURE_EVIDENCE_STATUSES: frozenset[str] = frozenset(
+    {
+        "partial_failure",
+        "failed",
+        "warmup_failed",
+    }
+)
+
+
 class WarmupCoverageManifest(_StrictModel):
     """Startup manifest declaring warmed specializations and finite contract bounds."""
 
@@ -103,6 +122,15 @@ class WarmupCoverageManifest(_StrictModel):
     contract: WarmupContract
     duplicate_warmed_spec_count: NonNegInt = 0
     duplicate_observed_spec_count: NonNegInt = 0
+    declared_keys: list[SpecializationKey] = Field(default_factory=list)
+    executed_keys: list[SpecializationKey] = Field(default_factory=list)
+    failed_keys: list[SpecializationKey] = Field(default_factory=list)
+    runner_present: bool | None = None
+    evidence_status: NonEmptyStr = "verified"
+
+    @property
+    def has_failed_warmups(self) -> bool:
+        return len(self.failed_keys) > 0 or self.evidence_status in _FAILURE_EVIDENCE_STATUSES
 
 
 class RuntimeDispatchTrace(_StrictModel):
@@ -142,6 +170,12 @@ class WarmupGapReport(_StrictModel):
     observed_runtime_recompilations: NonNegInt
     predicted_in_contract_recompilations: NonNegInt
     predicted_runtime_recompilations: NonNegInt
+    evidence_status: NonEmptyStr = "verified"
+    runner_present: bool | None = None
+    failed_warmup_keys: list[SpecializationKey] = Field(default_factory=list)
+    has_failed_warmups: bool = False
+    zero_observations: bool = False
+    full_verified_coverage: bool = False
 
 
 def _require_non_bool_int(value: Any, field_name: str, *, minimum: int) -> int:
@@ -213,6 +247,39 @@ def _spec_from_xengine_dict(entry: Any, *, context: str) -> SpecializationKey:
     )
 
 
+def _parse_spec_list(
+    raw_items: Any,
+    *,
+    field_name: str,
+    allow_wrapped_spec: bool = False,
+) -> tuple[list[SpecializationKey], dict[str, SpecializationKey], dict[str, str], int]:
+    if not isinstance(raw_items, list):
+        raise ValueError(f"xengine.warmup_manifest.v1 requires a list {field_name!r} field")
+    keys: list[SpecializationKey] = []
+    by_cid: dict[str, SpecializationKey] = {}
+    xkey_to_cid: dict[str, str] = {}
+    duplicate_count = 0
+    for idx, item in enumerate(raw_items):
+        spec_payload = (
+            item["spec"]
+            if allow_wrapped_spec and isinstance(item, Mapping) and "spec" in item
+            else item
+        )
+        key = _spec_from_xengine_dict(spec_payload, context=f"{field_name}[{idx}]")
+        cid = key.canonical_id()
+        if cid in by_cid:
+            duplicate_count += 1
+        else:
+            by_cid[cid] = key
+            keys.append(key)
+        raw_xkey = item.get("key") if isinstance(item, Mapping) else None
+        if raw_xkey is None and isinstance(spec_payload, Mapping):
+            raw_xkey = spec_payload.get("key")
+        if isinstance(raw_xkey, str) and raw_xkey:
+            xkey_to_cid.setdefault(raw_xkey, cid)
+    return keys, by_cid, xkey_to_cid, duplicate_count
+
+
 def adapt_xengine_warmup_manifest(
     payload: Mapping[str, Any],
     *,
@@ -221,9 +288,13 @@ def adapt_xengine_warmup_manifest(
 ) -> tuple[WarmupCoverageManifest, list[RuntimeDispatchTrace]]:
     """Adapt an XEngine `xengine.warmup_manifest.v1` payload into Evolith models.
 
-    Security invariant: `contract` MUST be supplied externally by the trusted
-    caller/operator and is NEVER synthesized from candidate `warmed_specs` or
-    `observed_dispatches`.
+    Security invariants:
+    - `contract` MUST be supplied externally by the trusted caller/operator and
+      is NEVER synthesized from candidate specs or observed dispatches.
+    - `declared_specs` are NEVER treated as warmed. Only `verified_specs` count
+      as warmed (falling back to legacy `warmed_specs` solely when `verified_specs`
+      is absent in legacy v1 payloads AND `runner_present` / `evidence_status`
+      do not mark the manifest unexecuted or declaration-only).
     """
     if not isinstance(payload, Mapping):
         raise ValueError(f"Expected mapping payload, got {type(payload).__name__}")
@@ -248,7 +319,13 @@ def adapt_xengine_warmup_manifest(
             f"expected {XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION!r}"
         )
 
-    if "warmed_specs" not in payload or not isinstance(payload["warmed_specs"], list):
+    has_verified_field = "verified_specs" in payload
+    has_warmed_field = "warmed_specs" in payload
+    if not has_verified_field and not has_warmed_field:
+        raise ValueError(
+            "xengine.warmup_manifest.v1 requires a list 'verified_specs' or 'warmed_specs' field"
+        )
+    if has_warmed_field and not isinstance(payload["warmed_specs"], list):
         raise ValueError("xengine.warmup_manifest.v1 requires a list 'warmed_specs' field")
     if "observed_dispatches" not in payload or not isinstance(
         payload["observed_dispatches"], list
@@ -257,24 +334,91 @@ def adapt_xengine_warmup_manifest(
             "xengine.warmup_manifest.v1 requires a list 'observed_dispatches' field"
         )
 
-    raw_warmed = payload["warmed_specs"]
-    raw_observed = payload["observed_dispatches"]
+    raw_runner_present = payload.get("runner_present")
+    if raw_runner_present is not None and not isinstance(raw_runner_present, bool):
+        raise ValueError(
+            f"runner_present must be a bool when present, got {type(raw_runner_present).__name__}"
+        )
 
-    warmed_keys: list[SpecializationKey] = []
-    warmed_by_cid: dict[str, SpecializationKey] = {}
-    warmed_xengine_key_to_cid: dict[str, str] = {}
-    duplicate_warmed_count = 0
-    for idx, item in enumerate(raw_warmed):
-        key = _spec_from_xengine_dict(item, context=f"warmed_specs[{idx}]")
-        cid = key.canonical_id()
-        if cid in warmed_by_cid:
-            duplicate_warmed_count += 1
-        else:
-            warmed_by_cid[cid] = key
-            warmed_keys.append(key)
-        raw_xkey = item.get("key")
-        if isinstance(raw_xkey, str) and raw_xkey:
-            warmed_xengine_key_to_cid.setdefault(raw_xkey, cid)
+    raw_evidence_status = payload.get("evidence_status")
+    norm_raw_status: str | None = None
+    if raw_evidence_status is not None:
+        if not isinstance(raw_evidence_status, str) or not raw_evidence_status.strip():
+            raise ValueError("evidence_status must be a non-empty string when present")
+        norm_raw_status = raw_evidence_status.strip().lower()
+
+    declared_keys: list[SpecializationKey] = []
+    if "declared_specs" in payload:
+        declared_keys, _, _, _ = _parse_spec_list(
+            payload["declared_specs"], field_name="declared_specs"
+        )
+
+    executed_keys: list[SpecializationKey] = []
+    if "executed_specs" in payload:
+        executed_keys, _, _, _ = _parse_spec_list(
+            payload["executed_specs"], field_name="executed_specs"
+        )
+
+    failed_keys: list[SpecializationKey] = []
+    failed_by_cid: dict[str, SpecializationKey] = {}
+    if "failed_specs" in payload:
+        failed_keys, failed_by_cid, _, _ = _parse_spec_list(
+            payload["failed_specs"],
+            field_name="failed_specs",
+            allow_wrapped_spec=True,
+        )
+
+    is_unexecuted = (raw_runner_present is False) or (
+        norm_raw_status in _UNEXECUTED_EVIDENCE_STATUSES
+    )
+
+    if has_verified_field:
+        (
+            warmed_keys,
+            warmed_by_cid,
+            warmed_xengine_key_to_cid,
+            duplicate_warmed_count,
+        ) = _parse_spec_list(payload["verified_specs"], field_name="verified_specs")
+        if is_unexecuted and (warmed_keys or executed_keys):
+            raise ValueError(
+                "Unexecuted / declaration-only warmup manifest cannot claim "
+                "non-empty verified_specs or executed_specs"
+            )
+    elif is_unexecuted:
+        if executed_keys:
+            raise ValueError(
+                "Unexecuted / declaration-only warmup manifest cannot claim "
+                "non-empty executed_specs"
+            )
+        warmed_keys = []
+        warmed_by_cid = {}
+        warmed_xengine_key_to_cid = {}
+        duplicate_warmed_count = 0
+    else:
+        (
+            warmed_keys,
+            warmed_by_cid,
+            warmed_xengine_key_to_cid,
+            duplicate_warmed_count,
+        ) = _parse_spec_list(payload["warmed_specs"], field_name="warmed_specs")
+
+    if failed_by_cid:
+        overlap = set(warmed_by_cid) & set(failed_by_cid)
+        if overlap and has_verified_field:
+            raise ValueError(
+                "Specialization cannot appear in both verified_specs and failed_specs"
+            )
+        if overlap:
+            warmed_keys = [k for k in warmed_keys if k.canonical_id() not in overlap]
+            for cid in overlap:
+                warmed_by_cid.pop(cid, None)
+            warmed_xengine_key_to_cid = {
+                xk: cid
+                for xk, cid in warmed_xengine_key_to_cid.items()
+                if cid not in overlap
+            }
+
+    raw_observed = payload["observed_dispatches"]
 
     observed_order: list[str] = []
     observed_keys: dict[str, SpecializationKey] = {}
@@ -447,12 +591,30 @@ def adapt_xengine_warmup_manifest(
         )
         resolved_manifest_id = f"xengine:{backend_label}:{model_label}"
 
+    if is_unexecuted:
+        resolved_evidence_status = "declaration_only"
+    elif failed_keys or norm_raw_status in _FAILURE_EVIDENCE_STATUSES:
+        resolved_evidence_status = "partial_failure"
+    elif not observed_order:
+        resolved_evidence_status = "zero_observations"
+    elif has_verified_field:
+        resolved_evidence_status = "verified"
+    else:
+        resolved_evidence_status = (
+            norm_raw_status if norm_raw_status is not None else "legacy_warmed_specs"
+        )
+
     manifest = WarmupCoverageManifest(
         manifest_id=resolved_manifest_id,
         warmed_keys=warmed_keys,
         contract=contract,
         duplicate_warmed_spec_count=duplicate_warmed_count,
         duplicate_observed_spec_count=duplicate_observed_count,
+        declared_keys=declared_keys,
+        executed_keys=executed_keys,
+        failed_keys=failed_keys,
+        runner_present=raw_runner_present,
+        evidence_status=resolved_evidence_status,
     )
     traces = [
         RuntimeDispatchTrace(
@@ -597,6 +759,33 @@ def discover_warmup_gaps(
     predicted_in_contract = drift_recompilations + residual_recompilations
     predicted_total = predicted_in_contract + rejected_recompilations
 
+    zero_observations = len(keys_by_id) == 0
+    has_failed_warmups = manifest.has_failed_warmups
+    manifest_status = manifest.evidence_status.strip().lower()
+    if manifest.runner_present is False or manifest_status in _UNEXECUTED_EVIDENCE_STATUSES:
+        report_evidence_status = "declaration_only"
+    elif has_failed_warmups:
+        report_evidence_status = "partial_failure"
+    elif zero_observations:
+        report_evidence_status = "zero_observations"
+    elif uncovered_ids or manifest_drift or rejected or observed_recompilations > 0:
+        report_evidence_status = (
+            "verified_with_gaps" if manifest_status == "verified" else manifest_status
+        )
+    else:
+        report_evidence_status = manifest_status
+
+    full_verified_coverage = (
+        report_evidence_status == "verified"
+        and manifest.runner_present is not False
+        and not has_failed_warmups
+        and not zero_observations
+        and not uncovered_ids
+        and not manifest_drift
+        and not rejected
+        and observed_recompilations == 0
+    )
+
     return WarmupGapReport(
         manifest_id=manifest.manifest_id,
         observed_unique_keys=len(keys_by_id),
@@ -610,4 +799,10 @@ def discover_warmup_gaps(
         observed_runtime_recompilations=observed_recompilations,
         predicted_in_contract_recompilations=predicted_in_contract,
         predicted_runtime_recompilations=predicted_total,
+        evidence_status=report_evidence_status,
+        runner_present=manifest.runner_present,
+        failed_warmup_keys=list(manifest.failed_keys),
+        has_failed_warmups=has_failed_warmups,
+        zero_observations=zero_observations,
+        full_verified_coverage=full_verified_coverage,
     )

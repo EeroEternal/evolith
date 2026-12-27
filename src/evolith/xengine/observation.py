@@ -40,6 +40,7 @@ class ObservationWindow(_StrictRecord):
     busy_ms: NonNegFloat | None = None
     idle_ms: NonNegFloat | None = None
     draining_ms: NonNegFloat | None = None
+    alignment_issue: NonEmptyStr | None = None
 
     @model_validator(mode="after")
     def _validate_window_bounds(self) -> ObservationWindow:
@@ -138,6 +139,7 @@ SignalReason = Literal[
     "window_too_short",
     "draining_window",
     "missing_busy_ratio",
+    "unaligned_window",
     "below_busy_ratio_threshold",
     "no_active_requests",
 ]
@@ -182,17 +184,44 @@ def assess_observation_signal(
             ),
         )
 
+    alignment_issue = observation.window.alignment_issue
     if busy_ratio is None:
         if cfg.require_busy_ratio:
+            detail = (
+                f"Window lacks aligned busy_ms/idle_ms ({alignment_issue}); "
+                "refusing to mix unaligned counters with traces."
+                if alignment_issue is not None
+                else (
+                    "Window lacks measured busy_ms/idle_ms; refusing to assume utilization "
+                    "or fabricate zero idle noise."
+                )
+            )
             return ObservationSignalAssessment(
                 actionable=False,
                 busy_ratio=None,
                 reason="missing_busy_ratio",
+                detail=detail,
+            )
+        if alignment_issue is not None:
+            return ObservationSignalAssessment(
+                actionable=False,
+                busy_ratio=None,
+                reason="unaligned_window",
                 detail=(
-                    "Window lacks measured busy_ms/idle_ms; refusing to assume utilization "
-                    "or fabricate zero idle noise."
+                    f"Observation window failed trace/counter alignment ({alignment_issue}); "
+                    "refusing to treat an unaligned window as actionable."
                 ),
             )
+    elif alignment_issue is not None:
+        return ObservationSignalAssessment(
+            actionable=False,
+            busy_ratio=busy_ratio,
+            reason="unaligned_window",
+            detail=(
+                f"Observation window failed trace/counter alignment ({alignment_issue}); "
+                "refusing to treat an unaligned window as actionable."
+            ),
+        )
     elif busy_ratio < cfg.min_busy_ratio:
         return ObservationSignalAssessment(
             actionable=False,
@@ -507,6 +536,7 @@ def observation_from_nebula_window(
     busy_ms: float | None = None,
     idle_ms: float | None = None,
     draining_ms: float | None = None,
+    alignment_issue: str | None = None,
 ) -> InferenceObservationV1:
     """Build `InferenceObservationV1` from an aggregated read-only Nebula window."""
     prefill_uncached, p99_ttft_ms, p99_tpot_ms = _extract_sample_metrics(samples)
@@ -525,6 +555,7 @@ def observation_from_nebula_window(
             busy_ms=busy_ms,
             idle_ms=idle_ms,
             draining_ms=draining_ms,
+            alignment_issue=alignment_issue,
         ),
         workload=ObservationWorkload(
             waiting_requests=waiting,
