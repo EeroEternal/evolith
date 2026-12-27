@@ -19,17 +19,26 @@ class Runner:
     def _run_decode_bucket_forward(self, bucket):
         self.events.append(("forward", bucket))
 
+    def trials(self):
+        self.events.append("trials")
+        if self.fault == "temporary":
+            self.decode_graphs = {1: Graph(), 2: Graph()}
+
     def recapture_graphs(self):
         self.events.append("recapture")
         if self.fault == "exception":
             raise RuntimeError("capture failed")
-        if self.fault == "stale":
+        if self.fault in ("stale", "temporary"):
             self.decode_graphs[1] = Graph()
         else:
             old = ref(self.decode_graphs[1])
             self.decode_graphs.clear()
             assert old() is None
             self.decode_graphs.update({1: Graph(), 2: Graph()})
+        if self.fault == "alias":
+            self.decode_graphs[2] = self.decode_graphs[1]
+        if self.fault == "invalid":
+            self.decode_graphs[2] = object()
         if self.fault == "partial":
             del self.decode_graphs[2]
         if self.fault == "wrong bucket":
@@ -39,7 +48,7 @@ class Runner:
     def run(self):
         run_decode_trials(
             self,
-            trials=lambda: self.events.append("trials"),
+            trials=self.trials,
             synchronize=lambda: self.events.append("sync"),
             hooks_restored=lambda: self.fault != "hooks",
             reset_inputs=lambda: self.events.append("reset"),
@@ -69,6 +78,9 @@ def test_each_trial_group_finishes_recapture_before_resume():
         ("wrong bucket", "Incomplete"),
         ("inactive", "Incomplete"),
         ("stale", "stale"),
+        ("temporary", "stale"),
+        ("alias", "Shared"),
+        ("invalid", "Invalid"),
     ],
 )
 def test_failed_recapture_never_resumes(fault, message):

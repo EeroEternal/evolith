@@ -41,6 +41,7 @@ FRESH = "6aa0bf64742a022c008c4e6e0e0e1ffd3913c06a98468d81b93316ddbcba2933"
 def main() -> None:
     import evokernels.sm120.qwen4_ops as ops
     import torch
+    import xengine_worker.graph_lifecycle as lifecycle
     import xengine_worker.models.qwen4_sm120 as mod
     from tokenizers import Tokenizer
 
@@ -48,6 +49,7 @@ def main() -> None:
     context = json.loads((archive / "context.json").read_text())
     sources = json.loads((archive / "sm120-sources.json").read_text())
     for module, expected in (
+        (lifecycle, "bd5393b3d8f0b9ee6556f13455e6b8d7c842af82f148111f8d640e10caeb7d1f"),
         (mod, context["runner_sha256"]),
         (sys.modules[mod.qwen4_projection.__module__], sources["qwen4_ops.py"]),
         (sys.modules[mod.skinny_linear.__module__], sources["qwen35_ops.py"]),

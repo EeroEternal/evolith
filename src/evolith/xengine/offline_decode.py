@@ -41,13 +41,16 @@ def run_decode_trials(
     if not hooks_restored():
         raise RuntimeError("Trial hooks still active")
     reset_inputs()
+    prior = [*previous.values(), *(ref(graph) for graph in runner.decode_graphs.values())]
     stages = runner.recapture_graphs()
     synchronize()
     current = runner.decode_graphs
     if "decode" not in stages or current.keys() != previous.keys():
         raise RuntimeError("Incomplete stock graph recapture")
+    if len({id(graph) for graph in current.values()}) != len(current):
+        raise RuntimeError("Shared decode graph across buckets")
     if any(
-        graph is None or any(graph is old() for old in previous.values())
+        not callable(getattr(graph, "replay", None)) or any(graph is old() for old in prior)
         for graph in current.values()
     ):
         raise RuntimeError("Invalid or stale decode graph after recapture")
