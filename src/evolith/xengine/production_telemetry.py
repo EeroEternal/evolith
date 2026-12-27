@@ -11,6 +11,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from evolith.xengine.observation import (
+    InferenceObservationV1,
+    observation_from_nebula_snapshot,
+    observation_from_nebula_window,
+)
 from evolith.xengine.shadow_calibration import ShadowRequestSample, is_valid_commit_sha
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -173,6 +178,70 @@ def read_window(
         tpot_p95_ms=tpot,
         representative=chosen,
     ), rows
+
+
+def snapshot_to_observation(
+    snapshot: Snapshot,
+    *,
+    window_duration_ms: float = float(MINUTE),
+    backend: str | None = None,
+    device: str | None = None,
+    world_size: int | None = None,
+    kernel_fingerprint: str | None = None,
+    render_fingerprint: str | None = None,
+    busy_ms: float | None = None,
+    idle_ms: float | None = None,
+) -> InferenceObservationV1:
+    """Adapt a validated `nebula.telemetry.v1` snapshot into `inference.observation.v1`."""
+    return observation_from_nebula_snapshot(
+        snapshot,
+        window_duration_ms=window_duration_ms,
+        backend=backend,
+        device=device,
+        world_size=world_size,
+        kernel_fingerprint=kernel_fingerprint,
+        render_fingerprint=render_fingerprint,
+        busy_ms=busy_ms,
+        idle_ms=idle_ms,
+    )
+
+
+def read_observation_window(
+    root: Path,
+    model_uid: str,
+    replica: int,
+    commit: str,
+    now_ms: int,
+    minutes: int = 60,
+    *,
+    backend: str | None = None,
+    device: str | None = None,
+    world_size: int | None = None,
+    kernel_fingerprint: str | None = None,
+    render_fingerprint: str | None = None,
+    busy_ms: float | None = None,
+    idle_ms: float | None = None,
+) -> InferenceObservationV1 | None:
+    """Read a Nebula telemetry window and return an advisory `InferenceObservationV1`."""
+    report, rows = read_window(root, model_uid, replica, commit, now_ms, minutes)
+    if report.status == "unavailable":
+        return None
+    return observation_from_nebula_window(
+        model=_digest(model_uid),
+        window_duration_ms=float(minutes * MINUTE),
+        engine_commit=report.engine_commit,
+        running=report.running,
+        waiting=report.waiting,
+        kv_usage=report.kv_usage,
+        samples=rows,
+        backend=backend,
+        device=device,
+        world_size=world_size,
+        kernel_fingerprint=kernel_fingerprint,
+        render_fingerprint=render_fingerprint,
+        busy_ms=busy_ms,
+        idle_ms=idle_ms,
+    )
 
 
 def configured_report(model_id: str, upstream_sha: str) -> Report | None:

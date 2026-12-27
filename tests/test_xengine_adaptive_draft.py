@@ -1,0 +1,174 @@
+"""Unit tests for graph-bucket & cost-curve adaptive draft width synthesizer."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from evolith.xengine.adaptive_draft import (
+    StepTimingSample,
+    build_cost_tables_from_curves,
+    fit_verify_cost_model,
+    synthesize_adaptive_draft_policy,
+)
+
+
+def test_fit_verify_cost_model_separates_dense_and_kv_costs() -> None:
+    true_kv_ms = 0.0005  # 0.5 us per KV token
+    true_dense = {16: 4.0, 32: 4.5, 64: 6.0, 96: 12.0}
+    samples: list[StepTimingSample] = []
+    for tokens, dense_ms in true_dense.items():
+        for kv_tokens in (4_000, 32_000):
+            for jitter in (-0.02, 0.0, 0.02):
+                samples.append(
+                    StepTimingSample(
+                        num_reqs=max(1, tokens // 4),
+                        num_target_tokens=tokens,
+                        num_kv_tokens=kv_tokens,
+                        drafter_ms=0.8,
+                        forward_ms=dense_ms + true_kv_ms * kv_tokens + jitter,
+                        full_cudagraph=tokens <= 64,
+                    )
+                )
+
+    dense_curve, kv_ms = fit_verify_cost_model(samples)
+    assert kv_ms == pytest.approx(true_kv_ms, rel=1e-6)
+    assert dict(dense_curve) == pytest.approx(true_dense, rel=1e-6)
+
+
+def test_build_cost_tables_step_below_limit_and_linear_above() -> None:
+    draft_curve = [(1, 0.5), (16, 1.0)]
+    verify_curve = [(16, 4.0), (32, 5.0), (64, 6.0), (80, 11.0), (120, 15.0)]
+
+    draft_table, verify_table = build_cost_tables_from_curves(
+        draft_curve=draft_curve,
+        verify_curve=verify_curve,
+        max_num_reqs=16,
+        max_batch_tokens=160,
+        cudagraph_limit=64,
+    )
+    # Below/at cudagraph_limit=64: step function padding up to next captured size.
+    assert verify_table[1] == pytest.approx(4.0)
+    assert verify_table[16] == pytest.approx(4.0)
+    assert verify_table[17] == pytest.approx(5.0)
+    assert verify_table[32] == pytest.approx(5.0)
+    assert verify_table[33] == pytest.approx(6.0)
+    assert verify_table[64] == pytest.approx(6.0)
+
+    # Strictly above cudagraph_limit=64: discontinuity preserved, linear interpolation above.
+    assert verify_table[65] == pytest.approx(11.0)
+    assert verify_table[80] == pytest.approx(11.0)
+    assert verify_table[100] == pytest.approx(13.0)
+    assert verify_table[120] == pytest.approx(15.0)
+    # Extrapolation past xs[-1]=120 uses slope (15 - 11) / (120 - 80) = 0.1 ms/token.
+    assert verify_table[140] == pytest.approx(17.0)
+    assert np.all(draft_table >= 0.0)
+
+
+def test_shorter_draft_width_beats_higher_acceptance_length_across_verify_cliff() -> None:
+    """Prove shorter draft width beats higher-acceptance-length width when verify latency jumps."""
+    kv_ms = 0.0002
+    # Batch=16:
+    #   w=3 -> 64 verify tokens (inside cudagraph_limit=64 -> dense verify 5.0 ms)
+    #   w=4 -> 80 verify tokens (past cudagraph_limit -> dense verify 12.0 ms)
+    #   w=5 -> 96 verify tokens (past cudagraph_limit -> dense verify 14.0 ms)
+    dense_by_tokens = {16: 4.5, 32: 4.7, 48: 4.9, 64: 5.0, 80: 12.0, 96: 14.0}
+    samples = [
+        StepTimingSample(
+            num_reqs=16,
+            num_target_tokens=tokens,
+            num_kv_tokens=kv,
+            drafter_ms=1.5,
+            forward_ms=dense + kv_ms * kv,
+            full_cudagraph=tokens <= 64,
+        )
+        for tokens, dense in dense_by_tokens.items()
+        for kv in (8_000, 32_000)
+    ]
+    # Strong per-position acceptance: w=5 has strictly higher acceptance length than w=3!
+    acceptance = [0.92, 0.88, 0.84, 0.80, 0.76]
+
+    policy = synthesize_adaptive_draft_policy(
+        samples=samples,
+        acceptance_by_position=acceptance,
+        batch_sizes=[16],
+        kv_buckets=[512],
+        cudagraph_limit=64,
+    )
+    entry = policy.lookup(16, 512)
+    eval_by_w = {ev.draft_width: ev for ev in entry.evaluations}
+
+    assert eval_by_w[5].expected_acceptance_length > eval_by_w[3].expected_acceptance_length
+    assert eval_by_w[3].effective_tps > eval_by_w[5].effective_tps
+    assert entry.optimal_draft_width == 3
+    assert entry.effective_tps == pytest.approx(eval_by_w[3].effective_tps)
+
+
+def test_shorter_draft_width_beats_longer_when_smooth_verify_latency_increases() -> None:
+    """Even without a CUDA graph cliff, steeper verify latency shifts optimal width shorter."""
+    acceptance = [0.85, 0.70, 0.55, 0.40, 0.25]
+
+    def _build_samples(slope_ms_per_token: float) -> list[StepTimingSample]:
+        return [
+            StepTimingSample(
+                num_reqs=8,
+                num_target_tokens=tokens,
+                num_kv_tokens=kv,
+                drafter_ms=1.0,
+                forward_ms=3.0 + slope_ms_per_token * tokens + 0.0001 * kv,
+                full_cudagraph=True,
+            )
+            for tokens in (8, 16, 24, 32, 40, 48)
+            for kv in (2_000, 16_000)
+        ]
+
+    low_slope_policy = synthesize_adaptive_draft_policy(
+        samples=_build_samples(0.02),
+        acceptance_by_position=acceptance,
+        batch_sizes=[8],
+        kv_buckets=[1024],
+        cudagraph_limit=0,
+    )
+    high_slope_policy = synthesize_adaptive_draft_policy(
+        samples=_build_samples(0.35),
+        acceptance_by_position=acceptance,
+        batch_sizes=[8],
+        kv_buckets=[1024],
+        cudagraph_limit=0,
+    )
+
+    low_entry = low_slope_policy.lookup(8, 1024)
+    high_entry = high_slope_policy.lookup(8, 1024)
+    assert high_entry.optimal_draft_width < low_entry.optimal_draft_width
+    assert high_entry.expected_acceptance_length < low_entry.expected_acceptance_length
+    high_evals = {ev.draft_width: ev for ev in high_entry.evaluations}
+    assert high_entry.effective_tps > high_evals[low_entry.optimal_draft_width].effective_tps
+
+
+def test_larger_kv_bucket_amortizes_kv_read_cost_with_wider_drafts() -> None:
+    kv_ms = 0.001
+    samples = [
+        StepTimingSample(
+            num_reqs=4,
+            num_target_tokens=tokens,
+            num_kv_tokens=kv,
+            drafter_ms=2.0,
+            forward_ms=2.0 + 0.15 * tokens + kv_ms * kv,
+            full_cudagraph=True,
+        )
+        for tokens in (4, 8, 12, 16, 20, 24)
+        for kv in (1_000, 32_000)
+    ]
+    acceptance = [0.85, 0.75, 0.65, 0.55, 0.45]
+
+    policy = synthesize_adaptive_draft_policy(
+        samples=samples,
+        acceptance_by_position=acceptance,
+        batch_sizes=[4],
+        kv_buckets=[256, 16_384],
+        cudagraph_limit=0,
+    )
+    short_ctx = policy.lookup(4, 256)
+    long_ctx = policy.lookup(4, 16_384)
+    assert long_ctx.optimal_draft_width >= short_ctx.optimal_draft_width
+    assert long_ctx.verify_ms > short_ctx.verify_ms

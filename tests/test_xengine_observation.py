@@ -1,0 +1,233 @@
+"""Unit tests for `inference.observation.v1` schema, Nebula adapter, and idle-noise filter."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from evolith.xengine.observation import (
+    IdleFilterConfig,
+    InferenceObservationV1,
+    ObservationExecution,
+    ObservationIdentity,
+    ObservationService,
+    ObservationSpeculative,
+    ObservationWindow,
+    ObservationWorkload,
+    assess_observation_signal,
+    filter_actionable_observations,
+    observation_from_nebula_snapshot,
+)
+from evolith.xengine.production_telemetry import (
+    Snapshot,
+    read_observation_window,
+    snapshot_to_observation,
+)
+
+FIXTURE = Path(__file__).parent / "fixtures/nebula-telemetry-v1.json"
+
+
+def _make_obs(
+    *,
+    duration_ms: float = 60_000.0,
+    busy_ms: float | None = 30_000.0,
+    idle_ms: float | None = None,
+    running_requests: int | None = 4,
+    waiting_requests: int | None = 1,
+) -> InferenceObservationV1:
+    return InferenceObservationV1(
+        identity=ObservationIdentity(
+            model="qwen-next",
+            backend="xengine",
+            device="rtx-5090",
+            world_size=8,
+            engine_fingerprint="abcdef1234567890",
+            kernel_fingerprint="kern-v1",
+            render_fingerprint="render-v1",
+        ),
+        window=ObservationWindow(
+            duration_ms=duration_ms,
+            busy_ms=busy_ms,
+            idle_ms=idle_ms,
+        ),
+        workload=ObservationWorkload(
+            waiting_requests=waiting_requests,
+            queued_prefill_tokens=4096,
+            running_requests=running_requests,
+            decode_kv_tokens=65536,
+            var_decode_kv_tokens=1024.5,
+            prefill_uncached_tokens=8192,
+            mixed_steps=12,
+        ),
+        speculative=ObservationSpeculative(
+            draft_tokens=100,
+            accepted_tokens=72,
+            verification_steps=25,
+            acceptance_by_position=[0.9, 0.8, 0.7, 0.5],
+        ),
+        execution=ObservationExecution(
+            graph_padding_ratio=0.12,
+            runtime_recompilations=0,
+            kv_usage=0.64,
+        ),
+        service=ObservationService(
+            goodput_qps=18.5,
+            p99_ttft_ms=42.0,
+            p99_tpot_ms=6.5,
+            p99_stream_gap_ms=11.0,
+        ),
+    )
+
+
+def test_observation_v1_strict_validation_rejects_extra_nan_and_inconsistent_bounds() -> None:
+    obs = _make_obs()
+    assert obs.schema_version == "inference.observation.v1"
+    assert obs.advisory_only is True
+    assert obs.window.busy_ratio == pytest.approx(0.5)
+
+    with pytest.raises(ValidationError):
+        ObservationIdentity.model_validate({"model": "m", "extra_field": "forbidden"})
+
+    with pytest.raises(ValidationError):
+        ObservationService.model_validate({"goodput_qps": float("nan")})
+
+    with pytest.raises(ValidationError):
+        ObservationService.model_validate({"p99_ttft_ms": float("inf")})
+
+    with pytest.raises(ValidationError):
+        ObservationWindow(duration_ms=1000.0, busy_ms=700.0, idle_ms=400.0)
+
+    with pytest.raises(ValidationError):
+        ObservationSpeculative(draft_tokens=10, accepted_tokens=11)
+
+    with pytest.raises(ValidationError):
+        ObservationExecution(graph_padding_ratio=1.2)
+
+    with pytest.raises(ValidationError):
+        InferenceObservationV1.model_validate({**obs.model_dump(), "unexpected": 1})
+
+
+def test_nebula_snapshot_adapter_preserves_none_and_never_fabricates_zeroes() -> None:
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    snap = Snapshot.model_validate(raw)
+
+    obs_from_model = snapshot_to_observation(snap)
+    obs_from_dict = observation_from_nebula_snapshot(raw)
+    assert obs_from_model == obs_from_dict
+
+    assert obs_from_model.identity.model == raw["model"]
+    assert obs_from_model.identity.engine_fingerprint == "abcdef12"
+    assert obs_from_model.identity.backend is None
+    assert obs_from_model.identity.device is None
+    assert obs_from_model.identity.world_size is None
+    assert obs_from_model.identity.kernel_fingerprint is None
+    assert obs_from_model.identity.render_fingerprint is None
+
+    assert obs_from_model.window.duration_ms == 60_000.0
+    assert obs_from_model.window.busy_ms is None
+    assert obs_from_model.window.idle_ms is None
+    assert obs_from_model.window.busy_ratio is None
+
+    assert obs_from_model.workload.running_requests == 2
+    assert obs_from_model.workload.waiting_requests == 3
+    assert obs_from_model.workload.prefill_uncached_tokens == sum(32769 + i for i in range(8))
+    assert obs_from_model.workload.queued_prefill_tokens is None
+    assert obs_from_model.workload.decode_kv_tokens is None
+    assert obs_from_model.workload.var_decode_kv_tokens is None
+    assert obs_from_model.workload.mixed_steps is None
+
+    assert obs_from_model.speculative.draft_tokens is None
+    assert obs_from_model.speculative.accepted_tokens is None
+    assert obs_from_model.speculative.verification_steps is None
+    assert obs_from_model.speculative.acceptance_by_position is None
+
+    assert obs_from_model.execution.kv_usage == 0.5
+    assert obs_from_model.execution.graph_padding_ratio is None
+    assert obs_from_model.execution.runtime_recompilations is None
+
+    assert obs_from_model.service.goodput_qps is None
+    assert obs_from_model.service.p99_ttft_ms == pytest.approx(8.0)
+    assert obs_from_model.service.p99_tpot_ms == pytest.approx(0.1)
+    assert obs_from_model.service.p99_stream_gap_ms is None
+
+
+def test_nebula_metrics_only_snapshot_keeps_all_missing_fields_none() -> None:
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    raw["running"] = None
+    raw["waiting"] = None
+    raw["kv_usage"] = None
+    raw["trace"] = None
+    snap = Snapshot.model_validate(raw)
+
+    obs = snapshot_to_observation(snap)
+    assert obs.identity.engine_fingerprint is None
+    assert obs.workload.running_requests is None
+    assert obs.workload.waiting_requests is None
+    assert obs.workload.prefill_uncached_tokens is None
+    assert obs.execution.kv_usage is None
+    assert obs.service.p99_ttft_ms is None
+    assert obs.service.p99_tpot_ms is None
+    assert obs.service.goodput_qps is None
+
+
+def test_read_observation_window_integration(tmp_path: Path) -> None:
+    raw = FIXTURE.read_text(encoding="utf-8")
+    source_dir = tmp_path / json.loads(raw)["source"]
+    source_dir.mkdir()
+    (source_dir / "0001.json").write_text(raw, encoding="utf-8")
+
+    obs = read_observation_window(
+        tmp_path,
+        "secret-model",
+        0,
+        "abcdef12",
+        60010,
+        minutes=5,
+        backend="xengine",
+        device="rtx-5090",
+        world_size=8,
+        busy_ms=150_000.0,
+    )
+    assert obs is not None
+    assert obs.window.duration_ms == 300_000.0
+    assert obs.window.busy_ratio == pytest.approx(0.5)
+    assert obs.identity.backend == "xengine"
+    assert obs.workload.running_requests == 2
+    assert obs.service.p99_ttft_ms == pytest.approx(8.0)
+
+    unavailable = read_observation_window(tmp_path, "secret-model", 0, "abcdef12", 300_001)
+    assert unavailable is None
+
+
+def test_idle_noise_filter_rejects_low_utilization_and_missing_busy_ratio() -> None:
+    cfg = IdleFilterConfig(min_busy_ratio=0.20, min_duration_ms=10_000.0, min_running_requests=1)
+
+    short_obs = _make_obs(duration_ms=5_000.0, busy_ms=4_500.0)
+    assert assess_observation_signal(short_obs, cfg).reason == "window_too_short"
+
+    missing_busy = _make_obs(busy_ms=None, idle_ms=None)
+    assert assess_observation_signal(missing_busy, cfg).reason == "missing_busy_ratio"
+
+    idle_obs = _make_obs(duration_ms=60_000.0, busy_ms=3_000.0)
+    idle_res = assess_observation_signal(idle_obs, cfg)
+    assert idle_res.actionable is False
+    assert idle_res.reason == "below_busy_ratio_threshold"
+    assert idle_res.busy_ratio == pytest.approx(0.05)
+
+    zero_active = _make_obs(busy_ms=25_000.0, running_requests=0, waiting_requests=0)
+    assert assess_observation_signal(zero_active, cfg).reason == "no_active_requests"
+
+    idle_derived_busy = _make_obs(duration_ms=60_000.0, busy_ms=None, idle_ms=30_000.0)
+    ok_res = assess_observation_signal(idle_derived_busy, cfg)
+    assert ok_res.actionable is True
+    assert ok_res.busy_ratio == pytest.approx(0.5)
+
+    actionable, rejected = filter_actionable_observations(
+        [short_obs, missing_busy, idle_obs, zero_active, idle_derived_busy],
+        config=cfg,
+    )
+    assert actionable == [idle_derived_busy]
+    assert len(rejected) == 4
