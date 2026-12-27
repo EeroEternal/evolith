@@ -225,16 +225,17 @@ def test_export_adaptive_draft_policy_json_schema_and_round_trip() -> None:
     assert exported["backend"] == "sm120"
     assert exported["hardware"] == "rtx-5090"
     assert exported["enabled"] is True
+    assert exported["max_draft_tokens"] == len(acceptance)
     assert exported["graph_buckets"] == [16, 32, 48, 64]
     assert exported["cudagraph_limit"] == 64
-    assert exported["verify_dense_curve"] == [[k, v] for k, v in dense_curve]
-    assert exported["draft_curve"] == [[k, v] for k, v in draft_curve]
+    assert exported["dense_ms_curve"] == [[k, v] for k, v in dense_curve]
+    assert exported["draft_ms_curve"] == [[k, v] for k, v in draft_curve]
     assert exported["kv_ms_per_token"] == pytest.approx(kv_ms)
     assert exported["draft_kv_ms_per_token"] == pytest.approx(0.0)
     assert exported["max_decode_kv_tokens"] == 0
     assert exported["acceptance_by_position"] == pytest.approx(acceptance)
     assert exported["ema_alpha"] == pytest.approx(0.1)
-    assert len(exported["entries"]) == 4
+    assert len(exported["table"]) == 4
 
     serialized = json.dumps(exported, allow_nan=False)
     from_dict = AdaptiveDraftPolicyExport.model_validate(exported)

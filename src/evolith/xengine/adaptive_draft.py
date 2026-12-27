@@ -337,26 +337,27 @@ class AdaptiveDraftPolicyExport(_StrictModel):
     backend: NonEmptyStr
     hardware: NonEmptyStr
     enabled: bool = True
+    max_draft_tokens: int = Field(ge=1, le=7)
     graph_buckets: list[PositiveInt]
     cudagraph_limit: NonNegInt
-    verify_dense_curve: list[tuple[PositiveInt, NonNegFloat]] = Field(min_length=1)
-    draft_curve: list[tuple[PositiveInt, NonNegFloat]] = Field(min_length=1)
+    dense_ms_curve: list[tuple[PositiveInt, NonNegFloat]] = Field(min_length=1)
+    draft_ms_curve: list[tuple[PositiveInt, NonNegFloat]] = Field(min_length=1)
     kv_ms_per_token: NonNegFloat
     draft_kv_ms_per_token: NonNegFloat = 0.0
     max_decode_kv_tokens: NonNegInt = 0
-    acceptance_by_position: list[Ratio] = Field(min_length=1)
+    acceptance_by_position: list[Ratio] = Field(min_length=1, max_length=7)
     ema_alpha: EmaAlpha = 0.1
-    entries: list[AdaptiveDraftPolicyCell] = Field(min_length=1)
+    table: list[AdaptiveDraftPolicyCell] = Field(min_length=1)
 
-    @field_validator("verify_dense_curve", mode="before")
+    @field_validator("dense_ms_curve", mode="before")
     @classmethod
-    def _validate_verify_dense_curve(cls, value: Any) -> list[tuple[int, float]]:
-        return _normalize_curve_points(value, field_name="verify_dense_curve")
+    def _validate_dense_ms_curve(cls, value: Any) -> list[tuple[int, float]]:
+        return _normalize_curve_points(value, field_name="dense_ms_curve")
 
-    @field_validator("draft_curve", mode="before")
+    @field_validator("draft_ms_curve", mode="before")
     @classmethod
-    def _validate_draft_curve(cls, value: Any) -> list[tuple[int, float]]:
-        return _normalize_curve_points(value, field_name="draft_curve")
+    def _validate_draft_ms_curve(cls, value: Any) -> list[tuple[int, float]]:
+        return _normalize_curve_points(value, field_name="draft_ms_curve")
 
     @field_validator("graph_buckets")
     @classmethod
@@ -410,16 +411,17 @@ def export_adaptive_draft_policy_json(
             "backend": backend,
             "hardware": hardware,
             "enabled": enabled,
+            "max_draft_tokens": len(policy.acceptance_by_position),
             "graph_buckets": resolved_buckets,
             "cudagraph_limit": resolved_cg_limit,
-            "verify_dense_curve": normalized_dense,
-            "draft_curve": normalized_draft,
+            "dense_ms_curve": normalized_dense,
+            "draft_ms_curve": normalized_draft,
             "kv_ms_per_token": resolved_kv_ms,
             "draft_kv_ms_per_token": draft_kv_ms_per_token,
             "max_decode_kv_tokens": max_decode_kv_tokens,
             "acceptance_by_position": list(policy.acceptance_by_position),
             "ema_alpha": ema_alpha,
-            "entries": [
+            "table": [
                 {
                     "batch_size": entry.batch_size,
                     "kv_bucket": entry.kv_bucket,
