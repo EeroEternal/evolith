@@ -591,3 +591,165 @@ def test_r18_zero_observation_and_real_verified_manifests_with_and_without_gaps(
     assert gap_report.has_failed_warmups is False
     assert gap_report.evidence_status == "verified_with_gaps"
     assert gap_report.full_verified_coverage is False
+
+
+def test_r28_unverified_noop_and_executed_unverified_never_claim_full_verified_coverage() -> None:
+    contract = _qwen4_trusted_contract()
+    fixture = _xengine_manifest_fixture()
+    spec_decode = fixture["warmed_specs"][0]
+    obs_decode = fixture["observed_dispatches"][0]
+
+    # 1. Dummy `pass` runner: runner_present=True, invoked_specs populated, executed/verified empty.
+    noop_payload: dict[str, Any] = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": True,
+        "evidence_status": "unverified_noop_execution",
+        "declared_specs": [spec_decode],
+        "invoked_specs": [{**spec_decode, "invoked_calls": 1}],
+        "executed_specs": [],
+        "verified_specs": [],
+        "failed_specs": [],
+        "warmed_specs": [],
+        "observed_dispatches": [obs_decode],
+        "runtime_jit_compilations": {},
+    }
+    noop_manifest, noop_traces = adapt_xengine_warmup_manifest(noop_payload, contract=contract)
+    assert len(noop_manifest.invoked_keys) == 1
+    assert noop_manifest.executed_keys == []
+    assert noop_manifest.warmed_keys == []
+    assert noop_manifest.evidence_status == "unverified_noop_execution"
+
+    noop_report = discover_warmup_gaps(noop_manifest, noop_traces)
+    assert noop_report.evidence_status == "unverified_noop_execution"
+    assert noop_report.full_verified_coverage is False
+    assert noop_report.already_warmed_keys == []
+    assert len(noop_report.uncovered_keys) == 1
+
+    # Legacy payload with unverified_noop_execution must NOT treat warmed_specs as warmed.
+    legacy_noop = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": True,
+        "evidence_status": "unverified_noop_execution",
+        "warmed_specs": [spec_decode],
+        "observed_dispatches": [obs_decode],
+    }
+    lnoop_manifest, lnoop_traces = adapt_xengine_warmup_manifest(legacy_noop, contract=contract)
+    assert lnoop_manifest.warmed_keys == []
+    lnoop_report = discover_warmup_gaps(lnoop_manifest, lnoop_traces)
+    assert lnoop_report.evidence_status == "unverified_noop_execution"
+    assert lnoop_report.full_verified_coverage is False
+
+    # Forged unverified_noop_execution claiming verified_specs or executed_specs fails closed.
+    with pytest.raises(ValueError, match="unverified_noop_execution"):
+        adapt_xengine_warmup_manifest(
+            {**noop_payload, "verified_specs": [spec_decode]},
+            contract=contract,
+        )
+    with pytest.raises(ValueError, match="unverified_noop_execution"):
+        adapt_xengine_warmup_manifest(
+            {**noop_payload, "executed_specs": [spec_decode]},
+            contract=contract,
+        )
+
+    # 2. executed_unverified: invoked + executed populated, verified empty -> never full_verified.
+    exec_unver_payload: dict[str, Any] = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": True,
+        "evidence_status": "executed_unverified",
+        "declared_specs": [spec_decode],
+        "invoked_specs": [{**spec_decode, "invoked_calls": 1}],
+        "executed_specs": [{**spec_decode, "executed_calls": 1}],
+        "verified_specs": [],
+        "failed_specs": [],
+        "observed_dispatches": [obs_decode],
+        "runtime_jit_compilations": {},
+    }
+    eu_manifest, eu_traces = adapt_xengine_warmup_manifest(exec_unver_payload, contract=contract)
+    assert len(eu_manifest.invoked_keys) == 1
+    assert len(eu_manifest.executed_keys) == 1
+    assert eu_manifest.warmed_keys == []
+    assert eu_manifest.evidence_status == "executed_unverified"
+
+    eu_report = discover_warmup_gaps(eu_manifest, eu_traces)
+    assert eu_report.evidence_status == "executed_unverified"
+    assert eu_report.full_verified_coverage is False
+    assert len(eu_report.uncovered_keys) == 1
+
+    # Forged executed_unverified claiming non-empty verified_specs fails closed.
+    with pytest.raises(ValueError, match="executed_unverified"):
+        adapt_xengine_warmup_manifest(
+            {**exec_unver_payload, "verified_specs": [spec_decode]},
+            contract=contract,
+        )
+
+    # Even a manually constructed manifest with warmed_keys + unverified status never passes.
+    for status in ("unverified_noop_execution", "executed_unverified"):
+        manual = WarmupCoverageManifest(
+            manifest_id=f"manual-{status}",
+            warmed_keys=[eu_manifest.executed_keys[0]],
+            contract=contract,
+            runner_present=True,
+            evidence_status=status,
+        )
+        manual_report = discover_warmup_gaps(manual, eu_traces)
+        assert manual_report.evidence_status == status
+        assert manual_report.full_verified_coverage is False
+
+
+def test_r28_step_header_inferred_observation_source_tracked_without_breaking_direct_dispatch() -> None:
+    contract = _qwen4_trusted_contract()
+    fixture = _xengine_manifest_fixture()
+    spec_decode = fixture["warmed_specs"][0]
+    spec_prefill = fixture["warmed_specs"][1]
+    obs_decode = fixture["observed_dispatches"][0]
+    obs_verify = fixture["observed_dispatches"][1]
+
+    # 1. Mixed observation sources: direct_dispatch + step_header_inferred.
+    mixed_payload: dict[str, Any] = {
+        "schema_version": XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
+        "backend": "sm120",
+        "model_family": "qwen4",
+        "runner_present": True,
+        "evidence_status": "verified",
+        "declared_specs": [spec_decode, spec_prefill],
+        "invoked_specs": [spec_decode, spec_prefill],
+        "executed_specs": [spec_decode, spec_prefill],
+        "verified_specs": [spec_decode, spec_prefill],
+        "failed_specs": [],
+        "observed_dispatches": [
+            {**obs_decode, "observation_source": "direct_dispatch"},
+            {**obs_verify, "observation_source": "step_header_inferred"},
+        ],
+        "runtime_jit_compilations": {},
+    }
+    manifest, traces = adapt_xengine_warmup_manifest(mixed_payload, contract=contract)
+    trace_by_kernel = {t.key.kernel: t for t in traces}
+    assert trace_by_kernel["qwen4_gdn_decode"].observation_source == "direct_dispatch"
+    assert trace_by_kernel["qwen4_gdn_spec_verify"].observation_source == "step_header_inferred"
+
+    report = discover_warmup_gaps(manifest, traces)
+    assert report.observation_sources == ["direct_dispatch", "step_header_inferred"]
+    assert report.has_step_header_inferred_observations is True
+    assert [k.kernel for k in report.step_header_inferred_keys] == ["qwen4_gdn_spec_verify"]
+    assert [k.kernel for k in report.already_warmed_keys] == ["qwen4_gdn_decode"]
+    assert [k.kernel for k in report.uncovered_keys] == ["qwen4_gdn_spec_verify"]
+
+    # 2. Pure direct-dispatch manifest reports clean direct-dispatch metadata.
+    direct_payload: dict[str, Any] = {
+        **mixed_payload,
+        "observation_source": "direct_dispatch",
+        "observed_dispatches": [obs_decode],
+    }
+    d_manifest, d_traces = adapt_xengine_warmup_manifest(direct_payload, contract=contract)
+    d_report = discover_warmup_gaps(d_manifest, d_traces)
+    assert d_manifest.observation_source == "direct_dispatch"
+    assert d_report.observation_sources == ["direct_dispatch"]
+    assert d_report.step_header_inferred_keys == []
+    assert d_report.has_step_header_inferred_observations is False
+    assert d_report.full_verified_coverage is True

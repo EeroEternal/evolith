@@ -12,14 +12,31 @@ Mirrors vLLM `adaptive_verification.py`:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import re
+from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
-from typing import Annotated, Any, Literal, Protocol, TypeVar
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal, Protocol, TypeVar, overload
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION = "evolith.adaptive_draft_policy.v1"
+POLICY_APPROVAL_REGISTRY_SCHEMA_VERSION = "evolith.policy_approval_registry.v1"
+
+_MAX_SAFE_INTEGER = (1 << 53) - 1
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 KvBucketUnit = Literal["per_request_mean_tokens", "batch_total_tokens"]
 NonEmptyStr = Annotated[str, Field(min_length=1)]
@@ -80,27 +97,30 @@ class _BucketEntry(Protocol):
 _EntryT = TypeVar("_EntryT", bound=_BucketEntry)
 
 
-def _lookup_ceiling_entry(
+def _lookup_ceiling_entry_in_range(
     entries: Sequence[_EntryT],
     batch_size: int,
     kv_tokens: int,
-) -> _EntryT:
-    """Exact ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`.
+) -> _EntryT | None:
+    """In-range ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`.
 
-    1. Choose the smallest declared `batch_size >= query_batch_size`, or fall
-       back to the largest declared `batch_size` when out of range.
+    1. Choose the smallest declared `batch_size >= query_batch_size`. If `batch_size`
+       exceeds every declared batch size, return `None` (never silently clamp to a
+       smaller batch).
     2. Within that `target_batch` (ordered by ascending `kv_bucket`), choose
-       the smallest declared `kv_bucket >= kv_tokens`, or fall back to the
-       largest declared `kv_bucket` when out of range.
+       the smallest declared `kv_bucket >= kv_tokens`. If `kv_tokens` exceeds every
+       declared `kv_bucket` for `target_batch`, return `None`.
     """
     if isinstance(batch_size, bool) or batch_size <= 0:
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     if isinstance(kv_tokens, bool) or kv_tokens < 0:
         raise ValueError(f"kv_tokens must be a non-negative integer, got {kv_tokens!r}")
     if not entries:
-        raise KeyError("Adaptive draft policy table has no entries")
+        return None
     ge_batches = [e.batch_size for e in entries if e.batch_size >= batch_size]
-    target_batch = min(ge_batches) if ge_batches else max(e.batch_size for e in entries)
+    if not ge_batches:
+        return None
+    target_batch = min(ge_batches)
     batch_entries = sorted(
         (e for e in entries if e.batch_size == target_batch),
         key=lambda e: e.kv_bucket,
@@ -108,7 +128,7 @@ def _lookup_ceiling_entry(
     for entry in batch_entries:
         if entry.kv_bucket >= kv_tokens:
             return entry
-    return batch_entries[-1]
+    return None
 
 
 def _batch_total_to_kv_lookup_key(
@@ -138,26 +158,40 @@ class AdaptiveDraftPolicyTable(_StrictModel):
     acceptance_by_position: list[Ratio]
     entries: list[DraftWidthPolicyEntry]
 
-    def lookup(self, batch_size: int, kv_tokens: int) -> DraftWidthPolicyEntry:
-        """Ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`.
+    def lookup_in_range(self, batch_size: int, kv_tokens: int) -> DraftWidthPolicyEntry | None:
+        """In-range ceiling-bucket lookup; returns `None` when batch or KV exceeds table bounds."""
+        return _lookup_ceiling_entry_in_range(self.entries, batch_size, kv_tokens)
 
-        `kv_tokens` is interpreted in `self.kv_bucket_unit` units (default:
-        `per_request_mean_tokens`). Use `lookup_batch_total` when querying with
-        aggregate `decode_kv_tokens` across all requests in the batch.
-        """
-        return _lookup_ceiling_entry(self.entries, batch_size, kv_tokens)
-
-    def lookup_batch_total(self, batch_size: int, decode_kv_tokens: int) -> DraftWidthPolicyEntry:
-        """Look up policy cell from aggregate batch-total `decode_kv_tokens`.
-
-        For `kv_bucket_unit == "per_request_mean_tokens"`, converts via exact
-        integer ceiling division `ceil(decode_kv_tokens / batch_size)` before
-        performing ceiling-bucket lookup.
-        """
+    def lookup_batch_total_in_range(
+        self, batch_size: int, decode_kv_tokens: int
+    ) -> DraftWidthPolicyEntry | None:
+        """In-range lookup from aggregate batch-total `decode_kv_tokens`; `None` if out of range."""
         kv_key = _batch_total_to_kv_lookup_key(
             batch_size, decode_kv_tokens, self.kv_bucket_unit
         )
-        return self.lookup(batch_size, kv_key)
+        return self.lookup_in_range(batch_size, kv_key)
+
+    def lookup(self, batch_size: int, kv_tokens: int) -> DraftWidthPolicyEntry | None:
+        """In-range ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`.
+
+        `kv_tokens` is interpreted in `self.kv_bucket_unit` units (default:
+        `per_request_mean_tokens`). Returns `None` when `batch_size` exceeds the
+        largest declared batch or `kv_tokens` exceeds the largest declared
+        `kv_bucket` for the matched batch. Use `lookup_batch_total` when querying
+        with aggregate `decode_kv_tokens` across all requests in the batch.
+        """
+        return self.lookup_in_range(batch_size, kv_tokens)
+
+    def lookup_batch_total(
+        self, batch_size: int, decode_kv_tokens: int
+    ) -> DraftWidthPolicyEntry | None:
+        """In-range lookup from aggregate batch-total `decode_kv_tokens`.
+
+        For `kv_bucket_unit == "per_request_mean_tokens"`, converts via exact
+        integer ceiling division `ceil(decode_kv_tokens / batch_size)` before
+        performing in-range ceiling-bucket lookup. Returns `None` when out of range.
+        """
+        return self.lookup_batch_total_in_range(batch_size, decode_kv_tokens)
 
 
 def fit_verify_cost_model(
@@ -400,6 +434,156 @@ def _normalize_curve_points(raw: Any, *, field_name: str) -> list[tuple[int, flo
     return points
 
 
+def _monotone_curve(points: Sequence[tuple[int, float]]) -> list[tuple[int, float]]:
+    ordered = sorted(points, key=lambda pair: pair[0])
+    out: list[tuple[int, float]] = []
+    acc = 0.0
+    for x, y in ordered:
+        clamped = max(y, 0.0) if math.isfinite(y) else 0.0
+        if clamped > acc:
+            acc = clamped
+        out.append((x, acc))
+    return out
+
+
+def _interpolate_piecewise(curve: Sequence[tuple[int, float]], x: int) -> float:
+    if not curve:
+        return 0.0
+    if x <= curve[0][0]:
+        return curve[0][1]
+    for (x0, y0), (x1, y1) in zip(curve, curve[1:], strict=False):
+        if x <= x1:
+            if x1 == x0:
+                return y1
+            frac = float(x - x0) / float(x1 - x0)
+            return y0 + frac * (y1 - y0)
+    last_x, last_y = curve[-1]
+    if len(curve) >= 2:
+        prev_x, prev_y = curve[-2]
+        if last_x > prev_x:
+            slope = (last_y - prev_y) / float(last_x - prev_x)
+            return max(last_y + slope * float(x - last_x), last_y)
+    return last_y
+
+
+def _normalize_policy_backend(raw: str) -> str:
+    lowered = raw.strip().lower()
+    if lowered in ("cuda", "sm120"):
+        return "sm120"
+    if lowered in ("ppu", "sail"):
+        return "sail"
+    if lowered in ("npu", "ascend"):
+        return "ascend"
+    if lowered in ("hip", "rocm", "dcu"):
+        return "dcu"
+    return lowered
+
+
+def _validate_sha256_hex(value: str, *, field_name: str) -> str:
+    if not _SHA256_HEX_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be a 64-character hexadecimal SHA-256 digest")
+    return value.lower()
+
+
+def _format_canonical_float(value: float) -> str:
+    """Serialize a finite IEEE 754 float per RFC 8785 / ECMAScript `Number::toString`."""
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite number cannot be serialized in RFC 8785 JSON: {value!r}")
+    if value == 0.0:
+        return "0"
+    neg = math.copysign(1.0, value) < 0.0
+    rep = repr(abs(value))
+    if "e" in rep or "E" in rep:
+        mantissa_str, exp_str = rep.lower().split("e", 1)
+        exp10 = int(exp_str)
+    else:
+        mantissa_str = rep
+        exp10 = 0
+    if "." in mantissa_str:
+        int_part, frac_part = mantissa_str.split(".", 1)
+        frac_digits = len(frac_part)
+        digits = int_part + frac_part
+    else:
+        frac_digits = 0
+        digits = mantissa_str
+    stripped_lead = digits.lstrip("0")
+    trimmed = stripped_lead.rstrip("0")
+    trimmed_zeros = len(stripped_lead) - len(trimmed)
+    k = len(trimmed)
+    exponent = exp10 - frac_digits + trimmed_zeros
+    n = k + exponent
+
+    if k <= n <= 21:
+        body = trimmed + ("0" * (n - k))
+    elif 0 < n <= 21:
+        body = f"{trimmed[:n]}.{trimmed[n:]}"
+    elif -6 < n <= 0:
+        body = "0." + ("0" * (-n)) + trimmed
+    else:
+        sign_char = "+" if n > 0 else "-"
+        if k > 1:
+            body = f"{trimmed[0]}.{trimmed[1:]}e{sign_char}{abs(n - 1)}"
+        else:
+            body = f"{trimmed}e{sign_char}{abs(n - 1)}"
+    return f"-{body}" if neg else body
+
+
+def _canonicalize_rfc8785_into(value: Any, out: list[str]) -> None:
+    if value is None:
+        out.append("null")
+        return
+    if isinstance(value, bool):
+        out.append("true" if value else "false")
+        return
+    if isinstance(value, int):
+        if abs(value) > _MAX_SAFE_INTEGER:
+            raise ValueError(
+                f"Integer outside +/-(2^53 - 1) cannot be canonicalized in RFC 8785 JSON: {value}"
+            )
+        out.append(str(value))
+        return
+    if isinstance(value, float):
+        out.append(_format_canonical_float(value))
+        return
+    if isinstance(value, str):
+        out.append(json.dumps(value, ensure_ascii=False))
+        return
+    if isinstance(value, (list, tuple)):
+        out.append("[")
+        for idx, item in enumerate(value):
+            if idx > 0:
+                out.append(",")
+            _canonicalize_rfc8785_into(item, out)
+        out.append("]")
+        return
+    if isinstance(value, Mapping):
+        keys: list[str] = []
+        for key in value:
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"RFC 8785 JSON object keys must be strings, got {type(key).__name__}"
+                )
+            keys.append(key)
+        # RFC 8785 §3.2.3: sort object keys by UTF-16 code unit sequence.
+        keys.sort(key=lambda key: key.encode("utf-16-be"))
+        out.append("{")
+        for idx, key in enumerate(keys):
+            if idx > 0:
+                out.append(",")
+            out.append(json.dumps(key, ensure_ascii=False))
+            out.append(":")
+            _canonicalize_rfc8785_into(value[key], out)
+        out.append("}")
+        return
+    raise TypeError(f"Unsupported value type for RFC 8785 canonical JSON: {type(value).__name__}")
+
+
+def _canonical_json_rfc8785(value: Any) -> bytes:
+    parts: list[str] = []
+    _canonicalize_rfc8785_into(value, parts)
+    return "".join(parts).encode("utf-8")
+
+
 class AdaptiveDraftPolicyCell(_StrictModel):
     batch_size: PositiveInt
     kv_bucket: NonNegInt
@@ -426,8 +610,10 @@ class AdaptiveDraftPolicyExport(_StrictModel):
     engine_revision: str | None = None
     wheel_sha256: str | None = None
     approval_id: str | None = None
+    policy_sha256: str | None = None
     enabled: bool = True
     kv_bucket_unit: KvBucketUnit = "per_request_mean_tokens"
+    allow_mixed_step_adaptive: bool = False
     max_draft_tokens: int = Field(ge=1, le=7)
     graph_buckets: list[PositiveInt]
     cudagraph_limit: NonNegInt
@@ -457,6 +643,13 @@ class AdaptiveDraftPolicyExport(_StrictModel):
             raise ValueError("graph_buckets must not contain duplicate bucket sizes")
         return sorted(value)
 
+    @field_validator("policy_sha256")
+    @classmethod
+    def _validate_policy_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_sha256_hex(value, field_name="policy_sha256")
+
     @model_validator(mode="after")
     def _validate_governance_and_table(self) -> AdaptiveDraftPolicyExport:
         for field_name in ("engine_revision", "wheel_sha256", "approval_id"):
@@ -476,16 +669,570 @@ class AdaptiveDraftPolicyExport(_StrictModel):
                 )
         return self
 
-    def lookup(self, batch_size: int, kv_tokens: int) -> AdaptiveDraftPolicyCell:
-        """Ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`."""
-        return _lookup_ceiling_entry(self.table, batch_size, kv_tokens)
+    def lookup_in_range(self, batch_size: int, kv_tokens: int) -> AdaptiveDraftPolicyCell | None:
+        """In-range ceiling-bucket lookup; returns `None` when batch or KV exceeds table bounds."""
+        return _lookup_ceiling_entry_in_range(self.table, batch_size, kv_tokens)
 
-    def lookup_batch_total(self, batch_size: int, decode_kv_tokens: int) -> AdaptiveDraftPolicyCell:
-        """Ceiling-bucket lookup from aggregate batch-total `decode_kv_tokens`."""
+    def lookup_batch_total_in_range(
+        self, batch_size: int, decode_kv_tokens: int
+    ) -> AdaptiveDraftPolicyCell | None:
+        """In-range lookup from aggregate batch-total `decode_kv_tokens`; `None` if out of range."""
         kv_key = _batch_total_to_kv_lookup_key(
             batch_size, decode_kv_tokens, self.kv_bucket_unit
         )
-        return self.lookup(batch_size, kv_key)
+        return self.lookup_in_range(batch_size, kv_key)
+
+    def lookup(self, batch_size: int, kv_tokens: int) -> AdaptiveDraftPolicyCell | None:
+        """In-range ceiling-bucket lookup matching XEngine Rust's `lookup_table_draft_width`."""
+        return self.lookup_in_range(batch_size, kv_tokens)
+
+    def lookup_batch_total(
+        self, batch_size: int, decode_kv_tokens: int
+    ) -> AdaptiveDraftPolicyCell | None:
+        """In-range ceiling-bucket lookup from aggregate batch-total `decode_kv_tokens`."""
+        return self.lookup_batch_total_in_range(batch_size, decode_kv_tokens)
+
+    def _effective_cudagraph_limit(self) -> int:
+        if self.cudagraph_limit > 0:
+            return self.cudagraph_limit
+        return max(self.graph_buckets) if self.graph_buckets else 0
+
+    def _bucket_tokens(self, tokens: int) -> int:
+        if tokens == 0:
+            return 0
+        limit = self._effective_cudagraph_limit()
+        if limit == 0 or tokens > limit:
+            return tokens
+        ge = [b for b in self.graph_buckets if b >= tokens]
+        return min(ge) if ge else tokens
+
+    def _verify_dense_ms(self, tokens: int) -> float:
+        curve = _monotone_curve(self.dense_ms_curve)
+        if not curve:
+            return 1.0
+        limit = self._effective_cudagraph_limit()
+        if limit > 0 and tokens <= limit:
+            padded = self._bucket_tokens(tokens)
+            idx = bisect_left([x for x, _ in curve], padded)
+            y = curve[min(idx, len(curve) - 1)][1]
+            return max(y, 1e-6)
+        if limit > 0:
+            above = [(x, y) for x, y in curve if x > limit]
+            if above:
+                return max(_interpolate_piecewise(above, tokens), 1e-6)
+        return max(_interpolate_piecewise(curve, tokens), 1e-6)
+
+    def _verify_ms(self, tokens: int, decode_kv_tokens: int) -> float:
+        return max(
+            self._verify_dense_ms(tokens)
+            + max(self.kv_ms_per_token, 0.0) * float(decode_kv_tokens),
+            1e-6,
+        )
+
+    def _draft_ms(self, num_seqs: int, k: int, max_k: int, decode_kv_tokens: int) -> float:
+        if k == 0 or num_seqs == 0:
+            return 0.0
+        curve = _monotone_curve(self.draft_ms_curve)
+        if not curve:
+            base_dense = 0.0
+        else:
+            limit = self._effective_cudagraph_limit()
+            if limit > 0 and num_seqs <= limit:
+                padded = self._bucket_tokens(num_seqs)
+                idx = bisect_left([x for x, _ in curve], padded)
+                base_dense = curve[min(idx, len(curve) - 1)][1]
+            else:
+                base_dense = _interpolate_piecewise(curve, num_seqs)
+        scale = float(k) / float(max(max_k, 1))
+        kv_cost = float(k) * max(self.draft_kv_ms_per_token, 0.0) * float(decode_kv_tokens)
+        return max(base_dense * scale + kv_cost, 0.0)
+
+    def _expected_emitted_tokens(self, num_seqs: int, k: int) -> float:
+        if num_seqs == 0:
+            return 0.0
+        survival = 1.0
+        extra = 0.0
+        for prob in self.acceptance_by_position[:k]:
+            survival *= min(max(prob, 0.0), 1.0)
+            extra += survival
+        return float(num_seqs) * (1.0 + extra)
+
+    def _select_draft_width_from_curves(
+        self, num_seqs: int, decode_kv_tokens: int, capped_max_k: int
+    ) -> int:
+        best_k = 0
+        best_tps = float("-inf")
+        for k in range(capped_max_k + 1):
+            expected = self._expected_emitted_tokens(num_seqs, k)
+            verify_tokens = num_seqs * (1 + k)
+            cost_ms = self._draft_ms(
+                num_seqs, k, capped_max_k, decode_kv_tokens
+            ) + self._verify_ms(verify_tokens, decode_kv_tokens)
+            tps = expected / max(cost_ms, 1e-6)
+            if tps > best_tps + 1e-12:
+                best_tps = tps
+                best_k = k
+        return best_k
+
+    def select_draft_width(
+        self,
+        num_seqs: int,
+        decode_kv_tokens: int,
+        max_k: int | None = None,
+        *,
+        is_mixed_step: bool = False,
+    ) -> int:
+        """Runtime-equivalent decision matching XEngine Rust's `select_draft_width_for_step`.
+
+        - Mixed prefill+decode steps fall back to static `max_k` unless
+          `allow_mixed_step_adaptive` is True.
+        - Hard `max_decode_kv_tokens` bypass returns `0`.
+        - In-range table hits return `min(entry.optimal_draft_width, capped_max_k)`.
+        - KV above the largest declared bucket for a matched batch caps the curve
+          evaluation by the largest bucket's width.
+        - Batch sizes above the largest declared batch fall back to the fitted
+          step-function + piecewise-linear cost curves.
+        """
+        if isinstance(num_seqs, bool) or num_seqs < 0:
+            raise ValueError(f"num_seqs must be a non-negative integer, got {num_seqs!r}")
+        if isinstance(decode_kv_tokens, bool) or decode_kv_tokens < 0:
+            raise ValueError(
+                f"decode_kv_tokens must be a non-negative integer, got {decode_kv_tokens!r}"
+            )
+        resolved_max_k = self.max_draft_tokens if max_k is None else max_k
+        if isinstance(resolved_max_k, bool) or resolved_max_k < 0:
+            raise ValueError(f"max_k must be a non-negative integer, got {resolved_max_k!r}")
+        if num_seqs == 0 or resolved_max_k == 0:
+            return 0
+        if is_mixed_step and not self.allow_mixed_step_adaptive:
+            return resolved_max_k
+        if self.max_decode_kv_tokens > 0 and decode_kv_tokens > self.max_decode_kv_tokens:
+            return 0
+        policy_cap = (
+            min(resolved_max_k, self.max_draft_tokens)
+            if self.max_draft_tokens > 0
+            else resolved_max_k
+        )
+        capped_max_k = min(policy_cap, len(self.acceptance_by_position))
+
+        ge_batches = [cell.batch_size for cell in self.table if cell.batch_size >= num_seqs]
+        if not ge_batches:
+            if self.table and not self.dense_ms_curve:
+                return 0
+            return self._select_draft_width_from_curves(
+                num_seqs, decode_kv_tokens, capped_max_k
+            )
+
+        target_batch = min(ge_batches)
+        query_kv = _batch_total_to_kv_lookup_key(
+            num_seqs, decode_kv_tokens, self.kv_bucket_unit
+        )
+        batch_entries = sorted(
+            (cell for cell in self.table if cell.batch_size == target_batch),
+            key=lambda cell: cell.kv_bucket,
+        )
+        for entry in batch_entries:
+            if entry.kv_bucket >= query_kv:
+                return min(entry.optimal_draft_width, capped_max_k)
+
+        largest_width = batch_entries[-1].optimal_draft_width
+        cap = min(largest_width, capped_max_k)
+        if not self.dense_ms_curve:
+            return cap
+        return min(
+            self._select_draft_width_from_curves(num_seqs, decode_kv_tokens, capped_max_k),
+            cap,
+        )
+
+
+def compute_adaptive_draft_policy_sha256(
+    payload: Mapping[str, Any] | AdaptiveDraftPolicyExport,
+) -> str:
+    """Compute RFC 8785 canonical JSON SHA-256 digest of a policy payload.
+
+    Strips ONLY the top-level `"approval_id"` and `"policy_sha256"` envelope fields,
+    serializes all remaining policy fields using RFC 8785 canonical JSON (UTF-16
+    code-unit key ordering and ECMAScript float formatting matching XEngine Rust's
+    `canonical_json` byte-for-byte), and returns the lowercase 64-hex SHA-256 digest.
+    """
+    if isinstance(payload, AdaptiveDraftPolicyExport):
+        raw: Mapping[str, Any] = payload.model_dump(mode="json", by_alias=True)
+    elif isinstance(payload, Mapping):
+        raw = payload
+    else:
+        raise TypeError(
+            "payload must be a Mapping or AdaptiveDraftPolicyExport, "
+            f"got {type(payload).__name__}"
+        )
+    stripped = {
+        key: val
+        for key, val in raw.items()
+        if key not in ("approval_id", "policy_sha256")
+    }
+    return hashlib.sha256(_canonical_json_rfc8785(stripped)).hexdigest()
+
+
+class PolicyApprovalRecord(_StrictModel):
+    """Independent trusted approval record bound to a canonical policy SHA-256 digest."""
+
+    approval_id: NonEmptyStr
+    status: Literal["approved", "revoked"]
+    policy_sha256: NonEmptyStr
+    model: NonEmptyStr
+    backend: NonEmptyStr
+    hardware: NonEmptyStr
+    tp_size: PositiveInt
+    engine_revision: NonEmptyStr
+    wheel_sha256: NonEmptyStr
+    approved_by: NonEmptyStr
+    issued_at: NonEmptyStr
+
+    @field_validator("policy_sha256")
+    @classmethod
+    def _validate_record_policy_sha256(cls, value: str) -> str:
+        return _validate_sha256_hex(value, field_name="policy_sha256")
+
+    @field_validator("wheel_sha256")
+    @classmethod
+    def _validate_record_wheel_sha256(cls, value: str) -> str:
+        return _validate_sha256_hex(value, field_name="wheel_sha256")
+
+    @model_validator(mode="after")
+    def _validate_non_blank_strings(self) -> PolicyApprovalRecord:
+        for field_name in (
+            "approval_id",
+            "model",
+            "backend",
+            "hardware",
+            "engine_revision",
+            "approved_by",
+            "issued_at",
+        ):
+            if not getattr(self, field_name).strip():
+                raise ValueError(f"{field_name} must not be blank")
+        return self
+
+
+class PolicyApprovalRegistry(_StrictModel):
+    """Independent trusted approval registry (`evolith.policy_approval_registry.v1`)."""
+
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+        populate_by_name=True,
+    )
+
+    schema_id: Literal["evolith.policy_approval_registry.v1"] = Field(
+        default="evolith.policy_approval_registry.v1",
+        alias="schema",
+    )
+    records: list[PolicyApprovalRecord] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_unique_approval_ids(self) -> PolicyApprovalRegistry:
+        seen: set[str] = set()
+        for record in self.records:
+            if record.approval_id in seen:
+                raise ValueError(f"Duplicate approval_id in registry: {record.approval_id!r}")
+            seen.add(record.approval_id)
+        return self
+
+
+def issue_policy_approval_record(
+    policy_payload: Mapping[str, Any] | AdaptiveDraftPolicyExport,
+    *,
+    approval_id: str,
+    approved_by: str,
+    issued_at: str | None = None,
+    engine_revision: str | None = None,
+    wheel_sha256: str | None = None,
+) -> PolicyApprovalRecord:
+    """Issue a `PolicyApprovalRecord` bound to the policy's RFC 8785 canonical SHA-256 digest."""
+    if isinstance(policy_payload, AdaptiveDraftPolicyExport):
+        raw = policy_payload.model_dump(mode="json", by_alias=True)
+    elif isinstance(policy_payload, Mapping):
+        raw = dict(policy_payload)
+    else:
+        raise TypeError(
+            "policy_payload must be a Mapping or AdaptiveDraftPolicyExport, "
+            f"got {type(policy_payload).__name__}"
+        )
+    if not isinstance(approval_id, str) or not approval_id.strip():
+        raise ValueError("approval_id must be a non-empty string")
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise ValueError("approved_by must be a non-empty string")
+
+    validated = AdaptiveDraftPolicyExport.model_validate({**raw, "approval_id": approval_id})
+    resolved_rev = (
+        validated.engine_revision if engine_revision is None else engine_revision
+    )
+    if resolved_rev is None or not resolved_rev.strip():
+        raise ValueError("engine_revision must be non-empty on the policy or provided explicitly")
+    if (
+        validated.engine_revision is not None
+        and validated.engine_revision.strip().lower() != resolved_rev.strip().lower()
+    ):
+        raise ValueError(
+            f"engine_revision argument {resolved_rev!r} contradicts policy engine_revision "
+            f"{validated.engine_revision!r}"
+        )
+
+    resolved_wheel = validated.wheel_sha256 if wheel_sha256 is None else wheel_sha256
+    if resolved_wheel is None or not resolved_wheel.strip():
+        raise ValueError("wheel_sha256 must be non-empty on the policy or provided explicitly")
+    resolved_wheel = _validate_sha256_hex(resolved_wheel.strip(), field_name="wheel_sha256")
+    if (
+        validated.wheel_sha256 is not None
+        and validated.wheel_sha256.strip().lower() != resolved_wheel
+    ):
+        raise ValueError(
+            f"wheel_sha256 argument {resolved_wheel!r} contradicts policy wheel_sha256 "
+            f"{validated.wheel_sha256!r}"
+        )
+
+    resolved_issued_at = (
+        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if issued_at is None
+        else issued_at
+    )
+    digest = compute_adaptive_draft_policy_sha256(raw)
+    return PolicyApprovalRecord(
+        approval_id=approval_id.strip(),
+        status="approved",
+        policy_sha256=digest,
+        model=validated.model,
+        backend=validated.backend,
+        hardware=validated.hardware,
+        tp_size=validated.tp_size,
+        engine_revision=resolved_rev.strip(),
+        wheel_sha256=resolved_wheel,
+        approved_by=approved_by.strip(),
+        issued_at=resolved_issued_at,
+    )
+
+
+@overload
+def revoke_policy_approval_record(
+    target: PolicyApprovalRecord,
+    approval_id: None = None,
+) -> PolicyApprovalRecord: ...
+
+
+@overload
+def revoke_policy_approval_record(
+    target: PolicyApprovalRegistry,
+    approval_id: str,
+) -> PolicyApprovalRegistry: ...
+
+
+def revoke_policy_approval_record(
+    target: PolicyApprovalRecord | PolicyApprovalRegistry,
+    approval_id: str | None = None,
+) -> PolicyApprovalRecord | PolicyApprovalRegistry:
+    """Return a revoked copy of a `PolicyApprovalRecord` or update a `PolicyApprovalRegistry`."""
+    if isinstance(target, PolicyApprovalRecord):
+        if approval_id is not None and approval_id != target.approval_id:
+            raise ValueError(
+                f"approval_id {approval_id!r} does not match record {target.approval_id!r}"
+            )
+        return target.model_copy(update={"status": "revoked"})
+    if isinstance(target, PolicyApprovalRegistry):
+        if approval_id is None or not approval_id.strip():
+            raise ValueError("approval_id is required when revoking within a PolicyApprovalRegistry")
+        found = False
+        updated: list[PolicyApprovalRecord] = []
+        for record in target.records:
+            if record.approval_id == approval_id:
+                updated.append(record.model_copy(update={"status": "revoked"}))
+                found = True
+            else:
+                updated.append(record)
+        if not found:
+            raise KeyError(f"approval_id {approval_id!r} not found in PolicyApprovalRegistry")
+        return target.model_copy(update={"records": updated})
+    raise TypeError(
+        "target must be a PolicyApprovalRecord or PolicyApprovalRegistry, "
+        f"got {type(target).__name__}"
+    )
+
+
+def verify_policy_approval(
+    policy_payload: Mapping[str, Any] | AdaptiveDraftPolicyExport,
+    registry: PolicyApprovalRegistry,
+    *,
+    expected_model: str,
+    expected_backend: str,
+    expected_hardware: str,
+    expected_tp_size: int,
+    expected_engine_revision: str,
+    expected_wheel_sha256: str,
+    actual_wheel_sha256: str | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed verification of a live adaptive draft policy against a trusted registry."""
+    if not isinstance(registry, PolicyApprovalRegistry):
+        return False, "invalid_registry: expected PolicyApprovalRegistry"
+
+    if isinstance(policy_payload, AdaptiveDraftPolicyExport):
+        raw: Mapping[str, Any] = policy_payload.model_dump(mode="json", by_alias=True)
+    elif isinstance(policy_payload, Mapping):
+        raw = policy_payload
+    else:
+        return False, f"invalid_policy_payload: expected mapping, got {type(policy_payload).__name__}"
+
+    if not isinstance(expected_model, str) or not expected_model.strip():
+        return False, "missing_runtime_identity: expected_model must be non-empty"
+    if not isinstance(expected_backend, str) or not expected_backend.strip():
+        return False, "missing_runtime_identity: expected_backend must be non-empty"
+    if not isinstance(expected_hardware, str) or not expected_hardware.strip():
+        return False, "missing_runtime_identity: expected_hardware must be non-empty"
+    if isinstance(expected_tp_size, bool) or not isinstance(expected_tp_size, int) or expected_tp_size < 1:
+        return False, "missing_runtime_identity: expected_tp_size must be a positive integer"
+    if not isinstance(expected_engine_revision, str) or not expected_engine_revision.strip():
+        return False, "missing_runtime_identity: expected_engine_revision must be non-empty"
+    if not isinstance(expected_wheel_sha256, str) or not expected_wheel_sha256.strip():
+        return False, "missing_runtime_identity: expected_wheel_sha256 must be non-empty"
+    try:
+        norm_expected_wheel = _validate_sha256_hex(
+            expected_wheel_sha256.strip(), field_name="expected_wheel_sha256"
+        )
+    except ValueError as exc:
+        return False, f"invalid_runtime_identity: {exc}"
+
+    if actual_wheel_sha256 is not None:
+        if not isinstance(actual_wheel_sha256, str) or not actual_wheel_sha256.strip():
+            return False, "invalid_actual_wheel_sha256: actual_wheel_sha256 must be non-empty"
+        try:
+            norm_actual_wheel = _validate_sha256_hex(
+                actual_wheel_sha256.strip(), field_name="actual_wheel_sha256"
+            )
+        except ValueError as exc:
+            return False, f"invalid_actual_wheel_sha256: {exc}"
+        if norm_actual_wheel != norm_expected_wheel:
+            return (
+                False,
+                "wheel_sha256_runtime_mismatch: declared pin "
+                f"{norm_expected_wheel} != actual loaded wheel {norm_actual_wheel}",
+            )
+
+    try:
+        policy = AdaptiveDraftPolicyExport.model_validate(raw)
+    except (ValidationError, ValueError) as exc:
+        return False, f"invalid_policy_schema: {exc}"
+
+    if policy.advisory_only:
+        return False, "advisory_only_policy: advisory_only=True cannot activate live execution"
+    if not policy.enabled:
+        return False, "disabled_policy: enabled=False"
+    if policy.approval_id is None or not policy.approval_id.strip():
+        return False, "missing_approval_id: active policy requires approval_id"
+    if policy.engine_revision is None or not policy.engine_revision.strip():
+        return False, "missing_policy_runtime_identity: policy missing engine_revision"
+    if policy.wheel_sha256 is None or not policy.wheel_sha256.strip():
+        return False, "missing_policy_runtime_identity: policy missing wheel_sha256"
+    try:
+        norm_policy_wheel = _validate_sha256_hex(
+            policy.wheel_sha256.strip(), field_name="policy.wheel_sha256"
+        )
+    except ValueError as exc:
+        return False, f"invalid_policy_runtime_identity: {exc}"
+
+    approval_id = policy.approval_id.strip()
+    record = next((r for r in registry.records if r.approval_id == approval_id), None)
+    if record is None:
+        return False, f"unknown_approval_id: {approval_id!r} not found in trusted approval registry"
+    if record.status != "approved":
+        return False, f"revoked_approval_id: {approval_id!r} has status {record.status!r}"
+
+    try:
+        computed_sha256 = compute_adaptive_draft_policy_sha256(raw)
+    except (TypeError, ValueError) as exc:
+        return False, f"canonical_digest_error: {exc}"
+
+    if policy.policy_sha256 is not None and policy.policy_sha256.lower() != computed_sha256:
+        return (
+            False,
+            f"policy_sha256_envelope_mismatch: envelope {policy.policy_sha256.lower()} "
+            f"!= computed {computed_sha256}",
+        )
+    if record.policy_sha256.lower() != computed_sha256:
+        return (
+            False,
+            f"policy_sha256_mismatch: approved {record.policy_sha256.lower()} "
+            f"!= computed {computed_sha256}",
+        )
+
+    norm_exp_model = expected_model.strip().lower()
+    norm_exp_backend = _normalize_policy_backend(expected_backend)
+    norm_exp_hw = expected_hardware.strip().lower()
+    norm_exp_rev = expected_engine_revision.strip().lower()
+
+    identity_checks: list[tuple[str, bool, str]] = [
+        (
+            "model",
+            policy.model.strip().lower() == norm_exp_model
+            and record.model.strip().lower() == norm_exp_model,
+            f"policy={policy.model!r}, record={record.model!r}, expected={expected_model!r}",
+        ),
+        (
+            "backend",
+            _normalize_policy_backend(policy.backend) == norm_exp_backend
+            and _normalize_policy_backend(record.backend) == norm_exp_backend,
+            f"policy={policy.backend!r}, record={record.backend!r}, expected={expected_backend!r}",
+        ),
+        (
+            "hardware",
+            policy.hardware.strip().lower() == norm_exp_hw
+            and record.hardware.strip().lower() == norm_exp_hw,
+            f"policy={policy.hardware!r}, record={record.hardware!r}, expected={expected_hardware!r}",
+        ),
+        (
+            "tp_size",
+            policy.tp_size == expected_tp_size and record.tp_size == expected_tp_size,
+            f"policy={policy.tp_size}, record={record.tp_size}, expected={expected_tp_size}",
+        ),
+        (
+            "engine_revision",
+            policy.engine_revision.strip().lower() == norm_exp_rev
+            and record.engine_revision.strip().lower() == norm_exp_rev,
+            f"policy={policy.engine_revision!r}, record={record.engine_revision!r}, "
+            f"expected={expected_engine_revision!r}",
+        ),
+        (
+            "wheel_sha256",
+            norm_policy_wheel == norm_expected_wheel
+            and record.wheel_sha256.lower() == norm_expected_wheel,
+            f"policy={norm_policy_wheel!r}, record={record.wheel_sha256.lower()!r}, "
+            f"expected={norm_expected_wheel!r}",
+        ),
+    ]
+    for field_name, matched, detail in identity_checks:
+        if not matched:
+            return False, f"runtime_identity_mismatch:{field_name} ({detail})"
+
+    return True, f"verified:{record.approval_id}:{computed_sha256}"
+
+
+def _convert_kv_bucket_value(
+    kv_bucket: int,
+    batch_size: int,
+    *,
+    src_unit: KvBucketUnit,
+    dst_unit: KvBucketUnit,
+) -> int:
+    if src_unit == dst_unit:
+        return kv_bucket
+    if src_unit == "per_request_mean_tokens" and dst_unit == "batch_total_tokens":
+        return kv_bucket * batch_size
+    if src_unit == "batch_total_tokens" and dst_unit == "per_request_mean_tokens":
+        if kv_bucket % batch_size != 0:
+            raise ValueError(
+                f"Cannot losslessly convert kv_bucket={kv_bucket} for batch_size={batch_size} "
+                "from 'batch_total_tokens' to 'per_request_mean_tokens': not evenly divisible"
+            )
+        return kv_bucket // batch_size
+    raise ValueError(f"Unsupported kv_bucket_unit conversion: {src_unit!r} -> {dst_unit!r}")
 
 
 def export_adaptive_draft_policy_json(
@@ -505,10 +1252,13 @@ def export_adaptive_draft_policy_json(
     enabled: bool = True,
     advisory_only: bool = True,
     kv_bucket_unit: KvBucketUnit | None = None,
+    convert_kv_buckets: bool = False,
+    allow_mixed_step_adaptive: bool = False,
     tp_size: int = 1,
     engine_revision: str | None = None,
     wheel_sha256: str | None = None,
     approval_id: str | None = None,
+    policy_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Export an `AdaptiveDraftPolicyTable` to XEngine's `--spec-adaptive-policy` JSON schema."""
     if not isinstance(policy, AdaptiveDraftPolicyTable):
@@ -516,6 +1266,13 @@ def export_adaptive_draft_policy_json(
     resolved_kv_ms = policy.kv_ms_per_token if kv_ms_per_token is None else kv_ms_per_token
     resolved_cg_limit = policy.cudagraph_limit if cudagraph_limit is None else cudagraph_limit
     resolved_kv_unit = policy.kv_bucket_unit if kv_bucket_unit is None else kv_bucket_unit
+    if resolved_kv_unit not in ("per_request_mean_tokens", "batch_total_tokens"):
+        raise ValueError(f"Unsupported kv_bucket_unit {resolved_kv_unit!r}")
+    if resolved_kv_unit != policy.kv_bucket_unit and not convert_kv_buckets:
+        raise ValueError(
+            f"Cannot override kv_bucket_unit from '{policy.kv_bucket_unit}' to "
+            f"'{resolved_kv_unit}' without explicit convert_kv_buckets=True"
+        )
     normalized_dense = _normalize_curve_points(list(dense_curve), field_name="dense_curve")
     normalized_draft = _normalize_curve_points(list(draft_curve), field_name="draft_curve")
     if graph_buckets is None:
@@ -542,8 +1299,10 @@ def export_adaptive_draft_policy_json(
             "engine_revision": engine_revision,
             "wheel_sha256": wheel_sha256,
             "approval_id": approval_id,
+            "policy_sha256": policy_sha256,
             "enabled": enabled,
             "kv_bucket_unit": resolved_kv_unit,
+            "allow_mixed_step_adaptive": allow_mixed_step_adaptive,
             "max_draft_tokens": len(policy.acceptance_by_position),
             "graph_buckets": resolved_buckets,
             "cudagraph_limit": resolved_cg_limit,
@@ -557,7 +1316,12 @@ def export_adaptive_draft_policy_json(
             "table": [
                 {
                     "batch_size": entry.batch_size,
-                    "kv_bucket": entry.kv_bucket,
+                    "kv_bucket": _convert_kv_bucket_value(
+                        entry.kv_bucket,
+                        entry.batch_size,
+                        src_unit=policy.kv_bucket_unit,
+                        dst_unit=resolved_kv_unit,
+                    ),
                     "optimal_draft_width": entry.optimal_draft_width,
                     "expected_tokens_per_step": entry.expected_tokens_per_step,
                     "expected_acceptance_length": entry.expected_acceptance_length,

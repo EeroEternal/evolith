@@ -103,15 +103,24 @@ _UNEXECUTED_EVIDENCE_STATUSES: frozenset[str] = frozenset(
         "not_executed",
         "no_runner",
         "unverified_declaration_only",
+        "unexecuted_declaration_only",
+    }
+)
+_UNVERIFIED_EXECUTION_STATUSES: frozenset[str] = frozenset(
+    {
+        "unverified_noop_execution",
+        "executed_unverified",
     }
 )
 _FAILURE_EVIDENCE_STATUSES: frozenset[str] = frozenset(
     {
         "partial_failure",
+        "partial_warmup_failure",
         "failed",
         "warmup_failed",
     }
 )
+_STEP_HEADER_INFERRED_SOURCE = "step_header_inferred"
 
 
 class WarmupCoverageManifest(_StrictModel):
@@ -123,10 +132,12 @@ class WarmupCoverageManifest(_StrictModel):
     duplicate_warmed_spec_count: NonNegInt = 0
     duplicate_observed_spec_count: NonNegInt = 0
     declared_keys: list[SpecializationKey] = Field(default_factory=list)
+    invoked_keys: list[SpecializationKey] = Field(default_factory=list)
     executed_keys: list[SpecializationKey] = Field(default_factory=list)
     failed_keys: list[SpecializationKey] = Field(default_factory=list)
     runner_present: bool | None = None
     evidence_status: NonEmptyStr = "verified"
+    observation_source: NonEmptyStr | None = None
 
     @property
     def has_failed_warmups(self) -> bool:
@@ -140,6 +151,7 @@ class RuntimeDispatchTrace(_StrictModel):
     recompilation_count: NonNegInt
     dispatch_count: PositiveInt = 1
     observed_compile_ms: NonNegFloat = 0.0
+    observation_source: NonEmptyStr = "direct_dispatch"
 
 
 class WarmupProbeSpec(_StrictModel):
@@ -176,6 +188,9 @@ class WarmupGapReport(_StrictModel):
     has_failed_warmups: bool = False
     zero_observations: bool = False
     full_verified_coverage: bool = False
+    observation_sources: list[NonEmptyStr] = Field(default_factory=list)
+    step_header_inferred_keys: list[SpecializationKey] = Field(default_factory=list)
+    has_step_header_inferred_observations: bool = False
 
 
 def _require_non_bool_int(value: Any, field_name: str, *, minimum: int) -> int:
@@ -347,10 +362,23 @@ def adapt_xengine_warmup_manifest(
             raise ValueError("evidence_status must be a non-empty string when present")
         norm_raw_status = raw_evidence_status.strip().lower()
 
+    raw_obs_source = payload.get("observation_source")
+    manifest_obs_source: str | None = None
+    if raw_obs_source is not None:
+        if not isinstance(raw_obs_source, str) or not raw_obs_source.strip():
+            raise ValueError("observation_source must be a non-empty string when present")
+        manifest_obs_source = raw_obs_source.strip()
+
     declared_keys: list[SpecializationKey] = []
     if "declared_specs" in payload:
         declared_keys, _, _, _ = _parse_spec_list(
             payload["declared_specs"], field_name="declared_specs"
+        )
+
+    invoked_keys: list[SpecializationKey] = []
+    if "invoked_specs" in payload:
+        invoked_keys, _, _, _ = _parse_spec_list(
+            payload["invoked_specs"], field_name="invoked_specs"
         )
 
     executed_keys: list[SpecializationKey] = []
@@ -371,6 +399,7 @@ def adapt_xengine_warmup_manifest(
     is_unexecuted = (raw_runner_present is False) or (
         norm_raw_status in _UNEXECUTED_EVIDENCE_STATUSES
     )
+    is_unverified_exec = norm_raw_status in _UNVERIFIED_EXECUTION_STATUSES
 
     if has_verified_field:
         (
@@ -384,11 +413,29 @@ def adapt_xengine_warmup_manifest(
                 "Unexecuted / declaration-only warmup manifest cannot claim "
                 "non-empty verified_specs or executed_specs"
             )
+        if norm_raw_status == "unverified_noop_execution" and (warmed_keys or executed_keys):
+            raise ValueError(
+                "unverified_noop_execution warmup manifest cannot claim "
+                "non-empty verified_specs or executed_specs"
+            )
+        if norm_raw_status == "executed_unverified" and warmed_keys:
+            raise ValueError(
+                "executed_unverified warmup manifest cannot claim non-empty verified_specs"
+            )
     elif is_unexecuted:
         if executed_keys:
             raise ValueError(
                 "Unexecuted / declaration-only warmup manifest cannot claim "
                 "non-empty executed_specs"
+            )
+        warmed_keys = []
+        warmed_by_cid = {}
+        warmed_xengine_key_to_cid = {}
+        duplicate_warmed_count = 0
+    elif is_unverified_exec:
+        if norm_raw_status == "unverified_noop_execution" and executed_keys:
+            raise ValueError(
+                "unverified_noop_execution warmup manifest cannot claim non-empty executed_specs"
             )
         warmed_keys = []
         warmed_by_cid = {}
@@ -425,8 +472,11 @@ def adapt_xengine_warmup_manifest(
     observed_dispatches: dict[str, int] = {}
     observed_recompiles: dict[str, int] = {}
     observed_compile_ms: dict[str, float] = {}
+    observed_sources: dict[str, str] = {}
     observed_xengine_key_to_cid: dict[str, str] = {}
     duplicate_observed_count = 0
+
+    default_obs_source = manifest_obs_source or "direct_dispatch"
 
     for idx, item in enumerate(raw_observed):
         key = _spec_from_xengine_dict(item, context=f"observed_dispatches[{idx}]")
@@ -448,11 +498,26 @@ def adapt_xengine_warmup_manifest(
             item.get("observed_compile_ms", item.get("compile_ms", 0.0)),
             f"observed_dispatches[{idx}].observed_compile_ms",
         )
+        raw_item_source = item.get("observation_source")
+        if raw_item_source is not None:
+            if not isinstance(raw_item_source, str) or not raw_item_source.strip():
+                raise ValueError(
+                    f"observed_dispatches[{idx}].observation_source must be a non-empty string"
+                )
+            item_obs_source = raw_item_source.strip()
+        else:
+            item_obs_source = default_obs_source
+
         if cid in observed_keys:
             duplicate_observed_count += 1
+            if observed_sources[cid] == _STEP_HEADER_INFERRED_SOURCE and (
+                item_obs_source != _STEP_HEADER_INFERRED_SOURCE
+            ):
+                observed_sources[cid] = item_obs_source
         else:
             observed_keys[cid] = key
             observed_order.append(cid)
+            observed_sources[cid] = item_obs_source
         observed_dispatches[cid] = observed_dispatches.get(cid, 0) + dispatch_count
         observed_recompiles[cid] = observed_recompiles.get(cid, 0) + recomp_count
         observed_compile_ms[cid] = observed_compile_ms.get(cid, 0.0) + compile_ms
@@ -595,6 +660,12 @@ def adapt_xengine_warmup_manifest(
         resolved_evidence_status = "declaration_only"
     elif failed_keys or norm_raw_status in _FAILURE_EVIDENCE_STATUSES:
         resolved_evidence_status = "partial_failure"
+    elif norm_raw_status in _UNVERIFIED_EXECUTION_STATUSES:
+        resolved_evidence_status = norm_raw_status
+    elif has_verified_field and not warmed_keys and executed_keys:
+        resolved_evidence_status = "executed_unverified"
+    elif has_verified_field and not warmed_keys and invoked_keys and not executed_keys:
+        resolved_evidence_status = "unverified_noop_execution"
     elif not observed_order:
         resolved_evidence_status = "zero_observations"
     elif has_verified_field:
@@ -611,10 +682,12 @@ def adapt_xengine_warmup_manifest(
         duplicate_warmed_spec_count=duplicate_warmed_count,
         duplicate_observed_spec_count=duplicate_observed_count,
         declared_keys=declared_keys,
+        invoked_keys=invoked_keys,
         executed_keys=executed_keys,
         failed_keys=failed_keys,
         runner_present=raw_runner_present,
         evidence_status=resolved_evidence_status,
+        observation_source=manifest_obs_source,
     )
     traces = [
         RuntimeDispatchTrace(
@@ -622,6 +695,7 @@ def adapt_xengine_warmup_manifest(
             recompilation_count=observed_recompiles.get(cid, 0),
             dispatch_count=observed_dispatches[cid],
             observed_compile_ms=observed_compile_ms.get(cid, 0.0),
+            observation_source=observed_sources.get(cid, default_obs_source),
         )
         for cid in observed_order
     ]
@@ -630,14 +704,16 @@ def adapt_xengine_warmup_manifest(
 
 def _aggregate_traces(
     traces: Sequence[RuntimeDispatchTrace],
-) -> tuple[dict[str, SpecializationKey], dict[str, int]]:
+) -> tuple[dict[str, SpecializationKey], dict[str, int], dict[str, set[str]]]:
     keys_by_id: dict[str, SpecializationKey] = {}
     recompiles_by_id: dict[str, int] = {}
+    sources_by_id: dict[str, set[str]] = {}
     for trace in traces:
         cid = trace.key.canonical_id()
         keys_by_id.setdefault(cid, trace.key)
         recompiles_by_id[cid] = recompiles_by_id.get(cid, 0) + trace.recompilation_count
-    return keys_by_id, recompiles_by_id
+        sources_by_id.setdefault(cid, set()).add(trace.observation_source)
+    return keys_by_id, recompiles_by_id, sources_by_id
 
 
 def discover_warmup_gaps(
@@ -656,7 +732,7 @@ def discover_warmup_gaps(
         raise ValueError("max_startup_budget_ms must be non-negative")
 
     warmed_ids = {k.canonical_id() for k in manifest.warmed_keys}
-    keys_by_id, recompiles_by_id = _aggregate_traces(traces)
+    keys_by_id, recompiles_by_id, sources_by_id = _aggregate_traces(traces)
 
     already_warmed: list[SpecializationKey] = []
     manifest_drift: list[SpecializationKey] = []
@@ -766,6 +842,8 @@ def discover_warmup_gaps(
         report_evidence_status = "declaration_only"
     elif has_failed_warmups:
         report_evidence_status = "partial_failure"
+    elif manifest_status in _UNVERIFIED_EXECUTION_STATUSES:
+        report_evidence_status = manifest_status
     elif zero_observations:
         report_evidence_status = "zero_observations"
     elif uncovered_ids or manifest_drift or rejected or observed_recompilations > 0:
@@ -775,8 +853,24 @@ def discover_warmup_gaps(
     else:
         report_evidence_status = manifest_status
 
+    all_sources: set[str] = set()
+    for src_set in sources_by_id.values():
+        all_sources.update(src_set)
+    if manifest.observation_source is not None:
+        all_sources.add(manifest.observation_source)
+    step_header_inferred_keys = [
+        keys_by_id[cid]
+        for cid in sorted(keys_by_id)
+        if _STEP_HEADER_INFERRED_SOURCE in sources_by_id.get(cid, set())
+    ]
+    has_step_header_inferred = (
+        len(step_header_inferred_keys) > 0
+        or manifest.observation_source == _STEP_HEADER_INFERRED_SOURCE
+    )
+
     full_verified_coverage = (
         report_evidence_status == "verified"
+        and manifest_status not in _UNVERIFIED_EXECUTION_STATUSES
         and manifest.runner_present is not False
         and not has_failed_warmups
         and not zero_observations
@@ -805,4 +899,7 @@ def discover_warmup_gaps(
         has_failed_warmups=has_failed_warmups,
         zero_observations=zero_observations,
         full_verified_coverage=full_verified_coverage,
+        observation_sources=sorted(all_sources),
+        step_header_inferred_keys=step_header_inferred_keys,
+        has_step_header_inferred_observations=has_step_header_inferred,
     )
