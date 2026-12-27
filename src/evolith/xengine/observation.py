@@ -244,6 +244,20 @@ class _NebulaTraceLike(Protocol):
     def samples(self) -> Sequence[_NebulaSampleLike]: ...
 
 
+class _NebulaWorkloadLike(Protocol):
+    @property
+    def queued_prefill_tokens(self) -> int | None: ...
+
+    @property
+    def decode_kv_tokens(self) -> int | None: ...
+
+    @property
+    def triton_recompilations(self) -> int | None: ...
+
+    @property
+    def render_fingerprint(self) -> str | None: ...
+
+
 class _NebulaSnapshotLike(Protocol):
     @property
     def schema_id(self) -> str: ...
@@ -259,6 +273,9 @@ class _NebulaSnapshotLike(Protocol):
 
     @property
     def kv_usage(self) -> float | None: ...
+
+    @property
+    def workload(self) -> _NebulaWorkloadLike | None: ...
 
     @property
     def trace(self) -> _NebulaTraceLike | None: ...
@@ -319,6 +336,10 @@ def observation_from_nebula_snapshot(
     Read-only adapter: strictly preserves `None` for any field absent in the
     Nebula snapshot and never fabricates zeroes for missing metrics.
     """
+    queued_prefill_tokens: int | None = None
+    decode_kv_tokens: int | None = None
+    runtime_recompilations: int | None = None
+    snap_render_fp: str | None = None
     if isinstance(snapshot, Mapping):
         schema_id = snapshot.get("schema")
         if schema_id != "nebula.telemetry.v1":
@@ -327,6 +348,14 @@ def observation_from_nebula_snapshot(
         running = snapshot.get("running")
         waiting = snapshot.get("waiting")
         kv_usage = snapshot.get("kv_usage")
+        raw_workload = snapshot.get("workload")
+        if raw_workload is not None:
+            if not isinstance(raw_workload, Mapping):
+                raise ValueError("Invalid workload field in nebula.telemetry.v1 payload")
+            queued_prefill_tokens = raw_workload.get("queued_prefill_tokens")
+            decode_kv_tokens = raw_workload.get("decode_kv_tokens")
+            runtime_recompilations = raw_workload.get("triton_recompilations")
+            snap_render_fp = raw_workload.get("render_fingerprint")
         raw_trace = snapshot.get("trace")
         if raw_trace is not None and not isinstance(raw_trace, Mapping):
             raise ValueError("Invalid trace field in nebula.telemetry.v1 payload")
@@ -340,6 +369,12 @@ def observation_from_nebula_snapshot(
         running = snapshot.running
         waiting = snapshot.waiting
         kv_usage = snapshot.kv_usage
+        wl = snapshot.workload
+        if wl is not None:
+            queued_prefill_tokens = wl.queued_prefill_tokens
+            decode_kv_tokens = wl.decode_kv_tokens
+            runtime_recompilations = wl.triton_recompilations
+            snap_render_fp = wl.render_fingerprint
         trace = snapshot.trace
         engine_fp = trace.commit if trace is not None else None
         prefill_uncached, p99_ttft_ms, p99_tpot_ms = _extract_sample_metrics(
@@ -354,7 +389,7 @@ def observation_from_nebula_snapshot(
             world_size=world_size,
             engine_fingerprint=engine_fp,
             kernel_fingerprint=kernel_fingerprint,
-            render_fingerprint=render_fingerprint,
+            render_fingerprint=render_fingerprint or snap_render_fp,
         ),
         window=ObservationWindow(
             duration_ms=window_duration_ms,
@@ -363,9 +398,9 @@ def observation_from_nebula_snapshot(
         ),
         workload=ObservationWorkload(
             waiting_requests=waiting,
-            queued_prefill_tokens=None,
+            queued_prefill_tokens=queued_prefill_tokens,
             running_requests=running,
-            decode_kv_tokens=None,
+            decode_kv_tokens=decode_kv_tokens,
             var_decode_kv_tokens=None,
             prefill_uncached_tokens=prefill_uncached,
             mixed_steps=None,
@@ -378,7 +413,7 @@ def observation_from_nebula_snapshot(
         ),
         execution=ObservationExecution(
             graph_padding_ratio=None,
-            runtime_recompilations=None,
+            runtime_recompilations=runtime_recompilations,
             kv_usage=kv_usage,
         ),
         service=ObservationService(
@@ -399,6 +434,9 @@ def observation_from_nebula_window(
     waiting: int | None,
     kv_usage: float | None,
     samples: Sequence[_NebulaSampleLike],
+    queued_prefill_tokens: int | None = None,
+    decode_kv_tokens: int | None = None,
+    runtime_recompilations: int | None = None,
     backend: str | None = None,
     device: str | None = None,
     world_size: int | None = None,
@@ -426,9 +464,9 @@ def observation_from_nebula_window(
         ),
         workload=ObservationWorkload(
             waiting_requests=waiting,
-            queued_prefill_tokens=None,
+            queued_prefill_tokens=queued_prefill_tokens,
             running_requests=running,
-            decode_kv_tokens=None,
+            decode_kv_tokens=decode_kv_tokens,
             var_decode_kv_tokens=None,
             prefill_uncached_tokens=prefill_uncached,
             mixed_steps=None,
@@ -441,7 +479,7 @@ def observation_from_nebula_window(
         ),
         execution=ObservationExecution(
             graph_padding_ratio=None,
-            runtime_recompilations=None,
+            runtime_recompilations=runtime_recompilations,
             kv_usage=kv_usage,
         ),
         service=ObservationService(

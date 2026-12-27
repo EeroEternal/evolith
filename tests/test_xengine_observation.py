@@ -231,3 +231,30 @@ def test_idle_noise_filter_rejects_low_utilization_and_missing_busy_ratio() -> N
     )
     assert actionable == [idle_derived_busy]
     assert len(rejected) == 4
+
+
+def test_nebula_snapshot_propagates_additive_workload_and_rf1_fields() -> None:
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    raw["workload"] = {
+        "queued_prefill_tokens": 16384,
+        "decode_kv_tokens": 240000,
+        "engine_idle": False,
+        "triton_recompilations": 0,
+        "render_fingerprint": "rf1:deadbeef01234567:qwen4",
+    }
+    snap = Snapshot.model_validate(raw)
+    obs_from_model = snapshot_to_observation(snap)
+    obs_from_dict = observation_from_nebula_snapshot(raw)
+    assert obs_from_model == obs_from_dict
+    assert obs_from_model.workload.queued_prefill_tokens == 16384
+    assert obs_from_model.workload.decode_kv_tokens == 240000
+    assert obs_from_model.execution.runtime_recompilations == 0
+    assert obs_from_model.identity.render_fingerprint == "rf1:deadbeef01234567:qwen4"
+
+    raw["workload"] = None
+    null_snap = Snapshot.model_validate(raw)
+    null_obs = snapshot_to_observation(null_snap)
+    assert null_obs.workload.queued_prefill_tokens is None
+    assert null_obs.workload.decode_kv_tokens is None
+    assert null_obs.execution.runtime_recompilations is None
+    assert null_obs.identity.render_fingerprint is None

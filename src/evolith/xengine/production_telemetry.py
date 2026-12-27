@@ -52,6 +52,16 @@ class Trace(Record):
     samples: list[Sample] = Field(max_length=256)
 
 
+class NebulaWorkload(Record):
+    queued_prefill_tokens: Count | None = None
+    decode_kv_tokens: Count | None = None
+    engine_idle: bool | None = None
+    triton_recompilations: Count | None = None
+    render_fingerprint: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9:_\-.]{1,128}$"
+    )
+
+
 class Snapshot(Record):
     schema_id: Literal["nebula.telemetry.v1"] = Field(alias="schema")
     ts_ms: Positive
@@ -62,6 +72,7 @@ class Snapshot(Record):
     kv_usage: Ratio | None
     prefix_hit: Ratio | None
     preemptions: Count | None
+    workload: NebulaWorkload | None = None
     trace: Trace | None
 
 
@@ -81,6 +92,7 @@ class Report(Record):
     kv_usage: float | None = None
     prefix_hit: float | None = None
     preemptions: int | None = None
+    workload: NebulaWorkload | None = None
     samples: int = 0
     every: int | None = None
     ttft_p95_ms: float | None = None
@@ -172,6 +184,7 @@ def read_window(
         kv_usage=latest.kv_usage,
         prefix_hit=latest.prefix_hit,
         preemptions=latest.preemptions,
+        workload=latest.workload,
         samples=len(rows),
         every=latest.trace.every if latest.trace else None,
         ttft_p95_ms=ttft,
@@ -226,6 +239,7 @@ def read_observation_window(
     report, rows = read_window(root, model_uid, replica, commit, now_ms, minutes)
     if report.status == "unavailable":
         return None
+    wl = report.workload
     return observation_from_nebula_window(
         model=_digest(model_uid),
         window_duration_ms=float(minutes * MINUTE),
@@ -234,11 +248,15 @@ def read_observation_window(
         waiting=report.waiting,
         kv_usage=report.kv_usage,
         samples=rows,
+        queued_prefill_tokens=wl.queued_prefill_tokens if wl is not None else None,
+        decode_kv_tokens=wl.decode_kv_tokens if wl is not None else None,
+        runtime_recompilations=wl.triton_recompilations if wl is not None else None,
         backend=backend,
         device=device,
         world_size=world_size,
         kernel_fingerprint=kernel_fingerprint,
-        render_fingerprint=render_fingerprint,
+        render_fingerprint=render_fingerprint
+        or (wl.render_fingerprint if wl is not None else None),
         busy_ms=busy_ms,
         idle_ms=idle_ms,
     )
