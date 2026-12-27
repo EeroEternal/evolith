@@ -14,16 +14,20 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION = "evolith.adaptive_draft_policy.v1"
+
+NonEmptyStr = Annotated[str, Field(min_length=1)]
 PositiveInt = Annotated[int, Field(gt=0)]
 NonNegInt = Annotated[int, Field(ge=0)]
 NonNegFloat = Annotated[float, Field(ge=0.0)]
 PositiveFloat = Annotated[float, Field(gt=0.0)]
 Ratio = Annotated[float, Field(ge=0.0, le=1.0)]
+EmaAlpha = Annotated[float, Field(gt=0.0, le=1.0)]
 
 
 class _StrictModel(BaseModel):
@@ -285,3 +289,149 @@ def synthesize_adaptive_draft_policy(
         acceptance_by_position=[float(p) for p in acceptance_by_position],
         entries=entries,
     )
+
+
+def _normalize_curve_points(raw: Any, *, field_name: str) -> list[tuple[int, float]]:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(f"{field_name} must be a non-empty sequence of (size, ms) pairs")
+    points: list[tuple[int, float]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError(f"{field_name}[{idx}] must be a 2-element (size, ms) pair")
+        size, latency = item
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(f"{field_name}[{idx}][0] must be a positive integer")
+        if isinstance(latency, bool) or not isinstance(latency, (int, float)):
+            raise ValueError(f"{field_name}[{idx}][1] must be a finite non-negative number")
+        ms = float(latency)
+        if ms < 0.0 or ms != ms or ms == float("inf"):
+            raise ValueError(f"{field_name}[{idx}][1] must be finite and >= 0.0")
+        points.append((size, ms))
+    points.sort(key=lambda pair: pair[0])
+    for prev, curr in zip(points, points[1:], strict=False):
+        if curr[0] <= prev[0]:
+            raise ValueError(f"{field_name} sizes must be strictly unique, duplicate {curr[0]}")
+    return points
+
+
+class AdaptiveDraftPolicyCell(_StrictModel):
+    batch_size: PositiveInt
+    kv_bucket: NonNegInt
+    optimal_draft_width: NonNegInt
+    expected_tokens_per_step: PositiveFloat
+    expected_acceptance_length: PositiveFloat
+    draft_ms: NonNegFloat
+    verify_ms: PositiveFloat
+    effective_tps: PositiveFloat
+
+
+class AdaptiveDraftPolicyExport(_StrictModel):
+    """Versioned JSON artifact consumed by XEngine's `--spec-adaptive-policy` loader."""
+
+    schema_id: Literal["evolith.adaptive_draft_policy.v1"] = Field(
+        default="evolith.adaptive_draft_policy.v1",
+        alias="schema",
+    )
+    advisory_only: Literal[True] = True
+    model: NonEmptyStr
+    backend: NonEmptyStr
+    hardware: NonEmptyStr
+    enabled: bool = True
+    graph_buckets: list[PositiveInt]
+    cudagraph_limit: NonNegInt
+    verify_dense_curve: list[tuple[PositiveInt, NonNegFloat]] = Field(min_length=1)
+    draft_curve: list[tuple[PositiveInt, NonNegFloat]] = Field(min_length=1)
+    kv_ms_per_token: NonNegFloat
+    draft_kv_ms_per_token: NonNegFloat = 0.0
+    max_decode_kv_tokens: NonNegInt = 0
+    acceptance_by_position: list[Ratio] = Field(min_length=1)
+    ema_alpha: EmaAlpha = 0.1
+    entries: list[AdaptiveDraftPolicyCell] = Field(min_length=1)
+
+    @field_validator("verify_dense_curve", mode="before")
+    @classmethod
+    def _validate_verify_dense_curve(cls, value: Any) -> list[tuple[int, float]]:
+        return _normalize_curve_points(value, field_name="verify_dense_curve")
+
+    @field_validator("draft_curve", mode="before")
+    @classmethod
+    def _validate_draft_curve(cls, value: Any) -> list[tuple[int, float]]:
+        return _normalize_curve_points(value, field_name="draft_curve")
+
+    @field_validator("graph_buckets")
+    @classmethod
+    def _validate_graph_buckets(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("graph_buckets must not contain duplicate bucket sizes")
+        return sorted(value)
+
+
+def export_adaptive_draft_policy_json(
+    policy: AdaptiveDraftPolicyTable,
+    *,
+    model: str,
+    backend: str,
+    hardware: str,
+    dense_curve: Sequence[tuple[int, float]],
+    draft_curve: Sequence[tuple[int, float]],
+    kv_ms_per_token: float | None = None,
+    cudagraph_limit: int | None = None,
+    graph_buckets: Sequence[int] | None = None,
+    draft_kv_ms_per_token: float = 0.0,
+    max_decode_kv_tokens: int = 0,
+    ema_alpha: float = 0.1,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Export an `AdaptiveDraftPolicyTable` to XEngine's `--spec-adaptive-policy` JSON schema."""
+    if not isinstance(policy, AdaptiveDraftPolicyTable):
+        raise TypeError("policy must be an AdaptiveDraftPolicyTable instance")
+    resolved_kv_ms = policy.kv_ms_per_token if kv_ms_per_token is None else kv_ms_per_token
+    resolved_cg_limit = policy.cudagraph_limit if cudagraph_limit is None else cudagraph_limit
+    normalized_dense = _normalize_curve_points(list(dense_curve), field_name="dense_curve")
+    normalized_draft = _normalize_curve_points(list(draft_curve), field_name="draft_curve")
+    if graph_buckets is None:
+        resolved_buckets = [
+            size for size, _ in normalized_dense if resolved_cg_limit == 0 or size <= resolved_cg_limit
+        ]
+    else:
+        resolved_buckets = list(graph_buckets)
+        for bucket in resolved_buckets:
+            if isinstance(bucket, bool) or not isinstance(bucket, int) or bucket <= 0:
+                raise ValueError(f"graph_buckets entries must be positive integers, got {bucket!r}")
+        if len(set(resolved_buckets)) != len(resolved_buckets):
+            raise ValueError("graph_buckets must not contain duplicates")
+        resolved_buckets = sorted(resolved_buckets)
+
+    artifact = AdaptiveDraftPolicyExport.model_validate(
+        {
+            "schema": ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION,
+            "advisory_only": True,
+            "model": model,
+            "backend": backend,
+            "hardware": hardware,
+            "enabled": enabled,
+            "graph_buckets": resolved_buckets,
+            "cudagraph_limit": resolved_cg_limit,
+            "verify_dense_curve": normalized_dense,
+            "draft_curve": normalized_draft,
+            "kv_ms_per_token": resolved_kv_ms,
+            "draft_kv_ms_per_token": draft_kv_ms_per_token,
+            "max_decode_kv_tokens": max_decode_kv_tokens,
+            "acceptance_by_position": list(policy.acceptance_by_position),
+            "ema_alpha": ema_alpha,
+            "entries": [
+                {
+                    "batch_size": entry.batch_size,
+                    "kv_bucket": entry.kv_bucket,
+                    "optimal_draft_width": entry.optimal_draft_width,
+                    "expected_tokens_per_step": entry.expected_tokens_per_step,
+                    "expected_acceptance_length": entry.expected_acceptance_length,
+                    "draft_ms": entry.draft_ms,
+                    "verify_ms": entry.verify_ms,
+                    "effective_tps": entry.effective_tps,
+                }
+                for entry in policy.entries
+            ],
+        }
+    )
+    return artifact.model_dump(mode="json", by_alias=True)

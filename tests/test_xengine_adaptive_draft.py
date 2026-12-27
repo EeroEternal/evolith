@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
 from evolith.xengine.adaptive_draft import (
+    ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION,
+    AdaptiveDraftPolicyExport,
     StepTimingSample,
     build_cost_tables_from_curves,
+    export_adaptive_draft_policy_json,
+    fit_draft_cost_curve,
     fit_verify_cost_model,
     synthesize_adaptive_draft_policy,
 )
@@ -172,3 +179,102 @@ def test_larger_kv_bucket_amortizes_kv_read_cost_with_wider_drafts() -> None:
     long_ctx = policy.lookup(4, 16_384)
     assert long_ctx.optimal_draft_width >= short_ctx.optimal_draft_width
     assert long_ctx.verify_ms > short_ctx.verify_ms
+
+
+def test_export_adaptive_draft_policy_json_schema_and_round_trip() -> None:
+    kv_ms = 0.0002
+    dense_by_tokens = {16: 4.5, 32: 4.7, 48: 4.9, 64: 5.0, 80: 12.0, 96: 14.0}
+    samples = [
+        StepTimingSample(
+            num_reqs=16,
+            num_target_tokens=tokens,
+            num_kv_tokens=kv,
+            drafter_ms=1.5,
+            forward_ms=dense + kv_ms * kv,
+            full_cudagraph=tokens <= 64,
+        )
+        for tokens, dense in dense_by_tokens.items()
+        for kv in (8_000, 32_000)
+    ]
+    acceptance = [0.92, 0.88, 0.84, 0.80, 0.76]
+
+    dense_curve, fitted_kv_ms = fit_verify_cost_model(samples)
+    draft_curve = fit_draft_cost_curve(samples)
+    policy = synthesize_adaptive_draft_policy(
+        samples=samples,
+        acceptance_by_position=acceptance,
+        batch_sizes=[8, 16],
+        kv_buckets=[512, 8192],
+        cudagraph_limit=64,
+    )
+
+    exported = export_adaptive_draft_policy_json(
+        policy,
+        model="Qwen4-35B-A3B",
+        backend="sm120",
+        hardware="rtx-5090",
+        dense_curve=dense_curve,
+        draft_curve=draft_curve,
+        kv_ms_per_token=fitted_kv_ms,
+        cudagraph_limit=64,
+        graph_buckets=[64, 16, 32, 48],
+    )
+    assert exported["schema"] == ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION
+    assert exported["advisory_only"] is True
+    assert exported["model"] == "Qwen4-35B-A3B"
+    assert exported["backend"] == "sm120"
+    assert exported["hardware"] == "rtx-5090"
+    assert exported["enabled"] is True
+    assert exported["graph_buckets"] == [16, 32, 48, 64]
+    assert exported["cudagraph_limit"] == 64
+    assert exported["verify_dense_curve"] == [[k, v] for k, v in dense_curve]
+    assert exported["draft_curve"] == [[k, v] for k, v in draft_curve]
+    assert exported["kv_ms_per_token"] == pytest.approx(kv_ms)
+    assert exported["draft_kv_ms_per_token"] == pytest.approx(0.0)
+    assert exported["max_decode_kv_tokens"] == 0
+    assert exported["acceptance_by_position"] == pytest.approx(acceptance)
+    assert exported["ema_alpha"] == pytest.approx(0.1)
+    assert len(exported["entries"]) == 4
+
+    serialized = json.dumps(exported, allow_nan=False)
+    from_dict = AdaptiveDraftPolicyExport.model_validate(exported)
+    from_json = AdaptiveDraftPolicyExport.model_validate_json(serialized)
+    assert from_dict == from_json
+    assert from_json.model_dump(mode="json", by_alias=True) == exported
+
+    with pytest.raises(ValidationError):
+        export_adaptive_draft_policy_json(
+            policy,
+            model="",
+            backend="sm120",
+            hardware="rtx-5090",
+            dense_curve=dense_curve,
+            draft_curve=draft_curve,
+            kv_ms_per_token=fitted_kv_ms,
+            cudagraph_limit=64,
+            graph_buckets=[16, 32, 64],
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        export_adaptive_draft_policy_json(
+            policy,
+            model="Qwen4-35B-A3B",
+            backend="sm120",
+            hardware="rtx-5090",
+            dense_curve=dense_curve,
+            draft_curve=draft_curve,
+            kv_ms_per_token=fitted_kv_ms,
+            cudagraph_limit=64,
+            graph_buckets=[16, 16, 32],
+        )
+    with pytest.raises(ValueError, match="finite"):
+        export_adaptive_draft_policy_json(
+            policy,
+            model="Qwen4-35B-A3B",
+            backend="sm120",
+            hardware="rtx-5090",
+            dense_curve=[(16, float("nan"))],
+            draft_curve=draft_curve,
+            kv_ms_per_token=fitted_kv_ms,
+            cudagraph_limit=64,
+            graph_buckets=[16, 32],
+        )

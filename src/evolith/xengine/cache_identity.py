@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from evolith.xengine.wheel_pin import CheckedWheel
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]
+RenderFingerprint = Annotated[str, Field(pattern=r"^[A-Za-z0-9:_\-./;=]{1,256}$")]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 FullGitSha = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{40}$")]
 NonNegInt = Annotated[int, Field(ge=0)]
@@ -86,7 +87,7 @@ class ExecutionFingerprint(_StrictIdentity):
     wheel_sha256: Digest
     dispatch_path: NonEmptyStr
     topology: NonEmptyStr
-    render_fingerprint: NonEmptyStr
+    render_fingerprint: RenderFingerprint
 
     def digest(self) -> str:
         return _canonical_digest("evolith.execution_fingerprint.v1", self.model_dump(mode="json"))

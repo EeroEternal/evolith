@@ -22,6 +22,7 @@ from evolith.xengine.observation import (
     observation_from_nebula_snapshot,
 )
 from evolith.xengine.production_telemetry import (
+    NebulaWorkload,
     Snapshot,
     read_observation_window,
     snapshot_to_observation,
@@ -258,3 +259,170 @@ def test_nebula_snapshot_propagates_additive_workload_and_rf1_fields() -> None:
     assert null_obs.workload.decode_kv_tokens is None
     assert null_obs.execution.runtime_recompilations is None
     assert null_obs.identity.render_fingerprint is None
+
+
+def test_full_xengine_rf1_render_fingerprint_accepted_and_illegal_values_rejected() -> None:
+    real_rf1 = (
+        f"rf1:{'a' * 64}:xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21"
+    )
+    alt_rf1 = (
+        f"rf1:{'f' * 64}:xengine-rs/1.8.0-rc1;renderer=deepseek_v4;tokenizer=tiktoken/0.8.0"
+    )
+
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    for fp in (real_rf1, alt_rf1, None):
+        raw["workload"] = {
+            "queued_prefill_tokens": 2048,
+            "decode_kv_tokens": 16384,
+            "engine_idle": False,
+            "triton_recompilations": 0,
+            "render_fingerprint": fp,
+        }
+        snap = Snapshot.model_validate(raw)
+        assert snap.workload is not None
+        assert snap.workload.render_fingerprint == fp
+        obs = snapshot_to_observation(snap)
+        assert obs.identity.render_fingerprint == fp
+        assert observation_from_nebula_snapshot(raw).identity.render_fingerprint == fp
+
+    illegal_fps = [
+        "",
+        " ",
+        "rf1:deadbeef with space",
+        "rf1:deadbeef\t1",
+        "rf1:deadbeef\n",
+        "rf1:deadbeef\r",
+        "rf1:deadbeef\x00",
+        'rf1:deadbeef"quoted',
+        "rf1:deadbeef'single",
+        f"rf1:{'a' * 260}",
+    ]
+    for bad in illegal_fps:
+        with pytest.raises(ValidationError):
+            NebulaWorkload(render_fingerprint=bad)
+        with pytest.raises(ValidationError):
+            ObservationIdentity(model="qwen4", render_fingerprint=bad)
+
+
+def test_continuous_window_busy_idle_draining_and_fail_closed_signals(
+    tmp_path: Path,
+) -> None:
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    raw["running"] = 8
+    raw["waiting"] = 2
+
+    # 1. Missing / counter-reset deltas remain fail-closed even when running=8, engine_idle=False.
+    raw_missing = {
+        **raw,
+        "workload": {
+            "queued_prefill_tokens": 4096,
+            "decode_kv_tokens": 32768,
+            "engine_idle": False,
+            "triton_recompilations": 0,
+            "render_fingerprint": f"rf1:{'b' * 64}:xengine-rs/1.7.7;renderer=qwen4",
+            "window_duration_ms": None,
+            "busy_ms": None,
+            "idle_ms": None,
+            "draining_ms": None,
+        },
+    }
+    missing_obs = snapshot_to_observation(Snapshot.model_validate(raw_missing))
+    missing_res = assess_observation_signal(missing_obs)
+    assert missing_res.actionable is False
+    assert missing_res.reason == "missing_busy_ratio"
+    assert missing_res.busy_ratio is None
+
+    # 2. Continuous busy window from Nebula telemetry -> actionable=True.
+    raw_busy = {
+        **raw,
+        "workload": {
+            "queued_prefill_tokens": 4096,
+            "decode_kv_tokens": 32768,
+            "engine_idle": False,
+            "triton_recompilations": 0,
+            "window_duration_ms": 60_000.0,
+            "busy_ms": 48_000.0,
+            "idle_ms": 12_000.0,
+            "draining_ms": 0.0,
+        },
+    }
+    busy_snap = Snapshot.model_validate(raw_busy)
+    busy_obs = snapshot_to_observation(busy_snap)
+    assert busy_obs == observation_from_nebula_snapshot(raw_busy)
+    assert busy_obs.window.duration_ms == pytest.approx(60_000.0)
+    assert busy_obs.window.busy_ms == pytest.approx(48_000.0)
+    assert busy_obs.window.idle_ms == pytest.approx(12_000.0)
+    assert busy_obs.window.draining_ms == pytest.approx(0.0)
+    busy_res = assess_observation_signal(busy_obs)
+    assert busy_res.actionable is True
+    assert busy_res.reason == "actionable"
+    assert busy_res.busy_ratio == pytest.approx(0.8)
+
+    # Also verify propagation through read_observation_window (and caller override precedence).
+    source_dir = tmp_path / raw["source"]
+    source_dir.mkdir()
+    (source_dir / "0001.json").write_text(json.dumps(raw_busy), encoding="utf-8")
+    win_obs = read_observation_window(tmp_path, "secret-model", 0, "abcdef12", 60010, minutes=5)
+    assert win_obs is not None
+    assert win_obs.window.duration_ms == pytest.approx(60_000.0)
+    assert win_obs.window.busy_ms == pytest.approx(48_000.0)
+    assert assess_observation_signal(win_obs).actionable is True
+
+    override_obs = read_observation_window(
+        tmp_path, "secret-model", 0, "abcdef12", 60010, minutes=5, busy_ms=150_000.0
+    )
+    assert override_obs is not None
+    assert override_obs.window.duration_ms == pytest.approx(300_000.0)
+    assert override_obs.window.busy_ratio == pytest.approx(0.5)
+
+    # 3. Pure idle window -> below_busy_ratio_threshold.
+    raw_idle = {
+        **raw,
+        "workload": {
+            "engine_idle": True,
+            "window_duration_ms": 60_000.0,
+            "busy_ms": 0.0,
+            "idle_ms": 60_000.0,
+            "draining_ms": 0.0,
+        },
+    }
+    idle_obs = snapshot_to_observation(Snapshot.model_validate(raw_idle))
+    idle_res = assess_observation_signal(idle_obs)
+    assert idle_res.actionable is False
+    assert idle_res.reason == "below_busy_ratio_threshold"
+    assert idle_res.busy_ratio == pytest.approx(0.0)
+
+    # 4. Draining-dominated window -> draining_window (never treated as steady-state busy target).
+    raw_draining = {
+        **raw,
+        "workload": {
+            "engine_idle": False,
+            "window_duration_ms": 60_000.0,
+            "busy_ms": 18_000.0,
+            "idle_ms": 2_000.0,
+            "draining_ms": 40_000.0,
+        },
+    }
+    draining_obs = snapshot_to_observation(Snapshot.model_validate(raw_draining))
+    assert draining_obs.window.draining_ratio == pytest.approx(40_000.0 / 60_000.0)
+    draining_res = assess_observation_signal(draining_obs)
+    assert draining_res.actionable is False
+    assert draining_res.reason == "draining_window"
+
+    # Draining time is also excluded when deriving busy_ratio from idle_ms alone.
+    derived_win = ObservationWindow(duration_ms=60_000.0, idle_ms=20_000.0, draining_ms=30_000.0)
+    assert derived_win.busy_ratio == pytest.approx(10_000.0 / 60_000.0)
+
+    # 5. Zero-interval, negative, non-finite, and overflowing window deltas are rejected.
+    for bad_wl in (
+        {"window_duration_ms": 0.0, "busy_ms": 0.0},
+        {"window_duration_ms": -10.0, "busy_ms": 0.0},
+        {"window_duration_ms": 60_000.0, "busy_ms": -1.0},
+        {"window_duration_ms": 60_000.0, "idle_ms": float("nan")},
+        {"window_duration_ms": 60_000.0, "draining_ms": float("inf")},
+        {"window_duration_ms": 60_000.0, "busy_ms": 30_000.0, "idle_ms": 20_000.0, "draining_ms": 20_000.0},
+    ):
+        with pytest.raises(ValidationError):
+            Snapshot.model_validate({**raw, "workload": bad_wl})
+        with pytest.raises(ValidationError):
+            observation_from_nebula_snapshot({**raw, "workload": bad_wl})

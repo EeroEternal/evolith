@@ -9,10 +9,12 @@ targeting `runtime_recompilations == 0` with minimal added startup latency.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
-from typing import Annotated, Literal
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION = "xengine.warmup_manifest.v1"
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 NonNegInt = Annotated[int, Field(ge=0)]
@@ -38,6 +40,8 @@ class SpecializationKey(_StrictModel):
     mixed_step: bool
     spec_width: NonNegInt
     graph_mode: NonEmptyStr
+    num_seqs: PositiveInt | None = None
+    cache_restore_mode: NonEmptyStr | None = None
 
     @field_validator("shape_bucket")
     @classmethod
@@ -97,6 +101,8 @@ class WarmupCoverageManifest(_StrictModel):
     manifest_id: NonEmptyStr
     warmed_keys: list[SpecializationKey]
     contract: WarmupContract
+    duplicate_warmed_spec_count: NonNegInt = 0
+    duplicate_observed_spec_count: NonNegInt = 0
 
 
 class RuntimeDispatchTrace(_StrictModel):
@@ -138,6 +144,328 @@ class WarmupGapReport(_StrictModel):
     predicted_runtime_recompilations: NonNegInt
 
 
+def _require_non_bool_int(value: Any, field_name: str, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer, got {type(value).__name__}")
+    if value < minimum:
+        raise ValueError(f"{field_name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _require_non_neg_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a number, got {type(value).__name__}")
+    out = float(value)
+    if out < 0.0 or out != out or out == float("inf"):
+        raise ValueError(f"{field_name} must be finite and >= 0.0, got {value!r}")
+    return out
+
+
+def _spec_from_xengine_dict(entry: Any, *, context: str) -> SpecializationKey:
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"{context} entry must be a mapping, got {type(entry).__name__}")
+    for required in ("backend", "dtype", "shape_bucket"):
+        if required not in entry:
+            raise ValueError(f"{context} entry missing required field {required!r}")
+    kernel_val = entry.get("kernel_name") if "kernel_name" in entry else entry.get("kernel")
+    if kernel_val is None:
+        raise ValueError(f"{context} entry missing required field 'kernel_name'")
+    alignment = _require_non_bool_int(
+        entry.get("alignment", 1), f"{context}.alignment", minimum=1
+    )
+    spec_width = _require_non_bool_int(
+        entry.get("spec_width", 0), f"{context}.spec_width", minimum=0
+    )
+    has_aux = entry.get("has_aux_save_states", False)
+    if not isinstance(has_aux, bool):
+        raise ValueError(
+            f"{context}.has_aux_save_states must be a bool, got {type(has_aux).__name__}"
+        )
+    mixed_step = entry.get("mixed_step", False)
+    if not isinstance(mixed_step, bool):
+        raise ValueError(f"{context}.mixed_step must be a bool, got {type(mixed_step).__name__}")
+    graph_mode = entry.get("graph_mode", "eager")
+    if not isinstance(graph_mode, str) or not graph_mode.strip():
+        raise ValueError(f"{context}.graph_mode must be a non-empty string")
+    num_seqs_raw = entry.get("num_seqs")
+    num_seqs = (
+        None
+        if num_seqs_raw is None
+        else _require_non_bool_int(num_seqs_raw, f"{context}.num_seqs", minimum=1)
+    )
+    cache_restore_raw = entry.get("cache_restore_mode")
+    if cache_restore_raw is not None and (
+        not isinstance(cache_restore_raw, str) or not cache_restore_raw.strip()
+    ):
+        raise ValueError(f"{context}.cache_restore_mode must be a non-empty string when set")
+    return SpecializationKey(
+        backend=entry["backend"],
+        kernel=kernel_val,
+        dtype=entry["dtype"],
+        shape_bucket=entry["shape_bucket"],
+        alignment=alignment,
+        has_aux_save_states=has_aux,
+        mixed_step=mixed_step,
+        spec_width=spec_width,
+        graph_mode=graph_mode,
+        num_seqs=num_seqs,
+        cache_restore_mode=cache_restore_raw,
+    )
+
+
+def adapt_xengine_warmup_manifest(
+    payload: Mapping[str, Any],
+    *,
+    contract: WarmupContract,
+    manifest_id: str | None = None,
+) -> tuple[WarmupCoverageManifest, list[RuntimeDispatchTrace]]:
+    """Adapt an XEngine `xengine.warmup_manifest.v1` payload into Evolith models.
+
+    Security invariant: `contract` MUST be supplied externally by the trusted
+    caller/operator and is NEVER synthesized from candidate `warmed_specs` or
+    `observed_dispatches`.
+    """
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Expected mapping payload, got {type(payload).__name__}")
+    if not isinstance(contract, WarmupContract):
+        raise TypeError("contract must be a trusted WarmupContract instance")
+
+    schema_version = payload.get("schema_version")
+    schema_short = payload.get("schema")
+    if (
+        schema_version is not None
+        and schema_short is not None
+        and schema_version != schema_short
+    ):
+        raise ValueError(
+            "Conflicting warmup manifest schema fields: "
+            f"schema_version={schema_version!r}, schema={schema_short!r}"
+        )
+    schema = schema_version if schema_version is not None else schema_short
+    if schema != XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported XEngine warmup manifest schema {schema!r}; "
+            f"expected {XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION!r}"
+        )
+
+    if "warmed_specs" not in payload or not isinstance(payload["warmed_specs"], list):
+        raise ValueError("xengine.warmup_manifest.v1 requires a list 'warmed_specs' field")
+    if "observed_dispatches" not in payload or not isinstance(
+        payload["observed_dispatches"], list
+    ):
+        raise ValueError(
+            "xengine.warmup_manifest.v1 requires a list 'observed_dispatches' field"
+        )
+
+    raw_warmed = payload["warmed_specs"]
+    raw_observed = payload["observed_dispatches"]
+
+    warmed_keys: list[SpecializationKey] = []
+    warmed_by_cid: dict[str, SpecializationKey] = {}
+    warmed_xengine_key_to_cid: dict[str, str] = {}
+    duplicate_warmed_count = 0
+    for idx, item in enumerate(raw_warmed):
+        key = _spec_from_xengine_dict(item, context=f"warmed_specs[{idx}]")
+        cid = key.canonical_id()
+        if cid in warmed_by_cid:
+            duplicate_warmed_count += 1
+        else:
+            warmed_by_cid[cid] = key
+            warmed_keys.append(key)
+        raw_xkey = item.get("key")
+        if isinstance(raw_xkey, str) and raw_xkey:
+            warmed_xengine_key_to_cid.setdefault(raw_xkey, cid)
+
+    observed_order: list[str] = []
+    observed_keys: dict[str, SpecializationKey] = {}
+    observed_dispatches: dict[str, int] = {}
+    observed_recompiles: dict[str, int] = {}
+    observed_compile_ms: dict[str, float] = {}
+    observed_xengine_key_to_cid: dict[str, str] = {}
+    duplicate_observed_count = 0
+
+    for idx, item in enumerate(raw_observed):
+        key = _spec_from_xengine_dict(item, context=f"observed_dispatches[{idx}]")
+        cid = key.canonical_id()
+        dispatch_raw = (
+            item["observed_calls"]
+            if "observed_calls" in item
+            else item.get("dispatch_count", 1)
+        )
+        dispatch_count = _require_non_bool_int(
+            dispatch_raw, f"observed_dispatches[{idx}].observed_calls", minimum=1
+        )
+        recomp_count = _require_non_bool_int(
+            item.get("recompilation_count", 0),
+            f"observed_dispatches[{idx}].recompilation_count",
+            minimum=0,
+        )
+        compile_ms = _require_non_neg_float(
+            item.get("observed_compile_ms", item.get("compile_ms", 0.0)),
+            f"observed_dispatches[{idx}].observed_compile_ms",
+        )
+        if cid in observed_keys:
+            duplicate_observed_count += 1
+        else:
+            observed_keys[cid] = key
+            observed_order.append(cid)
+        observed_dispatches[cid] = observed_dispatches.get(cid, 0) + dispatch_count
+        observed_recompiles[cid] = observed_recompiles.get(cid, 0) + recomp_count
+        observed_compile_ms[cid] = observed_compile_ms.get(cid, 0.0) + compile_ms
+        raw_xkey = item.get("key")
+        if isinstance(raw_xkey, str) and raw_xkey:
+            observed_xengine_key_to_cid.setdefault(raw_xkey, cid)
+
+    event_recompiles_by_kernel: dict[str, int] = {}
+    raw_events = payload.get("recompilation_events")
+    if raw_events is not None:
+        if not isinstance(raw_events, list):
+            raise ValueError("recompilation_events must be a list when present")
+        for idx, event in enumerate(raw_events):
+            if not isinstance(event, Mapping):
+                raise ValueError(
+                    f"recompilation_events[{idx}] must be a mapping, got {type(event).__name__}"
+                )
+            spec_payload = event["spec"] if "spec" in event else event
+            key = _spec_from_xengine_dict(
+                spec_payload, context=f"recompilation_events[{idx}]"
+            )
+            cid = key.canonical_id()
+            recomp_raw = (
+                event["recompilation_count"]
+                if "recompilation_count" in event
+                else event.get("count", 1)
+            )
+            recomp_count = _require_non_bool_int(
+                recomp_raw, f"recompilation_events[{idx}].recompilation_count", minimum=0
+            )
+            compile_ms = _require_non_neg_float(
+                event.get("observed_compile_ms", event.get("compile_ms", 0.0)),
+                f"recompilation_events[{idx}].observed_compile_ms",
+            )
+            if cid not in observed_keys:
+                observed_keys[cid] = key
+                observed_order.append(cid)
+                event_dispatch_raw = event.get("dispatch_count", max(1, recomp_count))
+                observed_dispatches[cid] = _require_non_bool_int(
+                    event_dispatch_raw,
+                    f"recompilation_events[{idx}].dispatch_count",
+                    minimum=1,
+                )
+            elif "dispatch_count" in event:
+                observed_dispatches[cid] += _require_non_bool_int(
+                    event["dispatch_count"],
+                    f"recompilation_events[{idx}].dispatch_count",
+                    minimum=0,
+                )
+            observed_recompiles[cid] = observed_recompiles.get(cid, 0) + recomp_count
+            observed_compile_ms[cid] = observed_compile_ms.get(cid, 0.0) + compile_ms
+            event_recompiles_by_kernel[key.kernel] = (
+                event_recompiles_by_kernel.get(key.kernel, 0) + recomp_count
+            )
+
+    raw_jit = payload.get("runtime_jit_compilations")
+    if raw_jit is not None:
+        if not isinstance(raw_jit, Mapping):
+            raise ValueError("runtime_jit_compilations must be a mapping when present")
+        for raw_name, raw_count in sorted(raw_jit.items()):
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ValueError("runtime_jit_compilations keys must be non-empty strings")
+            jit_count = _require_non_bool_int(
+                raw_count, f"runtime_jit_compilations[{raw_name!r}]", minimum=0
+            )
+            if jit_count == 0:
+                continue
+            target_cid: str | None = observed_xengine_key_to_cid.get(raw_name)
+            if target_cid is None and raw_name in warmed_xengine_key_to_cid:
+                wcid = warmed_xengine_key_to_cid[raw_name]
+                if wcid not in observed_keys:
+                    observed_keys[wcid] = warmed_by_cid[wcid]
+                    observed_order.append(wcid)
+                    observed_dispatches[wcid] = max(1, jit_count)
+                target_cid = wcid
+            if target_cid is not None:
+                remaining_jit = max(
+                    0, jit_count - observed_recompiles.get(target_cid, 0)
+                )
+                observed_recompiles[target_cid] = (
+                    observed_recompiles.get(target_cid, 0) + remaining_jit
+                )
+                continue
+
+            already_accounted = event_recompiles_by_kernel.get(raw_name, 0)
+            remaining_jit = max(0, jit_count - already_accounted)
+            if remaining_jit == 0:
+                continue
+            unwarmed_matches = sorted(
+                cid
+                for cid, spec in observed_keys.items()
+                if spec.kernel == raw_name and cid not in warmed_by_cid
+            )
+            warmed_observed_matches = sorted(
+                cid
+                for cid, spec in observed_keys.items()
+                if spec.kernel == raw_name and cid in warmed_by_cid
+            )
+            if unwarmed_matches:
+                chosen_cid = unwarmed_matches[0]
+            elif warmed_observed_matches:
+                chosen_cid = warmed_observed_matches[0]
+            else:
+                warmed_only_matches = sorted(
+                    cid for cid, spec in warmed_by_cid.items() if spec.kernel == raw_name
+                )
+                if not warmed_only_matches:
+                    raise ValueError(
+                        f"Unmatched runtime_jit_compilations kernel {raw_name!r} "
+                        "has no corresponding specialization spec"
+                    )
+                chosen_cid = warmed_only_matches[0]
+                observed_keys[chosen_cid] = warmed_by_cid[chosen_cid]
+                observed_order.append(chosen_cid)
+                observed_dispatches[chosen_cid] = max(1, remaining_jit)
+            observed_recompiles[chosen_cid] = (
+                observed_recompiles.get(chosen_cid, 0) + remaining_jit
+            )
+
+    if manifest_id is not None:
+        if not isinstance(manifest_id, str) or not manifest_id.strip():
+            raise ValueError("manifest_id must be a non-empty string")
+        resolved_manifest_id = manifest_id
+    else:
+        raw_backend = payload.get("backend")
+        raw_model = payload.get("model_family") or payload.get("model")
+        backend_label = (
+            raw_backend.strip()
+            if isinstance(raw_backend, str) and raw_backend.strip()
+            else "unknown"
+        )
+        model_label = (
+            raw_model.strip()
+            if isinstance(raw_model, str) and raw_model.strip()
+            else "unknown"
+        )
+        resolved_manifest_id = f"xengine:{backend_label}:{model_label}"
+
+    manifest = WarmupCoverageManifest(
+        manifest_id=resolved_manifest_id,
+        warmed_keys=warmed_keys,
+        contract=contract,
+        duplicate_warmed_spec_count=duplicate_warmed_count,
+        duplicate_observed_spec_count=duplicate_observed_count,
+    )
+    traces = [
+        RuntimeDispatchTrace(
+            key=observed_keys[cid],
+            recompilation_count=observed_recompiles.get(cid, 0),
+            dispatch_count=observed_dispatches[cid],
+            observed_compile_ms=observed_compile_ms.get(cid, 0.0),
+        )
+        for cid in observed_order
+    ]
+    return manifest, traces
+
+
 def _aggregate_traces(
     traces: Sequence[RuntimeDispatchTrace],
 ) -> tuple[dict[str, SpecializationKey], dict[str, int]]:
@@ -176,11 +504,6 @@ def discover_warmup_gaps(
     for cid in sorted(keys_by_id):
         key = keys_by_id[cid]
         recompiles = recompiles_by_id[cid]
-        if cid in warmed_ids:
-            already_warmed.append(key)
-            if recompiles > 0:
-                manifest_drift.append(key)
-            continue
         reason = manifest.contract.rejection_reason(key)
         if reason is not None:
             rejected.append(
@@ -190,6 +513,11 @@ def discover_warmup_gaps(
                     recompilation_count=recompiles,
                 )
             )
+            continue
+        if cid in warmed_ids:
+            already_warmed.append(key)
+            if recompiles > 0:
+                manifest_drift.append(key)
             continue
         uncovered_ids.add(cid)
 

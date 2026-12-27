@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from evolith.xengine.observation import (
     InferenceObservationV1,
@@ -22,6 +22,9 @@ Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Count = Annotated[int, Field(ge=0, le=2**64 - 1)]
 Positive = Annotated[int, Field(gt=0, le=2**63 - 1)]
 Ratio = Annotated[float, Field(ge=0, le=1)]
+NonNegFloat = Annotated[float, Field(ge=0.0)]
+PositiveFloat = Annotated[float, Field(gt=0.0)]
+RenderFingerprint = Annotated[str, Field(pattern=r"^[A-Za-z0-9:_\-./;=]{1,256}$")]
 MINUTE = 60000
 
 
@@ -57,9 +60,27 @@ class NebulaWorkload(Record):
     decode_kv_tokens: Count | None = None
     engine_idle: bool | None = None
     triton_recompilations: Count | None = None
-    render_fingerprint: str | None = Field(
-        default=None, pattern=r"^[A-Za-z0-9:_\-.]{1,128}$"
-    )
+    render_fingerprint: RenderFingerprint | None = None
+    window_duration_ms: PositiveFloat | None = None
+    busy_ms: NonNegFloat | None = None
+    idle_ms: NonNegFloat | None = None
+    draining_ms: NonNegFloat | None = None
+
+    @model_validator(mode="after")
+    def _validate_window_deltas(self) -> NebulaWorkload:
+        if self.window_duration_ms is None:
+            return self
+        tol = 1e-6
+        if self.busy_ms is not None and self.busy_ms > self.window_duration_ms + tol:
+            raise ValueError("busy_ms cannot exceed window_duration_ms")
+        if self.idle_ms is not None and self.idle_ms > self.window_duration_ms + tol:
+            raise ValueError("idle_ms cannot exceed window_duration_ms")
+        if self.draining_ms is not None and self.draining_ms > self.window_duration_ms + tol:
+            raise ValueError("draining_ms cannot exceed window_duration_ms")
+        total = (self.busy_ms or 0.0) + (self.idle_ms or 0.0) + (self.draining_ms or 0.0)
+        if total > self.window_duration_ms + tol:
+            raise ValueError("busy_ms + idle_ms + draining_ms cannot exceed window_duration_ms")
+        return self
 
 
 class Snapshot(Record):
@@ -196,7 +217,7 @@ def read_window(
 def snapshot_to_observation(
     snapshot: Snapshot,
     *,
-    window_duration_ms: float = float(MINUTE),
+    window_duration_ms: float | None = None,
     backend: str | None = None,
     device: str | None = None,
     world_size: int | None = None,
@@ -204,6 +225,7 @@ def snapshot_to_observation(
     render_fingerprint: str | None = None,
     busy_ms: float | None = None,
     idle_ms: float | None = None,
+    draining_ms: float | None = None,
 ) -> InferenceObservationV1:
     """Adapt a validated `nebula.telemetry.v1` snapshot into `inference.observation.v1`."""
     return observation_from_nebula_snapshot(
@@ -216,6 +238,7 @@ def snapshot_to_observation(
         render_fingerprint=render_fingerprint,
         busy_ms=busy_ms,
         idle_ms=idle_ms,
+        draining_ms=draining_ms,
     )
 
 
@@ -234,15 +257,44 @@ def read_observation_window(
     render_fingerprint: str | None = None,
     busy_ms: float | None = None,
     idle_ms: float | None = None,
+    draining_ms: float | None = None,
 ) -> InferenceObservationV1 | None:
     """Read a Nebula telemetry window and return an advisory `InferenceObservationV1`."""
     report, rows = read_window(root, model_uid, replica, commit, now_ms, minutes)
     if report.status == "unavailable":
         return None
     wl = report.workload
+    caller_supplied_window_metrics = (
+        busy_ms is not None or idle_ms is not None or draining_ms is not None
+    )
+    resolved_duration_ms = (
+        float(minutes * MINUTE)
+        if caller_supplied_window_metrics or wl is None or wl.window_duration_ms is None
+        else wl.window_duration_ms
+    )
+    resolved_busy_ms = (
+        busy_ms
+        if busy_ms is not None
+        else (None if caller_supplied_window_metrics or wl is None else wl.busy_ms)
+    )
+    resolved_idle_ms = (
+        idle_ms
+        if idle_ms is not None
+        else (None if caller_supplied_window_metrics or wl is None else wl.idle_ms)
+    )
+    resolved_draining_ms = (
+        draining_ms
+        if draining_ms is not None
+        else (None if caller_supplied_window_metrics or wl is None else wl.draining_ms)
+    )
+    resolved_render_fp = (
+        (wl.render_fingerprint if wl is not None else None)
+        if render_fingerprint is None
+        else render_fingerprint
+    )
     return observation_from_nebula_window(
         model=_digest(model_uid),
-        window_duration_ms=float(minutes * MINUTE),
+        window_duration_ms=resolved_duration_ms,
         engine_commit=report.engine_commit,
         running=report.running,
         waiting=report.waiting,
@@ -255,10 +307,10 @@ def read_observation_window(
         device=device,
         world_size=world_size,
         kernel_fingerprint=kernel_fingerprint,
-        render_fingerprint=render_fingerprint
-        or (wl.render_fingerprint if wl is not None else None),
-        busy_ms=busy_ms,
-        idle_ms=idle_ms,
+        render_fingerprint=resolved_render_fp,
+        busy_ms=resolved_busy_ms,
+        idle_ms=resolved_idle_ms,
+        draining_ms=resolved_draining_ms,
     )
 
 

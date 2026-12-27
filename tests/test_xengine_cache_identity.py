@@ -201,3 +201,32 @@ def test_identity_strict_validation_rejects_short_git_sha_and_invalid_buckets() 
 
     with pytest.raises(ValueError, match="Missing required performance fingerprint fields"):
         PerformanceFingerprint.from_runtime_config({"batch_bucket": 16})
+
+
+def test_execution_fingerprint_accepts_full_xengine_rf1_and_rejects_illegal_values() -> None:
+    real_rf1 = (
+        f"rf1:{'a' * 64}:xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21"
+    )
+    alt_rf1 = (
+        f"rf1:{'a' * 64}:xengine-rs/1.7.8;renderer=qwen4_chat;tokenizer=tokenizers/0.22"
+    )
+    cand_a = _make_identity(render_fingerprint=real_rf1)
+    cand_b = _make_identity(render_fingerprint=alt_rf1)
+    assert cand_a.execution.render_fingerprint == real_rf1
+    compat = cand_b.check_cache_compatibility(cand_a)
+    assert compat.executable is False
+    assert compat.invalidated_execution_fields == ["render_fingerprint"]
+
+    for bad in (
+        "",
+        " ",
+        "rf1:abc def",
+        "rf1:abc\n",
+        "rf1:abc\r",
+        "rf1:abc\x00",
+        'rf1:abc"x',
+        "rf1:abc'x",
+        f"rf1:{'a' * 260}",
+    ):
+        with pytest.raises(ValidationError):
+            _make_identity(render_fingerprint=bad)

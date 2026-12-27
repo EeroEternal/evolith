@@ -1,9 +1,13 @@
 from evolith.xengine.adaptive_draft import (
+    ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION,
+    AdaptiveDraftPolicyCell,
+    AdaptiveDraftPolicyExport,
     AdaptiveDraftPolicyTable,
     DraftWidthEvaluation,
     DraftWidthPolicyEntry,
     StepTimingSample,
     build_cost_tables_from_curves,
+    export_adaptive_draft_policy_json,
     fit_draft_cost_curve,
     fit_verify_cost_model,
     synthesize_adaptive_draft_policy,
@@ -230,6 +234,7 @@ from evolith.xengine.task import (
     XEngineRSITask,
 )
 from evolith.xengine.warmup_discovery import (
+    XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION,
     RejectedSpecialization,
     RuntimeDispatchTrace,
     SpecializationKey,
@@ -237,12 +242,16 @@ from evolith.xengine.warmup_discovery import (
     WarmupCoverageManifest,
     WarmupGapReport,
     WarmupProbeSpec,
+    adapt_xengine_warmup_manifest,
     discover_warmup_gaps,
 )
 
 __all__ = [
+    "ADAPTIVE_DRAFT_POLICY_SCHEMA_VERSION",
     "AblationArmMeasurement",
     "AblationArmSpec",
+    "AdaptiveDraftPolicyCell",
+    "AdaptiveDraftPolicyExport",
     "AdaptiveDraftPolicyTable",
     "ApprovedPolicyRecord",
     "ArenaAllocation",
@@ -277,10 +286,13 @@ __all__ = [
     "WarmupCoverageManifest",
     "WarmupGapReport",
     "WarmupProbeSpec",
+    "XENGINE_WARMUP_MANIFEST_SCHEMA_VERSION",
+    "adapt_xengine_warmup_manifest",
     "assess_observation_signal",
     "build_cost_tables_from_curves",
     "compare_identities",
     "discover_warmup_gaps",
+    "export_adaptive_draft_policy_json",
     "filter_actionable_observations",
     "fit_draft_cost_curve",
     "fit_verify_cost_model",

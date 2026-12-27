@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]
+RenderFingerprint = Annotated[str, Field(pattern=r"^[A-Za-z0-9:_\-./;=]{1,256}$")]
 Count = Annotated[int, Field(ge=0, le=2**64 - 1)]
 PositiveInt = Annotated[int, Field(gt=0, le=2**63 - 1)]
 Ratio = Annotated[float, Field(ge=0.0, le=1.0)]
@@ -31,13 +32,14 @@ class ObservationIdentity(_StrictRecord):
     world_size: PositiveInt | None = None
     engine_fingerprint: NonEmptyStr | None = None
     kernel_fingerprint: NonEmptyStr | None = None
-    render_fingerprint: NonEmptyStr | None = None
+    render_fingerprint: RenderFingerprint | None = None
 
 
 class ObservationWindow(_StrictRecord):
     duration_ms: PositiveFloat
     busy_ms: NonNegFloat | None = None
     idle_ms: NonNegFloat | None = None
+    draining_ms: NonNegFloat | None = None
 
     @model_validator(mode="after")
     def _validate_window_bounds(self) -> ObservationWindow:
@@ -46,12 +48,11 @@ class ObservationWindow(_StrictRecord):
             raise ValueError("busy_ms cannot exceed duration_ms")
         if self.idle_ms is not None and self.idle_ms > self.duration_ms + tol:
             raise ValueError("idle_ms cannot exceed duration_ms")
-        if (
-            self.busy_ms is not None
-            and self.idle_ms is not None
-            and self.busy_ms + self.idle_ms > self.duration_ms + tol
-        ):
-            raise ValueError("busy_ms + idle_ms cannot exceed duration_ms")
+        if self.draining_ms is not None and self.draining_ms > self.duration_ms + tol:
+            raise ValueError("draining_ms cannot exceed duration_ms")
+        total = (self.busy_ms or 0.0) + (self.idle_ms or 0.0) + (self.draining_ms or 0.0)
+        if total > self.duration_ms + tol:
+            raise ValueError("busy_ms + idle_ms + draining_ms cannot exceed duration_ms")
         return self
 
     @property
@@ -59,8 +60,18 @@ class ObservationWindow(_StrictRecord):
         if self.busy_ms is not None:
             return min(1.0, max(0.0, self.busy_ms / self.duration_ms))
         if self.idle_ms is not None:
-            return min(1.0, max(0.0, (self.duration_ms - self.idle_ms) / self.duration_ms))
+            draining = self.draining_ms or 0.0
+            return min(
+                1.0,
+                max(0.0, (self.duration_ms - self.idle_ms - draining) / self.duration_ms),
+            )
         return None
+
+    @property
+    def draining_ratio(self) -> float | None:
+        if self.draining_ms is None:
+            return None
+        return min(1.0, max(0.0, self.draining_ms / self.duration_ms))
 
 
 class ObservationWorkload(_StrictRecord):
@@ -119,11 +130,13 @@ class IdleFilterConfig(_StrictRecord):
     min_duration_ms: PositiveFloat = 10_000.0
     min_running_requests: Count = 1
     require_busy_ratio: bool = True
+    max_draining_ratio: Ratio = 0.5
 
 
 SignalReason = Literal[
     "actionable",
     "window_too_short",
+    "draining_window",
     "missing_busy_ratio",
     "below_busy_ratio_threshold",
     "no_active_requests",
@@ -153,6 +166,19 @@ def assess_observation_signal(
             detail=(
                 f"Observation window {observation.window.duration_ms:.1f} ms is shorter than "
                 f"minimum {cfg.min_duration_ms:.1f} ms."
+            ),
+        )
+
+    draining_ratio = observation.window.draining_ratio
+    if draining_ratio is not None and draining_ratio > cfg.max_draining_ratio:
+        return ObservationSignalAssessment(
+            actionable=False,
+            busy_ratio=busy_ratio,
+            reason="draining_window",
+            detail=(
+                f"Window draining_ratio {draining_ratio:.3f} exceeds maximum "
+                f"{cfg.max_draining_ratio:.3f}; refusing to treat a draining instance "
+                "as a steady-state busy optimization target."
             ),
         )
 
@@ -257,6 +283,18 @@ class _NebulaWorkloadLike(Protocol):
     @property
     def render_fingerprint(self) -> str | None: ...
 
+    @property
+    def window_duration_ms(self) -> float | None: ...
+
+    @property
+    def busy_ms(self) -> float | None: ...
+
+    @property
+    def idle_ms(self) -> float | None: ...
+
+    @property
+    def draining_ms(self) -> float | None: ...
+
 
 class _NebulaSnapshotLike(Protocol):
     @property
@@ -322,7 +360,7 @@ def _extract_sample_metrics(
 def observation_from_nebula_snapshot(
     snapshot: _NebulaSnapshotLike | Mapping[str, Any],
     *,
-    window_duration_ms: float = 60_000.0,
+    window_duration_ms: float | None = None,
     backend: str | None = None,
     device: str | None = None,
     world_size: int | None = None,
@@ -330,6 +368,7 @@ def observation_from_nebula_snapshot(
     render_fingerprint: str | None = None,
     busy_ms: float | None = None,
     idle_ms: float | None = None,
+    draining_ms: float | None = None,
 ) -> InferenceObservationV1:
     """Convert a `nebula.telemetry.v1` snapshot into `InferenceObservationV1`.
 
@@ -340,6 +379,10 @@ def observation_from_nebula_snapshot(
     decode_kv_tokens: int | None = None
     runtime_recompilations: int | None = None
     snap_render_fp: str | None = None
+    snap_window_duration_ms: float | None = None
+    snap_busy_ms: float | None = None
+    snap_idle_ms: float | None = None
+    snap_draining_ms: float | None = None
     if isinstance(snapshot, Mapping):
         schema_id = snapshot.get("schema")
         if schema_id != "nebula.telemetry.v1":
@@ -356,6 +399,10 @@ def observation_from_nebula_snapshot(
             decode_kv_tokens = raw_workload.get("decode_kv_tokens")
             runtime_recompilations = raw_workload.get("triton_recompilations")
             snap_render_fp = raw_workload.get("render_fingerprint")
+            snap_window_duration_ms = raw_workload.get("window_duration_ms")
+            snap_busy_ms = raw_workload.get("busy_ms")
+            snap_idle_ms = raw_workload.get("idle_ms")
+            snap_draining_ms = raw_workload.get("draining_ms")
         raw_trace = snapshot.get("trace")
         if raw_trace is not None and not isinstance(raw_trace, Mapping):
             raise ValueError("Invalid trace field in nebula.telemetry.v1 payload")
@@ -375,11 +422,25 @@ def observation_from_nebula_snapshot(
             decode_kv_tokens = wl.decode_kv_tokens
             runtime_recompilations = wl.triton_recompilations
             snap_render_fp = wl.render_fingerprint
+            snap_window_duration_ms = wl.window_duration_ms
+            snap_busy_ms = wl.busy_ms
+            snap_idle_ms = wl.idle_ms
+            snap_draining_ms = wl.draining_ms
         trace = snapshot.trace
         engine_fp = trace.commit if trace is not None else None
         prefill_uncached, p99_ttft_ms, p99_tpot_ms = _extract_sample_metrics(
             trace.samples if trace is not None else ()
         )
+
+    resolved_duration_ms = (
+        window_duration_ms
+        if window_duration_ms is not None
+        else (snap_window_duration_ms if snap_window_duration_ms is not None else 60_000.0)
+    )
+    resolved_busy_ms = snap_busy_ms if busy_ms is None else busy_ms
+    resolved_idle_ms = snap_idle_ms if idle_ms is None else idle_ms
+    resolved_draining_ms = snap_draining_ms if draining_ms is None else draining_ms
+    resolved_render_fp = snap_render_fp if render_fingerprint is None else render_fingerprint
 
     return InferenceObservationV1(
         identity=ObservationIdentity(
@@ -389,12 +450,13 @@ def observation_from_nebula_snapshot(
             world_size=world_size,
             engine_fingerprint=engine_fp,
             kernel_fingerprint=kernel_fingerprint,
-            render_fingerprint=render_fingerprint or snap_render_fp,
+            render_fingerprint=resolved_render_fp,
         ),
         window=ObservationWindow(
-            duration_ms=window_duration_ms,
-            busy_ms=busy_ms,
-            idle_ms=idle_ms,
+            duration_ms=resolved_duration_ms,
+            busy_ms=resolved_busy_ms,
+            idle_ms=resolved_idle_ms,
+            draining_ms=resolved_draining_ms,
         ),
         workload=ObservationWorkload(
             waiting_requests=waiting,
@@ -444,6 +506,7 @@ def observation_from_nebula_window(
     render_fingerprint: str | None = None,
     busy_ms: float | None = None,
     idle_ms: float | None = None,
+    draining_ms: float | None = None,
 ) -> InferenceObservationV1:
     """Build `InferenceObservationV1` from an aggregated read-only Nebula window."""
     prefill_uncached, p99_ttft_ms, p99_tpot_ms = _extract_sample_metrics(samples)
@@ -461,6 +524,7 @@ def observation_from_nebula_window(
             duration_ms=window_duration_ms,
             busy_ms=busy_ms,
             idle_ms=idle_ms,
+            draining_ms=draining_ms,
         ),
         workload=ObservationWorkload(
             waiting_requests=waiting,
