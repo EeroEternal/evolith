@@ -20,6 +20,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, TypeVar, overload
 
 import numpy as np
@@ -845,6 +846,20 @@ class AdaptiveDraftPolicyExport(_StrictModel):
         )
 
 
+def compute_wheel_file_sha256(path: Path) -> str:
+    """Compute the lowercase 64-hex SHA-256 digest of a wheel artifact on disk."""
+    wheel_path = Path(path)
+    if not wheel_path.is_file():
+        raise FileNotFoundError(
+            f"Wheel file does not exist or is not a regular file: {wheel_path}"
+        )
+    digest = hashlib.sha256()
+    with wheel_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
 def compute_adaptive_draft_policy_sha256(
     payload: Mapping[str, Any] | AdaptiveDraftPolicyExport,
 ) -> str:
@@ -1100,21 +1115,32 @@ def verify_policy_approval(
     except ValueError as exc:
         return False, f"invalid_runtime_identity: {exc}"
 
-    if actual_wheel_sha256 is not None:
-        if not isinstance(actual_wheel_sha256, str) or not actual_wheel_sha256.strip():
-            return False, "invalid_actual_wheel_sha256: actual_wheel_sha256 must be non-empty"
-        try:
-            norm_actual_wheel = _validate_sha256_hex(
-                actual_wheel_sha256.strip(), field_name="actual_wheel_sha256"
-            )
-        except ValueError as exc:
-            return False, f"invalid_actual_wheel_sha256: {exc}"
-        if norm_actual_wheel != norm_expected_wheel:
-            return (
-                False,
-                "wheel_sha256_runtime_mismatch: declared pin "
-                f"{norm_expected_wheel} != actual loaded wheel {norm_actual_wheel}",
-            )
+    if actual_wheel_sha256 is None or (
+        isinstance(actual_wheel_sha256, str) and not actual_wheel_sha256.strip()
+    ):
+        return (
+            False,
+            "missing_actual_wheel_sha256: active policy requires verified actual loaded "
+            "wheel SHA-256; declared pin alone is insufficient",
+        )
+    if not isinstance(actual_wheel_sha256, str):
+        return (
+            False,
+            "invalid_actual_wheel_sha256: actual_wheel_sha256 must be a 64-character "
+            "hexadecimal SHA-256 digest",
+        )
+    try:
+        norm_actual_wheel = _validate_sha256_hex(
+            actual_wheel_sha256.strip(), field_name="actual_wheel_sha256"
+        )
+    except ValueError as exc:
+        return False, f"invalid_actual_wheel_sha256: {exc}"
+    if norm_actual_wheel != norm_expected_wheel:
+        return (
+            False,
+            "wheel_sha256_runtime_mismatch: declared pin "
+            f"{norm_expected_wheel} != actual loaded wheel {norm_actual_wheel}",
+        )
 
     try:
         policy = AdaptiveDraftPolicyExport.model_validate(raw)
@@ -1201,10 +1227,12 @@ def verify_policy_approval(
         ),
         (
             "wheel_sha256",
-            norm_policy_wheel == norm_expected_wheel
-            and record.wheel_sha256.lower() == norm_expected_wheel,
+            norm_policy_wheel
+            == record.wheel_sha256.lower()
+            == norm_actual_wheel
+            == norm_expected_wheel,
             f"policy={norm_policy_wheel!r}, record={record.wheel_sha256.lower()!r}, "
-            f"expected={norm_expected_wheel!r}",
+            f"actual={norm_actual_wheel!r}, expected={norm_expected_wheel!r}",
         ),
     ]
     for field_name, matched, detail in identity_checks:

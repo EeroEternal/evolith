@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -21,6 +23,7 @@ from evolith.xengine.adaptive_draft import (
     _canonical_json_rfc8785,
     build_cost_tables_from_curves,
     compute_adaptive_draft_policy_sha256,
+    compute_wheel_file_sha256,
     export_adaptive_draft_policy_json,
     fit_draft_cost_curve,
     fit_verify_cost_model,
@@ -669,6 +672,7 @@ def test_r26_independent_approval_registry_and_digest_verification() -> None:
         expected_tp_size=8,
         expected_engine_revision=engine_rev,
         expected_wheel_sha256=pinned_wheel,
+        actual_wheel_sha256=pinned_wheel,
     )
     assert ok_forged is False
     assert "unknown_approval_id" in reason_forged
@@ -683,6 +687,7 @@ def test_r26_independent_approval_registry_and_digest_verification() -> None:
         expected_tp_size=8,
         expected_engine_revision=engine_rev,
         expected_wheel_sha256=pinned_wheel,
+        actual_wheel_sha256=pinned_wheel,
     )
     assert ok_unknown is False
     assert "unknown_approval_id" in reason_unknown
@@ -703,6 +708,7 @@ def test_r26_independent_approval_registry_and_digest_verification() -> None:
         expected_tp_size=8,
         expected_engine_revision=engine_rev,
         expected_wheel_sha256=pinned_wheel,
+        actual_wheel_sha256=pinned_wheel,
     )
     assert ok_revoked is False
     assert "revoked_approval_id" in reason_revoked
@@ -720,6 +726,7 @@ def test_r26_independent_approval_registry_and_digest_verification() -> None:
         expected_tp_size=8,
         expected_engine_revision=engine_rev,
         expected_wheel_sha256=pinned_wheel,
+        actual_wheel_sha256=pinned_wheel,
     )
     assert ok_tamper is False
     assert "policy_sha256_mismatch" in reason_tamper
@@ -735,6 +742,7 @@ def test_r26_independent_approval_registry_and_digest_verification() -> None:
         expected_tp_size=8,
         expected_engine_revision=engine_rev,
         expected_wheel_sha256=pinned_wheel,
+        actual_wheel_sha256=pinned_wheel,
     )
     assert ok_no_rev is False
     assert "missing_policy_runtime_identity" in reason_no_rev
@@ -748,6 +756,7 @@ def test_r26_independent_approval_registry_and_digest_verification() -> None:
         expected_tp_size=8,
         expected_engine_revision="",
         expected_wheel_sha256=pinned_wheel,
+        actual_wheel_sha256=pinned_wheel,
     )
     assert ok_empty_exp is False
     assert "missing_runtime_identity" in reason_empty_exp
@@ -766,6 +775,155 @@ def test_r26_independent_approval_registry_and_digest_verification() -> None:
     )
     assert ok_wheel is False
     assert "wheel_sha256_runtime_mismatch" in reason_wheel
+
+
+def test_r32_mandatory_actual_loaded_wheel_identity(tmp_path: Path) -> None:
+    """R32: verify_policy_approval fails closed without a verified actual loaded wheel SHA-256."""
+    policy = _r20_table()
+    dense_curve = [(8, 4.0), (32, 5.0), (64, 6.0)]
+    draft_curve = [(8, 1.0)]
+    engine_rev = "b4d8e48"
+
+    wheel_bytes = b"PK\x03\x04xengine-worker-0.36.0-cp312-linux_x86_64.whl-payload"
+    wheel_path = tmp_path / "xengine_worker-0.36.0-cp312-cp312-linux_x86_64.whl"
+    wheel_path.write_bytes(wheel_bytes)
+    real_wheel_sha = compute_wheel_file_sha256(wheel_path)
+    assert real_wheel_sha == hashlib.sha256(wheel_bytes).hexdigest()
+
+    with pytest.raises(FileNotFoundError):
+        compute_wheel_file_sha256(tmp_path / "missing.whl")
+
+    live_payload = export_adaptive_draft_policy_json(
+        policy,
+        model="Qwen4-35B-A3B",
+        backend="sm120",
+        hardware="rtx-5090",
+        dense_curve=dense_curve,
+        draft_curve=draft_curve,
+        enabled=True,
+        advisory_only=False,
+        tp_size=8,
+        engine_revision=engine_rev,
+        wheel_sha256=real_wheel_sha,
+        approval_id="EVOLITH-APPROVAL-2026-R32",
+    )
+    digest = compute_adaptive_draft_policy_sha256(live_payload)
+    record = issue_policy_approval_record(
+        live_payload,
+        approval_id="EVOLITH-APPROVAL-2026-R32",
+        approved_by="release-gate-bot",
+        issued_at="2026-12-27T09:00:00Z",
+    )
+    registry = PolicyApprovalRegistry(records=[record])
+
+    # 1. Missing actual_wheel_sha256 (None, omitted, or whitespace) MUST fail closed.
+    expected_missing_reason = (
+        "missing_actual_wheel_sha256: active policy requires verified actual loaded "
+        "wheel SHA-256; declared pin alone is insufficient"
+    )
+    ok_none, reason_none = verify_policy_approval(
+        live_payload,
+        registry,
+        expected_model="Qwen4-35B-A3B",
+        expected_backend="sm120",
+        expected_hardware="rtx-5090",
+        expected_tp_size=8,
+        expected_engine_revision=engine_rev,
+        expected_wheel_sha256=real_wheel_sha,
+        actual_wheel_sha256=None,
+    )
+    assert ok_none is False
+    assert reason_none == expected_missing_reason
+
+    ok_omitted, reason_omitted = verify_policy_approval(
+        live_payload,
+        registry,
+        expected_model="Qwen4-35B-A3B",
+        expected_backend="sm120",
+        expected_hardware="rtx-5090",
+        expected_tp_size=8,
+        expected_engine_revision=engine_rev,
+        expected_wheel_sha256=real_wheel_sha,
+    )
+    assert ok_omitted is False
+    assert reason_omitted == expected_missing_reason
+
+    ok_blank, reason_blank = verify_policy_approval(
+        live_payload,
+        registry,
+        expected_model="Qwen4-35B-A3B",
+        expected_backend="sm120",
+        expected_hardware="rtx-5090",
+        expected_tp_size=8,
+        expected_engine_revision=engine_rev,
+        expected_wheel_sha256=real_wheel_sha,
+        actual_wheel_sha256="   ",
+    )
+    assert ok_blank is False
+    assert reason_blank == expected_missing_reason
+
+    # 2. Invalid hex digest for actual_wheel_sha256 MUST fail closed.
+    for bad_hex in ("not-a-hex", "a" * 63, "g" * 64):
+        ok_bad, reason_bad = verify_policy_approval(
+            live_payload,
+            registry,
+            expected_model="Qwen4-35B-A3B",
+            expected_backend="sm120",
+            expected_hardware="rtx-5090",
+            expected_tp_size=8,
+            expected_engine_revision=engine_rev,
+            expected_wheel_sha256=real_wheel_sha,
+            actual_wheel_sha256=bad_hex,
+        )
+        assert ok_bad is False
+        assert reason_bad.startswith("invalid_actual_wheel_sha256:")
+
+    # 3. Actual loaded wheel mismatching declared pin MUST fail closed.
+    other_wheel = "c" * 64
+    ok_mismatch, reason_mismatch = verify_policy_approval(
+        live_payload,
+        registry,
+        expected_model="Qwen4-35B-A3B",
+        expected_backend="sm120",
+        expected_hardware="rtx-5090",
+        expected_tp_size=8,
+        expected_engine_revision=engine_rev,
+        expected_wheel_sha256=real_wheel_sha,
+        actual_wheel_sha256=other_wheel,
+    )
+    assert ok_mismatch is False
+    assert reason_mismatch.startswith("wheel_sha256_runtime_mismatch:")
+
+    # 4. 4-way parity failure: actual == expected != policy/record wheel MUST fail closed.
+    ok_parity, reason_parity = verify_policy_approval(
+        live_payload,
+        registry,
+        expected_model="Qwen4-35B-A3B",
+        expected_backend="sm120",
+        expected_hardware="rtx-5090",
+        expected_tp_size=8,
+        expected_engine_revision=engine_rev,
+        expected_wheel_sha256=other_wheel,
+        actual_wheel_sha256=other_wheel,
+    )
+    assert ok_parity is False
+    assert reason_parity.startswith("runtime_identity_mismatch:wheel_sha256")
+    assert f"actual={other_wheel!r}" in reason_parity
+
+    # 5. Real wheel file hash matching pin, policy, and approval record passes verification.
+    ok_verified, reason_verified = verify_policy_approval(
+        {**live_payload, "policy_sha256": digest},
+        registry,
+        expected_model="Qwen4-35B-A3B",
+        expected_backend="sm120",
+        expected_hardware="rtx-5090",
+        expected_tp_size=8,
+        expected_engine_revision=engine_rev,
+        expected_wheel_sha256=real_wheel_sha,
+        actual_wheel_sha256=compute_wheel_file_sha256(wheel_path).upper(),
+    )
+    assert ok_verified is True
+    assert reason_verified == f"verified:EVOLITH-APPROVAL-2026-R32:{digest}"
 
 
 def test_r27_out_of_range_lookup_and_rust_parity_select_draft_width() -> None:
