@@ -1,0 +1,14 @@
+{
+  "original_samples": 42,
+  "replayed_samples": 42,
+  "matching_output_hashes": 42,
+  "fresh_batch2_steps": 67,
+  "after_history_progress": [
+    "after-cycle 2 0 input_ok"
+  ],
+  "failure": "CUDA_ERROR_ILLEGAL_ADDRESS",
+  "gpu_fault": "Xid 31 MMU FAULT_PDE ACCESS_TYPE_VIRT_WRITE",
+  "kernel": "unresolved",
+  "original_aa_batch": 1,
+  "diagnostic_aa_batch": 12
+}

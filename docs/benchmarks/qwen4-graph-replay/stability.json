@@ -1,0 +1,31 @@
+{
+  "start": "2026-12-27T16:36:30+08:00",
+  "end": "2026-12-27T17:35:52+08:00",
+  "elapsed_s": 3562.0,
+  "cycle_samples": {
+    "3": 43,
+    "4": 44,
+    "5": 44,
+    "6": 44,
+    "7": 44,
+    "8": 44
+  },
+  "total_samples": 263,
+  "recaptures": 6,
+  "cycle4_batch2_hash": "6aa0bf64742a022c008c4e6e0e0e1ffd3913c06a98468d81b93316ddbcba2933",
+  "trials": 36,
+  "component_exact": 36,
+  "screen_pass": 1,
+  "confirmed": 0,
+  "controls": [
+    [
+      true,
+      5
+    ],
+    [
+      true,
+      5
+    ]
+  ],
+  "deployment_approved": false
+}

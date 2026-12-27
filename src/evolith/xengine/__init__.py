@@ -154,6 +154,7 @@ from evolith.xengine.observation import (
     observation_from_nebula_snapshot,
     observation_from_nebula_window,
 )
+from evolith.xengine.offline_decode import observe_decode_prefix, run_decode_trials
 from evolith.xengine.opportunity_ranker import (
     ApprovedPolicyRecord,
     CostNormalization,
@@ -448,12 +449,14 @@ __all__ = [
     "mutate_inline_comm",
     "mutate_remove_defer_edge",
     "mutate_set_edge_pdl",
+    "observe_decode_prefix",
     "parse_cta_critical_path_payload",
     "parse_kineto_phase_profile",
     "plan_arena_memory",
     "rank_multi_regime_workload",
     "require_rank_coverage",
     "resolve_campaign",
+    "run_decode_trials",
     "run_dispatch_verification",
     "run_divide_and_conquer_round",
     "sample_realistic_topk_ids",
