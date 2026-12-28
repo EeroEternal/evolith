@@ -74,3 +74,20 @@ A sweep that misses replicas, or a selected point with idle engines, records
 a policy. Without engine telemetry, coverage is known only for the whole sweep.
 Affinity is screened below 90% of the theoretical hit rate. Both thresholds
 are experiment heuristics and do not change promotion requirements.
+
+## Optional counters and sampled resources
+
+XEngine may omit the entire speculative or APC counter group. Incomplete
+groups fail validation. Missing speculative data suppresses draft advice.
+Missing APC counters suppress affinity screening when telemetry is present.
+Per-point request counts, when supplied, must sum to the measured turn count
+and name only observed replicas. A point with partial coverage is descriptive.
+
+Append the directory created by starport-eval's `scripts/sample-engine` as
+the last argument to `scripts/starport-wave` to archive sampled GPU memory,
+KV occupancy, queue depth and prefill/decode step counts. Use the same isolated
+replicas in the same order. The planner checks each cumulative step duration
+against the sum of the receipt deltas within 0.01 ms to detect interval mixups.
+The aggregate samples describe the entire sweep. They cannot establish an
+instantaneous peak or attribute work to an operator. Use a fresh archive
+for replay with different sampler inputs or budgets.

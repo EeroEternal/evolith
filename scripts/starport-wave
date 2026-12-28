@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-if [[ $# != 5 ]]; then
-  echo "Usage: starport-wave ARCHIVE RECEIPT MAX_TTFT_P95_MS MIN_INTERACTIVITY_P50 MAX_COLD_P95_MS" >&2
+if [[ $# != 5 && $# != 6 ]]; then
+  echo "Usage: starport-wave ARCHIVE RECEIPT MAX_TTFT_P95_MS MIN_INTERACTIVITY_P50 MAX_COLD_P95_MS [SAMPLE_DIR]" >&2
   exit 2
 fi
 mkdir -p "$1"
@@ -10,18 +10,61 @@ tmp=$(mktemp -d "$1/.wave.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cp -- "$2" "$tmp/receipt.json"
 id=$(sha256sum < "$tmp/receipt.json" | cut -d' ' -f1)
-jq -es --argjson latency "$3" --argjson speed "$4" --argjson cold "$5" '
+if [[ $# == 6 ]]; then
+    shopt -s nullglob
+    steps=("$6"/*.steps.json)
+    count=$(jq -er '.target.replicas' "$tmp/receipt.json")
+    [[ $count =~ ^[1-9][0-9]*$ && ${#steps[@]} == "$count" ]] || exit 1
+    for ((i=0; i<count; i++)); do
+        jq -es 'if length==2 then {steps:.[0],kv:.[1]} else error("missing sampler data") end' \
+            "$6/$i.steps.json" "$6/$i.kv.json" >>"$tmp/replicas.jsonl"
+    done
+    jq -es --slurpfile replicas "$tmp/replicas.jsonl" '
+        if length==1 then {gpus:.[0],replicas:$replicas} else error("missing memory samples") end
+    ' "$6/memory.json" >"$tmp/samples.json"
+    rm "$tmp/replicas.jsonl"
+else
+    echo null >"$tmp/samples.json"
+fi
+jq -es --slurpfile sample "$tmp/samples.json" --argjson latency "$3" --argjson speed "$4" --argjson cold "$5" '
 def positive: type=="number" and isfinite and .>0;
 def count: positive and .==floor;
 def metric: type=="number" and isfinite and .>=0;
+def measured($points;$replicas):
+  if .==null then null
+  else . as $s |
+    if (.gpus|type!="array" or length<$replicas or any(.[];(.samples|count|not) or (.max_MiB|positive|not)))
+       or (.replicas|length)!=$replicas or any($points[];.xengine==null)
+       or any(range($replicas); . as $i |
+           $s.replicas[$i] as $r |
+           ($r.kv.samples|count|not) or ($r.kv.kv_max|metric|not) or $r.kv.kv_max>1 or
+           ([$r.kv.running_max,$r.kv.waiting_max,$r.steps.prefill_steps,$r.steps.decode_steps]|all(metric)|not) or
+           ($r.steps.step_ms|positive|not) or
+           (($r.steps.step_ms-([$points[].xengine[$i].step_duration_seconds_total]|add)*1000)|fabs)>0.01)
+    then error("incomplete samples or mismatched step interval")
+    else {scope:"whole_sweep",sampled_gpu_max_MiB:([.gpus[].max_MiB]|max),
+          sampled_kv_max:([.replicas[].kv.kv_max]|max),waiting_max:([.replicas[].kv.waiting_max]|max),
+          prefill_steps:([.replicas[].steps.prefill_steps]|add),decode_steps:([.replicas[].steps.decode_steps]|add)}
+    end
+  end;
+def group_metrics($keys):
+  . as $row | ([$keys[] as $key | select($row|has($key)) | $key]|length) as $n |
+  $n==0 or ($n==($keys|length) and all($keys[]; $row[.]|metric));
+def apc: has("prefix_cache_queries_total");
+def spec: has("spec_decode_num_drafts_total");
 def engine:
   .=={"idle":true} or (
-  ([.num_preemptions_total,.prefix_cache_evictions_total,.prefix_cache_queries_total,
-    .prefix_cache_hits_total,.spec_decode_num_draft_tokens_total,.spec_decode_num_accepted_tokens_total,
-    .spec_decode_num_drafts_total,.step_prefill_uncached_tokens_total,.step_prefill_cached_tokens_total,
+  (has("idle")|not) and
+  ([.num_preemptions_total,.step_prefill_uncached_tokens_total,.step_prefill_cached_tokens_total,
     .step_decode_tokens_total,.kv_before,.kv_after]|all(metric)) and
   (.step_duration_seconds_total|positive) and
-  .spec_decode_num_accepted_tokens_total<=.spec_decode_num_draft_tokens_total);
+  group_metrics(["prefix_cache_hits_total","prefix_cache_queries_total","prefix_cache_evictions_total"]) and
+  group_metrics(["spec_decode_num_drafts_total","spec_decode_num_draft_tokens_total","spec_decode_num_accepted_tokens_total"]) and
+  ((spec|not) or .spec_decode_num_accepted_tokens_total<=.spec_decode_num_draft_tokens_total));
+def valid_distribution($seen):
+  .total_turns as $total | .replica_requests |
+  .==null or (type=="object" and length>0 and all(.[];count) and
+    (keys-$seen|length)==0 and ([.[]]|add)==$total);
 def healthy:
   .error_rate==0 and .failed_turns==0 and .incomplete_streams==0 and
   (.sessions_started|count) and .sessions_completed==.sessions_started and
@@ -36,9 +79,10 @@ def lower:
     ($x|map(.spec_decode_num_drafts_total)|add) as $rounds |
     {execution:{step_seconds_per_output_token:(($x|map(.step_duration_seconds_total)|add)/.total_completion_tokens),
        next:"profile_prefill_decode_split"},
-     memory:{peak_gap:true,next:(if any($x[];.num_preemptions_total>0) then "screen_lower_max_running_requests"
+     memory:{peak_gap:true,apc_metrics_complete:all($x[];apc),next:(if any($x[];.num_preemptions_total>0) then "screen_lower_max_running_requests"
         elif any($x[];.prefix_cache_evictions_total>0) then "profile_kv_evictions" else "sample_peak_kv" end)},
-     speculative:(if $draft>0 and $rounds>0 then {acceptance:($accepted/$draft),
+     speculative:(if any($x[];spec|not) then {gap:"speculative_metrics_unavailable"}
+        elif $draft>0 and $rounds>0 then {acceptance:($accepted/$draft),
         mean_draft_length:($draft/$rounds),accepted_per_round:($accepted/$rounds),
         next:(if $draft-$accepted>=$rounds and 2*$accepted<$draft then "screen_shorter_draft" else "retain_and_measure_verification_cost" end)}
         else {gap:"no_drafts"} end),
@@ -51,23 +95,24 @@ if .schema!="starport.eval.v1" or ($n|count|not) or ($p|type!="array" or length=
    any($p[]; (.concurrency|count|not) or (.xengine!=null and
       (.xengine|type!="array" or length!=$n or all(.[];.idle==true) or any(.[];engine|not))))
 then error("invalid sweep or engine telemetry") else . end |
-{schema:"evolith.starport.wave.v1",model:.target.model,profile:.agentx.profile,
+{schema:"evolith.starport.wave.v1",samples:($sample[0]|measured($p;$n)),model:.target.model,profile:.agentx.profile,
  deployment_approved:false,limits:{ttft_p95_ms:$latency,cold_p95_ms:$cold,interactivity_p50:$speed}} +
 (if $a.parity_ok!=true or $a.schema_v1_valid!=true or $a.rows!=($p|map(.total_turns)|add) or
     $a.status_200_rows!=$a.rows or ($a.replicas_seen|type!="array" or length==0 or length>$n or any(.[];type!="string" or length==0) or (unique|length)!=length) or
     $a.observed_completion_tokens!=($p|map(.total_completion_tokens)|add) or
-    $a.observed_prompt_tokens!=($p|map(.total_prompt_tokens)|add) or any($p[];healthy|not)
+    $a.observed_prompt_tokens!=($p|map(.total_prompt_tokens)|add) or any($p[];(healthy and valid_distribution($a.replicas_seen))|not)
  then {gap:"incomplete_or_unverified_sweep"}
  else [$p[]|select(.ttft_all_ms.p95<=$latency and .ttft_cold_ms.p95<=$cold and .interactivity_tok_s.p50>=$speed)] |
    if length==0 then {gap:"no_feasible_concurrency"}
    else max_by([.output_tok_s,-.concurrency]) |
-     if ($a.replicas_seen|length)<$n or any(.xengine[]?;.idle==true) then
+     if ($a.replicas_seen|length)<$n or (.replica_requests!=null and (.replica_requests|length)<$n) or any(.xengine[]?;.idle==true) then
        {gap:"partial_replica_coverage",observed:{session_lanes:.concurrency,output_tok_s:.output_tok_s,
-         sweep_replicas:($a.replicas_seen|length),configured_replicas:$n}}
+         point_requests:.replica_requests,sweep_replicas:($a.replicas_seen|length),configured_replicas:$n}}
      else
-     {starport:{session_lanes:.concurrency,cold_p95_ms:.ttft_cold_ms.p95,output_tok_s:.output_tok_s,
+     {starport:{replica_requests:.replica_requests,session_lanes:.concurrency,cold_p95_ms:.ttft_cold_ms.p95,output_tok_s:.output_tok_s,
        scheduling:(if $n==1 then "single_replica" else "compare_weighted_load_with_starport_plan" end),
        affinity:(if $n==1 then "single_replica"
+          elif any(.xengine[]?;apc|not) then "apc_metrics_unavailable"
           elif (.observed_cache_hit_rate|metric) and (.theoretical_prefix_hit_rate|metric)
                and .observed_cache_hit_rate<=1 and .theoretical_prefix_hit_rate<=1
                and (.observed_cache_hit_rate*1000000|round)*10 < (.theoretical_prefix_hit_rate*1000000|round)*9 then "screen_credit_0_1_2"
