@@ -288,6 +288,7 @@ run_ci_steps() {
     verify_args+=(--no-verify-promotion-ledger)
   fi
   run_step "evolith knowledge verify" .venv/bin/evolith knowledge verify "${verify_args[@]}"
+  run_step "Starport checks" bash tests/starport-ci.sh
   run_step "ruff check src/ tests/" .venv/bin/ruff check src/ tests/
   run_step "mypy src/evolith" .venv/bin/mypy
 
@@ -431,6 +432,7 @@ else
   VERIFY_ARGS+=(--no-verify-promotion-ledger)
 fi
 run_step "evolith knowledge verify" .venv/bin/evolith knowledge verify "${VERIFY_ARGS[@]}"
+run_step "Starport checks" bash tests/starport-ci.sh
 run_step "ruff check src/ tests/" .venv/bin/ruff check src/ tests/
 run_step "mypy src/evolith" .venv/bin/mypy
 

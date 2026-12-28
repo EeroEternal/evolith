@@ -17,6 +17,7 @@ Correctness and measurement gates are not evolvable rewards. See
 - **Self-Evolving Optimizer (this repo)**: [`EeroEternal/evolith`](https://github.com/EeroEternal/evolith)
 - **Independent Evaluator & `Receipt v1` Judge**: [`EeroEternal/evalith`](https://github.com/EeroEternal/evalith)
 - **Serving engine** [`EeroEternal/XEngine`](https://github.com/EeroEternal/XEngine)
+- **Serving router** [Starport observation loop](docs/starport.md)
 - **Evolith RSI Evidence Archive (Google Drive)**: https://drive.google.com/drive/folders/1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0
 - **Evalith Full Benchmark Archive (Google Drive)**: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
 
