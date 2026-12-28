@@ -15,12 +15,13 @@ def positive: type=="number" and isfinite and .>0;
 def count: positive and .==floor;
 def metric: type=="number" and isfinite and .>=0;
 def engine:
+  .=={"idle":true} or (
   ([.num_preemptions_total,.prefix_cache_evictions_total,.prefix_cache_queries_total,
     .prefix_cache_hits_total,.spec_decode_num_draft_tokens_total,.spec_decode_num_accepted_tokens_total,
     .spec_decode_num_drafts_total,.step_prefill_uncached_tokens_total,.step_prefill_cached_tokens_total,
     .step_decode_tokens_total,.kv_before,.kv_after]|all(metric)) and
   (.step_duration_seconds_total|positive) and
-  .spec_decode_num_accepted_tokens_total<=.spec_decode_num_draft_tokens_total;
+  .spec_decode_num_accepted_tokens_total<=.spec_decode_num_draft_tokens_total);
 def healthy:
   .error_rate==0 and .failed_turns==0 and .incomplete_streams==0 and
   (.sessions_started|count) and .sessions_completed==.sessions_started and
@@ -39,7 +40,7 @@ def lower:
         elif any($x[];.prefix_cache_evictions_total>0) then "profile_kv_evictions" else "sample_peak_kv" end)},
      speculative:(if $draft>0 and $rounds>0 then {acceptance:($accepted/$draft),
         mean_draft_length:($draft/$rounds),accepted_per_round:($accepted/$rounds),
-        next:(if $draft-$accepted>=$rounds then "screen_shorter_draft" else "retain_and_measure_verification_cost" end)}
+        next:(if $draft-$accepted>=$rounds and 2*$accepted<$draft then "screen_shorter_draft" else "retain_and_measure_verification_cost" end)}
         else {gap:"no_drafts"} end),
      operators:{gap:"requires_operator_trace_and_evokernels_parity"}}
   end;
@@ -48,24 +49,29 @@ if length!=1 or ([$latency,$speed,$cold]|all(positive)|not) then error("invalid 
 if .schema!="starport.eval.v1" or ($n|count|not) or ($p|type!="array" or length==0) or
    ($p|map(.concurrency)|unique|length)!=($p|length) or
    any($p[]; (.concurrency|count|not) or (.xengine!=null and
-      (.xengine|type!="array" or length!=$n or any(.[];engine|not))))
+      (.xengine|type!="array" or length!=$n or all(.[];.idle==true) or any(.[];engine|not))))
 then error("invalid sweep or engine telemetry") else . end |
 {schema:"evolith.starport.wave.v1",model:.target.model,profile:.agentx.profile,
  deployment_approved:false,limits:{ttft_p95_ms:$latency,cold_p95_ms:$cold,interactivity_p50:$speed}} +
 (if $a.parity_ok!=true or $a.schema_v1_valid!=true or $a.rows!=($p|map(.total_turns)|add) or
-    $a.status_200_rows!=$a.rows or ($a.replicas_seen|unique|length)!=$n or
+    $a.status_200_rows!=$a.rows or ($a.replicas_seen|type!="array" or length==0 or length>$n or any(.[];type!="string" or length==0) or (unique|length)!=length) or
     $a.observed_completion_tokens!=($p|map(.total_completion_tokens)|add) or
     $a.observed_prompt_tokens!=($p|map(.total_prompt_tokens)|add) or any($p[];healthy|not)
  then {gap:"incomplete_or_unverified_sweep"}
  else [$p[]|select(.ttft_all_ms.p95<=$latency and .ttft_cold_ms.p95<=$cold and .interactivity_tok_s.p50>=$speed)] |
    if length==0 then {gap:"no_feasible_concurrency"}
    else max_by([.output_tok_s,-.concurrency]) |
+     if ($a.replicas_seen|length)<$n or any(.xengine[]?;.idle==true) then
+       {gap:"partial_replica_coverage",observed:{session_lanes:.concurrency,output_tok_s:.output_tok_s,
+         sweep_replicas:($a.replicas_seen|length),configured_replicas:$n}}
+     else
      {starport:{session_lanes:.concurrency,cold_p95_ms:.ttft_cold_ms.p95,output_tok_s:.output_tok_s,
        scheduling:(if $n==1 then "single_replica" else "compare_weighted_load_with_starport_plan" end),
        affinity:(if $n==1 then "single_replica"
           elif (.observed_cache_hit_rate|metric) and (.theoretical_prefix_hit_rate|metric)
-               and .observed_cache_hit_rate<.theoretical_prefix_hit_rate then "screen_credit_0_1_2"
-          else "retain" end)},xengine:lower}
+               and .observed_cache_hit_rate<=1 and .theoretical_prefix_hit_rate<=1
+               and (.observed_cache_hit_rate*1000000|round)*10 < (.theoretical_prefix_hit_rate*1000000|round)*9 then "screen_credit_0_1_2"
+          else "retain" end)},xengine:lower} end
    end
  end)' "$tmp/receipt.json" > "$tmp/plan.json"
 exec 9>"$1/.lock"

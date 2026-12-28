@@ -25,3 +25,19 @@ jq '.agentx.points[0].failed_turns=1' "$d/input" >"$d/failure"
 plan archive failure 150 | jq -e '.gap=="incomplete_or_unverified_sweep" and .starport==null'
 jq '.agentx.points[0].xengine[0].num_preemptions_total=-1' "$d/input" >"$d/invalid"
 if plan archive invalid 150; then exit 1; fi
+
+plan boundary input 200 | jq -e '.xengine.speculative.next=="retain_and_measure_verification_cost"'
+jq '.agentx.points[].xengine[0].spec_decode_num_accepted_tokens_total=2' "$d/input" >"$d/low-acceptance"
+plan short low-acceptance 200 | jq -e '.xengine.speculative.next=="screen_shorter_draft"'
+jq '.target.replicas=2 | .agentx.points[].xengine += [{"idle":true}]' "$d/input" >"$d/partial"
+plan partial-archive partial 200 | jq -e '.gap=="partial_replica_coverage" and
+ .observed.sweep_replicas==1 and .observed.session_lanes==2 and .starport==null and .xengine==null'
+jq '.agentx.observe_audit.replicas_seen=[]' "$d/partial" >"$d/empty"
+plan no-coverage empty 200 | jq -e '.gap=="incomplete_or_unverified_sweep"'
+jq '.agentx.points[].xengine=[{"idle":true}]' "$d/input" >"$d/inactive"
+if plan inactive-archive inactive 200; then exit 1; fi
+jq '.target.replicas=2 | .agentx.observe_audit.replicas_seen=["a","b"] |
+    .agentx.points[] |= (del(.xengine) + {theoretical_prefix_hit_rate:0.8,observed_cache_hit_rate:0.72})' "$d/input" >"$d/near"
+plan near-archive near 200 | jq -e '.starport.affinity=="retain"'
+jq '.agentx.points[].observed_cache_hit_rate=0.71' "$d/near" >"$d/far"
+plan far-archive far 200 | jq -e '.starport.affinity=="screen_credit_0_1_2"'

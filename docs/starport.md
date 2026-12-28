@@ -56,7 +56,7 @@ affinity credits independently of weight. Check the archive for rejected
 experiments before scheduling a variant.
 
 The lower layer consumes optional per-replica XEngine deltas. A mean of at
-least one rejected token per round suggests trying one shorter draft when
+least one rejected token per round and acceptance below 50% suggest trying a shorter draft when
 supported. This is a screening heuristic. Step time sums replica work and
 cannot locate individual operators. Idle KV samples cannot measure peak use.
 Collect execution traces, verify EvoKernels parity and use normal XEngine
@@ -68,3 +68,9 @@ The collector drains at most four pages per invocation. Each page is a
 zero-error window. Any non-200 response, including client cancellation,
 blocks a weight proposal for that model on that page. Unreported cache
 usage blocks paired quality comparisons. Linux CI requires jq and flock.
+
+A sweep that misses replicas, or a selected point with idle engines, records
+`partial_replica_coverage` and preserves measured throughput without proposing
+a policy. Without engine telemetry, coverage is known only for the whole sweep.
+Affinity is screened below 90% of the theoretical hit rate. Both thresholds
+are experiment heuristics and do not change promotion requirements.
