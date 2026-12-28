@@ -41,3 +41,36 @@ jq '.target.replicas=2 | .agentx.observe_audit.replicas_seen=["a","b"] |
 plan near-archive near 200 | jq -e '.starport.affinity=="retain"'
 jq '.agentx.points[].observed_cache_hit_rate=0.71' "$d/near" >"$d/far"
 plan far-archive far 200 | jq -e '.starport.affinity=="screen_credit_0_1_2"'
+
+jq '.agentx.points[].xengine[] |= with_entries(select(.key|test("^(spec_decode|prefix_cache)_")|not))' "$d/input" >"$d/no-groups"
+plan no-groups-plan no-groups 200 | jq -e '.xengine.speculative.gap=="speculative_metrics_unavailable" and
+ .xengine.memory.apc_metrics_complete==false and .xengine.execution.step_seconds_per_output_token>0'
+for key in prefix_cache_hits_total spec_decode_num_drafts_total step_decode_tokens_total; do
+    jq --arg key "$key" 'del(.agentx.points[0].xengine[0][$key])' "$d/input" >"$d/broken"
+    if plan broken-plan broken 200; then exit 1; fi
+done
+
+jq '.agentx.points[0].replica_requests={"a":1} | .agentx.points[1].replica_requests={"b":1}' "$d/near" >"$d/limited"
+plan limited-plan limited 200 | jq -e '.gap=="partial_replica_coverage" and .observed.point_requests=={"b":1}'
+jq '.agentx.points[1].replica_requests={"b":2}' "$d/limited" >"$d/overcount"
+plan overcount-plan overcount 200 | jq -e '.gap=="incomplete_or_unverified_sweep"'
+mkdir "$d/samples"
+echo '[{"samples":10,"max_MiB":4096}]' >"$d/samples/memory.json"
+echo '{"samples":10,"kv_max":0.51,"running_max":4,"waiting_max":2}' >"$d/samples/0.kv.json"
+echo '{"prefill_steps":2,"decode_steps":8,"step_ms":2000}' >"$d/samples/0.steps.json"
+scripts/starport-wave "$d/bound" "$d/input" 200 10 400 "$d/samples" |
+    jq -e '.samples.sampled_kv_max==0.51 and .samples.sampled_gpu_max_MiB==4096 and .samples.decode_steps==8'
+sed -i 's/2000/1990/' "$d/samples/0.steps.json"
+if scripts/starport-wave "$d/unbound" "$d/input" 200 10 400 "$d/samples"; then exit 1; fi
+
+sed -i 's/1990/2000/' "$d/samples/0.steps.json"
+echo '[{"samples":10,"max_MiB":4096},{"samples":10,"max_MiB":512}]' >"$d/samples/memory.json"
+cp "$d/samples/0.kv.json" "$d/samples/1.kv.json"
+echo '{"prefill_steps":0,"decode_steps":0,"step_ms":0}' >"$d/samples/1.steps.json"
+scripts/starport-wave "$d/idle" "$d/partial" 200 10 400 "$d/samples" |
+    jq -e '.gap=="partial_replica_coverage" and .samples.decode_steps==8 and .starport==null'
+for field in prefill_steps decode_steps step_ms; do
+    jq -n --arg field "$field" '{prefill_steps:0,decode_steps:0,step_ms:0} | .[$field]=1' >"$d/samples/1.steps.json"
+    if scripts/starport-wave "$d/bad-$field" "$d/partial" 200 10 400 "$d/samples" 2>"$d/error"; then exit 1; fi
+    grep -q 'mismatched step interval' "$d/error"
+done
