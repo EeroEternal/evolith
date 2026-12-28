@@ -37,10 +37,13 @@ def measured($points;$replicas):
        or (.replicas|length)!=$replicas or any($points[];.xengine==null)
        or any(range($replicas); . as $i |
            $s.replicas[$i] as $r |
+           ([$points[].xengine[$i].step_duration_seconds_total // 0]|add) as $seconds |
            ($r.kv.samples|count|not) or ($r.kv.kv_max|metric|not) or $r.kv.kv_max>1 or
            ([$r.kv.running_max,$r.kv.waiting_max,$r.steps.prefill_steps,$r.steps.decode_steps]|all(metric)|not) or
-           ($r.steps.step_ms|positive|not) or
-           (($r.steps.step_ms-([$points[].xengine[$i].step_duration_seconds_total]|add)*1000)|fabs)>0.01)
+           ($r.steps.step_ms|metric|not) or
+           (if $seconds==0 then ($r.steps.step_ms!=0 or $r.steps.prefill_steps!=0 or $r.steps.decode_steps!=0)
+            else $r.steps.step_ms==0 end) or
+           (($r.steps.step_ms-$seconds*1000)|fabs)>0.01)
     then error("incomplete samples or mismatched step interval")
     else {scope:"whole_sweep",sampled_gpu_max_MiB:([.gpus[].max_MiB]|max),
           sampled_kv_max:([.replicas[].kv.kv_max]|max),waiting_max:([.replicas[].kv.waiting_max]|max),

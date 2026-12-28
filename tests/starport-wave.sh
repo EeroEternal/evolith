@@ -62,3 +62,15 @@ scripts/starport-wave "$d/bound" "$d/input" 200 10 400 "$d/samples" |
     jq -e '.samples.sampled_kv_max==0.51 and .samples.sampled_gpu_max_MiB==4096 and .samples.decode_steps==8'
 sed -i 's/2000/1990/' "$d/samples/0.steps.json"
 if scripts/starport-wave "$d/unbound" "$d/input" 200 10 400 "$d/samples"; then exit 1; fi
+
+sed -i 's/1990/2000/' "$d/samples/0.steps.json"
+echo '[{"samples":10,"max_MiB":4096},{"samples":10,"max_MiB":512}]' >"$d/samples/memory.json"
+cp "$d/samples/0.kv.json" "$d/samples/1.kv.json"
+echo '{"prefill_steps":0,"decode_steps":0,"step_ms":0}' >"$d/samples/1.steps.json"
+scripts/starport-wave "$d/idle" "$d/partial" 200 10 400 "$d/samples" |
+    jq -e '.gap=="partial_replica_coverage" and .samples.decode_steps==8 and .starport==null'
+for field in prefill_steps decode_steps step_ms; do
+    jq -n --arg field "$field" '{prefill_steps:0,decode_steps:0,step_ms:0} | .[$field]=1' >"$d/samples/1.steps.json"
+    if scripts/starport-wave "$d/bad-$field" "$d/partial" 200 10 400 "$d/samples" 2>"$d/error"; then exit 1; fi
+    grep -q 'mismatched step interval' "$d/error"
+done
