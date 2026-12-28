@@ -29,3 +29,14 @@ and schedule `./starport-observe "$PWD"` there. It reads the archived cursor,
 skips empty exports and serializes collection with a lock. It does not modify
 the serving configuration. Keep the interval long enough to gather useful
 samples. Each plan compares only rows in its own page.
+
+## Workload quality
+
+Use `scripts/starport-quality batch.jsonl` on a single Starport workload mode.
+Keep trial databases and generated fixtures separate from the gateway archive.
+The analyzer checks call counts, usage, completion reasons and unique seeds.
+It prioritizes failing groups by total elapsed time, then the largest cost
+when all checks pass. A failed exact answer is still a failure on HTTP 200.
+Pairing requires both arms, successful outcomes, and matching cache-hit flags.
+The result is a screen. Check first delta and end-to-end latency separately.
+Run `bash tests/starport-quality.sh` for malformed and negative controls.
