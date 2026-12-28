@@ -97,6 +97,12 @@ jq '.runs[1].settings.step=32' "$d/campaign" >"$d/mismatched"
 if scripts/starport-next "$d/search" "$d/mismatched"; then exit 1; fi
 jq '.steps=[32,64]' "$d/campaign" >"$d/exhausted"
 scripts/starport-next "$d/search" "$d/exhausted" | jq -e '.gap=="neighborhood_exhausted" and .candidate==null'
+jq '.batch_thresholds=[2,4,5]' "$d/campaign" >"$d/adaptive"
+scripts/starport-next "$d/search" "$d/adaptive" | jq -e '.candidate.high_batch=={threshold:4,tokens:2} and .deployment_approved==false'
+jq '(.runs[]|select(.settings.step==64)).settings.high_batch={threshold:4,tokens:2}' "$d/adaptive" >"$d/history"
+scripts/starport-next "$d/search" "$d/history" | jq -e '.candidate.high_batch=={threshold:2,tokens:2}'
+jq '.runs[0].settings.high_batch={threshold:4,tokens:3}' "$d/adaptive" >"$d/bad_width"
+if scripts/starport-next "$d/search" "$d/bad_width";then exit 1;fi
 id=$(jq -r '.runs[0].id' "$d/campaign")
 sed -i 's/"output_tok_s": [0-9]*/"output_tok_s": 999/' "$d/search/wave-$id/plan.json"
 if scripts/starport-next "$d/search" "$d/campaign"; then exit 1; fi

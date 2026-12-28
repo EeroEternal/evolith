@@ -116,3 +116,19 @@ replicated models, then the nearest allowed step budget. A gap is returned
 when these options are exhausted. The command never starts servers, modifies
 lineage, changes admission rules or grants deployment approval. Test the
 suggestion with independent seeds, quality checks and the approved incumbent.
+
+### Batch-dependent draft width
+
+An optional sorted, unique positive integer array `batch_thresholds` enables
+screening a smaller draft at high batch sizes. A run can add
+`"high_batch":{"threshold":6,"tokens":2}` to settings for a draft of 3.
+The threshold must be in the grid and tokens must be positive and below the
+base draft length. Map the pair to XEngine's `--spec-high-batch-threshold`
+and `--spec-high-batch-tokens`. Hold speculative method and backend constant.
+
+The planner starts with the largest untried threshold reached by at least one
+replica in every reference sweep. The sampled running count is a proxy for
+decode batch size. It includes prefill and may miss short bursts. Verify actual
+draft counters before inferring any benefit. The planner tries a one-token
+reduction for static references and preserves an existing reduced width when
+varying thresholds. Without a grid it retains the original search order.

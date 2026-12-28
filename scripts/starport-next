@@ -11,11 +11,17 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 jq -es '
 def positive: type=="number" and .>0 and .<2147483648 and .==floor;
-def settings: (keys==["draft","pressure","step"]) and (.step|positive) and
-  (.draft|positive) and (.pressure|type=="boolean");
+def settings($grid):
+  (del(.high_batch)|keys==["draft","pressure","step"]) and (.step|positive) and
+  (.draft|positive) and (.pressure|type=="boolean") and
+  (if has("high_batch") then .draft as $k | .high_batch |
+     keys==["threshold","tokens"] and (.threshold|positive) and (.tokens|positive and .<$k) and
+     (.threshold as $t|$grid|index($t)!=null) else true end);
 if length!=1 then error("one campaign required") else .[0] end |
+(if has("batch_thresholds") then .batch_thresholds else [] end) as $grid |
 if (.steps|type!="array" or length==0 or any(.[];positive|not) or unique!=.)
-   or (.runs|type!="array" or length<4 or any(.[];(.settings|settings|not) or
+   or ($grid|type!="array" or any(.[];positive|not) or unique!=.)
+   or (.runs|type!="array" or length<4 or any(.[];(.settings|settings($grid)|not) or
       (.id|type!="string" or (test("^[0-9a-f]{64}$")|not))) or (map(.id)|unique|length)!=length)
 then error("invalid search bounds or receipt identifiers") else . end' "$campaign" >"$tmp/input"
 jq -r '.runs[].id' "$tmp/input" >"$tmp/ids"
@@ -34,7 +40,7 @@ while read -r id; do
     read -r ttft speed cold <<<"$limits"
     "$(dirname "$0")/starport-wave" "$tmp/replay" "$dir/receipt.json" "$ttft" "$speed" "$cold" "$tmp/$id" >"$tmp/replayed"
     jq -es 'length==2 and .[0]==.[1]' "$tmp/replayed" "$dir/plan.json" >/dev/null
-    jq -es --arg id "$id" --slurpfile cfg "$tmp/input" '
+    jq -es --arg id "$id" --slurpfile sampled "$dir/samples.json" --slurpfile cfg "$tmp/input" '
       if length!=2 then error("one receipt and plan required") else . end |
       .[0] as $r | .[1] as $p | $r.agentx as $a |
       ($cfg[0].runs[]|select(.id==$id)|.settings) as $s |
@@ -44,7 +50,7 @@ while read -r id; do
          ($a.seed|type!="number" or .<0 or .!=floor) or
          ($r.target.replicas|type!="number" or .<1) or ($r.target.hardware|type!="string" or length==0)
       then error("missing or incompatible evidence") else . end |
-      {id:$id,settings:$s,seed:$a.seed,
+      {id:$id,settings:$s,seed:$a.seed,peak:([$sampled[0].replicas[].kv.running_max]|max),
        workload:{model:$p.model,hardware:$r.target.hardware,replicas:$r.target.replicas,profile:$p.profile,
          layer:$r.target.stack_layer,delay:$a.delay_scale,limits:$p.limits,
          points:([$a.points[]|[.concurrency,.sessions_started]]|sort)},
@@ -68,11 +74,14 @@ then error("expected matching configurations and distinct paired seeds") else . 
 else
  ($arms|map({settings:.[0].settings,floor_output:map(.output)|min,mean_output:map(.output)|mean,
    mean_cold:map(.cold)|mean,selected_lanes:map(.lanes)|sort,
-   shorten:all(.[];.spec=="screen_shorter_draft")})|sort_by(rank)|reverse) as $ranked |
+   peak_floor:map(.peak)|min,shorten:all(.[];.spec=="screen_shorter_draft")})|sort_by(rank)|reverse) as $ranked |
  $ranked[0] as $best | $best.settings as $s |
  ($ranked|map(.settings)) as $seen |
  ([$cfg[0].steps[] as $step | $s+{step:$step}] | sort_by([((.step-$s.step)|fabs),-.step])) as $steps |
- ([if $best.shorten and $s.draft>1 then $s+{draft:($s.draft-1)} else empty end,
+ ([$cfg[0].batch_thresholds[]? | select(.<=$best.peak_floor and $s.draft>1) |
+    $s+{high_batch:{threshold:.,tokens:($s.high_batch.tokens // ($s.draft-1))}}] | reverse) as $dynamic |
+ ([$dynamic[],
+   if $best.shorten and $s.draft>1 and $s.high_batch==null then $s+{draft:($s.draft-1)} else empty end,
    if .[0].workload.replicas>1 then $s+{pressure:($s.pressure|not)} else empty end,
    $steps[]] - $seen) as $todo |
  {screening:$ranked,reference:$s} +
