@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+if [[ $# != 5 ]]; then
+  echo "Usage: starport-wave ARCHIVE RECEIPT MAX_TTFT_P95_MS MIN_INTERACTIVITY_P50 MAX_COLD_P95_MS" >&2
+  exit 2
+fi
+mkdir -p "$1"
+tmp=$(mktemp -d "$1/.wave.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+cp -- "$2" "$tmp/receipt.json"
+id=$(sha256sum < "$tmp/receipt.json" | cut -d' ' -f1)
+jq -es --argjson latency "$3" --argjson speed "$4" --argjson cold "$5" '
+def positive: type=="number" and isfinite and .>0;
+def count: positive and .==floor;
+def metric: type=="number" and isfinite and .>=0;
+def engine:
+  ([.num_preemptions_total,.prefix_cache_evictions_total,.prefix_cache_queries_total,
+    .prefix_cache_hits_total,.spec_decode_num_draft_tokens_total,.spec_decode_num_accepted_tokens_total,
+    .spec_decode_num_drafts_total,.step_prefill_uncached_tokens_total,.step_prefill_cached_tokens_total,
+    .step_decode_tokens_total,.kv_before,.kv_after]|all(metric)) and
+  (.step_duration_seconds_total|positive) and
+  .spec_decode_num_accepted_tokens_total<=.spec_decode_num_draft_tokens_total;
+def healthy:
+  .error_rate==0 and .failed_turns==0 and .incomplete_streams==0 and
+  (.sessions_started|count) and .sessions_completed==.sessions_started and
+  (.total_turns|count) and .status_counts=={"200":.total_turns} and
+  (.total_completion_tokens|count) and (.output_tok_s|positive) and
+  (.ttft_all_ms.p95|positive) and (.ttft_cold_ms.p95|positive) and (.interactivity_tok_s.p50|positive);
+def lower:
+  if .xengine==null then {gap:"missing_engine_telemetry"}
+  else .xengine as $x |
+    ($x|map(.spec_decode_num_draft_tokens_total)|add) as $draft |
+    ($x|map(.spec_decode_num_accepted_tokens_total)|add) as $accepted |
+    ($x|map(.spec_decode_num_drafts_total)|add) as $rounds |
+    {execution:{step_seconds_per_output_token:(($x|map(.step_duration_seconds_total)|add)/.total_completion_tokens),
+       next:"profile_prefill_decode_split"},
+     memory:{peak_gap:true,next:(if any($x[];.num_preemptions_total>0) then "screen_lower_max_running_requests"
+        elif any($x[];.prefix_cache_evictions_total>0) then "profile_kv_evictions" else "sample_peak_kv" end)},
+     speculative:(if $draft>0 and $rounds>0 then {acceptance:($accepted/$draft),
+        mean_draft_length:($draft/$rounds),accepted_per_round:($accepted/$rounds),
+        next:(if $draft-$accepted>=$rounds then "screen_shorter_draft" else "retain_and_measure_verification_cost" end)}
+        else {gap:"no_drafts"} end),
+     operators:{gap:"requires_operator_trace_and_evokernels_parity"}}
+  end;
+if length!=1 or ([$latency,$speed,$cold]|all(positive)|not) then error("invalid receipt count or budget") else .[0] end |
+.target.replicas as $n | .agentx.points as $p | .agentx.observe_audit as $a |
+if .schema!="starport.eval.v1" or ($n|count|not) or ($p|type!="array" or length==0) or
+   ($p|map(.concurrency)|unique|length)!=($p|length) or
+   any($p[]; (.concurrency|count|not) or (.xengine!=null and
+      (.xengine|type!="array" or length!=$n or any(.[];engine|not))))
+then error("invalid sweep or engine telemetry") else . end |
+{schema:"evolith.starport.wave.v1",model:.target.model,profile:.agentx.profile,
+ deployment_approved:false,limits:{ttft_p95_ms:$latency,cold_p95_ms:$cold,interactivity_p50:$speed}} +
+(if $a.parity_ok!=true or $a.schema_v1_valid!=true or $a.rows!=($p|map(.total_turns)|add) or
+    $a.status_200_rows!=$a.rows or ($a.replicas_seen|unique|length)!=$n or
+    $a.observed_completion_tokens!=($p|map(.total_completion_tokens)|add) or
+    $a.observed_prompt_tokens!=($p|map(.total_prompt_tokens)|add) or any($p[];healthy|not)
+ then {gap:"incomplete_or_unverified_sweep"}
+ else [$p[]|select(.ttft_all_ms.p95<=$latency and .ttft_cold_ms.p95<=$cold and .interactivity_tok_s.p50>=$speed)] |
+   if length==0 then {gap:"no_feasible_concurrency"}
+   else max_by([.output_tok_s,-.concurrency]) |
+     {starport:{session_lanes:.concurrency,cold_p95_ms:.ttft_cold_ms.p95,output_tok_s:.output_tok_s,
+       scheduling:(if $n==1 then "single_replica" else "compare_weighted_load_with_starport_plan" end),
+       affinity:(if $n==1 then "single_replica"
+          elif (.observed_cache_hit_rate|metric) and (.theoretical_prefix_hit_rate|metric)
+               and .observed_cache_hit_rate<.theoretical_prefix_hit_rate then "screen_credit_0_1_2"
+          else "retain" end)},xengine:lower}
+   end
+ end)' "$tmp/receipt.json" > "$tmp/plan.json"
+exec 9>"$1/.lock"
+flock -x 9
+dest="$1/wave-$id"
+if [[ -e $dest ]]; then echo "receipt already archived" >&2; exit 1; fi
+mv -T "$tmp" "$dest"
+cat "$dest/plan.json"

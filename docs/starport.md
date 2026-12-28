@@ -40,3 +40,26 @@ when all checks pass. A failed exact answer is still a failure on HTTP 200.
 Pairing requires both arms, successful outcomes, and matching cache-hit flags.
 The result is a screen. Check first delta and end-to-end latency separately.
 Run `bash tests/starport-quality.sh` for malformed and negative controls.
+
+## Joint offline screen
+
+Run `scripts/starport-wave ARCHIVE RECEIPT MAX_TTFT_P95_MS MIN_INTERACTIVITY_P50 MAX_COLD_P95_MS`
+on an isolated starport-eval AgentX sweep. Supply TTFT in milliseconds and
+interactivity in output tokens per second. Each receipt is archived once by
+content digest with its budgets and decision, including failed sweeps. Keep
+raw receipts private. Maintain a separate archive for each experiment lineage.
+
+The upper layer selects the highest measured throughput within all three budgets.
+Replay this many session lanes, never copy that value into a request semaphore.
+For multiple replicas use the matched strata from starport-plan and compare
+affinity credits independently of weight. Check the archive for rejected
+experiments before scheduling a variant.
+
+The lower layer consumes optional per-replica XEngine deltas. A mean of at
+least one rejected token per round suggests trying one shorter draft when
+supported. This is a screening heuristic. Step time sums replica work and
+cannot locate individual operators. Idle KV samples cannot measure peak use.
+Collect execution traces, verify EvoKernels parity and use normal XEngine
+admission for operator work. Keep the other layer fixed during each trial.
+Retest with independent seeds in reverse order and run full quality gates.
+No plan applies configuration, grants admission or approves deployment.
