@@ -8,3 +8,4 @@ pair '.ok=false' | scripts/starport-quality | jq -e '.comparisons[0].gap=="quali
 pair '.calls[0].cached=1' | scripts/starport-quality | jq -e '.comparisons[0].gap=="cache_mismatch"'
 if pair '.case="agent"' | scripts/starport-quality; then exit 1; fi
 if pair '.fast=false' | scripts/starport-quality; then exit 1; fi
+pair '.calls[0].cached=null' | scripts/starport-quality | jq -e '.comparisons[0].gap=="unreported_cache"'

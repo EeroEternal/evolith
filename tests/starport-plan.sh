@@ -14,3 +14,17 @@ jq -c '.id+=60 | if .id==61 then .status=503 else . end' "$dir/input" |
     scripts/starport-plan "$dir/archive" | jq -e '.target==null and .models[0].gap=="failed_or_unmetered_requests"'
 if jq -c '.id+=120 | .tenant="invalid"' "$dir/input" | scripts/starport-plan "$dir/archive"; then exit 1; fi
 cmp "$dir/input" "$dir/archive/batch-0000000000000060/trace.jsonl"
+cp scripts/starport-plan "$dir/"
+cat >"$dir/starport" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == observe && "$2" == --after ]]
+echo "$3" >> cursors
+if [[ "$3" == 0 ]]; then
+    jq -nc 'range(1;10001) as $i | {schema:"starport.v1",model:"test",gpu:"test",capacity:8,
+    id:$i,pending:1,status:200,prompt:32,completion:8,replica:"a",elapsed_ms:1}'
+fi
+STUB
+chmod +x "$dir/starport"
+scripts/starport-observe "$dir" > /dev/null
+printf '0\n10000\n' | cmp - "$dir/cursors"

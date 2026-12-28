@@ -63,3 +63,8 @@ Collect execution traces, verify EvoKernels parity and use normal XEngine
 admission for operator work. Keep the other layer fixed during each trial.
 Retest with independent seeds in reverse order and run full quality gates.
 No plan applies configuration, grants admission or approves deployment.
+
+The collector drains at most four pages per invocation. Each page is a
+zero-error window. Any non-200 response, including client cancellation,
+blocks a weight proposal for that model on that page. Unreported cache
+usage blocks paired quality comparisons. Linux CI requires jq and flock.

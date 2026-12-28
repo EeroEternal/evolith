@@ -10,8 +10,12 @@ last=$(find "$archive" -mindepth 1 -maxdepth 1 -type d -name 'batch-*' | sort | 
 cursor=0
 if [[ -n $last ]]; then cursor=$(jq -er '.last_id' "$last/plan.json"); fi
 tmp=$(mktemp "$archive/.export.XXXXXXXX")
-trap 'rm -f -- "$tmp"' EXIT
-./starport observe --after "$cursor" > "$tmp"
-if [[ -s $tmp ]]; then
-    ./starport-plan "$archive" < "$tmp"
-fi
+trap 'rm -f -- "$tmp" "$tmp.plan"' EXIT
+for page in {1..4}; do
+    ./starport observe --after "$cursor" > "$tmp"
+    if [[ ! -s $tmp ]]; then break; fi
+    ./starport-plan "$archive" < "$tmp" > "$tmp.plan" || exit 1
+    cat "$tmp.plan"
+    cursor=$(jq -er '.last_id' "$tmp.plan")
+    if [[ $(wc -l < "$tmp") -lt 10000 ]]; then break; fi
+done

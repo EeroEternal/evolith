@@ -6,7 +6,7 @@ def median: sort | if length==0 then null else ((.[length/2|floor]+.[(length-1)/
 def valid:
   (.model|type=="string") and (.case|type=="string") and (.seed|uint) and
   (.ok|type=="boolean") and (.fast|type=="boolean") and (.elapsed_ms|uint) and
-  (.calls|type=="array") and
+  (.calls|type=="array") and all(.calls[];.cached==null or (.cached|uint)) and
   (if .ok then
    (.calls|length)==(if (.case|startswith("chain")) then 3 elif (.case|startswith("agent")) then 2 else 1 end)
    and all(.calls[];.http==200 and (.completion|uint and .>0) and (.prompt|uint and .>0))
@@ -21,12 +21,14 @@ def summary:
   median_ms:map(.elapsed_ms)|median,
   first_delta_median_ms:map(.calls[0].first_delta_ms|numbers)|median,
   output_tokens:([.[].calls[].completion|numbers]|add//0),
+  unreported_cache:map(select(.calls[0].cached==null))|length,
   cache_hits:map(select(.calls[0].cached>0))|length};
 def paired:
  (group_by(.seed)|map(sort_by(.fast))) as $pairs |
  {model:.[0].model,case:.[0].case,pairs:($pairs|length)} +
  (if any($pairs[];length!=2 or .[0].fast or (.[1].fast|not)) then {gap:"unmatched"}
   elif any(.[]; .ok|not) then {gap:"quality_or_transport_failure"}
+  elif any(.[].calls[]; .cached==null) then {gap:"unreported_cache"}
   elif any($pairs[]; (.[0].calls|map(.cached>0))!=(.[1].calls|map(.cached>0))) then {gap:"cache_mismatch"}
   else {median_saved_ms:($pairs|map(.[0].elapsed_ms-.[1].elapsed_ms)|median),
         wins:($pairs|map(select(.[1].elapsed_ms<.[0].elapsed_ms))|length)}
