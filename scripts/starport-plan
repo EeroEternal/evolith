@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+if [[ $# != 1 ]]; then
+    echo "Usage: starport-plan ARCHIVE_DIR < observations.jsonl" >&2
+    exit 2
+fi
+mkdir -p "$1"
+exec 9>"$1/.lock"
+flock -x 9
+cd "$1"
+tmp=$(mktemp -d .batch.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+last=$(find . -mindepth 1 -maxdepth 1 -type d -name 'batch-*' | sort | tail -1)
+cursor=0
+if [[ -n $last ]]; then cursor=$(jq -er '.last_id' "$last/plan.json"); fi
+jq -cs --argjson cursor "$cursor" '
+def integer: type=="number" and .>=0 and .==floor and .<9007199254740991;
+def valid_name: type=="string" and length>0 and length<=128;
+def valid:
+  (keys==["capacity","completion","elapsed_ms","gpu","id","model","pending","prompt","replica","schema","status"]) and
+  .schema=="starport.v1" and ([.model,.gpu,.replica]|all(valid_name)) and
+  ([.capacity,.pending,.elapsed_ms,.id,.status]|all(integer)) and
+  .capacity>0 and .pending>0 and .pending<=.capacity and
+  .status>=100 and .status<600 and ([.prompt,.completion]|all(.==null or integer));
+if length==0 or length>10000 or (all(valid)|not) then error("invalid observation batch")
+elif (map(.id)!=[range($cursor+1;$cursor+1+length)]) then error("non-contiguous cursor")
+else .[] end' > "$tmp/trace.jsonl"
+jq -s '
+def bucket: if .==0 then 0 else log2|floor end;
+def summary:
+  sort_by(.elapsed_ms) | {replica:.[0].replica,gpu:.[0].gpu,count:length,
+  p95_ms:.[((length*0.95|ceil)-1)].elapsed_ms};
+def consider:
+  (group_by(.replica)|length) as $n |
+  {model:.[0].model,requests:length,replicas:$n,cost_ms:(map(.elapsed_ms)|add)} +
+  (if $n<2 then {gap:"single_replica"}
+   elif any(.status!=200 or .prompt==null or .completion==null or .completion==0)
+   then {gap:"failed_or_unmetered_requests"}
+   elif (group_by(.replica)|any((map([.gpu,.capacity])|unique|length)!=1))
+   then {gap:"configuration_changed"}
+   else
+     [group_by([(.prompt|bucket),(.completion|bucket),.pending])[] |
+       {cost:(map(.elapsed_ms)|add),stats:(group_by(.replica)|map(summary)|sort_by(.p95_ms))} |
+       select((.stats|length)==$n and all(.stats[];.count>=30)) |
+       select(.stats[-1].p95_ms>.stats[0].p95_ms*1.1)] |
+     if length==0 then {gap:"no_comparable_stratum"}
+     else max_by(.cost) | {proposal:{replica:.stats[0].replica,weight_multiplier:1.05,
+       comparison:.stats,requires:"independent paired holdout against approved incumbent"}}
+     end
+   end);
+{schema:"evolith.starport.plan.v1",first_id:.[0].id,last_id:.[-1].id,
+ deployment_approved:false,models:(group_by(.model)|map(consider)|sort_by(-.cost_ms))} |
+ .target=([.models[]|select(.proposal!=null)][0].model // null)
+' "$tmp/trace.jsonl" > "$tmp/plan.json"
+printf -v batch 'batch-%016d' "$(jq -er '.last_id' "$tmp/plan.json")"
+mv -T "$tmp" "$batch"
+cat "$batch/plan.json"
