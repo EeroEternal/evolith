@@ -74,3 +74,29 @@ for field in prefill_steps decode_steps step_ms; do
     if scripts/starport-wave "$d/bad-$field" "$d/partial" 200 10 400 "$d/samples" 2>"$d/error"; then exit 1; fi
     grep -q 'mismatched step interval' "$d/error"
 done
+
+mkdir "$d/pairs"
+cp "$d/samples/"{0.steps.json,0.kv.json,memory.json} "$d/pairs/"
+for seed in 10 11; do
+    for step in 32 64; do
+        jq --argjson seed "$seed" --argjson step "$step" '
+          .target.hardware="test" | .target.label=($step|tostring) | .agentx.seed=$seed |
+          .agentx.points[] |= (.replica_requests={a:1}|.xengine[0].num_preemptions_total=0|.output_tok_s+=$step)
+        ' "$d/input" >"$d/receipt"
+        scripts/starport-wave "$d/search" "$d/receipt" 200 10 400 "$d/pairs" >/dev/null
+        jq -n --arg id "$(sha256sum <"$d/receipt"|cut -d" " -f1)" --argjson step "$step" \
+          '{id:$id,settings:{step:$step,draft:3,pressure:false}}' >>"$d/runs"
+    done
+done
+jq -s '{steps:[32,64,96],runs:.}' "$d/runs" >"$d/campaign"
+scripts/starport-next "$d/search" "$d/campaign" |
+    jq -e '.reference.step==64 and .candidate.step==96 and .deployment_approved==false'
+jq 'del(.runs[-1])' "$d/campaign" >"$d/unpaired"
+if scripts/starport-next "$d/search" "$d/unpaired"; then exit 1; fi
+jq '.runs[1].settings.step=32' "$d/campaign" >"$d/mismatched"
+if scripts/starport-next "$d/search" "$d/mismatched"; then exit 1; fi
+jq '.steps=[32,64]' "$d/campaign" >"$d/exhausted"
+scripts/starport-next "$d/search" "$d/exhausted" | jq -e '.gap=="neighborhood_exhausted" and .candidate==null'
+id=$(jq -r '.runs[0].id' "$d/campaign")
+sed -i 's/"output_tok_s": [0-9]*/"output_tok_s": 999/' "$d/search/wave-$id/plan.json"
+if scripts/starport-next "$d/search" "$d/campaign"; then exit 1; fi

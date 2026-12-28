@@ -91,3 +91,28 @@ against the sum of the receipt deltas within 0.01 ms to detect interval mixups.
 The aggregate samples describe the entire sweep. They cannot establish an
 instantaneous peak or attribute work to an operator. Use a fresh archive
 for replay with different sampler inputs or budgets.
+
+## Propose a follow-up from paired measurements
+
+Run `scripts/starport-next ARCHIVE CAMPAIGN.json` after archiving whole sweeps
+with sampler data through `scripts/starport-wave`. Use the campaign emitted by
+starport-eval's paired-agentx, or supply the equivalent object with an ascending
+unique `steps` array of allowed token budgets and a `runs` array. Each run
+contains `id` (the SHA256 of the exact receipt bytes) and `settings` with
+positive integer `step` and `draft` plus boolean `pressure` for the gateway's
+first-token pressure signal. These are operator-supplied labels, not runtime
+attestations. Use only homogeneous replica settings, a common engine version,
+and the same model, workload and budgets throughout a campaign.
+
+The command replays the archive checks in temporary storage and requires at
+least two shared seeds per configuration. Missing coverage, speculative
+telemetry gaps, preemption or rejected windows block proposals. It ranks
+configurations by worst selected Output TPS across seeds, then mean Output TPS
+and lower mean cold P95. The selected concurrency may vary per seed. The
+reference is a screening observation, not a replacement for the approved
+incumbent. It suggests one untried neighbor, preferring a shorter draft when
+every selected point requests it, then switching first-token pressure for
+replicated models, then the nearest allowed step budget. A gap is returned
+when these options are exhausted. The command never starts servers, modifies
+lineage, changes admission rules or grants deployment approval. Test the
+suggestion with independent seeds, quality checks and the approved incumbent.
