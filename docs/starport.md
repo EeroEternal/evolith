@@ -116,3 +116,42 @@ replicated models, then the nearest allowed step budget. A gap is returned
 when these options are exhausted. The command never starts servers, modifies
 lineage, changes admission rules or grants deployment approval. Test the
 suggestion with independent seeds, quality checks and the approved incumbent.
+
+### Batch-dependent draft width
+
+An optional sorted, unique positive integer array `batch_thresholds` enables
+screening a smaller draft at high batch sizes. A run can add
+`"high_batch":{"threshold":6,"tokens":2}` to settings for a draft of 3.
+The threshold must be in the grid and tokens must be positive and below the
+base draft length. Map the pair to XEngine's `--spec-high-batch-threshold`
+and `--spec-high-batch-tokens`. Hold speculative method and backend constant.
+
+The planner starts with the largest untried threshold reached by at least one
+replica in every reference sweep. The sampled running count is a proxy for
+decode batch size. It includes prefill and may miss short bursts. Verify actual
+draft counters before inferring any benefit. The planner tries a one-token
+reduction for static references and preserves an existing reduced width when
+varying thresholds. Without a grid it retains the original search order.
+
+### Replica and concurrency screening
+
+For a fixed per-replica backend, opt in with a campaign field such as
+
+```json
+{"capacity":{"hardware_per_replica":"TP2-6000D","replicas":[2,3,4],"lanes":[20,24,28]}}
+```
+
+Use sorted unique positive integers. Supply one concurrency per receipt and
+the same whole number of sessions per lane. The planner derives each arm's
+replicas and lanes from the receipt. Its hardware label must equal the replica
+count followed by `x` and the specified hardware string. Give distinct backend
+builds or network topologies distinct hardware families. Labels are operator
+declarations. Keep gateway limits fixed. Lanes denote offered session
+concurrency, independent of gateway slots. Total work and GPU cost can vary,
+so use this mode for throughput screening only.
+
+Each combination needs the same paired seeds. A rejected run blocks the
+campaign. After batch-dependent candidates, the planner tries the nearest
+unmeasured replica count and then lane count, changing one axis at a time
+from the reference. Without this field the original identical-workload
+requirement applies.
