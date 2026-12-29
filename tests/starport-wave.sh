@@ -103,6 +103,16 @@ jq '(.runs[]|select(.settings.step==64)).settings.high_batch={threshold:4,tokens
 scripts/starport-next "$d/search" "$d/history" | jq -e '.candidate.high_batch=={threshold:2,tokens:2}'
 jq '.runs[0].settings.high_batch={threshold:4,tokens:3}' "$d/adaptive" >"$d/bad_width"
 if scripts/starport-next "$d/search" "$d/bad_width";then exit 1;fi
+jq '.spec_mixed_grid=[16,48,64]' "$d/campaign" >"$d/mixed"
+scripts/starport-next "$d/search" "$d/mixed" | jq -e '.candidate.spec_mixed_tokens==16 and .candidate.step==64'
+jq '(.runs[] | select(.settings.step==64)).settings.spec_mixed_tokens=48' "$d/mixed" >"$d/capped"
+scripts/starport-next "$d/search" "$d/capped" | jq -e '.candidate.spec_mixed_tokens==64'
+for change in '.runs[0].settings.spec_mixed_tokens=48' '.runs[0].settings.spec_mixed_tokens=20' \
+    '.runs[0].settings.spec_mixed_tokens=[16]' '.spec_mixed_grid=[16,16]' '.spec_mixed_grid=[0,16]' \
+    '.spec_mixed_grid=[256]' '.spec_mix_grid=[16]'; do
+    jq "$change" "$d/mixed" >"$d/invalid"
+    if scripts/starport-next "$d/search" "$d/invalid";then exit 1;fi
+done
 id=$(jq -r '.runs[0].id' "$d/campaign")
 sed -i 's/"output_tok_s": [0-9]*/"output_tok_s": 999/' "$d/search/wave-$id/plan.json"
 if scripts/starport-next "$d/search" "$d/campaign"; then exit 1; fi

@@ -171,3 +171,20 @@ and the value must be in the grid. The planner tries unmeasured thresholds
 nearest the reference value, starting at the lowest for an unconditional
 reference. These percentages describe occupied slots across ready replicas
 before placement. Session concurrency is an independent workload setting.
+
+### Speculative mixed-step budgets
+
+For backends supporting XEngine speculative mixed prefill, opt in with
+`"spec_mixed_grid":[2048,4096]`. A run with `"spec_mixed_tokens":4096`
+uses `--spec-mixed-prefill --max-mixed-step-tokens 4096`. Omit the field for
+the explicitly disabled control. Verify backend defaults and hold the
+prefill policy, maximum chunk, coalescing delay and speculative method fixed.
+
+Grid entries are sorted unique positive integer token limits. The planner
+tries the nearest untested limit that fits the current step budget, starting
+at the smallest when disabled. It also considers disabling the option before
+varying other settings. A smaller step budget must still fit the current
+limit. Unknown campaign fields are rejected. These are operator-supplied
+labels. Mixed wall time includes other mixed work and cannot prove which
+scheduling path ran. Compare output, tail latency and independent quality
+checks before considering any change.
