@@ -13,8 +13,9 @@ jq -es '
 def positive: type=="number" and .>0 and .<2147483648 and .==floor;
 def axis: type=="array" and length>0 and all(.[];positive) and unique==.;
 def settings($grid):
-  (del(.high_batch)|keys==["draft","pressure","step"]) and (.step|positive) and
+  (del(.high_batch,.pressure_ties)|keys==["draft","pressure","step"]) and (.step|positive) and
   (.draft|positive) and (.pressure|type=="boolean") and
+  ((has("pressure_ties")|not) or (.pressure_ties==true and .pressure==false)) and
   (if has("high_batch") then .draft as $k | .high_batch |
      keys==["threshold","tokens"] and (.threshold|positive) and (.tokens|positive and .<$k) and
      (.threshold as $t|$grid|index($t)!=null) else true end);
@@ -97,7 +98,10 @@ else
     sort_by([((.lanes-$s.lanes)|fabs),.lanes])) as $loads |
  ([$dynamic[], $sizes[], $loads[],
    if $best.shorten and $s.draft>1 and $s.high_batch==null then $s+{draft:($s.draft-1)} else empty end,
-   if ($s.replicas // .[0].workload.replicas)>1 then $s+{pressure:($s.pressure|not)} else empty end,
+   if ($s.replicas // .[0].workload.replicas)>1 then
+      (if $s.pressure_ties then ($s|del(.pressure_ties)) else empty end),
+      ($s|del(.pressure_ties)|.pressure |= not)
+   else empty end,
    $steps[]] - $seen) as $todo |
  {screening:$ranked,reference:$s} +
  (if ($todo|length)==0 then {gap:"neighborhood_exhausted"} else {candidate:$todo[0]} end)

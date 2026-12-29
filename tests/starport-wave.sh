@@ -138,3 +138,11 @@ for change in 'del(.capacity)' '.capacity.replicas=[1]' '.capacity.lanes=[2]' '.
     jq "$change" "$d/bounds" >"$d/invalid"
     if scripts/starport-next "$d/search" "$d/invalid"; then exit 1; fi
 done
+jq '.runs[].settings.pressure_ties=true |
+  .capacity.replicas=[1,2] | .capacity.lanes=[1]' "$d/bounds" >"$d/ties"
+scripts/starport-next "$d/search" "$d/ties" |
+    jq -e '.reference.pressure_ties and .candidate.pressure==false and (.candidate|has("pressure_ties")|not)'
+for change in '.runs[0].settings.pressure=true' '.runs[0].settings.pressure_ties=false';do
+    jq "$change" "$d/ties" >"$d/bad-ties"
+    if scripts/starport-next "$d/search" "$d/bad-ties";then exit 1;fi
+done
