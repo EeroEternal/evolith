@@ -155,3 +155,12 @@ campaign. After batch-dependent candidates, the planner tries the nearest
 unmeasured replica count and then lane count, changing one axis at a time
 from the reference. Without this field the original identical-workload
 requirement applies.
+
+### Pending first-output ties
+
+For an experimental gateway using `first_token_ties`, record
+`"pressure":false,"pressure_ties":true` in that arm. Omit `pressure_ties`
+for other modes. The planner rejects combinations with full pressure and
+tries the ordinary policy before full pressure when comparing a tie-only
+reference. This label describes operator configuration. Verify that the
+gateway supports and enables the option for the tested model.
