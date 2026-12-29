@@ -146,3 +146,13 @@ for change in '.runs[0].settings.pressure=true' '.runs[0].settings.pressure_ties
     jq "$change" "$d/ties" >"$d/bad-ties"
     if scripts/starport-next "$d/search" "$d/bad-ties";then exit 1;fi
 done
+jq '.pressure_thresholds=[30,40,55]' "$d/ties" >"$d/thresholds"
+scripts/starport-next "$d/search" "$d/thresholds" |
+    jq -e '.candidate.pressure_at_percent==30 and .candidate.pressure_ties and .candidate.pressure==false'
+jq '.runs[].settings.pressure_at_percent=40' "$d/thresholds" >"$d/conditional"
+scripts/starport-next "$d/search" "$d/conditional" | jq -e '.candidate.pressure_at_percent==30'
+for change in '.pressure_thresholds=[40,100]' '.pressure_thresholds=[40,40]' '.pressure_thresholds=[30]' \
+    'del(.runs[0].settings.pressure_ties)' '.runs[0].settings.pressure_at_percent=null' '.runs[0].settings.pressure_at_percent=[40]';do
+    jq "$change" "$d/conditional" >"$d/invalid"
+    if scripts/starport-next "$d/search" "$d/invalid";then exit 1;fi
+done
