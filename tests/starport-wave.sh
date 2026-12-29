@@ -109,9 +109,10 @@ jq '(.runs[] | select(.settings.step==64)).settings.spec_mixed_tokens=48' "$d/mi
 scripts/starport-next "$d/search" "$d/capped" | jq -e '.candidate.spec_mixed_tokens==64'
 for change in '.runs[0].settings.spec_mixed_tokens=48' '.runs[0].settings.spec_mixed_tokens=20' \
     '.runs[0].settings.spec_mixed_tokens=[16]' '.spec_mixed_grid=[16,16]' '.spec_mixed_grid=[0,16]' \
-    '.spec_mixed_grid=[256]' '.spec_mix_grid=[16]'; do
+    '.spec_mixed_grid=[256]' '.spec_mix_grid=[16]' '.steps=64'; do
     jq "$change" "$d/mixed" >"$d/invalid"
-    if scripts/starport-next "$d/search" "$d/invalid";then exit 1;fi
+    if scripts/starport-next "$d/search" "$d/invalid" 2>"$d/error";then exit 1;fi
+    grep -q "invalid search bounds or receipt identifiers" "$d/error"
 done
 id=$(jq -r '.runs[0].id' "$d/campaign")
 sed -i 's/"output_tok_s": [0-9]*/"output_tok_s": 999/' "$d/search/wave-$id/plan.json"

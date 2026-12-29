@@ -29,8 +29,8 @@ if length!=1 then error("one campaign required") else .[0] end |
 (if has("pressure_thresholds") then .pressure_thresholds else [] end) as $levels |
 (if has("batch_thresholds") then .batch_thresholds else [] end) as $grid |
 if (del(.capacity,.pressure_thresholds,.batch_thresholds,.spec_mixed_grid)|keys!=["runs","steps"])
-   or ($mixed|type!="array" or any(.[];positive|not) or unique!=.) or ($mixed[-1]>.steps[-1])
-   or ($levels|type!="array" or any(.[];(positive|not) or .>=100) or unique!=.) or (.steps|axis|not)
+   or (.steps|axis|not) or ($mixed|type!="array" or any(.[];positive|not) or unique!=.) or ($mixed[-1]>.steps[-1])
+   or ($levels|type!="array" or any(.[];(positive|not) or .>=100) or unique!=.)
    or (has("capacity") and (.capacity |
        keys!=["hardware_per_replica","lanes","replicas"] or (.replicas|axis|not) or
        (.lanes|axis|not) or (.hardware_per_replica|type!="string" or length==0)))
