@@ -12,24 +12,30 @@ trap 'rm -rf -- "$tmp"' EXIT
 jq -es '
 def positive: type=="number" and .>0 and .<2147483648 and .==floor;
 def axis: type=="array" and length>0 and all(.[];positive) and unique==.;
-def settings($grid;$levels):
-  (del(.high_batch,.pressure_ties,.pressure_at_percent)|keys==["draft","pressure","step"]) and (.step|positive) and
+def settings($grid;$levels;$mixed):
+  (del(.high_batch,.pressure_ties,.pressure_at_percent,.spec_mixed_tokens)|keys==["draft","pressure","step"]) and (.step|positive) and
   (.draft|positive) and (.pressure|type=="boolean") and
   ((has("pressure_ties")|not) or (.pressure_ties==true and .pressure==false)) and
+  (if has("spec_mixed_tokens") then
+    (.spec_mixed_tokens|positive) and .spec_mixed_tokens<=.step and
+    (.spec_mixed_tokens as $n|$mixed|index($n)!=null) else true end) and
   (if has("pressure_at_percent") then .pressure_ties==true and
     (.pressure_at_percent|positive) and (.pressure_at_percent as $p|$levels|index($p)!=null) else true end) and
   (if has("high_batch") then .draft as $k | .high_batch |
      keys==["threshold","tokens"] and (.threshold|positive) and (.tokens|positive and .<$k) and
      (.threshold as $t|$grid|index($t)!=null) else true end);
 if length!=1 then error("one campaign required") else .[0] end |
+(if has("spec_mixed_grid") then .spec_mixed_grid else [] end) as $mixed |
 (if has("pressure_thresholds") then .pressure_thresholds else [] end) as $levels |
 (if has("batch_thresholds") then .batch_thresholds else [] end) as $grid |
-if ($levels|type!="array" or any(.[];(positive|not) or .>=100) or unique!=.) or (.steps|axis|not)
+if (del(.capacity,.pressure_thresholds,.batch_thresholds,.spec_mixed_grid)|keys!=["runs","steps"])
+   or ($mixed|type!="array" or any(.[];positive|not) or unique!=.) or ($mixed[-1]>.steps[-1])
+   or ($levels|type!="array" or any(.[];(positive|not) or .>=100) or unique!=.) or (.steps|axis|not)
    or (has("capacity") and (.capacity |
        keys!=["hardware_per_replica","lanes","replicas"] or (.replicas|axis|not) or
        (.lanes|axis|not) or (.hardware_per_replica|type!="string" or length==0)))
    or ($grid|type!="array" or any(.[];positive|not) or unique!=.)
-   or (.runs|type!="array" or length<4 or any(.[];(.settings|settings($grid;$levels)|not) or
+   or (.runs|type!="array" or length<4 or any(.[];(.settings|settings($grid;$levels;$mixed)|not) or
       (.id|type!="string" or (test("^[0-9a-f]{64}$")|not))) or (map(.id)|unique|length)!=length)
 then error("invalid search bounds or receipt identifiers") else . end' "$campaign" >"$tmp/input"
 jq -r '.runs[].id' "$tmp/input" >"$tmp/ids"
@@ -92,14 +98,17 @@ else
    peak_floor:map(.peak)|min,shorten:all(.[];.spec=="screen_shorter_draft")})|sort_by(rank)|reverse) as $ranked |
  $ranked[0] as $best | $best.settings as $s |
  ($ranked|map(.settings)) as $seen |
- ([$cfg[0].steps[] as $step | $s+{step:$step}] | sort_by([((.step-$s.step)|fabs),-.step])) as $steps |
+ ([$cfg[0].steps[] | select(.>=($s.spec_mixed_tokens // 0)) | $s+{step:.}] | sort_by([((.step-$s.step)|fabs),-.step])) as $steps |
  ([$cfg[0].batch_thresholds[]? | select(.<=$best.peak_floor and $s.draft>1) |
     $s+{high_batch:{threshold:.,tokens:($s.high_batch.tokens // ($s.draft-1))}}] | reverse) as $dynamic |
  ([$cfg[0].capacity.replicas[]? as $n | $s+{replicas:$n}] |
     sort_by([((.replicas-$s.replicas)|fabs),.replicas])) as $sizes |
  ([$cfg[0].capacity.lanes[]? as $l | $s+{lanes:$l}] |
     sort_by([((.lanes-$s.lanes)|fabs),.lanes])) as $loads |
- ([$dynamic[], $sizes[], $loads[],
+ ([$cfg[0].spec_mixed_grid[]? | select(.<=$s.step) | $s+{spec_mixed_tokens:.}] |
+     sort_by([((.spec_mixed_tokens-($s.spec_mixed_tokens // 0))|fabs),.spec_mixed_tokens])) as $budgets |
+ ([$budgets[], if $s.spec_mixed_tokens then ($s|del(.spec_mixed_tokens)) else empty end,
+   $dynamic[], $sizes[], $loads[],
    if $best.shorten and $s.draft>1 and $s.high_batch==null then $s+{draft:($s.draft-1)} else empty end,
    if ($s.replicas // .[0].workload.replicas)>1 then
       ([$cfg[0].pressure_thresholds[]? as $level |
