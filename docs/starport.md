@@ -132,3 +132,26 @@ decode batch size. It includes prefill and may miss short bursts. Verify actual
 draft counters before inferring any benefit. The planner tries a one-token
 reduction for static references and preserves an existing reduced width when
 varying thresholds. Without a grid it retains the original search order.
+
+### Replica and concurrency screening
+
+For a fixed per-replica backend, opt in with a campaign field such as
+
+```json
+{"capacity":{"hardware_per_replica":"TP2-6000D","replicas":[2,3,4],"lanes":[20,24,28]}}
+```
+
+Use sorted unique positive integers. Supply one concurrency per receipt and
+the same whole number of sessions per lane. The planner derives each arm's
+replicas and lanes from the receipt. Its hardware label must equal the replica
+count followed by `x` and the specified hardware string. Give distinct backend
+builds or network topologies distinct hardware families. Labels are operator
+declarations. Keep gateway limits fixed. Lanes denote offered session
+concurrency, independent of gateway slots. Total work and GPU cost can vary,
+so use this mode for throughput screening only.
+
+Each combination needs the same paired seeds. A rejected run blocks the
+campaign. After batch-dependent candidates, the planner tries the nearest
+unmeasured replica count and then lane count, changing one axis at a time
+from the reference. Without this field the original identical-workload
+requirement applies.

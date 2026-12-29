@@ -11,6 +11,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 jq -es '
 def positive: type=="number" and .>0 and .<2147483648 and .==floor;
+def axis: type=="array" and length>0 and all(.[];positive) and unique==.;
 def settings($grid):
   (del(.high_batch)|keys==["draft","pressure","step"]) and (.step|positive) and
   (.draft|positive) and (.pressure|type=="boolean") and
@@ -19,7 +20,10 @@ def settings($grid):
      (.threshold as $t|$grid|index($t)!=null) else true end);
 if length!=1 then error("one campaign required") else .[0] end |
 (if has("batch_thresholds") then .batch_thresholds else [] end) as $grid |
-if (.steps|type!="array" or length==0 or any(.[];positive|not) or unique!=.)
+if (.steps|axis|not)
+   or (has("capacity") and (.capacity |
+       keys!=["hardware_per_replica","lanes","replicas"] or (.replicas|axis|not) or
+       (.lanes|axis|not) or (.hardware_per_replica|type!="string" or length==0)))
    or ($grid|type!="array" or any(.[];positive|not) or unique!=.)
    or (.runs|type!="array" or length<4 or any(.[];(.settings|settings($grid)|not) or
       (.id|type!="string" or (test("^[0-9a-f]{64}$")|not))) or (map(.id)|unique|length)!=length)
@@ -50,10 +54,17 @@ while read -r id; do
          ($a.seed|type!="number" or .<0 or .!=floor) or
          ($r.target.replicas|type!="number" or .<1) or ($r.target.hardware|type!="string" or length==0)
       then error("missing or incompatible evidence") else . end |
-      {id:$id,settings:$s,seed:$a.seed,peak:([$sampled[0].replicas[].kv.running_max]|max),
-       workload:{model:$p.model,hardware:$r.target.hardware,replicas:$r.target.replicas,profile:$p.profile,
+      ($cfg[0].capacity) as $c | $r.target.replicas as $n | $a.points[0].concurrency as $l |
+      if $c!=null and (($a.points|length)!=1 or ($c.replicas|index($n))==null or
+          ($c.lanes|index($l))==null or $r.target.hardware!=(($n|tostring)+"x"+$c.hardware_per_replica) or
+          ($a.points[0].sessions_started/$l|type!="number" or .<1 or .!=floor))
+      then error("capacity sweep needs one in-grid point, matching hardware and whole sessions per lane") else . end |
+      {id:$id,settings:($s + (if $c then {replicas:$n,lanes:$l} else {} end)),seed:$a.seed,peak:([$sampled[0].replicas[].kv.running_max]|max),
+       workload:({model:$p.model,hardware:$r.target.hardware,replicas:$r.target.replicas,profile:$p.profile,
          layer:$r.target.stack_layer,delay:$a.delay_scale,limits:$p.limits,
-         points:([$a.points[]|[.concurrency,.sessions_started]]|sort)},
+         points:([$a.points[]|[.concurrency,.sessions_started]]|sort)} |
+         if $c then del(.replicas,.points,.hardware) +
+           {capacity:$c,sessions_per_lane:($a.points[0].sessions_started/$l)} else . end),
        gap:($p.gap // $p.xengine.gap // $p.xengine.speculative.gap //
         (if $a.observe_audit.parity_ok!=true or ($p.starport.replica_requests|length)!=$r.target.replicas or
             any($a.points[].xengine[]; .idle or .num_preemptions_total!=0) then "incomplete_or_preempted" else null end)),
@@ -80,9 +91,13 @@ else
  ([$cfg[0].steps[] as $step | $s+{step:$step}] | sort_by([((.step-$s.step)|fabs),-.step])) as $steps |
  ([$cfg[0].batch_thresholds[]? | select(.<=$best.peak_floor and $s.draft>1) |
     $s+{high_batch:{threshold:.,tokens:($s.high_batch.tokens // ($s.draft-1))}}] | reverse) as $dynamic |
- ([$dynamic[],
+ ([$cfg[0].capacity.replicas[]? as $n | $s+{replicas:$n}] |
+    sort_by([((.replicas-$s.replicas)|fabs),.replicas])) as $sizes |
+ ([$cfg[0].capacity.lanes[]? as $l | $s+{lanes:$l}] |
+    sort_by([((.lanes-$s.lanes)|fabs),.lanes])) as $loads |
+ ([$dynamic[], $sizes[], $loads[],
    if $best.shorten and $s.draft>1 and $s.high_batch==null then $s+{draft:($s.draft-1)} else empty end,
-   if .[0].workload.replicas>1 then $s+{pressure:($s.pressure|not)} else empty end,
+   if ($s.replicas // .[0].workload.replicas)>1 then $s+{pressure:($s.pressure|not)} else empty end,
    $steps[]] - $seen) as $todo |
  {screening:$ranked,reference:$s} +
  (if ($todo|length)==0 then {gap:"neighborhood_exhausted"} else {candidate:$todo[0]} end)

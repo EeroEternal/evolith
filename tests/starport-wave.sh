@@ -106,3 +106,35 @@ if scripts/starport-next "$d/search" "$d/bad_width";then exit 1;fi
 id=$(jq -r '.runs[0].id' "$d/campaign")
 sed -i 's/"output_tok_s": [0-9]*/"output_tok_s": 999/' "$d/search/wave-$id/plan.json"
 if scripts/starport-next "$d/search" "$d/campaign"; then exit 1; fi
+
+mkdir "$d/double"
+cp "$d/pairs/"* "$d/double/"
+cp "$d/pairs/0.kv.json" "$d/double/1.kv.json"
+cp "$d/pairs/0.steps.json" "$d/double/1.steps.json"
+for seed in 10 11; do
+    for n in 1 2; do
+        jq --argjson n "$n" --argjson seed "$seed" '
+          .target |= (.replicas=$n | .hardware=(($n|tostring)+"xtest")) |
+          .agentx.seed=$seed | .agentx.observe_audit.replicas_seen=["a","b"][:$n] |
+          .agentx.points=[.agentx.points[0] |
+            .replica_requests=(if $n==1 then {a:2} else {a:1,b:1} end) |
+            .total_turns=2 | .status_counts={"200":2} | .total_completion_tokens=8 | .total_prompt_tokens=16 |
+            .xengine[0] |= (.num_preemptions_total=0 | .step_duration_seconds_total=2) |
+            .xengine |= [.[] as $x | range($n) | $x] | .output_tok_s *= $n]
+        ' "$d/input" >"$d/scale"
+        samples="$d/pairs"
+        if ((n==2)); then samples="$d/double"; fi
+        scripts/starport-wave "$d/search" "$d/scale" 200 10 400 "$samples" >/dev/null
+        jq -n --arg id "$(sha256sum <"$d/scale"|cut -d" " -f1)" \
+          '{id:$id,settings:{step:32,draft:3,pressure:false}}' >>"$d/grid"
+    done
+done
+jq -s '{steps:[32],runs:.,capacity:{hardware_per_replica:"test",replicas:[1,2,3],lanes:[1,2]}}' "$d/grid" >"$d/bounds"
+scripts/starport-next "$d/search" "$d/bounds" |
+    jq -e '.reference.replicas==2 and .candidate.replicas==3 and .candidate.lanes==1 and .deployment_approved==false'
+jq '.capacity.replicas=[1,2]' "$d/bounds" >"$d/lanes"
+scripts/starport-next "$d/search" "$d/lanes" | jq -e '.candidate.lanes==2 and .candidate.replicas==2'
+for change in 'del(.capacity)' '.capacity.replicas=[1]' '.capacity.lanes=[2]' '.capacity.hardware_per_replica="other"' '.capacity.lanes=[1,1]'; do
+    jq "$change" "$d/bounds" >"$d/invalid"
+    if scripts/starport-next "$d/search" "$d/invalid"; then exit 1; fi
+done
