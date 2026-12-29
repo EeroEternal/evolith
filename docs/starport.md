@@ -164,3 +164,10 @@ for other modes. The planner rejects combinations with full pressure and
 tries the ordinary policy before full pressure when comparing a tie-only
 reference. This label describes operator configuration. Verify that the
 gateway supports and enables the option for the tested model.
+
+Set `pressure_thresholds` to a sorted unique grid of integer percentages
+from 1 to 99. Only tie-mode settings can include `pressure_at_percent`
+and the value must be in the grid. The planner tries unmeasured thresholds
+nearest the reference value, starting at the lowest for an unconditional
+reference. These percentages describe occupied slots across ready replicas
+before placement. Session concurrency is an independent workload setting.
