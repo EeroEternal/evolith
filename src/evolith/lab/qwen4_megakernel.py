@@ -639,13 +639,27 @@ class Qwen4MegakernelEvolution:
                 return json.loads(line[len(marker) :].strip())
         raise ValueError(f"Missing {marker} payload in remote worker output.")
 
+    def _worker_artifact_paths(self) -> tuple[Path, ...]:
+        worker_path = self.worker_path.resolve()
+        worker_dir = worker_path.parent
+        paths = (
+            worker_path,
+            worker_dir / "_qwen4_megakernel_cmds.py",
+            worker_dir / "qwen4_megakernel_csrc" / "kernels_part1.cuh",
+            worker_dir / "qwen4_megakernel_csrc" / "kernels_part2.cuh",
+        )
+        for p in paths:
+            if not p.is_file():
+                raise FileNotFoundError(f"Missing worker artifact: {p}")
+        return paths
+
     def _controller_fingerprint(self) -> str:
         from evolith.formal import megaverify as formal_megaverify
 
         digest = hashlib.sha256()
         for path in (
             Path(__file__).resolve(),
-            self.worker_path.resolve(),
+            *self._worker_artifact_paths(),
             Path(formal_megaverify.__file__).resolve(),
             Path(__file__).with_name("megaverify.py").resolve(),
         ):
@@ -689,8 +703,8 @@ class Qwen4MegakernelEvolution:
         )
 
     def prepare(self) -> dict:
-        if not self.worker_path.is_file():
-            raise FileNotFoundError(f"Missing worker script: {self.worker_path}")
+        worker_artifacts = self._worker_artifact_paths()
+        worker_dir = worker_artifacts[0].parent
         remote_dir = f"{self.config.remote_root.as_posix()}/{self.run_id}"
         remote_cache = f"{self.config.remote_root.as_posix()}/jit_cache_gpu{self.config.gpu}"
         self._remote(
@@ -705,9 +719,9 @@ class Qwen4MegakernelEvolution:
                 "-az",
                 "-e",
                 ssh_str,
-                str(self.worker_path),
-                str(self.worker_path.with_name("_qwen4_megakernel_cmds.py")),
-                str(self.worker_path.with_name("qwen4_megakernel_csrc")),
+                str(worker_artifacts[0]),
+                str(worker_artifacts[1]),
+                str(worker_dir / "qwen4_megakernel_csrc"),
                 f"{self.config.remote}:{remote_dir}/",
             ],
             self.directory / "prepare" / "sync",

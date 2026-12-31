@@ -95,7 +95,9 @@ _CUDA_PART_FILES: tuple[str, ...] = ("kernels_part1.cuh", "kernels_part2.cuh")
 
 
 def _load_cuda_source() -> str:
-    return "".join((_CUDA_CSRC_DIR / name).read_text(encoding="utf-8") for name in _CUDA_PART_FILES)
+    return "\n" + "".join(
+        (_CUDA_CSRC_DIR / name).read_text(encoding="utf-8") for name in _CUDA_PART_FILES
+    )
 
 
 CUDA_SOURCE = _load_cuda_source()
