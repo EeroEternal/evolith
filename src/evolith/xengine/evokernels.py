@@ -22,7 +22,7 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
-from evolith.xengine.wheel_pin import PIN, checked_wheel
+from evolith.xengine.wheel_pin import PIN, CheckedWheel, checked_wheel
 
 
 @dataclass(frozen=True)
@@ -680,7 +680,10 @@ def _extract_evokernels_deps(project_toml: Path, root: Path) -> list[str]:
 
 def frozen_wheel(root: Path) -> dict[str, bytes]:
     """Produce a deterministic offline wheel for this exact candidate or replayed parent."""
-    checked = checked_wheel(root)
+    return _project_wheel(root, checked_wheel(root), [])
+
+
+def _project_wheel(root: Path, checked: CheckedWheel | None, changed: list[str]) -> dict[str, bytes]:
     dependencies = _extract_evokernels_deps(root / "worker/pyproject.toml", root)
     if not checked and not dependencies:
         return {}
@@ -704,7 +707,6 @@ def frozen_wheel(root: Path) -> dict[str, bytes]:
     if not wheel_backends:
         raise ValueError("EvoKernels template wheel contains no supported backend packages")
 
-    changed = False
     for backend_name in wheel_backends:
         spec = BACKEND_SPECS[backend_name]
         prefix = spec.wheel_prefix
@@ -725,7 +727,7 @@ def frozen_wheel(root: Path) -> dict[str, bytes]:
             data = normalized.encode()
             target_entry = prefix + rel
             if target_entry not in files or files[target_entry] != data:
-                changed = True
+                changed.append(target_entry)
                 files[target_entry] = data
 
     if not changed:
@@ -747,3 +749,48 @@ def frozen_wheel(root: Path) -> dict[str, bytes]:
     candidate = output.getvalue()
     checksum = f"{hashlib.sha256(candidate).hexdigest()}  {wheel_path.name}\n"
     return {wheel: candidate, PIN: checksum.encode()}
+
+
+def _checkout_head(root: Path) -> str | None:
+    if not (root / ".git").exists():
+        return None
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True, text=True
+    )
+    return result.stdout.strip() if not result.returncode else None
+
+
+def baseline_identity(repo: Path, engine: Path, *, backend: str) -> dict[str, object]:
+    """Record source parity and both wheel identities without modifying either checkout."""
+    hashes = check_sources(repo, engine, backend=backend)
+    metadata = repo / "pyproject.toml"
+    library_version = None
+    if metadata.exists() or metadata.is_symlink():
+        if metadata.is_symlink() or not metadata.is_file():
+            raise ValueError("Unsafe EvoKernels project metadata")
+        with metadata.open("rb") as stream:
+            project = tomllib.load(stream).get("project", {})
+        if project.get("name") != "evokernels":
+            raise ValueError("Expected EvoKernels project metadata")
+        library_version = project.get("version")
+
+    template = checked_wheel(engine)
+    changed: list[str] = []
+    projected = _project_wheel(engine, template, changed)
+    wheel = None
+    if template is not None:
+        key = template.path.relative_to(engine).as_posix()
+        wheel = {
+            "version": template.version,
+            "template_sha256": hashlib.sha256(template.raw).hexdigest(),
+            "projected_sha256": hashlib.sha256(projected[key]).hexdigest(),
+            "changed_entries": sorted(changed),
+        }
+    return {
+        "backend": backend,
+        "files": hashes,
+        "engine_head": _checkout_head(engine),
+        "library_head": _checkout_head(repo),
+        "library_version": library_version,
+        "wheel": wheel,
+    }

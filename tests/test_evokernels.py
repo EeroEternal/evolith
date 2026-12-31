@@ -79,7 +79,7 @@ def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path, version: s
     from zipfile import ZipFile
 
     from evolith.core.xengine_hot_reload import classify_xengine_patch_from_archive
-    from evolith.xengine.evokernels import PIN, frozen_wheel
+    from evolith.xengine.evokernels import PIN, baseline_identity, frozen_wheel
     from evolith.xengine.remote import _install_evokernels
     from evolith.xengine.task import XEngineRSITask
     from evolith.xengine.workspace import XEngineWorkspace
@@ -104,6 +104,17 @@ def test_candidate_wheel_is_rebuilt_in_frozen_archive(tmp_path: Path, version: s
     op.write_text("STAGES = 2\n")
     (root / "worker/xengine_worker/__init__.py").touch()
     assert frozen_wheel(root)[path] == raw
+    library = tmp_path / "library"
+    src = checkout(library, LIB + "op.py", op.read_text())
+    (library / "pyproject.toml").write_text('[project]\nname="evokernels"\nversion="1.2.4"\n')
+    base = baseline_identity(library, root, backend="sm120")
+    assert base["library_version"] == "1.2.4"
+    assert base["wheel"] == {
+        "version": version,
+        "template_sha256": hashlib.sha256(raw).hexdigest(),
+        "projected_sha256": hashlib.sha256(raw).hexdigest(),
+        "changed_entries": [],
+    }
     command = """
 set -euo pipefail
 worker_python() {
@@ -119,6 +130,14 @@ worker_python() {
     op.write_text("STAGES = 4\n")
     task = XEngineRSITask(project_root=tmp_path, source_repo=root)
     workspace = XEngineWorkspace(task)
+    with pytest.raises(ValueError, match="source drift"):
+        baseline_identity(library, root, backend="sm120")
+    src.write_text(op.read_text())
+    projected = baseline_identity(library, root, backend="sm120")
+    assert projected["wheel"]["changed_entries"] == ["evokernels/sm120/op.py"]
+    assert projected["wheel"]["projected_sha256"] == hashlib.sha256(frozen_wheel(root)[path]).hexdigest()
+    assert projected["wheel"]["projected_sha256"] != projected["wheel"]["template_sha256"]
+    assert wheel.read_bytes() == raw
     first = workspace.freeze_source(root, tmp_path / "a.tar.gz")
     second = workspace.freeze_source(root, tmp_path / "b.tar.gz")
     assert first.read_bytes() == second.read_bytes()
@@ -251,6 +270,13 @@ def test_multibackend_projection_and_cli_check(
     )
     assert res.exit_code == 0, res.stdout
     assert rel in json.loads(res.stdout)
+    details = CliRunner().invoke(
+        app, ["evokernels-check", str(lib), str(engine), "--backend", backend, "--identity"]
+    )
+    assert details.exit_code == 0, details.stdout
+    report = json.loads(details.stdout)
+    assert report["files"] == json.loads(res.stdout)
+    assert report["wheel"] is None
 
     src.write_text(base.replace("2\n", "4\n"))
     patch = tmp_path / "source.diff"

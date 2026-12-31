@@ -61,7 +61,7 @@ from evolith.xengine.divide_conquer import (
     run_divide_and_conquer_round,
 )
 from evolith.xengine.evalith_bridge import render_evalith_feedback_section
-from evolith.xengine.evokernels import backend_from_engine_dir, check_sources
+from evolith.xengine.evokernels import backend_from_engine_dir, baseline_identity
 from evolith.xengine.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
@@ -2585,7 +2585,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     tracker.stage = "preflight"
                     hw = self.task.resolved_hardware_profile()
                     ek_spec = backend_from_engine_dir(hw.kernel_backend_dir)
-                    hashes = check_sources(
+                    identity = baseline_identity(
                         self.task.evokernels_repo,
                         self.task.upstream_dir,
                         backend=ek_spec.backend,
@@ -2593,10 +2593,9 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     (evidence_dir / "evokernels-baseline.json").write_text(
                         json.dumps(
                             {
-                                "backend": ek_spec.backend,
+                                **identity,
                                 "upstream_sha": upstream_sha,
                                 "parent_id": parent_id,
-                                "files": hashes,
                             },
                             indent=2,
                         )

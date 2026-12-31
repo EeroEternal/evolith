@@ -35,6 +35,24 @@ prints per-file SHA-256 values for the normalized backend tree(s). A mismatch
 stops the check. Scope excludes engine runtime policy, wheel-only helpers, JIT
 caches, driver versions, third-party packages and GPU execution.
 
+### Identify the exact baseline artifacts
+
+Use `evolith evokernels-check ../EvoKernels ../XEngine --backend sm120 --identity`
+to include the library project version, both Git HEADs when available, the
+verified template wheel SHA-256 and the SHA-256 of the wheel that freezing
+the baseline would produce. This read-only operation also lists operator
+entries added or replaced across the entire wheel, excluding generated RECORD
+metadata. The selected backend limits the source parity check. The projection
+covers all backends packaged in the wheel.
+
+A library release and the pinned worker package can have different version
+numbers even when selected sources match. Conversely, two wheels with the
+same version can have different digests. Use the per-file hashes to identify
+the inspected source and the projected digest to identify the baseline build.
+Git HEAD alone does not identify uncommitted edits. A null wheel denotes a
+source-only checkout. These fields do not certify installation, runtime
+compatibility, or speedup. Verify the executed candidate separately.
+
 ## Automatic campaigns
 
 Use a clean library checkout matching the frozen upstream revision. Run from
@@ -51,7 +69,7 @@ EVOLITH_EVOKERNELS_REPO="$(realpath ../EvoKernels)" \
 For a measured campaign use the same environment variable with the normal
 `xengine-evolve` invocation and a matching hardware profile (`kernel_backend_dir`
 determines the projected EvoKernels backend). The coordinator records
-`evokernels-baseline.json` with the backend name, base hashes and parent ID. A
+`evokernels-baseline.json` with these identities, the backend name, base hashes and parent ID. A
 mismatched backend or source tree stops the campaign before proposal.
 Archived accepted patches are replayed on the frozen base. The current
 incumbent, workload observations, acceptance rules and resource budgets still
