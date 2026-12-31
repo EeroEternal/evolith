@@ -138,8 +138,13 @@ def _append_registry_run(pack: Path, *, run_key: str, run_id: str, sha: str) -> 
 
 
 def test_no_synthetic_to_evalith_receipt_in_adjudication_modules() -> None:
-    """29A static guard: neither knowledge_packs.py nor promotion_ledger.py may define or call `to_evalith_receipt`."""
-    for rel in ("src/evolith/core/knowledge_packs.py", "src/evolith/core/promotion_ledger.py"):
+    """29A static guard: neither knowledge_packs.py nor promotion_ledger/ may define or call `to_evalith_receipt`."""
+    ledger_files = sorted(
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (REPO_ROOT / "src/evolith/core/promotion_ledger").glob("*.py")
+    )
+    assert ledger_files, "expected promotion_ledger package modules"
+    for rel in ("src/evolith/core/knowledge_packs.py", *ledger_files):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         tree = ast.parse(src, filename=rel)
         for node in ast.walk(tree):

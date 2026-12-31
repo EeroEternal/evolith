@@ -48,13 +48,11 @@ GOVERNED_EXTENSIONS: frozenset[str] = frozenset({".py"})
 OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "src/evolith/core/formal_replay.py": 1710,
     "src/evolith/core/knowledge_packs.py": 1857,
-    "src/evolith/core/promotion_ledger.py": 3309,
     "src/evolith/formal/tensorlean.py": 1643,
     "src/evolith/formal/triton_audit.py": 2426,
     "src/evolith/lab/qwen4_megakernel_worker.py": 3704,
     "src/evolith/workbench/worker_pool.py": 1694,
     "src/evolith/xengine/archive.py": 2085,
-    "src/evolith/xengine/formal_verifier.py": 3207,
     "src/evolith/xengine/loop.py": 3143,
     "src/evolith/xengine/profiling.py": 2052,
     "tests/test_lachesis_phase2_gates_confinement_certs.py": 2210,
