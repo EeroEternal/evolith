@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from evolith.core.envelope import (
     EnvelopeGap,
@@ -68,12 +68,6 @@ from evolith.xengine.task import (
 
 if TYPE_CHECKING:
     from evolith.xengine.loop import XEngineRSILoop
-
-
-def _loop_pkg() -> Any:
-    import sys
-
-    return sys.modules["evolith.xengine.loop"]
 
 
 def _safe_record_loop_trajectory(

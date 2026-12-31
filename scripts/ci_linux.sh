@@ -296,7 +296,7 @@ run_ci_steps() {
   if [ -z "$workers" ]; then
     local ncpu
     ncpu="$(nproc 2>/dev/null || echo 4)"
-    workers=$(( ncpu > 8 ? 8 : ncpu ))
+    workers=$(( ncpu > 4 ? 4 : ncpu ))
   fi
   if [ "$workers" != "0" ] && .venv/bin/python -c "import xdist" >/dev/null 2>&1; then
     run_step "pytest -q -n $workers --dist worksteal" .venv/bin/pytest -q --tb=short -n "$workers" --dist worksteal
@@ -370,7 +370,7 @@ VERIFY_RECEIPTS="${6:-1}"
 VERIFY_PROMOTION_LEDGER="${7:-1}"
 if [ -z "$WORKERS" ]; then
   NCPU="$(nproc 2>/dev/null || echo 4)"
-  WORKERS=$(( NCPU > 8 ? 8 : NCPU ))
+  WORKERS=$(( NCPU > 4 ? 4 : NCPU ))
 fi
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 cd "$REMOTE_DIR"
