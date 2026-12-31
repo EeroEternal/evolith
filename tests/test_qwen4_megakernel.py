@@ -1019,3 +1019,76 @@ def test_gen4_archived_timing_and_token_parity_against_gen3() -> None:
     assert result.model_dump() == raw["timing"]
     assert result.lower_bound == pytest.approx(1.01466, abs=1e-5)
     assert not result.accepted and not raw["approved"]
+
+
+def test_qwen4_megakernel_worker_runs_standalone_in_synced_remote_dir(tmp_path: Path) -> None:
+    """Simulates remote `/work` rsync copy without `evolith` installed on sys.path."""
+    import shutil
+    import subprocess
+    import sys
+
+    lab_dir = Path(__file__).resolve().parents[1] / "src/evolith/lab"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    shutil.copy2(lab_dir / "qwen4_megakernel_worker.py", work_dir / "qwen4_megakernel_worker.py")
+    shutil.copy2(lab_dir / "_qwen4_megakernel_cmds.py", work_dir / "_qwen4_megakernel_cmds.py")
+    shutil.copytree(lab_dir / "qwen4_megakernel_csrc", work_dir / "qwen4_megakernel_csrc")
+
+    probe = (
+        f"import sys; sys.path.insert(0, {str(work_dir)!r})\n"
+        "import qwen4_megakernel_worker as w\n"
+        "assert 'grid_barrier_epoch' in w.CUDA_SOURCE\n"
+        "cmds = w._cmds_mod()\n"
+        "assert callable(cmds.cmd_prepare) and callable(cmds.cmd_abba)\n"
+        "print(cmds.__file__)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"standalone worker probe failed:\n{proc.stderr}"
+    assert Path(proc.stdout.strip()).resolve() == (work_dir / "_qwen4_megakernel_cmds.py").resolve()
+
+
+def test_controller_fingerprint_tracks_all_worker_artifacts_and_fails_if_missing(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    from evolith.lab.qwen4_megakernel import Qwen4MegakernelEvolution
+
+    lab_dir = Path(__file__).resolve().parents[1] / "src/evolith/lab"
+    work_dir = tmp_path / "lab_copy"
+    work_dir.mkdir()
+    shutil.copy2(lab_dir / "qwen4_megakernel_worker.py", work_dir / "qwen4_megakernel_worker.py")
+    shutil.copy2(lab_dir / "_qwen4_megakernel_cmds.py", work_dir / "_qwen4_megakernel_cmds.py")
+    shutil.copytree(lab_dir / "qwen4_megakernel_csrc", work_dir / "qwen4_megakernel_csrc")
+
+    runner = Qwen4MegakernelEvolution.__new__(Qwen4MegakernelEvolution)
+    runner.worker_path = work_dir / "qwen4_megakernel_worker.py"
+    base_fp = runner._controller_fingerprint()
+
+    # Mutating each of the 4 worker artifacts individually must change the controller fingerprint.
+    for rel in (
+        "qwen4_megakernel_worker.py",
+        "_qwen4_megakernel_cmds.py",
+        "qwen4_megakernel_csrc/kernels_part1.cuh",
+        "qwen4_megakernel_csrc/kernels_part2.cuh",
+    ):
+        target = work_dir / rel
+        original = target.read_bytes()
+        try:
+            target.write_bytes(original + b"\n// mutation\n")
+            assert runner._controller_fingerprint() != base_fp, (
+                f"controller fingerprint did not change when {rel} was modified"
+            )
+        finally:
+            target.write_bytes(original)
+    assert runner._controller_fingerprint() == base_fp
+
+    # Missing any split artifact must fail-stop immediately.
+    (work_dir / "qwen4_megakernel_csrc/kernels_part2.cuh").unlink()
+    with pytest.raises(FileNotFoundError, match="kernels_part2.cuh"):
+        runner._controller_fingerprint()
