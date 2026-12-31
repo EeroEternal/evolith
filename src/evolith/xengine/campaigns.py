@@ -286,6 +286,7 @@ CAMPAIGNS: tuple[CampaignSpec, ...] = (
         allowed_roots=(
             "worker/xengine_worker/models/qwen4_exp_sail.py",
             "worker/xengine_worker/kernels_sail/qwen4_exp_ops.py",
+            "worker/xengine_worker/kernels_sail/qwen4_exp_ops",
             "worker/xengine_worker/kernels_sail/ppu_collectives.py",
             "worker/xengine_worker/sampler.py",
             "worker/xengine_worker/models/_deepseek_v41_common.py",
