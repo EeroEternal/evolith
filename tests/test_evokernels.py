@@ -140,6 +140,10 @@ worker_python() {
     assert wheel.read_bytes() == raw
     first = workspace.freeze_source(root, tmp_path / "a.tar.gz")
     second = workspace.freeze_source(root, tmp_path / "b.tar.gz")
+    assert workspace.archived_wheel(first) == {
+        "filename": wheel.name,
+        "sha256": projected["wheel"]["projected_sha256"],
+    }
     assert first.read_bytes() == second.read_bytes()
     from evolith.xengine.candidate_layer import RankObservation, build_layer, require_rank_coverage
 

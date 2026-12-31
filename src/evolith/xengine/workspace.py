@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import re
 import shutil
 import subprocess
@@ -250,6 +251,26 @@ class XEngineWorkspace:
 
     def capture_patch(self, candidate_dir: Path) -> bytes:
         return self.capture_patch_stats(candidate_dir).patch
+
+    @property
+    def upstream_commit(self) -> str | None:
+        return self._revision.commit if self._revision else None
+
+    @staticmethod
+    def archived_wheel(path: Path) -> dict[str, str] | None:
+        with tarfile.open(path, "r|gz") as archive:
+            for member in archive:
+                name = PurePosixPath(member.name)
+                if not name.match("worker/third_party/evokernels-*.whl") or len(name.parts) != 3:
+                    continue
+                if not member.isfile() or (stream := archive.extractfile(member)) is None:
+                    raise ValueError("invalid frozen EvoKernels wheel")
+                with stream:
+                    return {
+                        "filename": name.name,
+                        "sha256": hashlib.sha256(stream.read()).hexdigest(),
+                    }
+        return None
 
     def freeze_source(self, source_dir: Path, destination: Path) -> Path:
         wheel_files = frozen_wheel(source_dir)

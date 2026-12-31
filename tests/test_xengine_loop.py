@@ -695,6 +695,29 @@ def test_screen_infra_error_records_failed_zero_strikes_and_resumes_cleanly(
         assert archive.blocked_niches(strike_limit=2, parent_id=None) == {}
         cid = str(archive.list_candidates()[0]["candidate_id"])
 
+        row = archive.get_candidate(cid)
+        path = Path(row["evidence_dir"]) / "frozen-run.json"
+        raw = path.read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == row["frozen_run_sha256"]
+        assert json.loads(raw)["candidate_sha256"] == row["source_hash"]
+        assert str(tmp_path) not in raw.decode()
+        path.unlink()
+        with pytest.raises(RuntimeError, match="missing"):
+            loop.resume(cid)
+        path.write_bytes(b"{}")
+        with pytest.raises(RuntimeError, match="digest mismatch"):
+            loop.resume(cid)
+        path.write_bytes(raw)
+        with monkeypatch.context() as changes:
+            changes.setattr(loop.task, "model_id", "different-model")
+            with pytest.raises(RuntimeError, match="configuration mismatch"):
+                loop.resume(cid)
+
+        with monkeypatch.context() as changes:
+            changes.setattr(archive, "get_candidate", lambda _: {**row, "patch": b"different"})
+            with pytest.raises(RuntimeError, match="patch_sha256 mismatch"):
+                loop.resume(cid)
+
         # `resume()` recovers the post-freeze `FAILED` candidate to `ACCEPTED`!
         resumed_status = loop.resume(cid)
         assert resumed_status == CandidateStatus.ACCEPTED

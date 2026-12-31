@@ -66,6 +66,7 @@ from evolith.xengine.formal_verifier import (
     FormalInconclusiveError,
     run_formal_verification,
 )
+from evolith.xengine.frozen_run import verify_frozen_run, write_frozen_run
 from evolith.xengine.gate_promoter import run_evening_gate_promotion
 from evolith.xengine.gates import (
     build_gate_contract,
@@ -2187,6 +2188,23 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             candidate_dir, evidence_dir / "candidate.tar.gz"
         )
         source_hash = hashlib.sha256(candidate_archive.read_bytes()).hexdigest()
+        describe = getattr(self.workspace, "archived_wheel", None)
+        frozen_sha = write_frozen_run(
+            evidence_dir,
+            active_task,
+            candidate_id=candidate_id,
+            parent_id=parent_id,
+            upstream_sha=upstream_sha,
+            upstream_commit=getattr(self.workspace, "upstream_commit", None),
+            baseline_hash=baseline_hash,
+            source_hash=source_hash,
+            patch=patch_stats.patch,
+            gate_sha=gate_contract_sha,
+            wheels=(
+                {"baseline": describe(baseline_archive), "candidate": describe(candidate_archive)}
+                if describe else None
+            ),
+        )
         injected_ids = getattr(self, "_last_injected_fact_ids", ())
         if injected_ids:
             (evidence_dir / "injected-facts.json").write_text(
@@ -2217,6 +2235,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             baseline_hash=baseline_hash,
             upstream_sha=upstream_sha,
             origin=candidate_origin,
+            frozen_run_sha256=frozen_sha,
             gate_contract_sha256=gate_contract_sha,
             repair_of=repair_of,
             composition_key=composition_key,
@@ -3012,6 +3031,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
             or active_task.stock_noise_floor_path is not None
         ):
             verify_gate_contract(active_task, evidence_dir, expected_sha256=expected_gate_sha)
+        verify_frozen_run(evidence_dir, active_task, row)
 
         changed_lines = int(row.get("changed_lines") or 0)
         self._last_injected_fact_ids = ()

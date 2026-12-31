@@ -32,6 +32,7 @@ _EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("baseline_hash", "TEXT NOT NULL DEFAULT ''"),
     ("upstream_sha", "TEXT NOT NULL DEFAULT ''"),
     ("origin", "TEXT NOT NULL DEFAULT 'proposer'"),
+    ("frozen_run_sha256", "TEXT NOT NULL DEFAULT ''"),
     ("gate_contract_sha256", "TEXT NOT NULL DEFAULT ''"),
     ("gpu_hours", "REAL NOT NULL DEFAULT 0"),
     ("repair_of", "TEXT NOT NULL DEFAULT ''"),
@@ -526,6 +527,7 @@ class XEngineArchive:
         baseline_hash: str = "",
         upstream_sha: str = "",
         origin: str = "proposer",
+        frozen_run_sha256: str = "",
         gate_contract_sha256: str = "",
         repair_of: str = "",
         composition_key: str = "",
@@ -569,14 +571,14 @@ class XEngineArchive:
                 candidate_id, generation, parent_id, patch, source_hash, status,
                 evidence_dir, plane, niche_key, changed_lines, changed_files,
                 hypothesis, patch_summary, stage, baseline_hash, upstream_sha,
-                origin, gate_contract_sha256, repair_of, composition_key, primitive_id,
+                origin, frozen_run_sha256, gate_contract_sha256, repair_of, composition_key, primitive_id,
                 proposer_backend, proposer_api_base, proposer_serving_engine,
                 proposer_engine_sha, proposer_engine_image_digest, proposer_engine_instance_id,
                 proposer_self_hosted_verified, proposer_completion_tokens,
                 proposer_prompt_tokens, proposer_wall_s, proposer_decode_tok_s,
                 proposer_ttft_ms, target_segment, expected_cut_us, theoretical_floor_us
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             ON CONFLICT(candidate_id) DO UPDATE SET
@@ -594,6 +596,7 @@ class XEngineArchive:
                 baseline_hash = CASE WHEN excluded.baseline_hash != '' THEN excluded.baseline_hash ELSE candidates.baseline_hash END,
                 upstream_sha = CASE WHEN excluded.upstream_sha != '' THEN excluded.upstream_sha ELSE candidates.upstream_sha END,
                 origin = CASE WHEN excluded.origin != '' THEN excluded.origin ELSE candidates.origin END,
+                frozen_run_sha256 = CASE WHEN excluded.frozen_run_sha256 != '' THEN excluded.frozen_run_sha256 ELSE candidates.frozen_run_sha256 END,
                 gate_contract_sha256 = CASE WHEN excluded.gate_contract_sha256 != '' THEN excluded.gate_contract_sha256 ELSE candidates.gate_contract_sha256 END,
                 repair_of = CASE WHEN excluded.repair_of != '' THEN excluded.repair_of ELSE candidates.repair_of END,
                 composition_key = CASE WHEN excluded.composition_key != '' THEN excluded.composition_key ELSE candidates.composition_key END,
@@ -631,6 +634,7 @@ class XEngineArchive:
                 baseline_hash,
                 upstream_sha,
                 origin,
+                frozen_run_sha256,
                 gate_contract_sha256,
                 repair_of,
                 composition_key,
