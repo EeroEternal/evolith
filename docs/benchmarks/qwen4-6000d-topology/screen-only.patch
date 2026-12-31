@@ -1,0 +1,10 @@
+--- a/evokernels/sm120/qwen35_ops.py
++++ b/evokernels/sm120/qwen35_ops.py
+@@ -3087,6 +3087,6 @@
+                 num_active_rows,
+                 BLOCK_N=16,
+                 INTER_LOCAL=inter_local,
+-                num_warps=2,
++                num_warps=4 if rows == 1 and inter_local == 128 else 2,
+             )
+         return moe_out_buf[:rows]
