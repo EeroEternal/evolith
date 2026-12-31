@@ -927,6 +927,12 @@ def test_p0_2_http_canary_command_driver_e2e(tmp_path: Path) -> None:
         rollback_cmd=[str(rollback_sh)],
         transport=httpx.MockTransport(handler),
     )
+    custom = tmp_path / "custom-archive" / "accepted-xengine.git"
+    bound = driver.for_candidate_repo(custom)
+    assert bound.candidate_repo == custom.resolve()
+    assert driver.candidate_repo is None
+    with pytest.raises(ValueError, match="differs from the accepted repository"):
+        bound.for_candidate_repo(tmp_path / "another.git")
     receipt = execute_controlled_self_host_rollout(
         candidate_id="g0001-http",
         candidate_status=CandidateStatus.ACCEPTED,

@@ -47,20 +47,15 @@ class XEngineWorkspace:
 
     def prepare_upstream(self) -> None:
         source = self.task.source_repo.resolve()
-        for root in (self.task.upstream_dir, self.task.candidates_dir, self.task.state_dir):
-            if root.resolve().is_relative_to(source):
-                raise ValueError(
-                    f"[Evolith-Workspace-01] {root} overlaps the XEngine source "
-                    "| RSI could modify the source checkout "
-                    "| Fix: keep experiment directories outside the source repository."
-                )
         if self._revision is None:
             self._revision = XEngineRevision.resolve(source, self.task.baseline_sha)
+        for root in (self.task.upstream_dir, self.task.candidates_dir, self.task.state_dir):
+            self._revision.require_isolated(root)
         upstream = self.task.upstream_dir
         if not upstream.exists():
             upstream.mkdir(parents=True)
             _run(["git", "init", "--quiet"], upstream)
-        if not (upstream / ".git").is_dir():
+        if (upstream / ".git").is_symlink() or not (upstream / ".git").is_dir():
             raise ValueError("Expected an independent upstream clone, not a linked worktree")
         current = subprocess.run(
             ["git", "rev-parse", "--verify", "HEAD"], cwd=upstream, capture_output=True

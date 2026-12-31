@@ -210,7 +210,8 @@ stay where they are. The sync receipt records the actual repository path.
 Inspect a candidate with `git -C <state-dir>/accepted-xengine.git show evolith/accepted-<id>`.
 Only explicit `evolith ops-promote` creates a review branch in the source checkout.
 Opt-in self-host deployment hooks should read the candidate commit from
-`EVOLITH_ROLLOUT_REPO`. Acceptance alone does not authorize deployment.
+`EVOLITH_ROLLOUT_REPO`. This is a bare Git repository. Use `git archive` or
+clone into a separate directory before building. Acceptance alone does not authorize deployment.
 
 The Docker publisher builds XEngine alone. The optional [two-service Compose deployment](deploy/agentic/README.md)
 pairs it with Nebula. [Bundle both image digests](docs/gcp-mobile-ops-and-release-workflow.md#xengine-and-nebula-deployment-bundle)

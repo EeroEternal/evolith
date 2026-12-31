@@ -157,10 +157,10 @@ def accepted_repo(state_dir: Path) -> Path:
 
 
 def _prepare_archive_repo(repo: Path, source: Path, base: str) -> str:
-    common = Path(_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
-    if repo.is_symlink() or repo.is_relative_to(source) or repo.is_relative_to(common.resolve()):
-        raise ValueError("Accepted branches require independent Evolith storage outside XEngine")
     revision = XEngineRevision.resolve(source, base)
+    revision.require_isolated(repo)
+    if repo.is_symlink():
+        raise ValueError("Accepted branch storage cannot be a symbolic link")
     if not repo.exists():
         _git(repo.parent, "init", "--bare", str(repo))
     if (

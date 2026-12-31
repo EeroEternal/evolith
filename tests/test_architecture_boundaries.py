@@ -518,8 +518,10 @@ def test_self_hosting_allowlist_forbids_bare_openai_transport_label() -> None:
 
 
 def test_only_ops_can_promote_into_xengine_checkout() -> None:
-    for path in (SRC_ROOT / "xengine").glob("*.py"):
-        if path.name in {"promotion.py", "ops_workflow.py"}:
+    for path in SRC_ROOT.rglob("*.py"):
+        if path.relative_to(SRC_ROOT).as_posix() in {
+            "xengine/promotion.py", "xengine/ops_workflow.py"
+        }:
             continue
         source = path.read_text()
         if "promote_patch" not in source and "_materialize_branch" not in source:

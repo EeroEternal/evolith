@@ -122,6 +122,7 @@ from evolith.xengine.research import (
     screen_result,
 )
 from evolith.xengine.self_host_rollout import (
+    HttpCanaryCommandDriver,
     SelfHostEngineDriver,
     SelfHostRolloutConfig,
     SelfHostRolloutHaltedError,
@@ -1226,12 +1227,15 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                             enabled=True,
                             max_latency_regression_ratio=eff_task.self_host_rollout_max_latency_regression,
                         )
+                        driver = self.self_host_driver
+                        if isinstance(driver, HttpCanaryCommandDriver):
+                            driver = driver.for_candidate_repo(Path(sync_res.xengine_repo))
                         rollout_receipt = execute_controlled_self_host_rollout(
                             candidate_id=candidate_id,
                             candidate_status=CandidateStatus.ACCEPTED,
                             branch_name=sync_res.branch_name,
                             target_commit_sha=sync_res.xengine_commit_sha,
-                            driver=self.self_host_driver,
+                            driver=driver,
                             config=rollout_cfg,
                             evidence_dir=evidence_dir,
                         )

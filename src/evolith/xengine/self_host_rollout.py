@@ -21,6 +21,7 @@ import os
 import subprocess
 import time
 from collections.abc import Sequence
+from copy import copy
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
@@ -680,6 +681,14 @@ class HttpCanaryCommandDriver:
         self.transport = transport
         self.candidate_repo = candidate_repo
         self._last_canary_prompts: tuple[str, ...] = SelfHostRolloutConfig().canary_prompts
+
+    def for_candidate_repo(self, repo: Path) -> HttpCanaryCommandDriver:
+        actual = repo.resolve()
+        if self.candidate_repo is not None and self.candidate_repo.resolve() != actual:
+            raise ValueError("Configured rollout repository differs from the accepted repository")
+        bound = copy(self)
+        bound.candidate_repo = actual
+        return bound
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
