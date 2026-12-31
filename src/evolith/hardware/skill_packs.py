@@ -183,7 +183,11 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         },
         phase_roots_override={
             "collectives": ("worker/xengine_worker/kernels_sail/ppu_collectives.py", "worker/xengine_worker/kernels_sail"),
-            "moe_gemm": ("worker/xengine_worker/kernels_sail/dsv41_sail_ops.py", "worker/xengine_worker/kernels_sail"),
+            "moe_gemm": (
+                "worker/xengine_worker/kernels_sail/dsv41_sail_ops.py",
+                "worker/xengine_worker/kernels_sail/dsv41_sail_ops",
+                "worker/xengine_worker/kernels_sail",
+            ),
         },
     ),
     "amd_rocm": HardwareSkillPack(
@@ -419,17 +423,20 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             ),
             "moe_gemm": (
                 "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops",
                 "worker/xengine_worker/kernels_ascend/csrc/dsv41_cube_kernels.cpp",
                 "worker/xengine_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp",
             ),
             "mla_swa_attn": (
                 "worker/xengine_worker/models/deepseek_v41_ascend.py",
                 "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops",
             ),
             "epilogue_norm": (
                 "worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp",
                 "worker/xengine_worker/kernels_ascend/csrc/torch_bridge.cpp",
                 "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops",
                 "worker/xengine_worker/env_config.py",
             ),
         },
@@ -480,9 +487,15 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
         },
         phase_roots_override={
             "collectives": ("worker/xengine_worker/kernels_ascend/hccl_collectives.py",),
-            "moe_gemm": ("worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",),
+            "moe_gemm": (
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
+                "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops",
+            ),
             "mla_swa_attn": ("worker/xengine_worker/models/deepseek_v41_ascend.py",),
-            "epilogue_norm": ("worker/xengine_worker/kernels_ascend/qwen4_ascend_ops.py",),
+            "epilogue_norm": (
+                "worker/xengine_worker/kernels_ascend/qwen4_ascend_ops.py",
+                "worker/xengine_worker/kernels_ascend/qwen4_ascend_ops",
+            ),
         },
     ),
 }
