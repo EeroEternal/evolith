@@ -1,0 +1,141 @@
+{
+  "schema_version": "evolith.benchmark_report.v1",
+  "date": "2026-12-31",
+  "campaign": "ascend_910b_910c_dsv41_w4a8_graph_dspark_k5",
+  "xengine_pr": "https://github.com/EeroEternal/XEngine/pull/174",
+  "xengine_commit": "41a1930",
+  "optimizations": [
+    "CPU-Engram NPUGraph static pre-staging with double-buffered pinned host staging",
+    "P0: compiled C 1/8-shard-pruned CPU-Engram lookup+BF16-LUT dequant (3.40 ms -> 0.04 ms at rows=6) + DEVICE_DRAFT_SENTINEL async DSpark overlap",
+    "P1: single-pass 48-expert dsv41_mix_w4a8_moe Ascend C kernel (MAX_E_LOC=64, max_m_p2p=12, 1 MB route workspace)",
+    "16-die ModelSlim W4A8 full-HBM Engram (DP2xTP8, EP16, 20.72 GiB/die HBM free, full prefill NPUGraph)"
+  ],
+  "tiers": [
+    {
+      "id": "ascend_910b4_1_8x_1214_w4a8",
+      "date": "2026-12-31",
+      "hardware": "8x Huawei Ascend 910B4-1 (Atlas A2, 64 GiB HBM/card, CANN 9.2.1)",
+      "model": "Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8",
+      "topology": "TP8_EP8_DP1_cpu_engram",
+      "engine": "XEngine 1.7.9 + PR #174 (P0+P1)",
+      "baseline": "vLLM-Ascend 0.34.0rc1",
+      "parity_sha256": {
+        "short": "60/60",
+        "count": "60/60",
+        "stress": "84/84",
+        "same": "48/48",
+        "total": "252/252",
+        "verified_against": ["veager1214", "vgraph1214_k5"]
+      },
+      "dspark_k5_acceptance": {
+        "qa_xe_pct": 27.15,
+        "qa_xe_tok_step": 2.27,
+        "qa_vllm_pct": 27.89,
+        "qa_vllm_tok_step": 2.39,
+        "count_xe_pct": 98.66,
+        "count_xe_tok_step": 5.76,
+        "count_vllm_pct": 98.80,
+        "count_vllm_tok_step": 5.94,
+        "obs_overall_xe_pct": 52.92,
+        "per_position_qa_pct": {
+          "pos_0": 62.9,
+          "pos_1": 39.0,
+          "pos_2": 19.9,
+          "pos_3": 11.0,
+          "pos_4": 6.6
+        }
+      },
+      "device_obs_ms": {
+        "xgraph1214_k5": {
+          "prefill": 153.09,
+          "decode_b1": 16.60,
+          "verify_b1": 20.04,
+          "verify_b2": 23.51,
+          "verify_b4": 26.85,
+          "verify_b8": 30.72
+        },
+        "xgraph1214_off": {
+          "prefill": 162.90,
+          "decode_b1": 15.06,
+          "decode_b2": 15.84,
+          "decode_b4": 17.10,
+          "decode_b8": 19.85
+        },
+        "xeager1214": {
+          "prefill": 177.62,
+          "decode": 120.29
+        }
+      },
+      "qalong_128t": [
+        { "c": 1, "xe_k5_tps": 101.22, "vllm_k5_tps": 70.73, "speedup": 1.43, "xe_k5_ttft_ms": 127.4, "vllm_k5_ttft_ms": 323.0, "xe_k5_tpot_ms": 8.95, "vllm_k5_tpot_ms": 11.71, "xe_off_tps": 62.96, "xe_off_tpot_ms": 15.02 },
+        { "c": 2, "xe_k5_tps": 149.97, "vllm_k5_tps": 121.57, "speedup": 1.23, "xe_k5_ttft_ms": 210.6, "vllm_k5_ttft_ms": 333.3, "xe_k5_tpot_ms": 11.22, "vllm_k5_tpot_ms": 12.87, "xe_off_tps": 117.67, "xe_off_tpot_ms": 15.97 },
+        { "c": 4, "xe_k5_tps": 256.83, "vllm_k5_tps": 221.34, "speedup": 1.16, "xe_k5_ttft_ms": 323.7, "vllm_k5_ttft_ms": 321.2, "xe_k5_tpot_ms": 12.72, "vllm_k5_tpot_ms": 13.79, "xe_off_tps": 206.66, "xe_off_tpot_ms": 17.68 },
+        { "c": 8, "xe_k5_tps": 423.09, "vllm_k5_tps": 319.83, "speedup": 1.32, "xe_k5_ttft_ms": 360.0, "vllm_k5_ttft_ms": 623.6, "xe_k5_tpot_ms": 14.23, "vllm_k5_tpot_ms": 18.67, "xe_off_tps": 357.11, "xe_off_tpot_ms": 19.57 }
+      ],
+      "qa2_32t": [
+        { "c": 1, "xe_k5_tps": 79.68, "vllm_k5_tps": 43.58, "xe_off_tps": 54.05, "xe_eager_tps": 8.19, "vllm_eager_tps": 3.30 },
+        { "c": 2, "xe_k5_tps": 87.92, "vllm_k5_tps": 69.09, "xe_off_tps": 94.32, "xe_eager_tps": 16.91, "vllm_eager_tps": 6.39 },
+        { "c": 4, "xe_k5_tps": 164.21, "vllm_k5_tps": 115.70, "xe_off_tps": 153.86, "xe_eager_tps": 32.57, "vllm_eager_tps": 12.47 },
+        { "c": 8, "xe_k5_tps": 255.51, "vllm_k5_tps": 229.14, "xe_off_tps": 258.74, "xe_eager_tps": 61.53, "vllm_eager_tps": 24.94 }
+      ],
+      "count_64t": { "c1_xe_k5": 164.49, "c1_vllm_k5": 95.26, "c8_xe_k5": 659.28, "c8_vllm_k5": 676.90 }
+    },
+    {
+      "id": "ascend_910b4_1_8x_1017_w4a8",
+      "date": "2026-12-30",
+      "hardware": "8x Huawei Ascend 910B4-1 (Atlas A2, 64 GiB HBM/card, CANN 9.2.1)",
+      "model": "DeepSeek-V4.1-Flash-1017-w4a8",
+      "topology": "TP8_EP8_DP1_cpu_engram",
+      "engine": "XEngine 1.7.9 + PR #174 (P0+P1)",
+      "baseline": "vLLM-Ascend 0.34.0rc1",
+      "parity_sha256": { "total": "252/252" },
+      "dspark_k5_acceptance": {
+        "qa_xe_pct": 27.62,
+        "qa_vllm_pct": 27.01,
+        "count_xe_pct": 98.56,
+        "obs_overall_xe_pct": 52.91,
+        "per_position_qa_pct": { "pos_0": 64.9, "pos_1": 38.1, "pos_2": 19.6, "pos_3": 8.3, "pos_4": 3.0 }
+      },
+      "qalong_128t": [
+        { "c": 1, "xe_k5_tps": 93.77, "vllm_k5_tps": 65.00, "speedup": 1.44, "xe_k5_ttft_ms": 122.6, "vllm_k5_ttft_ms": 318.7, "xe_k5_tpot_ms": 9.78, "vllm_k5_tpot_ms": 12.99 },
+        { "c": 2, "xe_k5_tps": 155.63, "vllm_k5_tps": 121.70, "speedup": 1.28, "xe_k5_ttft_ms": 146.3, "vllm_k5_ttft_ms": 304.2, "xe_k5_tpot_ms": 11.25, "vllm_k5_tpot_ms": 12.56 },
+        { "c": 4, "xe_k5_tps": 261.09, "vllm_k5_tps": 216.02, "speedup": 1.21, "xe_k5_ttft_ms": 221.2, "vllm_k5_ttft_ms": 309.8, "xe_k5_tpot_ms": 12.85, "vllm_k5_tpot_ms": 14.08 },
+        { "c": 8, "xe_k5_tps": 421.84, "vllm_k5_tps": 362.12, "speedup": 1.16, "xe_k5_ttft_ms": 386.1, "vllm_k5_ttft_ms": 309.3, "xe_k5_tpot_ms": 15.26, "vllm_k5_tpot_ms": 16.50 }
+      ]
+    },
+    {
+      "id": "ascend_910c_8die_1017_w4a8",
+      "date": "2026-12-30",
+      "hardware": "8-Die Huawei Ascend 910C (Ascend910_9392, 64 GiB HBM/die, CANN 9.3.0)",
+      "model": "DeepSeek-V4.1-Flash-1017-w4a8",
+      "topology": "TP8_EP8_DP1_cpu_engram",
+      "engine": "XEngine 1.7.9 + PR #174 (P0+P1)",
+      "baseline": "vLLM-Ascend 0.34.0rc1-a3",
+      "parity_sha256": { "short": "60/60", "count": "60/60" },
+      "dspark_k5_acceptance": { "count_xe_pct": 98.52, "count_vllm_pct": 98.70, "obs_overall_xe_pct": 52.98 },
+      "qalong_128t": [
+        { "c": 1, "xe_k5_tps": 111.02, "vllm_k5_tps": 70.00, "speedup": 1.59, "xe_k5_ttft_ms": 68.3, "vllm_k5_ttft_ms": 221.4, "xe_k5_tpot_ms": 8.54, "vllm_k5_tpot_ms": 12.65 },
+        { "c": 2, "xe_k5_tps": 181.98, "vllm_k5_tps": 122.58, "speedup": 1.48, "xe_k5_ttft_ms": 122.1, "vllm_k5_ttft_ms": 288.0, "xe_k5_tpot_ms": 9.94, "vllm_k5_tpot_ms": 13.57 },
+        { "c": 4, "xe_k5_tps": 294.67, "vllm_k5_tps": 220.53, "speedup": 1.34, "xe_k5_ttft_ms": 195.0, "vllm_k5_ttft_ms": 399.6, "xe_k5_tpot_ms": 11.82, "vllm_k5_tpot_ms": 14.96 },
+        { "c": 8, "xe_k5_tps": 470.99, "vllm_k5_tps": 366.08, "speedup": 1.29, "xe_k5_ttft_ms": 212.2, "vllm_k5_ttft_ms": 219.2, "xe_k5_tpot_ms": 14.50, "vllm_k5_tpot_ms": 17.69 }
+      ]
+    },
+    {
+      "id": "ascend_910c_16die_1017_w4a8",
+      "date": "2026-12-30",
+      "hardware": "16-Die Huawei Ascend 910C (8x dual-die Ascend910_9392, 64 GiB HBM/die, CANN 9.3.0)",
+      "model": "DeepSeek-V4.1-Flash-1017-w4a8",
+      "topology": "DP2xTP8_EP16_hbm_engram",
+      "engine": "XEngine 1.7.9 + PR #174 (P1, full HBM Engram + prefill NPUGraph)",
+      "baseline": "vLLM-Ascend 0.34.0rc1-a3 (CPU dp_shared_memory Engram)",
+      "parity_sha256": { "short": "60/60", "count": "60/60" },
+      "dspark_k5_acceptance": { "qa_vllm_pct": 27.17, "count_xe_pct": 98.39, "count_vllm_pct": 97.68, "obs_overall_xe_pct": 52.93 },
+      "qalong_128t": [
+        { "c": 1, "xe_k5_tps": 107.94, "vllm_k5_tps": 71.78, "speedup": 1.50, "xe_k5_ttft_ms": 41.0, "vllm_k5_ttft_ms": 244.7, "xe_k5_tpot_ms": 9.01, "vllm_k5_tpot_ms": 12.11 },
+        { "c": 2, "xe_k5_tps": 218.37, "vllm_k5_tps": 136.81, "speedup": 1.60, "xe_k5_ttft_ms": 41.9, "vllm_k5_ttft_ms": 247.1, "xe_k5_tpot_ms": 8.74, "vllm_k5_tpot_ms": 12.67 },
+        { "c": 4, "xe_k5_tps": 371.58, "vllm_k5_tps": 235.25, "speedup": 1.58, "xe_k5_ttft_ms": 55.9, "vllm_k5_ttft_ms": 244.0, "xe_k5_tpot_ms": 10.23, "vllm_k5_tpot_ms": 13.70 },
+        { "c": 8, "xe_k5_tps": 609.55, "vllm_k5_tps": 455.32, "speedup": 1.34, "xe_k5_ttft_ms": 84.8, "vllm_k5_ttft_ms": 247.1, "xe_k5_tpot_ms": 11.55, "vllm_k5_tpot_ms": 14.37 }
+      ]
+    }
+  ]
+}
