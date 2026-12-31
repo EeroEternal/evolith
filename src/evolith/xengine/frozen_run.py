@@ -56,14 +56,18 @@ def write_frozen_run(
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_frozen_run(directory: Path, task: XEngineRSITask, row: dict[str, Any]) -> None:
+class FrozenRunError(RuntimeError):
+    """Archived evidence and candidate row disagree."""
+
+
+def verified_artifacts(directory: Path, row: dict[str, Any]) -> dict[str, Any] | None:
     expected = row.get("frozen_run_sha256")
     if not expected:
-        return
+        return None
     path = directory / "frozen-run.json"
     if not path.is_file() or hashlib.sha256(data := path.read_bytes()).hexdigest() != expected:
-        raise RuntimeError("frozen-run.json missing or digest mismatch on resume")
-    record = json.loads(data)
+        raise FrozenRunError("frozen-run.json missing or digest mismatch")
+    record: dict[str, Any] = json.loads(data)
     fields = {
         "schema": 1,
         "candidate_id": row["candidate_id"],
@@ -73,8 +77,14 @@ def verify_frozen_run(directory: Path, task: XEngineRSITask, row: dict[str, Any]
         "candidate_sha256": row["source_hash"],
         "patch_sha256": hashlib.sha256(row["patch"]).hexdigest(),
         "gate_contract_sha256": row["gate_contract_sha256"],
-        "configuration": _configuration(task, row["baseline_hash"]),
     }
     for name, value in fields.items():
         if record.get(name) != value:
-            raise RuntimeError(f"frozen run {name} mismatch on resume")
+            raise FrozenRunError(f"frozen run {name} mismatch")
+    return record
+
+
+def verify_frozen_run(directory: Path, task: XEngineRSITask, row: dict[str, Any]) -> None:
+    record = verified_artifacts(directory, row)
+    if record is not None and record["configuration"] != _configuration(task, row["baseline_hash"]):
+        raise FrozenRunError("frozen run configuration mismatch on resume")

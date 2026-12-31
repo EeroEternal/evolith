@@ -14,6 +14,7 @@ from evolith.xengine.evokernels import (
     frozen_wheel,
     patch_touches_evokernels,
 )
+from evolith.xengine.frozen_run import FrozenRunError, verified_artifacts
 from evolith.xengine.source_adapter import XEngineRevision
 from evolith.xengine.task import CandidateStatus
 
@@ -246,21 +247,32 @@ def _materialize_branch(
         upstream = str(row.get("upstream_sha") or "")
         if not upstream:
             raise ValueError("Promotion requires an archived XEngine baseline revision")
-        base = upstream
-        layers = [patch]
-        seen = {candidate_id}
-        while parent := row.get("parent_id"):
-            if parent in seen:
+        pinned = ""
+        layers: list[bytes] = []
+        seen: set[str] = set()
+        while True:
+            if row["candidate_id"] in seen:
                 raise ValueError("Cycle in accepted lineage")
-            seen.add(parent)
-            row = archive.get_candidate(str(parent))
+            seen.add(row["candidate_id"])
             if (
                 row["status"] != CandidateStatus.ACCEPTED.value
                 or row.get("upstream_sha") != upstream
             ):
                 raise ValueError("Parent must be accepted against the same upstream")
+            record = verified_artifacts(Path(row["evidence_dir"]), row)
+            if record is not None:
+                commit = str(record.get("upstream_commit") or "")
+                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) or not commit.startswith(upstream):
+                    raise ValueError("Frozen lineage requires a matching full XEngine commit")
+                if pinned and pinned != commit:
+                    raise ValueError("Different full XEngine commits in accepted lineage")
+                pinned = commit
             if row["patch"]:
                 layers.append(bytes(row["patch"]))
+            if not row.get("parent_id"):
+                break
+            row = archive.get_candidate(str(row["parent_id"]))
+        base = pinned or upstream
         if destination is not None:
             base = _prepare_archive_repo(repo, source, base)
         else:
@@ -278,6 +290,8 @@ def _materialize_branch(
                 _git(wt, "add", "-A")
                 if _branch_exists(repo, branch):
                     sha = _git(repo, "rev-parse", f"refs/heads/{branch}").strip()
+                    if _git(repo, "show", "-s", "--format=%P", sha).strip() != base:
+                        raise ValueError("Existing accepted branch has a different baseline")
                     if _git(wt, "write-tree") != _git(repo, "rev-parse", sha + "^{tree}"):
                         raise ValueError("Existing accepted branch has a different tree")
                 elif not dry_run:
@@ -296,7 +310,7 @@ def _materialize_branch(
                     _git(repo, "branch", branch, sha)
             finally:
                 _git(repo, "worktree", "remove", "--force", str(wt))
-    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (FrozenRunError, KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         error = str(getattr(exc, "stderr", None) or exc)
     result = AutoBranchSyncResult(
         candidate_id=candidate_id,
