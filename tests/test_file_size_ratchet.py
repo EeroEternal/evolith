@@ -53,7 +53,6 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "src/evolith/lab/qwen4_megakernel_worker.py": 3704,
     "src/evolith/workbench/worker_pool.py": 1694,
     "src/evolith/xengine/archive.py": 2085,
-    "src/evolith/xengine/loop.py": 3143,
     "src/evolith/xengine/profiling.py": 2052,
     "tests/test_lachesis_phase2_gates_confinement_certs.py": 2210,
     "tests/test_lachesis_phase3_triton_sealkv_clc.py": 2346,
