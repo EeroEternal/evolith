@@ -120,6 +120,8 @@ class EvalithReceiptV1(BaseModel):
     run_id: str
     created_at_utc: str = ""
     suite_id: str
+    suite_digest: str | None = None
+    protocol_version: str | None = None
     receipt_kind: Literal["certification", "measurement", "diagnostic"] = "certification"
     certification_eligible: bool = True
     certification_block_reasons: list[str] = Field(default_factory=list)
@@ -136,6 +138,8 @@ class EvalithReceiptV1(BaseModel):
 
     def contract_sha256(self) -> str:
         payload = f"{self.schema_version}:{self.evalith_version}:{self.suite_id}:{self.fingerprint.model}:{self.fingerprint.hardware}:tp={self.fingerprint.tp_size}"
+        if self.suite_digest is not None or self.protocol_version is not None:
+            payload = json.dumps([payload, self.suite_digest, self.protocol_version])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -312,38 +316,35 @@ def adjudicate_evalith_receipt(
 
     gate_failures: list[str] = []
     if pol.require_gates_pass:
-        if not candidate.gates.passed:
-            failed_ids = ", ".join(candidate.gates.failed_case_ids) or "gates.passed=False"
-            gate_failures.append(f"Evalith correctness/APC gate failed: {failed_ids}")
-        if candidate.gates.failed_case_ids and candidate.gates.passed:
-            gate_failures.append(
-                "Evalith gate invariant violation: gates.passed=True with non-empty "
-                f"failed_case_ids={candidate.gates.failed_case_ids}"
-            )
-        if not candidate.gates.cases:
-            gate_failures.append(
-                "Evalith gate invariant violation: gates.cases is empty (0 executed cases)"
-            )
-        else:
-            failed_cases = [c.case_id for c in candidate.gates.cases if not c.passed]
-            if failed_cases and candidate.gates.passed:
-                gate_failures.append(
-                    f"Evalith gate invariant violation: failing case(s) {failed_cases} with gates.passed=True"
-                )
-            if (
-                incumbent is not None
-                and len(incumbent.gates.cases) > 0
-                and len(candidate.gates.cases) < len(incumbent.gates.cases)
-            ):
-                gate_failures.append(
-                    f"Evalith gate coverage regression: candidate executed {len(candidate.gates.cases)} "
-                    f"gate case(s) < incumbent {len(incumbent.gates.cases)}"
-                )
+        for side, receipt in (("candidate", candidate), ("incumbent", incumbent)):
+            if receipt is None:
+                continue
+            gates = receipt.gates
+            failed = sorted(set(gates.failed_case_ids) | {c.case_id for c in gates.cases if not c.passed})
+            if not gates.passed or failed:
+                detail = ", ".join(failed) or "gates.passed=False"
+                label = "Evalith" if side == "candidate" else "Evalith incumbent"
+                gate_failures.append(f"{label} correctness/APC gate failed: {detail}")
+            ids = [case.case_id.strip() for case in gates.cases]
+            if not ids:
+                gate_failures.append(f"Evalith {side} gates.cases is empty (0 executed cases)")
+            elif not all(ids) or len(set(ids)) != len(ids) or any(not c.kind.strip() for c in gates.cases):
+                gate_failures.append(f"Evalith {side} has duplicate or empty gate identities")
+        if incumbent is not None:
+            required = {(c.case_id, c.kind) for c in incumbent.gates.cases}
+            executed = {(c.case_id, c.kind) for c in candidate.gates.cases}
+            if missing_gates := required - executed:
+                gate_failures.append(f"Evalith gate coverage regression: missing {sorted(missing_gates)}")
     if gate_failures:
         reasons.extend(gate_failures)
     effective_gates_passed = candidate.gates.passed and not gate_failures
 
     if incumbent is not None:
+        for field in ("suite_digest", "protocol_version"):
+            left, right = getattr(candidate, field), getattr(incumbent, field)
+            if left != right or (left is not None and not left.strip()):
+                any_regression = True
+                reasons.append(f"Evalith {field} mismatch or incomplete identity evidence")
         if candidate.suite_id.strip() != incumbent.suite_id.strip():
             any_regression = True
             reasons.append(
@@ -424,6 +425,12 @@ def adjudicate_evalith_receipt(
             sc,
             min_completion_rate=pol.min_completion_rate,
         )
+        if inc is not None:
+            reg_reasons.extend(
+                f"incumbent {err}" for err in _validate_scenario_numeric_and_completion(
+                    inc, min_completion_rate=pol.min_completion_rate
+                )
+            )
         if inc_tps_pct is not None and inc_tps_pct < -pol.max_tps_regression_pct:
             reg_reasons.append(
                 f"TPS regressed {inc_tps_pct:+.2f}% (limit -{pol.max_tps_regression_pct:.1f}%)"
@@ -504,11 +511,13 @@ def adjudicate_evalith_receipt(
 
     cand_not_cert_eligible = (
         candidate.receipt_kind == "diagnostic"
+        or bool(candidate.certification_block_reasons)
         or not candidate.certification_eligible
         or bool(candidate.fingerprint.extra_flags.get("diagnostic_only"))
     )
     inc_not_cert_eligible = incumbent is not None and (
         incumbent.receipt_kind == "diagnostic"
+        or bool(incumbent.certification_block_reasons)
         or not incumbent.certification_eligible
         or bool(incumbent.fingerprint.extra_flags.get("diagnostic_only"))
     )

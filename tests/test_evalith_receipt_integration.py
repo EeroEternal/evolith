@@ -766,3 +766,54 @@ def test_certification_missing_patch_identity_and_lossless_roundtrip_with_extra_
             Path(ing.receipt_path), enforce_privacy=True
         )
         assert reloaded_archived.certification_sha256 == loaded.certification_sha256
+
+
+def test_evalith_comparison_requires_compatible_incumbent_and_gate_identity() -> None:
+    inc = _receipt(run_id="old", version="v1", tps=100, ttft=50, tpot=10)
+    cand = _receipt(run_id="new", version="v2", tps=120, ttft=50, tpot=10)
+    assert adjudicate_evalith_receipt(cand).status == EvalithVerdictStatus.ACCEPTED
+    assert adjudicate_evalith_receipt(cand, incumbent=inc).status == EvalithVerdictStatus.ACCEPTED
+    for key in ("suite_digest", "protocol_version"):
+        tagged = cand.model_copy(update={key: "a"})
+        assert tagged.contract_sha256() != cand.contract_sha256()
+        for value in (None, "b"):
+            other = inc.model_copy(update={key: value})
+            assert adjudicate_evalith_receipt(tagged, incumbent=other).status == EvalithVerdictStatus.REJECTED
+    case = cand.gates.cases[0]
+    for cases in ([case, case], [case.model_copy(update={"kind": "other"})]):
+        modified = cand.model_copy(update={"gates": cand.gates.model_copy(update={"cases": cases})})
+        assert adjudicate_evalith_receipt(modified, incumbent=inc).status == EvalithVerdictStatus.REJECTED
+    for update in (
+        {"gates": inc.gates.model_copy(update={"passed": False})},
+        {"scenarios": [inc.scenarios[0].model_copy(update={"completed_requests": 0})]},
+        {"certification_block_reasons": ["diagnostic"]},
+    ):
+        other = inc.model_copy(update=update)
+        assert adjudicate_evalith_receipt(cand, incumbent=other).status != EvalithVerdictStatus.ACCEPTED
+
+
+def test_archived_verdict_matches_engine_admission(tmp_path: Path) -> None:
+    inc = _receipt(run_id="old", version="v1", tps=100, ttft=50, tpot=10)
+    cand = _receipt(run_id="new", version="v2", tps=120, ttft=50, tpot=10)
+    cand.fingerprint.engine = "vllm"
+    with XEngineArchive(tmp_path / "archive.sqlite") as archive:
+        result = ingest_evalith_receipt_into_archive(
+            archive, cand, evidence_root=tmp_path / "evidence", incumbent=inc,
+            patch_bytes=_SAMPLE_XENGINE_PATCH,
+        )
+        assert result.verdict.status == EvalithVerdictStatus.REJECTED
+        assert result.verdict.model_dump_json(indent=2) == Path(result.verdict_path).read_text().strip()
+        assert archive.get_candidate(result.candidate_id)["status"] == CandidateStatus.VERIFY_REJECTED.value
+        assert not result.xengine_patch_path
+
+
+def test_genesis_validation_does_not_authorize_patch_promotion(tmp_path: Path) -> None:
+    cand = _receipt(run_id="first", version="v1", tps=120, ttft=50, tpot=10)
+    with XEngineArchive(tmp_path / "archive.sqlite") as archive:
+        result = ingest_evalith_receipt_into_archive(
+            archive, cand, evidence_root=tmp_path / "evidence",
+            patch_bytes=_SAMPLE_XENGINE_PATCH,
+        )
+        assert result.verdict.status == EvalithVerdictStatus.INCONCLUSIVE
+        assert not result.xengine_patch_path
+        assert archive.current_parent(upstream_sha="v1") is None
