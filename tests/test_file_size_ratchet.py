@@ -55,8 +55,6 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "src/evolith/workbench/worker_pool.py": 1694,
     "src/evolith/xengine/archive.py": 2085,
     "src/evolith/xengine/formal_verifier.py": 3207,
-    "src/evolith/xengine/gates.py": 2999,
-    "src/evolith/xengine/graph_ir.py": 2138,
     "src/evolith/xengine/loop.py": 3143,
     "src/evolith/xengine/profiling.py": 2052,
     "tests/test_lachesis_phase2_gates_confinement_certs.py": 2210,
