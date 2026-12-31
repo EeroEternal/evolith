@@ -149,9 +149,7 @@ def verify_policy_megakernels(policy: Qwen4MegakernelPolicy) -> dict[str, Verifi
         # Earlier reads of immutable weights leave task permissions and barriers unchanged.
         reports["sm120_hc_2bar_kernel"] = verify_sm120_hc_2bar_decomposition()
     if policy.gated_outproj_backend != "stock_separate":
-        reports["sm120_gated_outproj_k4096_kernel"] = (
-            verify_sm120_gated_outproj_decomposition()
-        )
+        reports["sm120_gated_outproj_k4096_kernel"] = verify_sm120_gated_outproj_decomposition()
     return reports
 
 
@@ -185,7 +183,9 @@ def qwen4_family_candidates(
                 candidates.append(incumbent.model_copy(update={"moe_backend": bk}))
     elif family == "hyperconnection":
         if incumbent.hc_backend == "sm120_hc_2bar_persistent":
-            candidates.append(incumbent.model_copy(update={"hc_backend": "sm120_hc_2bar_shared_mix"}))
+            candidates.append(
+                incumbent.model_copy(update={"hc_backend": "sm120_hc_2bar_shared_mix"})
+            )
         for bk in (
             "sm120_hc_2bar_persistent",
             "sm120_hc_fused_persistent",
@@ -207,20 +207,16 @@ def qwen4_family_candidates(
                 candidates.append(incumbent.model_copy(update={"wide_gemv_backend": bk}))
     elif family == "attn_gated_outproj":
         if incumbent.gated_outproj_backend == "sm120_gated_outproj_v2":
-            candidates.append(incumbent.model_copy(
-                update={"gated_outproj_backend": "sm120_gated_outproj_early4"}
-            ))
+            candidates.append(
+                incumbent.model_copy(update={"gated_outproj_backend": "sm120_gated_outproj_early4"})
+            )
         for bk in ("sm120_gated_outproj_v2", "stock_separate"):
             if bk != incumbent.gated_outproj_backend:
-                candidates.append(
-                    incumbent.model_copy(update={"gated_outproj_backend": bk})
-                )
+                candidates.append(incumbent.model_copy(update={"gated_outproj_backend": bk}))
     elif family == "qsa_index_proj":
         for bk in ("sm120_qsa_index_gemv", "stock_cublas"):
             if bk != incumbent.qsa_index_backend:
-                candidates.append(
-                    incumbent.model_copy(update={"qsa_index_backend": bk})
-                )
+                candidates.append(incumbent.model_copy(update={"qsa_index_backend": bk}))
     else:
         raise ValueError(f"Unsupported Qwen4 operator family: {family!r}")
 
@@ -355,21 +351,13 @@ def evaluate_micro_correctness(raw: dict, family: str) -> tuple[bool, list[str]]
             f"max_abs_vs_incumbent={max_abs_inc} exceeds {bounds['max_abs_vs_incumbent']}"
         )
     if rel_l2_inc is None or rel_l2_inc > bounds["rel_l2_vs_incumbent"]:
-        reasons.append(
-            f"rel_l2_vs_incumbent={rel_l2_inc} exceeds {bounds['rel_l2_vs_incumbent']}"
-        )
+        reasons.append(f"rel_l2_vs_incumbent={rel_l2_inc} exceeds {bounds['rel_l2_vs_incumbent']}")
     if cos_inc is None or cos_inc < bounds["min_cos_vs_incumbent"]:
-        reasons.append(
-            f"cos_vs_incumbent={cos_inc} below {bounds['min_cos_vs_incumbent']}"
-        )
+        reasons.append(f"cos_vs_incumbent={cos_inc} below {bounds['min_cos_vs_incumbent']}")
     if max_abs_ref is None or max_abs_ref > bounds["max_abs_vs_fp64"]:
-        reasons.append(
-            f"max_abs_vs_fp64={max_abs_ref} exceeds {bounds['max_abs_vs_fp64']}"
-        )
+        reasons.append(f"max_abs_vs_fp64={max_abs_ref} exceeds {bounds['max_abs_vs_fp64']}")
     if rel_l2_ref is None or rel_l2_ref > bounds["rel_l2_vs_fp64"]:
-        reasons.append(
-            f"rel_l2_vs_fp64={rel_l2_ref} exceeds {bounds['rel_l2_vs_fp64']}"
-        )
+        reasons.append(f"rel_l2_vs_fp64={rel_l2_ref} exceeds {bounds['rel_l2_vs_fp64']}")
     if (
         norm_ratio_ref is None
         or norm_ratio_ref < bounds["min_norm_ratio_vs_fp64"]
@@ -598,9 +586,7 @@ class Qwen4MegakernelEvolution:
             cmd += ["-o", f"ControlPath={self.config.control_path}"]
         return cmd
 
-    def _local(
-        self, command: list[str], directory: Path, timeout: int | None = None
-    ) -> str:
+    def _local(self, command: list[str], directory: Path, timeout: int | None = None) -> str:
         directory.mkdir(parents=True, exist_ok=True)
         bounded = min(timeout or 900, max(1, int(self._remaining())))
         proc = subprocess.Popen(
@@ -620,14 +606,10 @@ class Qwen4MegakernelEvolution:
                 os.killpg(proc.pid, signal.SIGKILL)
                 stdout, stderr = proc.communicate()
             (directory / "worker.log").write_text(stdout + stderr)
-            raise TimeoutError(
-                f"Command exceeded {bounded}s; process group terminated."
-            ) from None
+            raise TimeoutError(f"Command exceeded {bounded}s; process group terminated.") from None
         (directory / "worker.log").write_text(stdout + stderr)
         if proc.returncode:
-            raise RuntimeError(
-                f"Command exited {proc.returncode}; see {directory / 'worker.log'}"
-            )
+            raise RuntimeError(f"Command exited {proc.returncode}; see {directory / 'worker.log'}")
         return stdout
 
     def _remote(self, script: str, directory: Path, timeout: int = 900) -> str:
@@ -691,7 +673,7 @@ class Qwen4MegakernelEvolution:
             f"sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true\n"
             f"trap 'sudo -n docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true' EXIT TERM INT\n"
             f"apps=$(nvidia-smi -i {self.config.gpu} --query-compute-apps=pid --format=csv,noheader | tr -d '[:space:]')\n"
-            f"if [ -n \"$apps\" ]; then echo \"Active GPU processes on device {self.config.gpu}: $apps\" >&2; exit 2; fi\n"
+            f'if [ -n "$apps" ]; then echo "Active GPU processes on device {self.config.gpu}: $apps" >&2; exit 2; fi\n'
             f"{precheck}"
             f"sudo -n docker run --rm --name {shlex.quote(cname)} "
             f"--network=none --ipc=private --shm-size=16g "
@@ -724,7 +706,9 @@ class Qwen4MegakernelEvolution:
                 "-e",
                 ssh_str,
                 str(self.worker_path),
-                f"{self.config.remote}:{remote_dir}/qwen4_megakernel_worker.py",
+                str(self.worker_path.with_name("_qwen4_megakernel_cmds.py")),
+                str(self.worker_path.with_name("qwen4_megakernel_csrc")),
+                f"{self.config.remote}:{remote_dir}/",
             ],
             self.directory / "prepare" / "sync",
             60,
@@ -861,10 +845,7 @@ class Qwen4MegakernelEvolution:
         inc = Qwen4MegakernelPolicy.model_validate_json(p_path.read_text())
         init_mv = verify_policy_megakernels(inc)
         failed = [
-            f"{k}: {r}"
-            for k, rep in init_mv.items()
-            if not rep.verified
-            for r in rep.reasons
+            f"{k}: {r}" for k, rep in init_mv.items() if not rep.verified for r in rep.reasons
         ]
         if failed:
             raise ValueError(
@@ -894,9 +875,7 @@ class Qwen4MegakernelEvolution:
         for cycle in range(self.config.cycles):
             obs = self.observe(incumbent, cycle, meta)
             families = obs.get("families", [])
-            capability_gaps = [
-                fam for fam in families if not fam.get("supported", False)
-            ]
+            capability_gaps = [fam for fam in families if not fam.get("supported", False)]
             targets = ordered_qwen4_targets(families, min_share=self.config.min_share)
 
             cycle_record: dict = {
@@ -950,11 +929,7 @@ class Qwen4MegakernelEvolution:
                                 "candidate": cand.model_dump(),
                                 "stage": "megaverify_gate",
                                 "accepted": False,
-                                "reasons": [
-                                    r
-                                    for rep in mv_reports.values()
-                                    for r in rep.reasons
-                                ],
+                                "reasons": [r for rep in mv_reports.values() for r in rep.reasons],
                             }
                         )
                         continue
@@ -1030,9 +1005,7 @@ class Qwen4MegakernelEvolution:
                 break
 
             # Stage 3: Full-Model End-to-End AB/BA Promotion Gate against Current Incumbent
-            proposals = compose_qwen4_proposals(
-                incumbent, cycle_record["confirmed_winners"]
-            )
+            proposals = compose_qwen4_proposals(incumbent, cycle_record["confirmed_winners"])
             for prop in proposals:
                 if model_evals_spent >= self.config.model_evaluations:
                     break
@@ -1041,14 +1014,8 @@ class Qwen4MegakernelEvolution:
                     continue
                 attempted_model.add(mkey)
                 model_evals_spent += 1
-                m_dir = (
-                    self.directory
-                    / f"cycle-{cycle:02d}"
-                    / f"model-{model_evals_spent:02d}"
-                )
-                verdict = self.verify_full_model(
-                    incumbent, prop, stage_dir=m_dir, meta=meta
-                )
+                m_dir = self.directory / f"cycle-{cycle:02d}" / f"model-{model_evals_spent:02d}"
+                verdict = self.verify_full_model(incumbent, prop, stage_dir=m_dir, meta=meta)
                 cycle_record["model_trials"].append(
                     {
                         "incumbent": incumbent.model_dump(),

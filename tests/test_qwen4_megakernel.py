@@ -1019,3 +1019,34 @@ def test_gen4_archived_timing_and_token_parity_against_gen3() -> None:
     assert result.model_dump() == raw["timing"]
     assert result.lower_bound == pytest.approx(1.01466, abs=1e-5)
     assert not result.accepted and not raw["approved"]
+
+
+def test_qwen4_megakernel_worker_runs_standalone_in_synced_remote_dir(tmp_path: Path) -> None:
+    """Simulates remote `/work` rsync copy without `evolith` installed on sys.path."""
+    import shutil
+    import subprocess
+    import sys
+
+    lab_dir = Path(__file__).resolve().parents[1] / "src/evolith/lab"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    shutil.copy2(lab_dir / "qwen4_megakernel_worker.py", work_dir / "qwen4_megakernel_worker.py")
+    shutil.copy2(lab_dir / "_qwen4_megakernel_cmds.py", work_dir / "_qwen4_megakernel_cmds.py")
+    shutil.copytree(lab_dir / "qwen4_megakernel_csrc", work_dir / "qwen4_megakernel_csrc")
+
+    probe = (
+        f"import sys; sys.path.insert(0, {str(work_dir)!r})\n"
+        "import qwen4_megakernel_worker as w\n"
+        "assert 'grid_barrier_epoch' in w.CUDA_SOURCE\n"
+        "cmds = w._cmds_mod()\n"
+        "assert callable(cmds.cmd_prepare) and callable(cmds.cmd_abba)\n"
+        "print(cmds.__file__)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"standalone worker probe failed:\n{proc.stderr}"
+    assert Path(proc.stdout.strip()).resolve() == (work_dir / "_qwen4_megakernel_cmds.py").resolve()
