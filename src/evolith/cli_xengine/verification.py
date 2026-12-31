@@ -15,6 +15,7 @@ def register_verification_commands(app: typer.Typer, console: Console) -> None:
     def evokernels_check(
         repo: Path = typer.Argument(..., exists=True, file_okay=False),
         engine: Path = typer.Argument(..., exists=True, file_okay=False),
+        identity: bool = typer.Option(False, "--identity", help="Include source and wheel identities."),
         backend: str = typer.Option(
             "sm120",
             "--backend",
@@ -23,10 +24,13 @@ def register_verification_commands(app: typer.Typer, console: Console) -> None:
         ),
     ) -> None:
         """Verify EvoKernels source parity and print per-file SHA-256 digests."""
-        from evolith.xengine.evokernels import check_sources
+        from evolith.xengine.evokernels import baseline_identity, check_sources
 
         try:
-            console.print_json(data=check_sources(repo, engine, backend=backend))
+            if identity:
+                console.print_json(data=baseline_identity(repo, engine, backend=backend))
+            else:
+                console.print_json(data=check_sources(repo, engine, backend=backend))
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
 
