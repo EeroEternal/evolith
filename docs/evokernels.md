@@ -53,6 +53,20 @@ Git HEAD alone does not identify uncommitted edits. A null wheel denotes a
 source-only checkout. These fields do not certify installation, runtime
 compatibility, or speedup. Verify the executed candidate separately.
 
+### Trace a frozen candidate
+
+The candidate evidence directory contains `frozen-run.json`. It links the
+pinned XEngine commit, parent, patch, gate contract and both archive digests
+to the SHA-256 of each embedded wheel. A null wheel entry denotes a source-only
+archive. A null `evokernels` section means the workspace did not report wheel
+identities. The model ID digest and configured hardware topology describe the
+requested experiment. They do not attest model weights or observed hardware.
+
+Resume checks the record against the candidate database and the active research
+scope before remote work. Restore the original configuration if the scope has
+changed (including host, devices, image or model directory), or start a new
+candidate. Older rows without a record retain their existing resume checks.
+
 ## Automatic campaigns
 
 Use a clean library checkout matching the frozen upstream revision. Run from
