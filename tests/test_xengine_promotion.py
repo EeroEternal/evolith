@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from evolith.xengine.archive import XEngineArchive
-from evolith.xengine.promotion import export_patch, promote_patch
+from evolith.xengine.promotion import archive_accepted_patch, export_patch, promote_patch
 
 
 @pytest.mark.parametrize("prefix", ["--no-prefix", "--default-prefix"])
@@ -52,6 +52,33 @@ def test_native_promotion_preserves_checkout_and_existing_branch(tmp_path: Path,
     assert not git("branch", "--list", "evolith/*")
     assert not promote(b"broken").synced
     assert not git("branch", "--list", "evolith/*")
+    def archive_branch(cid: str, data: bytes):
+        return archive_accepted_patch(
+            archive=archive,
+            candidate_id=cid,
+            patch=data,
+            xengine_repo=repo,
+            evidence_dir=evidence / cid,
+        )
+
+    refs = git("show-ref")
+    objects = git("count-objects", "-v")
+    store = tmp_path / "accepted-xengine.git"
+    store.symlink_to(repo / ".git", target_is_directory=True)
+    assert not archive_branch("test", patch).synced
+    store.unlink()
+    assert not archive_branch("test", b"broken").synced
+    assert not store.exists()
+    saved = archive_branch("test", patch)
+    assert saved.synced, saved.error
+    assert Path(saved.xengine_repo) == store
+    assert archive_branch("test", patch).xengine_commit_sha == saved.xengine_commit_sha
+    assert git("-C", str(store), "show", saved.branch_name + ":source") == b"accepted\n"
+    assert git("show-ref") == refs
+    assert git("count-objects", "-v") == objects
+    assert source.read_text() == "local\n"
+    assert git("worktree", "list", "--porcelain").count(b"worktree ") == 1
+
     result = promote(patch)
     assert result.synced, result.error
     assert promote(patch).xengine_commit_sha == result.xengine_commit_sha
@@ -63,6 +90,10 @@ def test_native_promotion_preserves_checkout_and_existing_branch(tmp_path: Path,
     child = patch.replace(b"-original", b"-accepted").replace(b"+accepted", b"+child")
     archive.start_candidate("child", 2, "test", child, "hash2", upstream_sha=upstream)
     archive.accept_candidate("child", str(evidence), 0.07)
+    saved_child = archive_branch("child", child)
+    assert saved_child.synced, saved_child.error
+    assert git("-C", str(store), "show", saved_child.branch_name + ":source") == b"child\n"
+    assert not git("branch", "--list", saved_child.branch_name)
     successor = promote_patch(
         archive=archive,
         candidate_id="child",

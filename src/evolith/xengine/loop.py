@@ -99,8 +99,8 @@ from evolith.xengine.profiling import (
     build_step_phase_map,
 )
 from evolith.xengine.promotion import (
+    archive_accepted_patch,
     export_patch,
-    promote_patch,
 )
 from evolith.xengine.proposer import build_proposer, parse_proposal_metadata
 from evolith.xengine.redteam import (
@@ -1208,7 +1208,7 @@ EVOLITH_PROPOSAL_JSON: {{"hypothesis": "<why this bottleneck & mechanism yields 
                     source_root=candidate_archive,
                 )
                 if eff_task.auto_sync_accepted_branches:
-                    sync_res = promote_patch(
+                    sync_res = archive_accepted_patch(
                         archive=self.archive,
                         candidate_id=candidate_id,
                         patch=accepted_patch_bytes,

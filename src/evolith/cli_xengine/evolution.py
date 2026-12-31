@@ -13,6 +13,7 @@ from rich.table import Table
 
 from evolith.cli_xengine.common import build_xengine_task, detect_local_upstream_sha
 from evolith.models import EvolutionPlane
+from evolith.xengine.promotion import accepted_repo
 from evolith.xengine.self_host_rollout import HttpCanaryCommandDriver
 from evolith.xengine.shadow_calibration import is_external_commercial_api_base
 from evolith.xengine.task import XEngineRSITask
@@ -59,6 +60,7 @@ def build_self_host_driver_from_cli(
     assert deploy_cmd is not None and switch_cmd is not None and rollback_cmd is not None
     return HttpCanaryCommandDriver(
         production_api_base=api_base,
+        candidate_repo=accepted_repo(task.state_dir),
         model=task.proposer_model,
         deploy_cmd=shlex.split(deploy_cmd),
         switch_cmd=shlex.split(switch_cmd),

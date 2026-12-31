@@ -192,9 +192,26 @@ profiler or arbitrary source evolution**. See
 
 XEngine is the sole evolution target. The default source is `../XEngine`.
 Use `EVOLITH_XENGINE_*` for remote settings and `xengine-*` for CLI commands.
+At first use each workspace resolves `--baseline-sha` (commit, tag, or default
+`HEAD`) against the configured source and pins the resulting commit for that
+workspace. Use separate project roots for simultaneous runs targeting different
+releases, since the upstream checkout is shared within a project. Supply a
+resolvable upstream commit for receipt imports. Missing revisions stop branch
+creation and never fall back to the current main branch.
+
 Start a fresh XEngine campaign and keep historical receipts under their original
-engine identity. Accepted changes produce `candidate.xengine.patch` and an
-isolated `evolith/accepted-<id>` branch unless `EVOLITH_AUTO_SYNC_ENGINES=0`.
+engine identity. Routine RSI and Evalith receipt ingestion use the XEngine
+checkout as a read-only source. Accepted source changes produce
+`candidate.xengine.patch`. With a configured source, automatic branches
+(`evolith/accepted-<id>`) live in `accepted-xengine.git` beside the archive
+database. Set `EVOLITH_AUTO_SYNC_ENGINES=0` for patches only. Existing branches
+stay where they are. The sync receipt records the actual repository path.
+
+Inspect a candidate with `git -C <state-dir>/accepted-xengine.git show evolith/accepted-<id>`.
+Only explicit `evolith ops-promote` creates a review branch in the source checkout.
+Opt-in self-host deployment hooks should read the candidate commit from
+`EVOLITH_ROLLOUT_REPO`. Acceptance alone does not authorize deployment.
+
 The Docker publisher builds XEngine alone. The optional [two-service Compose deployment](deploy/agentic/README.md)
 pairs it with Nebula. [Bundle both image digests](docs/gcp-mobile-ops-and-release-workflow.md#xengine-and-nebula-deployment-bundle)
 for a reproducible SM120 deployment.

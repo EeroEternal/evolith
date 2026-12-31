@@ -154,3 +154,33 @@ def test_prepare_upstream_syncs_when_baseline_sha_advances(tmp_path: Path) -> No
     assert ws2.upstream_head_sha() == sha2
     cand = ws2.create_candidate("g0013-rebased", [])
     assert (cand / "worker/xengine_worker/env_config.py").read_text() == "# env\n"
+
+
+def test_upstream_alias_cannot_detach_source(tmp_path: Path) -> None:
+    source = make_source_repo(tmp_path)
+    task = make_task(tmp_path, source)
+    task.upstream_dir.parent.mkdir(parents=True)
+    task.upstream_dir.symlink_to(source, target_is_directory=True)
+    with pytest.raises(ValueError, match="Evolith-Workspace-01"):
+        XEngineWorkspace(task).prepare_upstream()
+    run(["git", "symbolic-ref", "HEAD"], source)
+
+
+def test_release_tag_and_head_stay_pinned_across_source_updates(tmp_path: Path) -> None:
+    source = make_source_repo(tmp_path)
+    run(["git", "tag", "-a", "v1", "-m", "release"], source)
+    original = XEngineWorkspace(make_task(tmp_path, source))
+    old = original.upstream_head_sha()
+    write(source / "new.py", "new_version = True\n")
+    run(["git", "add", "new.py"], source)
+    run(["git", "commit", "-qm", "next"], source)
+    latest = XEngineWorkspace(make_task(tmp_path, source))
+    assert latest.upstream_head_sha() != old
+    assert not (original.create_candidate("old", []) / "new.py").exists()
+    assert (latest.create_candidate("new", []) / "new.py").is_file()
+    release = XEngineWorkspace(make_task(tmp_path, source, baseline_sha="v1"))
+    assert release.upstream_head_sha() == old
+    missing = XEngineWorkspace(make_task(tmp_path, source, baseline_sha="v404"))
+    with pytest.raises(ValueError, match="Evolith-Source-01"):
+        missing.prepare_upstream()
+    assert (source / "new.py").is_file()

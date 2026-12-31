@@ -14,6 +14,7 @@ from evolith.xengine.evokernels import (
     frozen_wheel,
     patch_touches_evokernels,
 )
+from evolith.xengine.source_adapter import XEngineRevision
 from evolith.xengine.task import CandidateStatus
 
 
@@ -143,15 +144,6 @@ def _sanitize_branch_suffix(candidate_id: str) -> str:
     return cleaned or "candidate"
 
 
-def _resolve_base_ref(repo: Path, preferred: str = "main") -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", preferred],
-        capture_output=True,
-        text=True,
-    )
-    return preferred if proc.returncode == 0 else "HEAD"
-
-
 def _branch_exists(repo: Path, branch_name: str) -> bool:
     proc = subprocess.run(
         ["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{branch_name}"],
@@ -160,7 +152,73 @@ def _branch_exists(repo: Path, branch_name: str) -> bool:
     return proc.returncode == 0
 
 
+def accepted_repo(state_dir: Path) -> Path:
+    return state_dir.resolve() / "accepted-xengine.git"
+
+
+def _prepare_archive_repo(repo: Path, source: Path, base: str) -> str:
+    common = Path(_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    if repo.is_symlink() or repo.is_relative_to(source) or repo.is_relative_to(common.resolve()):
+        raise ValueError("Accepted branches require independent Evolith storage outside XEngine")
+    revision = XEngineRevision.resolve(source, base)
+    if not repo.exists():
+        _git(repo.parent, "init", "--bare", str(repo))
+    if (
+        _git(repo, "rev-parse", "--is-bare-repository").strip() != "true"
+        or Path(_git(repo, "rev-parse", "--absolute-git-dir").strip()).resolve() != repo
+    ):
+        raise ValueError("Expected a dedicated bare repository for accepted branches")
+    revision.fetch_into(repo)
+    return revision.commit
+
+
+def archive_accepted_patch(
+    *,
+    candidate_id: str,
+    patch: bytes,
+    xengine_repo: Path,
+    evidence_dir: Path,
+    archive: XEngineArchive,
+    branch_prefix: str = "evolith/accepted-",
+) -> AutoBranchSyncResult:
+    """Automatic RSI and Evalith intake can only create Evolith-owned refs."""
+    return _materialize_branch(
+        candidate_id=candidate_id,
+        patch=patch,
+        xengine_repo=xengine_repo,
+        evidence_dir=evidence_dir,
+        archive=archive,
+        branch_prefix=branch_prefix,
+        destination=accepted_repo(archive.db_path.parent),
+        dry_run=False,
+    )
+
+
 def promote_patch(
+    *,
+    candidate_id: str,
+    patch: bytes,
+    xengine_repo: Path,
+    evidence_dir: Path,
+    archive: XEngineArchive,
+    branch_prefix: str = "evolith/accepted-",
+    dry_run: bool = False,
+) -> AutoBranchSyncResult:
+    """Explicit operator promotion into a local XEngine review branch."""
+    return _materialize_branch(
+        candidate_id=candidate_id,
+        patch=patch,
+        xengine_repo=xengine_repo,
+        evidence_dir=evidence_dir,
+        archive=archive,
+        branch_prefix=branch_prefix,
+        destination=None,
+        dry_run=dry_run,
+    )
+
+
+def _materialize_branch(
+    destination: Path | None,
     *,
     candidate_id: str,
     patch: bytes,
@@ -170,12 +228,13 @@ def promote_patch(
     dry_run: bool = False,
     archive: XEngineArchive,
 ) -> AutoBranchSyncResult:
-    repo = xengine_repo.resolve()
+    source = xengine_repo.resolve()
+    repo = destination or source
     branch = branch_prefix + _sanitize_branch_suffix(candidate_id)
     sha = ""
     error = ""
     try:
-        if not (repo / ".git").exists() or not branch.startswith("evolith/accepted-"):
+        if not (source / ".git").exists() or not branch.startswith("evolith/accepted-"):
             raise ValueError("Expected XEngine checkout and isolated evolith/accepted- branch")
         row = archive.get_candidate(candidate_id)
         if (
@@ -185,7 +244,9 @@ def promote_patch(
         ):
             raise ValueError("Promotion requires the exact archived ACCEPTED patch")
         upstream = str(row.get("upstream_sha") or "")
-        base = upstream if re.fullmatch("[0-9a-f]{7,40}", upstream) else _resolve_base_ref(repo)
+        if not upstream:
+            raise ValueError("Promotion requires an archived XEngine baseline revision")
+        base = upstream
         layers = [patch]
         seen = {candidate_id}
         while parent := row.get("parent_id"):
@@ -200,6 +261,10 @@ def promote_patch(
                 raise ValueError("Parent must be accepted against the same upstream")
             if row["patch"]:
                 layers.append(bytes(row["patch"]))
+        if destination is not None:
+            base = _prepare_archive_repo(repo, source, base)
+        else:
+            base = XEngineRevision.resolve(source, base).commit
         with tempfile.TemporaryDirectory(prefix="evolith-xengine-") as tmp:
             wt = Path(tmp) / "candidate"
             _git(repo, "worktree", "add", "--detach", str(wt), base)

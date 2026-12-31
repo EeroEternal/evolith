@@ -1579,7 +1579,10 @@ def test_p1_cli_rollout_default_disabled_rejects_missing_driver_and_runs_next_ge
     rollback_sh = tmp_path / "rollback.sh"
     active_sha_file = tmp_path / "active_cand_sha.txt"
     deploy_sh.write_text(
-        f"#!/usr/bin/env bash\necho \"$EVOLITH_ROLLOUT_COMMIT_SHA\" > {active_sha_file}\n"
+        "#!/usr/bin/env bash\nset -eu\n"
+        'test "$(git -C "$EVOLITH_ROLLOUT_REPO" rev-parse "$EVOLITH_ROLLOUT_BRANCH")" '
+        ' = "$EVOLITH_ROLLOUT_COMMIT_SHA"\n'
+        f"echo \"$EVOLITH_ROLLOUT_COMMIT_SHA\" > {active_sha_file}\n"
         "echo http://127.0.0.1:8191/v1\n",
         encoding="utf-8",
     )

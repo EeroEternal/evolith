@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from evolith.models import EvolutionPlane
 from evolith.xengine.evokernels import frozen_wheel
+from evolith.xengine.source_adapter import XEngineRevision
 from evolith.xengine.task import PatchStats, XEngineRSITask
 
 _EXCLUDED_PARTS = {".git", "target", "__pycache__", ".pytest_cache", ".ruff_cache"}
@@ -40,41 +41,33 @@ def classify_plane(
 class XEngineWorkspace:
     def __init__(self, task: XEngineRSITask) -> None:
         self.task = task
+        self._revision: XEngineRevision | None = None
         self._sandbox_base_heads: dict[Path, str] = {}
         self._sandbox_lock = threading.Lock()
 
     def prepare_upstream(self) -> None:
-        if self.task.upstream_dir.exists():
-            if self.task.baseline_sha and self.task.baseline_sha != "HEAD":
-                cur_full = (
-                    _run(["git", "rev-parse", "HEAD"], self.task.upstream_dir)
-                    .stdout.decode("utf-8")
-                    .strip()
+        source = self.task.source_repo.resolve()
+        for root in (self.task.upstream_dir, self.task.candidates_dir, self.task.state_dir):
+            if root.resolve().is_relative_to(source):
+                raise ValueError(
+                    f"[Evolith-Workspace-01] {root} overlaps the XEngine source "
+                    "| RSI could modify the source checkout "
+                    "| Fix: keep experiment directories outside the source repository."
                 )
-                if not cur_full.startswith(self.task.baseline_sha.lower()):
-                    _run(
-                        ["git", "fetch", "--tags", "origin"],
-                        self.task.upstream_dir,
-                    )
-                    _run(
-                        ["git", "checkout", "--detach", self.task.baseline_sha],
-                        self.task.upstream_dir,
-                    )
-            return
-        self.task.upstream_dir.parent.mkdir(parents=True, exist_ok=True)
-        _run(
-            [
-                "git",
-                "clone",
-                "--no-hardlinks",
-                str(self.task.source_repo),
-                str(self.task.upstream_dir),
-            ]
+        if self._revision is None:
+            self._revision = XEngineRevision.resolve(source, self.task.baseline_sha)
+        upstream = self.task.upstream_dir
+        if not upstream.exists():
+            upstream.mkdir(parents=True)
+            _run(["git", "init", "--quiet"], upstream)
+        if not (upstream / ".git").is_dir():
+            raise ValueError("Expected an independent upstream clone, not a linked worktree")
+        current = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=upstream, capture_output=True
         )
-        _run(
-            ["git", "checkout", "--detach", self.task.baseline_sha],
-            self.task.upstream_dir,
-        )
+        if current.stdout.decode().strip() != self._revision.commit:
+            self._revision.fetch_into(upstream)
+            _run(["git", "checkout", "--detach", self._revision.commit], upstream)
 
     def upstream_head_sha(self) -> str:
         self.prepare_upstream()
@@ -99,6 +92,11 @@ class XEngineWorkspace:
                 str(destination),
             ]
         )
+        if self._revision is None or (
+            _run(["git", "rev-parse", "HEAD"], destination).stdout.decode().strip()
+            != self._revision.commit
+        ):
+            raise RuntimeError("Candidate checkout differs from the pinned XEngine revision")
         # Detach origin remote so candidate clones carry no path reference back into evolith
         subprocess.run(
             ["git", "remote", "remove", "origin"],
