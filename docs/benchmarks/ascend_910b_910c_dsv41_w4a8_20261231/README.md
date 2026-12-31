@@ -1,7 +1,7 @@
 # Ascend 910B4-1 & 910C · DeepSeek-V4.1-Flash W4A8 (1214 & 1017) · Graph + DSpark K=5
 
 - **Date**: 2026-12-30 / 2026-12-31
-- **XEngine PR**: [`EeroEternal/XEngine#174`](https://github.com/EeroEternal/XEngine/pull/174) (merged, commit `41a1930`)
+- **XEngine PR**: [`EeroEternal/XEngine#174`](https://github.com/EeroEternal/XEngine/pull/174) — **Benchmark commit**: `41a1930` (pre-`6d4ae70`; PR merge commit: `230143b`). All measurements below cover `41a1930` only and do not re-benchmark post-`6d4ae70` / `230143b` routing capacity or padded Engram layout fixes.
 - **Structured Data**: [`results.json`](results.json)
 
 ## Headline Results (128-Token Chinese QA, `qalong`, greedy, no prefix cache)
@@ -15,7 +15,7 @@
 
 ## 910B4-1 `1214-w4a8` Additional Controls
 
-- **XEngine Graph Mode (DSpark off, `xgraph1214_off`)**: `qalong` `c=1` **62.96 tok/s** (`TPOT 15.02 ms`, `decode b=1 = 15.06 ms`), `c=8` **357.11 tok/s** (exceeds vLLM Graph+K5 `319.83 tok/s` even without speculation).
+- **XEngine Graph-On / DSpark-Off (`xgraph1214_off`)**: `qalong` `c=1` **62.96 tok/s** (`TPOT 15.02 ms`, `decode b=1 = 15.06 ms`), `c=8` **357.11 tok/s** (exceeds vLLM Graph+K5 `319.83 tok/s` even without speculation).
 - **Eager Control (`xeager1214` vs `veager1214`, `qa2` 32t)**: `c=1` **8.19 vs 3.30 tok/s** (`2.48×`), `c=8` **61.53 vs 24.94 tok/s** (`2.47×`).
 - **DSpark K=5 Per-Position Acceptance (`qa+qa2`)**: `pos 0: 62.9%`, `pos 1: 39.0%`, `pos 2: 19.9%`, `pos 3: 11.0%`, `pos 4: 6.6%` (`1214` tail positions `pos 3/4` improve over `1017`'s `8.3% / 3.0%`).
 
