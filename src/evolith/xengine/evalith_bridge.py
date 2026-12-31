@@ -112,6 +112,13 @@ def ingest_evalith_receipt_into_archive(
         policy=policy,
     )
 
+    verdict = _require_xengine(verdict, candidate.fingerprint.engine)
+    if verdict.status == EvalithVerdictStatus.ACCEPTED and incumbent is None:
+        verdict = EvalithVerdictV1(
+            status=EvalithVerdictStatus.INCONCLUSIVE,
+            gates_passed=verdict.gates_passed,
+            reasons=["Promotion requires an incumbent receipt for comparison."],
+        )
     cid = candidate_id or f"evalith-{candidate.run_id}"
     ev_dir = (evidence_root / cid).resolve()
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -134,7 +141,6 @@ def ingest_evalith_receipt_into_archive(
         patch_bytes if patch_bytes else candidate.model_dump_json().encode("utf-8")
     ).hexdigest()[:16]
     fp = candidate.fingerprint
-    verdict = _require_xengine(verdict, fp.engine)
     niche_key = f"(plane={plane.value},hw={fp.hardware},tp={fp.tp_size},model={fp.model})"
     resolved_parent = (
         parent_candidate_id
