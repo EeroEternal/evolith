@@ -30,8 +30,8 @@ from evolith.models import EvolutionPlane
 from evolith.xengine.archive import XEngineArchive
 from evolith.xengine.gdrive_sync import GDriveBenchmarkSync
 from evolith.xengine.promotion import (
+    archive_accepted_patch,
     export_patch,
-    promote_patch,
 )
 from evolith.xengine.research import failure_lesson
 from evolith.xengine.task import CandidateStatus
@@ -199,7 +199,7 @@ def ingest_evalith_receipt_into_archive(
             )
             if should_sync:
                 if resolved_xengine is not None:
-                    sync_res = promote_patch(
+                    sync_res = archive_accepted_patch(
                         archive=archive,
                         candidate_id=cid,
                         patch=patch_bytes,
@@ -499,7 +499,7 @@ def ingest_endurance_certification_into_archive(
             )
             if should_sync:
                 if resolved_xengine is not None:
-                    sync_res = promote_patch(
+                    sync_res = archive_accepted_patch(
                         archive=archive,
                         candidate_id=cid,
                         patch=patch_bytes,

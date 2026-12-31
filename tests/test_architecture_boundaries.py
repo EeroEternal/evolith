@@ -515,3 +515,25 @@ def test_self_hosting_allowlist_forbids_bare_openai_transport_label() -> None:
     # Synthetic negative control.
     bad = '_SELF_HOSTED_PROPOSERS = frozenset({"openai", "xengine"})\n'
     assert any("[Evolith-INF4-03]" in v for v in scan_self_hosting_allowlist_hygiene(bad, rel_path))
+
+
+def test_only_ops_can_promote_into_xengine_checkout() -> None:
+    for path in SRC_ROOT.rglob("*.py"):
+        if path.relative_to(SRC_ROOT).as_posix() in {
+            "xengine/promotion.py", "xengine/ops_workflow.py"
+        }:
+            continue
+        source = path.read_text()
+        if "promote_patch" not in source and "_materialize_branch" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            name = None
+            if isinstance(node, ast.alias):
+                name = node.name
+            elif isinstance(node, ast.Attribute):
+                name = node.attr
+            assert name not in {"promote_patch", "_materialize_branch"}, (
+                f"[Evolith-Arch-XEngine] {path.name}:{node.lineno} imports or uses source promotion "
+                "| routine RSI must leave the XEngine checkout and refs unchanged "
+                "| Fix: use archive_accepted_patch and reserve promote_patch for ops-promote."
+            )

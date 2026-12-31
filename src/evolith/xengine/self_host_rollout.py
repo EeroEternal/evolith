@@ -21,6 +21,7 @@ import os
 import subprocess
 import time
 from collections.abc import Sequence
+from copy import copy
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
@@ -668,6 +669,7 @@ class HttpCanaryCommandDriver:
         api_key: str = "",
         timeout_sec: float = 60.0,
         transport: httpx.BaseTransport | None = None,
+        candidate_repo: Path | None = None,
     ) -> None:
         self.production_api_base = production_api_base.rstrip("/")
         self.model = model
@@ -677,7 +679,16 @@ class HttpCanaryCommandDriver:
         self.api_key = api_key
         self.timeout_sec = max(1.0, float(timeout_sec))
         self.transport = transport
+        self.candidate_repo = candidate_repo
         self._last_canary_prompts: tuple[str, ...] = SelfHostRolloutConfig().canary_prompts
+
+    def for_candidate_repo(self, repo: Path) -> HttpCanaryCommandDriver:
+        actual = repo.resolve()
+        if self.candidate_repo is not None and self.candidate_repo.resolve() != actual:
+            raise ValueError("Configured rollout repository differs from the accepted repository")
+        bound = copy(self)
+        bound.candidate_repo = actual
+        return bound
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -815,6 +826,8 @@ class HttpCanaryCommandDriver:
     def _run_hook(self, cmd: Sequence[str], extra_env: dict[str, str]) -> str:
         env = dict(os.environ)
         env.update(extra_env)
+        if self.candidate_repo is not None:
+            env["EVOLITH_ROLLOUT_REPO"] = str(self.candidate_repo)
         proc = subprocess.run(
             list(cmd),
             capture_output=True,
