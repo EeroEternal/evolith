@@ -1053,3 +1053,37 @@ def test_dual_socket_hierarchy_excludes_flat_fusion(tmp_path: Path) -> None:
     source.write_text(candidate.replace(guard, ""))
     with pytest.raises(FormalVerificationError, match="dual_socket_hier=True"):
         run_formal_verification(tree, require_z3=True)
+
+
+def test_py_diff_worker_subprocess_imports_from_current_source_tree() -> None:
+    """Isolated `-I` subprocess must resolve `evolith` from `_evolith_src_root()`, even without editable `.pth`."""
+    import subprocess
+    import sys
+
+    from evolith.xengine.formal_verifier import shm_clauses
+
+    expected_src_root = Path(__file__).resolve().parents[1] / "src"
+    expected_init = (expected_src_root / "evolith/xengine/formal_verifier/__init__.py").resolve()
+    src_root = shm_clauses._evolith_src_root()
+    assert src_root == expected_src_root
+
+    # Strip any pre-existing `evolith` path (such as an editable `.pth` hook) before inserting
+    # `src_root`, so an incorrect `parents[N]` depth fails with ModuleNotFoundError rather than
+    # being masked by the venv's editable install.
+    probe_code = (
+        "from pathlib import Path\n"
+        "import sys\n"
+        "sys.path[:] = [p for p in sys.path if not (Path(p) / 'evolith').exists()]\n"
+        f"sys.path.insert(0, {str(src_root)!r})\n"
+        "import evolith.xengine.formal_verifier as fv\n"
+        "assert hasattr(fv, '_run_py_diff_worker')\n"
+        "print(fv.__file__)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe_code],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"isolated import probe failed:\n{proc.stderr}"
+    assert Path(proc.stdout.strip()).resolve() == expected_init
