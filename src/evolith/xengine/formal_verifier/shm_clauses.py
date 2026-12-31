@@ -518,6 +518,11 @@ def _run_py_diff_worker(
     }
 
 
+def _evolith_src_root() -> Path:
+    """Return the `src/` directory containing this `evolith` package tree."""
+    return Path(__file__).resolve().parents[3]
+
+
 def verify_py_descriptor_differential(
     sources: dict[str, Any],
     *,
@@ -577,7 +582,7 @@ def verify_py_descriptor_differential(
             counterexample=ast_err,
         )
 
-    src_root = str(Path(__file__).resolve().parents[2])
+    src_root = str(_evolith_src_root())
     payload = json.dumps(
         {
             "py_path": str(sources["py_path"]),
