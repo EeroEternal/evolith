@@ -1,0 +1,288 @@
+{
+  "origin": "synthetic",
+  "split": "development",
+  "model": "DeepSeek V4.1 Flash 1214",
+  "hardware": "8x RTX 6000D",
+  "track": "source_agent",
+  "promotion": false,
+  "runs": [
+    {
+      "run": "wave10/control",
+      "source_sha256": "b78a87119bc1bff5ad3d7b4c0039920ccf856b523b71d10a1d9a29f42cfb667f",
+      "contract_set_sha256": "b095886d7a9ad4c45a83ac19da2f2b1a970cd72df55596d8ae04ed0394b798aa",
+      "judge_sha256": "4622630d02602da696e0621d01b4eb496df612f274acd781461afa05cbfaa44c",
+      "tasks": 350,
+      "passed": 347,
+      "failed_task_ids": [
+        178,
+        246,
+        278
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 476.701853,
+      "output_tps": 34.6925,
+      "task_p95_ms": 2222.73,
+      "first_event_ms": {
+        "tool": 134.14,
+        "source": 934.86,
+        "followup": 66.72
+      }
+    },
+    {
+      "run": "wave10/candidate",
+      "source_sha256": "7433ec5bc04b5b229754282003d27f6e0d7c805a6735dd880992c440060c8ed8",
+      "contract_set_sha256": "93fa176463272b18b2c854ae26bc23ab8bf6f327d2233161e4117b7f8d222d9a",
+      "judge_sha256": "837f1066102353d48863ddd7f0c2b6732cef6e132e686abf5e64e30bb990a735",
+      "tasks": 350,
+      "passed": 347,
+      "failed_task_ids": [
+        142,
+        162,
+        214
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 472.979381,
+      "output_tps": 34.9656,
+      "task_p95_ms": 2221.57,
+      "first_event_ms": {
+        "tool": 133.22,
+        "source": 928.36,
+        "followup": 65.86
+      }
+    },
+    {
+      "run": "wave10/overlap",
+      "source_sha256": "e053cc4633815f2acf3f54fdc1b1fa90f129cc515dd522a0e041c83dbd7bbd5c",
+      "contract_set_sha256": "b095886d7a9ad4c45a83ac19da2f2b1a970cd72df55596d8ae04ed0394b798aa",
+      "judge_sha256": "4622630d02602da696e0621d01b4eb496df612f274acd781461afa05cbfaa44c",
+      "tasks": 350,
+      "passed": 348,
+      "failed_task_ids": [
+        114,
+        282
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 475.307871,
+      "output_tps": 34.7943,
+      "task_p95_ms": 2218.44,
+      "first_event_ms": {
+        "tool": 132.92,
+        "source": 933.55,
+        "followup": 66.16
+      }
+    },
+    {
+      "run": "wave11/default",
+      "source_sha256": "e9119683896e4c5c9a56aef749ff787110638391c6997b434c938cc3d94838d8",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 348,
+      "failed_task_ids": [
+        110,
+        198
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 409.429114,
+      "output_tps": 40.3928,
+      "task_p95_ms": 1851.26,
+      "first_event_ms": {
+        "tool": 133.91,
+        "source": 749.16,
+        "followup": 65.02
+      }
+    },
+    {
+      "run": "wave11/stage1",
+      "source_sha256": "d89de2bca333bbe5676574b14768f9d9adb20a9b5cc72597ec7626ffd75897e1",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 350,
+      "failed_task_ids": [],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 447.112606,
+      "output_tps": 36.9884,
+      "task_p95_ms": 2058.45,
+      "first_event_ms": {
+        "tool": 133.18,
+        "source": 851.47,
+        "followup": 66.86
+      }
+    },
+    {
+      "run": "repeat/r2",
+      "source_sha256": "5129388775df75468c2db500b8c92e39b330fda57be7f4ccb03e1166c7034931",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 349,
+      "failed_task_ids": [
+        186
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 450.95362,
+      "output_tps": 36.6734,
+      "task_p95_ms": 2073.31,
+      "first_event_ms": {
+        "tool": 136.48,
+        "source": 855.28,
+        "followup": 68.23
+      }
+    },
+    {
+      "run": "repeat/r3",
+      "source_sha256": "748540ce87eb85156b63c9af23b83a13307dbaafff1012c0d6c37d2f9459a36a",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 349,
+      "failed_task_ids": [
+        294
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 449.155743,
+      "output_tps": 36.8202,
+      "task_p95_ms": 2070.32,
+      "first_event_ms": {
+        "tool": 135.48,
+        "source": 854.31,
+        "followup": 67.55
+      }
+    },
+    {
+      "run": "wave12/attn",
+      "source_sha256": "403440a63add176d132756fbdfc469ead5f80b71551dc7893cd70eccbd7a7494",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 344,
+      "failed_task_ids": [
+        54,
+        62,
+        78,
+        142,
+        170,
+        262
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 430.071274,
+      "output_tps": 38.4541,
+      "task_p95_ms": 1964.29,
+      "first_event_ms": {
+        "tool": 135.29,
+        "source": 802.45,
+        "followup": 66.5
+      }
+    },
+    {
+      "run": "wave12/moe",
+      "source_sha256": "4a31f499a5cf37fdd676a339f470ab8e2129ca5c182b18b20b7881817027c00f",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 350,
+      "failed_task_ids": [],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 432.16453,
+      "output_tps": 38.2678,
+      "task_p95_ms": 1970.07,
+      "first_event_ms": {
+        "tool": 137.19,
+        "source": 804.05,
+        "followup": 67.73
+      }
+    },
+    {
+      "run": "confirm/r2",
+      "source_sha256": "80cbad7ea58a3fa09d5f59526eaa581d80f61c3ec9467019bc86c3d06b4095ed",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 348,
+      "failed_task_ids": [
+        202,
+        330
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 428.134696,
+      "output_tps": 38.628,
+      "task_p95_ms": 1954.87,
+      "first_event_ms": {
+        "tool": 133.09,
+        "source": 800.28,
+        "followup": 66.01
+      }
+    },
+    {
+      "run": "confirm/r3",
+      "source_sha256": "09eb84a3768a656f796e4365e367e94e13e0f1f6ebd72578a98f66d993c57e32",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 349,
+      "failed_task_ids": [
+        346
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 427.22518,
+      "output_tps": 38.7103,
+      "task_p95_ms": 1954.74,
+      "first_event_ms": {
+        "tool": 133.44,
+        "source": 799.3,
+        "followup": 65.45
+      }
+    },
+    {
+      "run": "v035",
+      "source_sha256": "ada3784592a243eb21e1802f3cf0ae33814e7b9be9da12033a4b292d87835181",
+      "contract_set_sha256": "2602fb12b688149aecb7e15dfdd9dad44b4cc7c8a6f44813988649449f1e5b09",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 343,
+      "failed_task_ids": [
+        22,
+        126,
+        178,
+        206,
+        210,
+        218,
+        302
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9223012,
+      "output_tokens": 16538,
+      "active_s": 432.083356,
+      "output_tps": 38.275,
+      "task_p95_ms": 1717.84,
+      "first_event_ms": {
+        "tool": 174.12,
+        "source": 591.23,
+        "followup": 156.68
+      }
+    }
+  ]
+}
