@@ -429,6 +429,7 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
             ),
             "mla_swa_attn": (
                 "worker/xengine_worker/models/deepseek_v41_ascend.py",
+                "worker/xengine_worker/models/_deepseek_v41_ascend",
                 "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
                 "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops",
             ),
@@ -491,7 +492,10 @@ BUILTIN_SKILL_PACKS: dict[str, HardwareSkillPack] = {
                 "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py",
                 "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops",
             ),
-            "mla_swa_attn": ("worker/xengine_worker/models/deepseek_v41_ascend.py",),
+            "mla_swa_attn": (
+                "worker/xengine_worker/models/deepseek_v41_ascend.py",
+                "worker/xengine_worker/models/_deepseek_v41_ascend",
+            ),
             "epilogue_norm": (
                 "worker/xengine_worker/kernels_ascend/qwen4_ascend_ops.py",
                 "worker/xengine_worker/kernels_ascend/qwen4_ascend_ops",

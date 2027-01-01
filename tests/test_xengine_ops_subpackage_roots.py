@@ -46,11 +46,19 @@ def test_skill_pack_phase_roots_allow_legacy_and_subpackage_ops() -> None:
         assert _path_is_allowed(
             "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops/sparse_mla.py", roots
         )
+    assert _path_is_allowed(
+        "worker/xengine_worker/models/_deepseek_v41_ascend/backbone_attn.py",
+        ascend_910c.phase_roots_override["mla_swa_attn"],
+    )
 
     ascend_950 = resolve_skill_pack("ascend_950pr")
     assert _path_is_allowed(
         "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops/engram_and_moe.py",
         ascend_950.phase_roots_override["moe_gemm"],
+    )
+    assert _path_is_allowed(
+        "worker/xengine_worker/models/_deepseek_v41_ascend/backbone_attn.py",
+        ascend_950.phase_roots_override["mla_swa_attn"],
     )
     assert _path_is_allowed(
         "worker/xengine_worker/kernels_ascend/qwen4_ascend_ops/moe.py",
