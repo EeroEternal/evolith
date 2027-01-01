@@ -45,10 +45,7 @@ GOVERNED_EXTENSIONS: frozenset[str] = frozenset({".py"})
 
 # High-water-mark allowlist for existing oversized files (EeroEternal/evolith#240).
 # Values MUST match exact line counts and may only shrink or be removed.
-OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
-    "tests/test_lachesis_phase2_gates_confinement_certs.py": 2210,
-    "tests/test_lachesis_phase3_triton_sealkv_clc.py": 2346,
-}
+OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {}
 
 
 def is_test_source_path(rel_path: str) -> bool:
