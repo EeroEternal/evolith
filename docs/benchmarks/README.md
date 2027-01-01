@@ -6,6 +6,9 @@
 
 Evolith 自身产出的精选 campaign 报告，是**对外引用的单一事实源**：
 
+- [Qwen4 TP2/4/8 与 MoE 分块筛选](qwen4-6000d-topology/README.md) — RTX 6000D 全模型结果和跨 TP 输出差异。
+- [Qwen4 TP2 编译缓存实验](qwen4-tp2-6000d/README.md) — 首次并发与稳定吞吐分开记录。
+- [SM120 AllReduce](sm120-collectives-20261230/README.md) — 算子级通信延迟与数值检查。
 - `sm120_6000d_rsi_20261127/` — SM120 6000D DeepSeek-V4.1-Flash RSI 多轮 campaign（round1–8）实测结果。
 - `sm120_6000d_dsv41_v160_20261207/` — SM120 6000D `DeepSeek-V4.1-Flash` `TP=8` 在 `zstep v1.6.0 (@ 8cf2ae4)` 下的最新在线服务基线复测（`10,240` KV 页 = `1.31M` tokens、`66.0 GiB/GPU`、对比 `vLLM 0.31.0` / 历史 `@ 8e6832e` / 强制 `LOC` 无 P2P 消融），含四宫格矢量图（`vllm_bench_serve_6000d_dsv41_v160_tp8_20261207.svg`）、结构化数据（`vllm_bench_serve_6000d_dsv41_v160_tp8_20261207.json`）与评测报告（`README.md`）。
 - `sm120_6000d_hy4_flash_20261206/` — SM120 6000D `Hy4-flash-FP8 (267B)` `TP=8` Phase-2 演化验证（`hy4_flash_phase2_abba_dfly2_verify.json`）及官方 `vllm bench serve` 对比标准 `vLLM 0.31.0` / 上游 `vLLM 0.34` SM120 的四宫格矢量图（`vllm_bench_serve_6000d_hy4_flash_tp8_20261206.svg`）、结构化数据（`vllm_bench_serve_6000d_hy4_flash_tp8_20261206.json`）与评测报告（`README.md`）。
