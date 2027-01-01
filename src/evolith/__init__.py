@@ -1,3 +1,3 @@
 """Evolith: Recursive Self-Improvement (RSI) Engine for LLM Inference Systems."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
